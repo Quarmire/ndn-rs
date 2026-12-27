@@ -212,7 +212,7 @@ async fn pa22_a_thief_version_after_the_bound_is_neither_restated_nor_merged() {
     d.take(&[f.w(&f.pv), ptw]).await;
     d.adopt(ctx);
     d.take(&[f.root.wire(r[0].checkpoints[0].name())]).await;
-    d.policy.refresh().await.unwrap();
+    d.fresh().await;
     assert!(!d.policy.policy_heads(&f.p).await.unwrap().contains(&pt));
     let (parents, _) = d.policy.merge_base(&f.p).await.unwrap();
     assert!(!parents.contains(&pt));
@@ -230,7 +230,7 @@ async fn pa23_a_merge_carries_the_entry_through_revocation_and_readmit() {
         .await;
     let p2b = phone.change(&f.p, body(&[&f.pp.bob, &f.pp.mallory])).await;
     phone.take(&[f.w(&p2)]).await;
-    phone.policy.refresh().await.unwrap();
+    phone.fresh().await;
     let (_, m) = phone.policy.merge_base(&f.p).await.unwrap();
     assert_eq!(m.removes, vec![entry.clone()]);
     let p3 = phone.change(&f.p, m.clone()).await;
@@ -274,7 +274,7 @@ async fn pa23_a_merge_carries_the_entry_through_revocation_and_readmit() {
     let (h1, h1w) = k3.pol(&po, vec![p4.clone()], &again).await;
     let (h2, h2w) = k3.pol(&po, vec![p4.clone()], &lift).await;
     phone.take(&[h1w, h2w]).await;
-    phone.policy.refresh().await.unwrap();
+    phone.fresh().await;
     let (parents, mb) = phone.policy.merge_base(&f.p).await.unwrap();
     assert_eq!(parents.len(), 2);
     let _ = (h1, h2);
@@ -318,7 +318,7 @@ async fn pa24_a_late_joiner_and_a_withheld_checkpoint() {
     e.take(&[f.w(&f.pv), bw.clone()]).await;
     assert_eq!(unproven(&e.judge(&b).await), vec![cp.name().clone()]);
     // A later change merges the checkpoint; a new joiner fetches the listed Name and ends it.
-    f.root.policy.refresh().await.unwrap();
+    f.root.fresh().await;
     let (_, mb) = f.root.policy.merge_base(&f.p).await.unwrap();
     let later = f.root.change(&f.p, mb).await;
     let j = Device::new(&f.pp, &f.pp.k3).await;
@@ -426,10 +426,11 @@ async fn pa27_a_lagging_device_and_the_root_report() {
     let f = flow().await;
     let tablet = Device::new(&f.pp, &f.pp.k3).await;
     tablet.take(&[f.w(&f.pv)]).await;
-    tablet.policy.refresh().await.unwrap();
+    tablet.fresh().await;
     set_clock(6_000);
     let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
-    // The thief's P_t adds Carol; the tablet admits it after its last refresh.
+    // The thief's P_t adds Carol; the tablet admits it while a fetch of O's context, begun
+    // before it, is under way, and `Notices` refreshes after every version.
     let thief = Pen::new(&f.pp.k1);
     let po = oid(&n("/o"), "photos");
     let (pt, ptw) = thief
@@ -439,9 +440,29 @@ async fn pa27_a_lagging_device_and_the_root_report() {
             &body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]),
         )
         .await;
+    let began = tablet.policy.fetching();
     tablet.take(std::slice::from_ref(&ptw)).await;
-    let (parents, _) = tablet.policy.merge_base(&f.p).await.unwrap();
-    assert!(!parents.contains(&pt), "admitted after its last refresh");
+    tablet.policy.refresh().await.unwrap();
+    assert!(
+        tablet
+            .policy
+            .policy_heads(&f.p)
+            .await
+            .unwrap()
+            .contains(&pt),
+        "a head here, the revocation not being held"
+    );
+    let base = async || tablet.policy.merge_base(&f.p).await.unwrap().0;
+    assert!(!base().await.contains(&pt), "refresh judges only");
+    // The fetch ends with the version held before the revocation: P_t came after it began.
+    assert!(tablet.policy.refreshed(&n("/o"), &began, 1));
+    assert!(!base().await.contains(&pt), "admitted during the fetch");
+    // An older answer than what is held, or a newer one not adopted, opens nothing.
+    let began = tablet.policy.fetching();
+    assert!(!tablet.policy.refreshed(&n("/o"), &began, 0));
+    assert!(!tablet.policy.refreshed(&n("/o"), &began, 2));
+    assert!(!tablet.policy.refreshed(&n("/nobody"), &began, 1));
+    assert!(!base().await.contains(&pt));
     // An older build's merge M of P_t (signed by K3 before it held the revocation).
     let k3 = Pen::new(&f.pp.k3);
     let (m, mw) = k3
@@ -489,7 +510,6 @@ async fn pa28_a_merge_of_a_thief_head_before_the_mark() {
         .change(&f.p, with_removal(body(&[&f.pp.mallory]), entry.clone()))
         .await;
     phone.take(std::slice::from_ref(&ptw)).await;
-    phone.policy.refresh().await.unwrap();
     let merge = phone
         .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]))
         .await;
@@ -886,7 +906,7 @@ async fn pa35_edge_cases() {
     let (va, vaw) = k2.pol(&po, vec![base.clone()], &ra).await;
     let (vb, vbw) = k2.pol(&po, vec![base.clone()], &rb).await;
     f.root.take(&[vaw, vbw]).await;
-    f.root.policy.refresh().await.unwrap();
+    f.root.fresh().await;
     let (parents, merged) = f.root.policy.merge_base(&f.p).await.unwrap();
     assert_eq!(parents.len(), 2);
     assert_eq!(

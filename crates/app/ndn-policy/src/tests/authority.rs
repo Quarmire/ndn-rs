@@ -79,7 +79,7 @@ async fn pa1_concurrent_heads_remove_and_add() {
     assert!(valid(&d.judge(&c1).await));
     // The phone merges both heads once it has refreshed after the laptop's arrived.
     s.owner.take(&[laptop.wire(rl.name())]).await;
-    s.owner.policy.refresh().await.unwrap();
+    s.owner.fresh().await;
     let (parents, merged) = s.owner.policy.merge_base(&s.p).await.unwrap();
     assert_eq!(parents.len(), 2);
     assert_eq!(merged.removes, vec![entry], "byte-identical");
@@ -520,14 +520,14 @@ async fn pa8_merge_trees_and_heads_that_cannot_merge() {
     }
     let o = &s.owner;
     o.take(&heads).await;
-    o.policy.refresh().await.unwrap();
+    o.fresh().await;
     let mut steps = 0;
     while o.policy.policy_heads(&s.p).await.unwrap().len() > 1 {
         let (parents, merged) = o.policy.merge_base(&s.p).await.unwrap();
         assert!(parents.len() <= 8 && parents.len() >= 2);
         let m = o.change(&s.p, merged).await;
         assert!(valid(&o.judge(&m).await), "each step meets D3.4");
-        o.policy.refresh().await.unwrap();
+        o.fresh().await;
         steps += 1;
     }
     assert_eq!(
@@ -550,7 +550,7 @@ async fn pa8_merge_trees_and_heads_that_cannot_merge() {
     for v in &big {
         o.carry(&k1.objects, v).await;
     }
-    o.policy.refresh().await.unwrap();
+    o.fresh().await;
     let (parents, _) = o.policy.merge_base(&qp).await.unwrap();
     assert!(parents.len() <= 1, "no merge over 256 removals");
     let members = o.policy.members(&qp).await.unwrap();

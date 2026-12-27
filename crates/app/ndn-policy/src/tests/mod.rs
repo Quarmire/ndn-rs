@@ -16,10 +16,12 @@ use ndn_sync::{DataStore, MemoryStore};
 use ndn_tlv::TlvWriter;
 
 mod authority;
+mod changes;
 mod checkpoint;
 mod cut;
 mod heads;
 mod judge;
+mod lapse;
 mod revocation;
 mod revoked;
 mod sealed;

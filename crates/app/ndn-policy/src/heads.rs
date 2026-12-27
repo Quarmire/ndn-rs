@@ -2,14 +2,14 @@
 //! that no valid version names as parent, ranked by heap §10.1 (D3.7), kept per verdict
 //! change in O(parents) and read in O(heads).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ndn_object::{KIND_DATA_MIN, VersionName};
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 
 use crate::judge::Verdict;
-use crate::policy::{Policy, PolicyAlert, State, Ver};
+use crate::policy::{Policy, State, Ver};
 use crate::wire::PolicyId;
 
 /// `all` holds at most this many heads (H3)…
@@ -149,11 +149,6 @@ impl HeadSet {
         self.valid.is_empty()
     }
 
-    /// The valid versions.
-    pub(crate) fn members(&self) -> impl Iterator<Item = &VersionName> {
-        self.valid.values().map(|m| &m.v)
-    }
-
     /// H2–H4 in O(heads) (plus the refused Names `missing_parents` skips).
     pub(crate) fn read(&self, refused: impl Fn(&Name) -> bool) -> Heads {
         let ranked: Vec<&Name> = self.heads.iter().rev().map(|(_, n)| n).collect();
@@ -221,33 +216,6 @@ impl HeadSet {
     }
 }
 
-/// What the valid versions of one policy's objects were judged at (M2): the authority epoch
-/// and, per writer key, its generations and validity edge.
-#[derive(Debug, Default)]
-pub(crate) struct Watch {
-    epoch: u64,
-    keys: HashMap<[u8; 32], KeyWatch>,
-}
-
-#[derive(Debug)]
-struct KeyWatch {
-    fp: Vec<u64>,
-    until: Option<u64>,
-}
-
-/// A version of `p` stopped being valid for (`p`, oid): queue it for `take_withdrawn`.
-fn withdraw(st: &mut State, key: (PolicyId, Name)) {
-    if st.withdrawn_set.contains(&key) {
-        return;
-    }
-    if st.withdrawn.len() >= st.caps.withdrawn {
-        Policy::alert(st, PolicyAlert::Lagged);
-        return;
-    }
-    st.withdrawn_set.insert(key.clone());
-    st.withdrawn.push_back(key);
-}
-
 /// `v` left the index: it leaves its valid set.
 pub(crate) fn forget(st: &mut State, v: &Ver) {
     if v.kind < KIND_DATA_MIN {
@@ -258,11 +226,8 @@ pub(crate) fn forget(st: &mut State, v: &Ver) {
     let Some(h) = st.heads.get_mut(&key) else {
         return;
     };
-    if h.remove(v.v.name()) {
-        if h.is_empty() {
-            st.heads.remove(&key);
-        }
-        withdraw(st, key);
+    if h.remove(v.v.name()) && h.is_empty() {
+        st.heads.remove(&key);
     }
 }
 
@@ -284,30 +249,13 @@ pub(crate) fn note(st: &mut State, name: &Name, verdict: &Verdict) {
         #[cfg(test)]
         let digest = if st.tie { [0; 32] } else { digest };
         let rank = (digest, v.signer.device.clone(), v.wseq);
-        let (vn, parents, k) = (v.v.clone(), v.parents.clone(), v.signer.key_digest);
-        st.heads
-            .entry(key.clone())
-            .or_default()
-            .insert(vn, rank, &parents);
-        // What the verdict read, for `refresh` to see it move (M2): kept as first seen, so
-        // a move is seen for every valid version of the key until all are re-judged.
-        if let Some(c) = st.cache.get(name)
-            && let Some((epoch, fp)) = c.fp.split_last()
-        {
-            let (epoch, fp, until) = (*epoch, fp.to_vec(), c.until);
-            let w = st.watch.entry(key.0).or_insert_with(|| Watch {
-                epoch,
-                keys: HashMap::new(),
-            });
-            w.keys.entry(k).or_insert(KeyWatch { fp, until });
-        }
+        let (vn, parents) = (v.v.clone(), v.parents.clone());
+        st.heads.entry(key).or_default().insert(vn, rank, &parents);
     } else if let Some(h) = st.heads.get_mut(&key)
         && h.remove(name)
+        && h.is_empty()
     {
-        if h.is_empty() {
-            st.heads.remove(&key);
-        }
-        withdraw(st, key);
+        st.heads.remove(&key);
     }
 }
 
@@ -345,72 +293,6 @@ impl Policy {
             .heads
             .get(&(p.clone(), oid.clone()))
             .map_or_else(Heads::default, |h| h.read(refused)))
-    }
-
-    /// M2 (§4.5, H5): re-judge the valid versions of `p`'s objects whose authority epoch,
-    /// writer key generations or validity edge moved since they were judged, so each one
-    /// refused now is withdrawn; O(writer keys) when nothing moved. `p`'s authority must
-    /// be up to date.
-    pub(crate) async fn recheck(&self, p: &PolicyId) {
-        let now = self.inner.trust.now_ms();
-        let (epoch, keys) = {
-            let st = self.st();
-            let Some(w) = st.watch.get(p) else { return };
-            let keys: Vec<([u8; 32], Vec<u64>, Option<u64>)> = w
-                .keys
-                .iter()
-                .map(|(k, kw)| (*k, kw.fp.clone(), kw.until))
-                .collect();
-            (
-                (st.auth.get(p).map_or(0, |a| a.epoch) != w.epoch)
-                    .then(|| st.auth.get(p).map_or(0, |a| a.epoch)),
-                keys,
-            )
-        };
-        let moved: HashSet<[u8; 32]> = keys
-            .into_iter()
-            .filter(|(k, fp, until)| {
-                epoch.is_some() || self.key_fp(k) != *fp || until.is_some_and(|u| now >= u)
-            })
-            .map(|(k, _, _)| k)
-            .collect();
-        if moved.is_empty() {
-            return;
-        }
-        let again: Vec<VersionName> = {
-            let mut st = self.st();
-            let again = st
-                .heads
-                .iter()
-                .filter(|((q, _), _)| q == p)
-                .flat_map(|(_, h)| h.members())
-                .filter(|v| {
-                    st.vers
-                        .get(v.name())
-                        .is_some_and(|x| moved.contains(&x.signer.key_digest))
-                })
-                .cloned()
-                .collect();
-            if let Some(w) = st.watch.get_mut(p) {
-                w.keys.retain(|k, _| !moved.contains(k));
-                if let Some(e) = epoch {
-                    w.epoch = e;
-                }
-            }
-            again
-        };
-        for v in &again {
-            self.judge_in(v, Some(p)).await;
-        }
-    }
-
-    /// The (`PolicyId`, oid) pairs a version of which stopped being valid since the last
-    /// call, oldest first; at most 4,096 (past that, `PolicyAlert::Lagged`). Call it after
-    /// `refresh`, which re-judges what authority or key moves touched.
-    pub fn take_withdrawn(&self) -> Vec<(PolicyId, Name)> {
-        let mut st = self.st();
-        st.withdrawn_set.clear();
-        st.withdrawn.drain(..).collect()
     }
 
     /// Rank every digest equal (ph4: device, then `WSEQ`, decide).

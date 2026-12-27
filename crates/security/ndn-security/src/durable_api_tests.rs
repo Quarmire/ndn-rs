@@ -161,9 +161,11 @@ impl World {
     }
 
     async fn safe(&self, data: &Data) -> SafeData {
-        match self.v.authenticate_durable(data).await {
-            (ValidationResult::Valid(safe), None) => *safe,
-            (r, missing) => panic!("{} not authenticated: {r:?} {missing:?}", data.name),
+        let a = self.v.authenticate_durable(data).await;
+        assert!(a.decided);
+        match a.result {
+            ValidationResult::Valid(safe) => *safe,
+            r => panic!("{} not authenticated: {r:?} {:?}", data.name, a.missing),
         }
     }
 }
@@ -217,20 +219,23 @@ async fn ad2_the_suspect_gate_is_not_applied() {
 async fn ad3_a_missing_certificate_is_named_never_fetched() {
     let w = World::new();
     let other = Key::new("/home/bob/member/e/KEY/5", 13);
-    let (r, missing) =
+    let a =
         w.v.authenticate_durable(&other.data("/home/bob/member/e/x", b"x"))
             .await;
+    let r = a.result;
     assert!(matches!(r, ValidationResult::Pending), "{}", verdict(&r));
-    assert_eq!(missing.as_deref(), Some(&other.name));
+    assert!(!a.decided);
+    assert_eq!(a.missing.as_deref(), Some(&other.name));
 }
 
 #[tokio::test]
 async fn ad4_chain_schema_and_issuer_revocation_still_refuse() {
     let w = World::new();
     // The hierarchy floor: the device key signs nothing outside its identity.
-    let (r, _) =
+    let r =
         w.v.authenticate_durable(&w.dev.data("/home/bob/member/z/a", b"a"))
-            .await;
+            .await
+            .result;
     assert!(
         matches!(r, ValidationResult::Invalid(TrustError::SchemaMismatch)),
         "{}",
@@ -240,9 +245,10 @@ async fn ad4_chain_schema_and_issuer_revocation_still_refuse() {
     let mut forged = w.dev.data(A, b"a").raw().to_vec();
     let last = forged.len() - 1;
     forged[last] ^= 1;
-    let (r, _) =
+    let r =
         w.v.authenticate_durable(&Data::decode(Bytes::from(forged)).unwrap())
-            .await;
+            .await
+            .result;
     assert!(matches!(r, ValidationResult::Invalid(_)), "{}", verdict(&r));
     // An issuer on the chain revoked: refused, the signer's own excuse
     // does not reach above it.
@@ -257,7 +263,7 @@ async fn ad4_chain_schema_and_issuer_revocation_still_refuse() {
         "the chain checks out before the revocation"
     );
     w.update(|ctx| ctx.with_revocation(mid.name.clone()));
-    let (r, _) = w.v.authenticate_durable(&c).await;
+    let r = w.v.authenticate_durable(&c).await.result;
     assert!(
         matches!(r, ValidationResult::Invalid(TrustError::Revoked { .. })),
         "{}",
@@ -391,6 +397,125 @@ async fn g3_a_dropped_or_displaced_certificate_moves_every_key() {
     );
     assert!(w.certs.remove(&first.name).is_some());
     moved(&mut g, w.v.generation(&d), "a certificate dropped");
+}
+
+/// sc1 (CC1): unverified certificates, which anyone asked may serve, move no
+/// generation, whether they come, are displaced or are dropped, whatever key or
+/// issuer they claim. Vouching for one, and dropping a vouched one, still do (g2, g3).
+#[tokio::test]
+async fn sc1_an_unverified_certificate_moves_no_generation() {
+    let w = World::new();
+    let issuer = Key::new("/home/bob/member/i/KEY/7", 14);
+    let leaf = Key::new("/home/bob/member/i/x/KEY/8", 15);
+    w.certs.insert(issuer.certified_by(&w.root));
+    let genuine = leaf.certified_by(&issuer);
+    let keys = [w.dev.digest(), issuer.digest(), leaf.digest()];
+    let generations = || keys.map(|k| w.v.generation(&k));
+    let before = generations();
+    let forger = Key::new("/home/bob/member/z/KEY/9", 99);
+    let mut certs = Vec::new();
+    for i in 0..1_000u64 {
+        // A held key's own octets, and a held issuer's name, by the forger's hand.
+        let claimed = [&w.dev, &issuer][i as usize % 2];
+        let mut c = claimed.certified_by_v(&forger, i / 2 + 2);
+        if i % 4 > 1 {
+            c.public_key = Bytes::copy_from_slice(&forger.raw());
+        }
+        assert!(w.certs.insert_unverified(c.clone()));
+        // Another copy under the same name displaces it.
+        c.sig_value = Some(Bytes::from(vec![1; 64]));
+        assert!(w.certs.insert_unverified(c.clone()));
+        certs.push(c);
+    }
+    assert_eq!(generations(), before, "come and displaced");
+    for c in &certs {
+        assert!(w.certs.drop_unverified(c));
+    }
+    assert_eq!(generations(), before, "dropped");
+    // A genuine one moves its key once a walk vouches for it, and only then.
+    let data = leaf.data("/home/bob/member/i/x/d", b"d");
+    assert!(w.certs.insert_unverified(genuine.clone()));
+    assert_eq!(generations(), before);
+    w.safe(&data).await;
+    let vouched = generations();
+    assert!(vouched[2] > before[2] && vouched[0] == before[0]);
+    w.certs.remove(&genuine.name).unwrap();
+    assert!((0..3).all(|k| generations()[k] > vouched[k]), "dropped");
+}
+
+/// sc1's walk half: an authentication decides only on an authentic certificate. A forged
+/// one, whatever error it causes, leaves it undecided; an authentic one that is refused
+/// stays held, so the answer stays.
+#[tokio::test]
+async fn sc1_a_forged_certificate_decides_nothing() {
+    let w = World::new();
+    let leaf = Key::new("/home/bob/member/e/KEY/5", 13);
+    let data = leaf.data("/home/bob/member/e/x", b"x");
+    let absent = Key::new("/home/bob/member/q/KEY/1", 77);
+    let mut bad = leaf.certified_by_v(&w.root, 3);
+    bad.sig_value = Some(Bytes::from(vec![1; 64]));
+    for (what, forged) in [
+        ("an absent issuer", leaf.certified_by_v(&absent, 1)),
+        ("self-issued", leaf.certified_by_v(&leaf, 2)),
+        ("a bad signature of the genuine issuer", bad),
+    ] {
+        assert!(w.certs.insert_unverified(forged));
+        let a = w.v.authenticate_durable(&data).await;
+        assert!(!a.decided, "{what}: {}", verdict(&a.result));
+        assert!(!matches!(a.result, ValidationResult::Valid(_)), "{what}");
+    }
+    // Certified by the root, for a name the hierarchy does not let it sign.
+    let elsewhere = leaf.data("/home/bob/member/z/x", b"x");
+    assert!(w.certs.insert_unverified(leaf.certified_by_v(&w.root, 4)));
+    for _ in 0..2 {
+        let a = w.v.authenticate_durable(&elsewhere).await;
+        assert!(a.decided, "{}", verdict(&a.result));
+        assert!(matches!(a.result, ValidationResult::Invalid(_)));
+    }
+    let a = w.v.authenticate_durable(&data).await;
+    assert!(a.decided && matches!(a.result, ValidationResult::Valid(_)));
+    // Under a marked key nothing is vouched for, and it decides all the same.
+    let other = Key::new("/home/bob/member/f/KEY/6", 16);
+    NOW.with(|c| c.set(2_000));
+    w.v.suspect(&other.name, 2_000).unwrap();
+    assert!(w.certs.insert_unverified(other.certified_by(&w.root)));
+    let a =
+        w.v.authenticate_durable(&other.data("/home/bob/member/f/x", b"x"))
+            .await;
+    assert!(a.decided && matches!(a.result, ValidationResult::Valid(_)));
+    assert!(!w.certs.holds_vouched(&other.name));
+}
+
+/// The lapse of a key whose role needs a cut: told with the key that verified the packet, a
+/// forged renewal aside; none for a key the context revokes with a cut.
+#[tokio::test]
+async fn sc1_a_lapsed_signer_is_told() {
+    let w = World::new();
+    w.update(|c| c.with_data_requires_cut("member"));
+    let leaf = Key::new("/home/bob/member/e/KEY/5", 13);
+    let data = leaf.data("/home/bob/member/e/x", b"x");
+    let mut ended = leaf.certified_by(&w.root);
+    ended.valid_until = 5_000_000;
+    w.certs.insert(ended);
+    let absent = Key::new("/home/bob/member/q/KEY/1", 77);
+    assert!(w.certs.insert_unverified(leaf.certified_by_v(&absent, 9)));
+    let a = w.v.authenticate_durable(&data).await;
+    assert!(a.decided);
+    assert_eq!(a.signer, Some((leaf.name.clone(), leaf.digest())));
+    assert!(
+        matches!(
+            a.result,
+            ValidationResult::Invalid(TrustError::Lapsed { not_after: 5, .. })
+        ),
+        "{}",
+        verdict(&a.result)
+    );
+    w.update(|c| {
+        c.with_data_requires_cut("member")
+            .with_revocation(leaf.name.clone())
+            .with_revocation_cut(crate::RevocationCut::new(leaf.name.clone()))
+    });
+    w.safe(&data).await;
 }
 
 #[tokio::test]

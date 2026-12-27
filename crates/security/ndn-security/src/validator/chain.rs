@@ -62,6 +62,25 @@ struct Walked {
     anchored: bool,
 }
 
+/// What a walk says beside its outcome.
+#[derive(Default)]
+pub(super) struct Report {
+    /// It dropped unverified certificates an earlier walk fetched
+    /// ([`Validator::walk_once`]).
+    again: bool,
+    /// It looked for the certificate of the packet's KeyLocator: what it came
+    /// to may rest on that certificate.
+    pub(super) walked: bool,
+    /// The KeyLocator's certificate it used is authentic
+    /// ([`Validator::is_authentic`]), or an anchor.
+    pub(super) authentic: bool,
+    /// The key name and public-key digest that verified the packet's own
+    /// signature.
+    pub(super) signer: Option<(Name, [u8; 32])>,
+    /// The unverified certificates it took, the packet's signer's first.
+    pub(super) taken: Vec<Certificate>,
+}
+
 /// Where a walk took the certificate of a hop's key from, which decides
 /// what a signature failing under it says (trust-context.md §6.5).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,6 +243,18 @@ impl Validator {
         fetch: bool,
         rule: Rule,
     ) -> (ValidationResult, Option<Arc<Name>>) {
+        self.validate_reported(data, fetch, rule, &mut Report::default())
+            .await
+    }
+
+    /// [`Self::validate_chain_inner`], with what the walk rested on.
+    pub(super) async fn validate_reported(
+        &self,
+        data: &Data,
+        fetch: bool,
+        rule: Rule,
+        report: &mut Report,
+    ) -> (ValidationResult, Option<Arc<Name>>) {
         let result = |r: ValidationResult| (r, None);
         // An adoption in progress decides its own context Data (and nothing
         // else); with no expectation this is one atomic load.
@@ -293,6 +324,7 @@ impl Validator {
                 Some(data),
                 rule,
                 false,
+                report,
             )
             .await
         {
@@ -408,6 +440,7 @@ impl Validator {
                 None,
                 Rule::Live,
                 false,
+                &mut Report::default(),
             )
             .await
         {
@@ -475,6 +508,7 @@ impl Validator {
                 None,
                 Rule::Live,
                 false,
+                &mut Report::default(),
             )
             .await
         {
@@ -565,11 +599,12 @@ impl Validator {
         packet: Option<&Data>,
         rule: Rule,
         cert_walk: bool,
+        report: &mut Report,
     ) -> WalkOutcome {
         let mut walks = 0;
         let outcome = loop {
             walks += 1;
-            let mut again = false;
+            *report = Report::default();
             let outcome = self
                 .walk_once(
                     context_name,
@@ -581,10 +616,10 @@ impl Validator {
                     packet,
                     rule,
                     cert_walk,
-                    &mut again,
+                    report,
                 )
                 .await;
-            let more = again || matches!(outcome, WalkOutcome::RefusedCopy(_));
+            let more = report.again || matches!(outcome, WalkOutcome::RefusedCopy(_));
             if !(fetch && more && walks < 2) {
                 break outcome;
             }
@@ -597,9 +632,9 @@ impl Validator {
         }
     }
 
-    /// One walk of [`Self::walk_to_anchor`]. Sets `again` when it dropped
-    /// unverified certificates an earlier walk fetched, which a fetching
-    /// walk fetches afresh by walking once more. `cert_walk`: the signed
+    /// One walk of [`Self::walk_to_anchor`]. Sets `report.again` when it
+    /// dropped unverified certificates an earlier walk fetched, which a
+    /// fetching walk fetches afresh by walking once more. `cert_walk`: the signed
     /// bytes are a certificate's, `context_name` its name, so its first hop
     /// is a certificate hop (a renewal vouched for, `vouch_renewal`).
     #[allow(clippy::too_many_arguments)]
@@ -614,7 +649,7 @@ impl Validator {
         packet: Option<&Data>,
         rule: Rule,
         cert_walk: bool,
-        again: &mut bool,
+        report: &mut Report,
     ) -> WalkOutcome {
         let ctx = self.keyring.context_for(context_name);
         let authoritative = ctx.schema_is_authoritative();
@@ -655,7 +690,7 @@ impl Validator {
         // The walk ends without reaching an anchor.
         macro_rules! fail {
             ($outcome:expr) => {
-                return self.unvouched($outcome, &taken, suspect, fetch, again)
+                return self.unvouched($outcome, &taken, suspect, fetch, &mut report.again)
             };
         }
 
@@ -736,6 +771,7 @@ impl Validator {
         // at the packet's hop (depth 0).
         let mut checking: Option<Certificate> = None;
 
+        report.walked = true;
         for depth in 0..self.max_chain {
             if !seen.insert(Arc::clone(&current_key_name)) {
                 fail!(WalkOutcome::Invalid(TrustError::ChainCycle {
@@ -759,6 +795,7 @@ impl Validator {
             // certificate of it terminates the chain there. A durable walk
             // does not judge the anchor's ValidityPeriod.
             if let Some(anchor) = ctx.anchor_for(&current_key_name) {
+                report.authentic |= depth == 0;
                 if !durable && !anchor.is_valid_at(now) {
                     fail!(WalkOutcome::Invalid(TrustError::CertNotFound {
                         name: format!("expired trust anchor: {}", current_key_name),
@@ -801,7 +838,9 @@ impl Validator {
                             }
                         }
                         if depth == 0 && packet.is_some() {
-                            signer_key = Some(crate::public_key_digest(&anchor.public_key));
+                            let digest = crate::public_key_digest(&anchor.public_key);
+                            signer_key = Some(digest);
+                            report.signer = Some((anchor.key_name(), digest));
                         }
                         chain_names.push(current_key_name.as_ref().clone());
                         keys.push((
@@ -828,9 +867,13 @@ impl Validator {
                             None => unreachable!("an anchor's key is authentic"),
                         }
                     }
-                    Err(e) => {
-                        self.unvouched(WalkOutcome::Invalid(e), &taken, suspect, fetch, again)
-                    }
+                    Err(e) => self.unvouched(
+                        WalkOutcome::Invalid(e),
+                        &taken,
+                        suspect,
+                        fetch,
+                        &mut report.again,
+                    ),
                 };
             }
 
@@ -899,6 +942,15 @@ impl Validator {
                     },
                 },
             };
+            // Before anything it took may be dropped.
+            if rule == Rule::Authentic {
+                if depth == 0 {
+                    report.authentic = source == Source::Vouched || self.is_authentic(&ctx, &cert);
+                }
+                if matches!(source, Source::Unverified { .. }) {
+                    report.taken.push(cert.clone());
+                }
+            }
             if let Source::Unverified { fetched } = source {
                 taken.push((cert.clone(), fetched));
             }
@@ -987,7 +1039,9 @@ impl Validator {
             }
 
             if verifies && depth == 0 && packet.is_some() {
-                signer_key = Some(crate::public_key_digest(&cert.public_key));
+                let digest = crate::public_key_digest(&cert.public_key);
+                signer_key = Some(digest);
+                report.signer = Some((cert.key_name(), digest));
             }
             chain_names.push(current_key_name.as_ref().clone());
             if !require_anchor {
@@ -1514,6 +1568,11 @@ impl Validator {
                         match self.vouch_renewal(locator, verifying, fetch).await {
                             Ok(true) => {}
                             Ok(false) => return rule,
+                            // An authentication has decided: the key's own
+                            // certificate is authentic and lapsed. A renewal
+                            // whose issuer is not held, which anyone could
+                            // have served, does not take that back.
+                            Err(_) if !revocation => return rule,
                             Err(missing) => return SignerRule::Missing(missing.as_ref().clone()),
                         }
                     } else {
@@ -1534,7 +1593,8 @@ impl Validator {
     /// none and `fetch`, fetched — walked to the anchors as a certificate
     /// (its issuer's chain). `Ok(true)` once one reached them and is vouched
     /// for; `Ok(false)` when none could be, each dropped; `Err` naming the
-    /// certificate a cache-only walk waits for. Boxed, and `Send` by its
+    /// certificate a cache-only walk waits for, once every other renewal was
+    /// tried: one that names an issuer nobody has hides no genuine one. Boxed, and `Send` by its
     /// type: a walk judging a packet's signer walks the renewal in turn.
     fn vouch_renewal<'a>(
         &'a self,
@@ -1562,6 +1622,7 @@ impl Validator {
             {
                 renewals.push(cert);
             }
+            let mut waits: Option<Arc<Name>> = None;
             for cert in renewals {
                 let (Some(issuer), Some(region), Some(sig)) =
                     (&cert.issuer, &cert.signed_region, &cert.sig_value)
@@ -1580,6 +1641,7 @@ impl Validator {
                         None,
                         Rule::Live,
                         true,
+                        &mut Report::default(),
                     )
                     .await;
                 match walked {
@@ -1594,14 +1656,14 @@ impl Validator {
                         return Ok(true);
                     }
                     WalkOutcome::Pending(missing) | WalkOutcome::RefusedCopy(missing) if !fetch => {
-                        return Err(missing);
+                        waits.get_or_insert(missing);
                     }
                     _ => {
                         self.cert_cache.drop_unverified(&cert);
                     }
                 }
             }
-            Ok(false)
+            waits.map_or(Ok(false), Err)
         })
     }
 

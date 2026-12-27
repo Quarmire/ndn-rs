@@ -74,22 +74,34 @@ policy versions.
    the signature verifies under an anchored walk, K is certified under the context governing
    `W`, the schema permits K for the Name, and the signer digest in `O_WSEQ` equals K's
    `public_key_digest` (SHA-256 of the raw Ed25519 key; SPKI unwrapped at construction).
-   Revocations and marks are not applied here (step 6), so an expired but unrevoked key's
-   earlier data stays valid. Failures: bad signature, or a chain that ends at a self-signed
+   Revocations and marks are not applied here (step 6). A key whose role the context lists in
+   DataRequiresCut (every context made today lists every role) needs a certificate valid now:
+   once its last one has ended it passes no version, held or new, until it is renewed, or its
+   key is revoked with a cut (then the cut decides alone, whatever the clock says), or a
+   removal of its writer keeps the version (§4a). A key of any other role stays good after its
+   certificate ended.
+   **It decides only on an authentic certificate:** the KeyLocator's certificate it used is an
+   anchor's, one vouched for, or one where every certificate signature up to such a one
+   verifies ([trust-context.md](trust-context.md) §6.8). Else, and with no certificate held, the
+   version is `Unproven` and waits for the certificate its KeyLocator names, whatever error the
+   walk met: anyone can serve a certificate that causes any of them.
+   Failures: bad signature, or a chain that ends at a self-signed
    key no held context anchors, cycles, runs too deep or meets a context without anchors
    `FixRequest` 37; digest mismatch, a non-Ed25519 or a non-signing key `FixRequest` 46; a
-   key the context revokes, or a lapsed or suspected key, `AskOwner` 38; no held context
+   revoked issuer, or a lapsed or suspected key, `AskOwner` 38; no held context
    certifies the key, or its namespace is not adopted, `AskOwner` 33; schema refuses
-   `AskOwner` 34; a missing certificate or context `Unproven` (≤ 4 Names on `V`'s own chain).
-   Only 33 and 34 wait as lagging. ndf_7 gate: when `W` is a self-certifying namespace not
-   held and a held in-force `pol` version lists `W` as a writer, `judge` of an unheld `V`
-   (and a pending copy) wants `<W>/32=trust-context/v=1` and `<W>/32=trust-context/32=metadata`
+   `AskOwner` 34. Only 33 and 34 wait as lagging. ndf_7 gate: when `W` is a self-certifying
+   namespace not held and a held in-force `pol` version lists `W` as a writer, or removes `W`
+   with a cut that has tips, `judge` of an unheld `V` (and a pending copy) wants
+   `<W>/32=trust-context/v=1` and `<W>/32=trust-context/32=metadata`
    first, adopted by name from the genesis; otherwise nothing of `W` is wanted.
 3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol` version whose
    signer is not `O` is refused 43 at admission (step 5's rule, before storage).
 4. **Policy reference** (non-`pol`): `O_POLICY` names `Pv`; `p` = (`Pv`'s `W`, `pid`). During
    the hold (§6) → `Unproven { want: the listed Names not yet held }`. `Pv` unheld (and not a
-   verified Name) → `Unproven { want: [Pv] }`. `Pv` in force (A1): the reference set is {`Pv`}.
+   verified Name), or its body in pieces not read → `Unproven { want: [Pv] }`; `Pv` undecided
+   at its own step 2 → `Unproven` for what `Pv` waits for. `Pv` in force (A1): the reference set
+   is {`Pv`}.
    `Pv` authenticated as `O` by a key now revoked (held, tombstoned or verified): the reference
    set is `policy_heads(p)` (D3.10; empty → `AskOwner` 35). Otherwise `AskOwner` 35. For
    data kinds only, the scope of `Pv` (under D3.10 the union of the heads' scopes) must
@@ -123,14 +135,61 @@ of the signing key, the policy's authority generation, the stream's generation, 
 verdict awaited, and the earliest validity deadline (`Trust::recheck_at`). `Unproven` is never
 cached. A verdict is a pure function of the held set, trust and source state and the clock.
 
+## 2a. What `refresh` judges
+
+`refresh` indexes what this device stored itself, retries the pending set, and judges what can
+have changed: a version just stored, and a held one when an event of its row comes. Three
+events hold for every row but the last: its key's generation moved (an adoption moves every
+key's), its policy's authority moved, and the first call after `open`. What a version waits for
+is one index in memory from Name to waiting versions, one set per stream where a cut's walk
+stopped. Call it after an arrival, and again at `next_edge()`: the next time the clock alone may
+change a verdict, or now while something waits for no Name.
+
+| Why it doesn't count, or may stop counting | Judged again when | Fetched by |
+|---|---|---|
+| `Unproven`: a hold | its last listed Name is held, tombstoned or verified | `wanted` |
+| its `Pv` not held | that Name is stored or verified | `wanted` |
+| its `Pv` undecided, or its body not read | that changes (it moves the authority) | `wanted` |
+| step 2 undecided | `fetched` of the KeyLocator's certificate; an adoption | `wanted` |
+| a cut's walk stopped at Names not held, the budget spent or not | a copy at any of them is stored | `wanted`, but not once the budget is spent |
+| a cut's walk took 65,536 steps | the next `refresh` | nobody |
+| a `pol` value in pieces | its envelope is admitted again, once its pieces are held | `wanted`, by its own Name |
+| its envelope gone from the store, not forgotten by the person | it is stored again | `wanted` |
+| a pending copy | as its row above; after the step cap the next `refresh` | `wanted` |
+| stored by this device, not indexed (step 2 not passed, for no final reason) | as for step 2 or a lapse; the saved `cursor` stays before it | `wanted` |
+| `Refused` 38: certificate ended or not valid yet, or its issuer revoked | the clock passes the edge; `fetched` of its certificate; its key revoked with a cut; a removal of its writer | `wanted`, unless not valid yet |
+| 38, 39: key revoked or marked, writer removed, outside the cut | another copy at a tip's Name, or one the marked key's record lists, is stored; a mark lifted | nobody |
+| 35–37, 40–42, and a `pol` version refused 34 | the authority moves | nobody |
+| `FixLocal` 1, 34 | the person repairs it and opens again | nobody |
+| `Valid` with a `WPREV` not held | a copy at that Name is stored | `wanted` |
+| final: `FixRequest` 1–6, 36, 37, 39, 41, 43, 46, 48; `Upgrade` | never, but once after `open` | nobody |
+
+- **`wanted(p)`**, as the last `refresh` left it: every Name a held manifest lists, first; then
+  `<O>/32=trust-context` if an in-force checkpoint names a key no source revokes here (a
+  revocation exists that this device lacks); then ≤ 64 Names per writer, writers in turn, each
+  with the writer to charge. The caller tells versions, certificates and contexts apart by
+  shape. A `WPREV` under another writer is never asked for.
+- **`fetched(name)`**: a certificate (by the KeyLocator's Name it was asked for) or a context
+  came; what waits for it is judged. An unverified certificate moves no generation, so only
+  this call wakes them. `fetch_failed` is its counterpart.
+- **`take_changed()`**: (`p`, root ‖ readable) of every version, of any kind, that became valid
+  or stopped being valid, each once; ≤ 4,096, past which, and at the first call after `open`,
+  `Changed::All`: read everything again from `held_data(p)`. Read the heads; it says no more.
+- **`refresh` opens no merge** (A2).
+
 ## 3. Authority (rules A)
 
 - **A1 In force.** A `pol` version of `p` is in force iff some held copy at its Name is `Valid`
   (step 7). No ancestor is walked, no root sought; an unheld parent never withholds anything.
 - **A2 Heads.** `policy_heads(p)` = in-force versions no in-force version of `p` names as
   parent. `change` merges, in canonical Name order, ≤ 8 heads that fit one version, among heads
-  this device signed or admitted (`Objects::admitted_since`) before its last successful
-  `refresh`; heads signed by a key marked when admitted after the mark are never merged; while
+  this device signed, or admitted before a fresh fetch of `O`'s trust context began. The host
+  takes `fetching()` as it starts that fetch (MustBeFresh) and gives it back with the version
+  answered: `refreshed(O, &began, version)` opens the merge for them only when that is the
+  version held. A failed or older answer opens nothing, nor does `refresh`, and a head that came
+  during the fetch waits for the next one: a thief's head admitted by a device that has not
+  heard of the revocation is not merged for that alone. Heads signed by a key marked when
+  admitted after the mark are never merged; while
   a checkpoint for K is held, `change` never names a K-signed parent. **P1:** parents naming
   different `P_ACL`s (a missing one counts as different) need a `P_ACL` naming a held list
   version that reaches every one through `O_PARENT` edges of held versions of the same list
@@ -185,18 +244,49 @@ cached. A verdict is a pure function of the held set, trust and source state and
   each step to a strictly lower `WSEQ`. `pol`, `acl`, `key`, `cap` versions of a revoked key
   never pass a cut or `exact`.
 - **C3 Walk.** By Name within one stream; never follows `O_PARENT`; stops at an absent `WPREV`.
-  Links resolve through any held envelope. A per-stream chain index records which tips reach
-  each envelope. An unheld link → `Unproven { want: [it] }`. Budget: 256 unheld links per
+  Links resolve through any held envelope. A per-stream chain index (durable) records which tips
+  reach each envelope, from the tip down as the walk goes: the next walk of the tip goes on from
+  the lowest, stops at a link another tip of the same run has reached, and counts only newly
+  reached links as steps. At a tip's own Name its digest decides, whatever the index says; while
+  another copy is held there, the tip's own is awaited. An unheld link → `Unproven { want: [it] }`
+  (every tip's, ≤ 4 told). Budget: 256 unheld links per
   (cut, tip), then `Unproven { want: [], why: RetryLater 33 }` until the link the walk stopped
-  at is held by any route, when the budget starts again. ≤ 65,536 held steps per `judge`.
+  at is held by any route, when the budget starts again. ≤ 65,536 new steps per `judge`, then
+  the next `refresh` goes on.
 - **C4 `removal_cut(p, person, bound)`.** The bound keeps versions at or below `bound.upto`
   per stream, and with `held_before_ms` only those stage 1c recorded before it (no record →
   `FixRequest` 42; neither `held_before_ms` nor `upto` → `FixRequest` 42). Only versions
-  `judge` finds `Valid` are kept. Per stream, kept data versions of the person under `p` that no other
+  `judge` finds `Valid`, or refuses for their key's ended certificate alone (§4a), are kept.
+  `RemovalCut.left_out` lists what is not kept though it may count: held versions still
+  `Unproven`, and `WPREV` Names not held; the host shows them before the owner signs. Of several
+  copies at one Name it takes the one a standing removal's tip names. Per stream, kept data versions of the person under `p` that no other
   kept version names by `WPREV` are tips; runs = [1, tip wseq], coalesced. If the entry would
   break the wire bounds, tips are dropped lowest `WSEQ` first, then streams lowest key digest
   first; `RemovalCut.dropped` names them, and what is dropped is refused.
 - **C5** `KeepPolicy` stays `Everything` in stage 3.
+
+## 4a. What a removal keeps outlives the certificate
+
+For a data version step 2 refuses for one reason only: its key's last certificate has ended (not
+one not valid yet; the walk reports a lapse only once chain, schema and issuers held, and the
+signer's digest and person are checked as for any copy).
+
+1. **Judging.** Steps 3–8 run as for any version. It counts iff they pass and it passes a cut
+   (C2, C3) of a `P_REMOVE` entry for its writer in a head of `p`, lifted or not; a walk that
+   stops makes it `Unproven`; else `AskOwner` 38.
+2. **Admission.** A copy of an ended key is stored only if it passes such a cut, walked as if it
+   were held; a walk that stops makes it `Pending`; else it is refused 38 and not stored. So of
+   an ended key the index holds nothing but what this device verified before the end by its own
+   clock, what a cut keeps, and what ndn-object stored without this layer, which counts for
+   nothing.
+3. **A removal made after the end** needs no record of when a version was verified: a
+   `held_before_ms` at or after the end is met by every held version; an earlier one asks for
+   the record (42 without one). A person with an ended and a live key needs `upto`.
+4. **Two removals at once** both bound it (S2). The way back is to readmit the narrower one
+   `FROM` the next position; the person stays removed.
+
+A thief of the ended key can add no content: a tip binds its version by Name and signed digest,
+and each link below is named by the one above, whose Name fixes its content.
 
 ## 5. Sticky removal (rules S) and revocation sources (rules K)
 
@@ -283,8 +373,8 @@ with `oid` = `ObjectRoot` ‖ readable components.
 - **H5 Cost.** Per (p, oid): the valid set, per Name the writers of valid versions naming it,
   the heads ordered by rank and the not-valid named Names per writer, updated on each verdict
   `judge` reaches in O(parents). A read judges each held version of the oid (cache hits when
-  nothing moved) and assembles `Heads` in O(heads). A version that stops being valid queues
-  (p, oid) once for `take_withdrawn`; past 4,096 queued, `PolicyAlert::Lagged`. The valid set
+  nothing moved) and assembles `Heads` in O(heads). `take_changed` (§2a) names the oids to read
+  again. The valid set
   is memory only; a read after restart rebuilds it from the judged versions.
 
 ## 8. API
@@ -303,7 +393,14 @@ impl Policy {
     pub async fn change(&self, claim, p, body) -> Result<VersionName, Refused>;
     pub async fn merge_base(&self, p) -> Result<(Vec<VersionName>, PolicyBody), Refused>;
     pub async fn ratify(&self, claim, p, revoking: &[([u8; 32], RecordBound)]) -> Result<Ratified, Refused>;
-    pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused>;
+    pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused>;                  // §2a
+    pub fn next_edge(&self) -> Option<u64>;                                        // when to refresh at the latest (ms)
+    pub fn wanted(&self, p) -> Vec<(Name, Option<Name>)>;                          // what to fetch, and the writer to charge
+    pub fn known(&self, v: &VersionName) -> bool;                                  // held, tombstoned or a verified Name
+    pub async fn fetched(&self, name: &Name);                                      // a certificate or context came
+    pub fn take_changed(&self) -> Changed;                                         // All | These(Vec<(PolicyId, Name)>)
+    pub fn fetching(&self) -> Fetching;                                            // A2: before a fresh fetch of O's context …
+    pub fn refreshed(&self, owner: &Name, began: &Fetching, version: u64) -> bool; // … and once it answered
     pub fn dismiss(&self, version: &Name);
     pub async fn body(&self, v: &VersionName) -> Result<PolicyBody, Refused>;
     pub async fn policy_heads(&self, p) -> Result<Vec<VersionName>, Refused>;
@@ -311,7 +408,6 @@ impl Policy {
     pub async fn members(&self, p) -> Result<Members, Refused>;
     pub async fn removal_cut(&self, p, person, bound: CutBound) -> Result<RemovalCut, Refused>;
     pub async fn revocation_cut(&self, key, bound: RecordBound) -> Result<Vec<Cut>, Refused>;
-    pub fn take_withdrawn(&self) -> Vec<(PolicyId, Name)>;  // ≤ 4,096, oldest first
     pub fn take_alerts(&self) -> Vec<PolicyAlert>;          // ≤ 64
     pub fn evidence(&self) -> Vec<(Name, Refused)>;         // ≤ 64
     // Valid iff v is held with its body and passes steps 1–3 and 5 as O's acl or key
@@ -328,19 +424,22 @@ impl Policy {
 }
 ```
 
-`PolicyAlert` = `Equivocation`, `BadChain`, `Lagged`, `Tainted` (root device only).
+`PolicyAlert` = `Equivocation`, `BadChain`, `Tainted` (root device only).
 `Admitted` = `Stored`, `Tombstoned`, `Verified`, `Pending { want }`. `Trust` is implemented by
 `ValidatorTrust` over the validator's durable path (`ValidatorTrust::new(validator, own key
 Name, clock)`). A device is `O`'s **root device** iff its own key Name has
 `KeyRole::ROOT_DEVICE` in `O`'s held trust context (`Trust::root_device(O)`; being an anchor
-does not count, and no certificate cache is read). `Trust::marked(digest)` reads the durable
+does not count, and no certificate cache is read). `Trust::may_announce(signer)` = the context
+of its person lets the key sign that person's data versions: an admin or member device, never a
+guest or a node. `Trust::marked(digest)` reads the durable
 suspect mark's own digests (`SuspectMarks::suspected_digest`), so a restart keeps it. Records
 (`records`, local, never served) live under
 `/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone), `vset` (the
 verified-Name set), `tomb` (a tombstone counted against its (`O`, key, kind) cap; listed ones are
 not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 `tainted` (the root report), `done` (a `ratify` run done for a policy), `cursor` (the
-`Objects::admitted_since` position indexed). The verdict cache is in memory.
+`Objects::admitted_since` position before which everything is indexed or final). The verdict
+cache and what versions wait for are in memory.
 
 ## 9. Reasons
 
@@ -395,7 +494,7 @@ not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 - R3d `ContextRevocations` reads only `exact` until pin 9.
 - R3e verdicts, `members()` and `heads` are the holder's view. A removal stands once the device
   holds any head carrying it; a fetch-latency window remains for removals it has not heard of
-  (`take_withdrawn` reports what a later arrival withdraws). A revocation with a manifest
+  (`take_changed` reports what a later arrival withdraws). A revocation with a manifest
   freezes each listed policy until the listed Names are held (fail-closed); one published
   without the flow leaves the revoked key's restated content out of force until `ratify` runs
   (fail-open for those removals in that gap).
@@ -418,6 +517,8 @@ not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 - R3t holders without `ndn-policy` keep stage 2's 4-copy slot rule.
 - R3u a revoked key's holder can fill a Name's 4 slots with SignatureInfo variants of its own
   version on a late joiner.
+- R3v what a removing device had not fetched when a writer's key ended is lost with the removal
+  (`RemovalCut.left_out` names what it knows of).
 - The verdict cache and the heads' valid sets are in memory; tombstones are `idx` records with
   a tomb flag (SHAPES-DATA-CORE §13.3, Build deviations).
 
@@ -425,6 +526,7 @@ not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 
 Unit tests in `src/tests/` (wire pw1–pw2, judge pj1–pj8, authority pa1–pa8 and pa21–pa37,
 sticky removal ps1–ps4, cuts pk1–pk5, sources rv1–rv6, heads ph1–ph7 with proptest under fixed
-seeds; stage 4's pw3, pj9, pj10, pa58, pa59 in `sealed.rs`) and the frozen corpus c1
+seeds; stage 4's pw3, pj9, pj10, pa58, pa59 in `sealed.rs`; stage 5's pa62–pa65 in
+`revoked.rs`, pc1–pc5 and pc7 in `changes.rs`, pc6 and pc8 in `lapse.rs`) and the frozen corpus c1
 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2, ndf_6/ndf_7 halves) is stage 3
 commit 7.

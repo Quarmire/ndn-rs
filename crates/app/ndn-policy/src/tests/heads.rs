@@ -12,7 +12,7 @@ use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use super::n;
 use super::world::*;
 use crate::heads::{HeadSet, Rank};
-use crate::{Caps, Heads, PolicyAlert, PolicyId, Verdict};
+use crate::{Caps, Changed, Heads, PolicyId, Verdict};
 
 /// `O`'s policy of `photos` with Bob, Carol and Alice as writers (Mallory is not one).
 struct Ph {
@@ -323,9 +323,12 @@ async fn ph5_withdrawal_restores_parents_and_queues_once() {
         .put(&w.pv, &w.o, KIND_DATA_MIN, vec![c1.clone()], 1, b"b1")
         .await;
     let d = w.device().await;
+    assert_eq!(d.policy.take_changed(), Changed::All, "nobody looked yet");
     d.take(&[c1w, b1w]).await;
     assert_eq!(w.heads(&d).await.all, vec![b1]);
-    assert!(d.policy.take_withdrawn().is_empty());
+    let once = Changed::These(vec![(w.p.clone(), w.o.pid())]);
+    assert_eq!(d.policy.take_changed(), once, "two versions, one object");
+    assert_eq!(d.policy.take_changed(), Changed::These(vec![]));
     d.mark(&w.pp.bob, 0);
     assert_eq!(
         w.heads(&d).await.all,
@@ -333,21 +336,17 @@ async fn ph5_withdrawal_restores_parents_and_queues_once() {
         "the parent is back"
     );
     assert_eq!(w.heads(&d).await.all, vec![c1]);
-    assert_eq!(
-        d.policy.take_withdrawn(),
-        vec![(w.p.clone(), w.o.pid())],
-        "queued once"
-    );
-    assert!(d.policy.take_withdrawn().is_empty());
+    assert_eq!(d.policy.take_changed(), once, "queued once");
+    assert_eq!(d.policy.take_changed(), Changed::These(vec![]));
 
     // One more object withdrawn than the queue holds (4,096; shrunk to 16 through the caps
-    // hook, as pa26/pa36 do): the queue keeps its bound and alerts `Lagged`.
-    assert_eq!(Caps::DEFAULT.withdrawn, 4_096);
+    // hook, as pa26/pa36 do): everything is to be read again, and `held_data` gives it.
+    assert_eq!(Caps::DEFAULT.changed, 4_096);
     let e = ph().await;
     let bob = Pen::new(&e.pp.bob);
     let d = e.device().await;
     d.policy.set_caps(Caps {
-        withdrawn: 16,
+        changed: 16,
         ..Caps::DEFAULT
     });
     let mut oids = Vec::new();
@@ -357,15 +356,16 @@ async fn ph5_withdrawal_restores_parents_and_queues_once() {
         d.take(&[wire]).await;
         assert_eq!(e.heads_of(&d, &o).await.all.len(), 1);
         oids.push(o);
+        d.policy.take_changed();
     }
     d.mark(&e.pp.bob, 0);
     for o in &oids {
         assert!(e.heads_of(&d, o).await.all.is_empty());
     }
-    assert!(d.policy.take_alerts().contains(&PolicyAlert::Lagged));
-    let taken = d.policy.take_withdrawn();
-    assert_eq!(taken.len(), 16);
-    assert_eq!(taken[0], (e.p.clone(), oids[0].pid()), "oldest first");
+    assert_eq!(d.policy.take_changed(), Changed::All);
+    let held = d.policy.held_data(&e.p).await.unwrap();
+    assert_eq!(held.len(), 17);
+    assert_eq!(d.policy.take_changed(), Changed::These(vec![]));
 }
 
 #[tokio::test]
@@ -466,7 +466,7 @@ async fn ph8_authority_moves_withdraw_without_a_read() {
             dev.policy.heads(&s.p, &bo.pid()).await.unwrap().all.len(),
             1
         );
-        assert!(dev.policy.take_withdrawn().is_empty());
+        dev.policy.take_changed();
     }
     // The owner removes Bob.
     let r = s
@@ -475,9 +475,19 @@ async fn ph8_authority_moves_withdraw_without_a_read() {
         .await;
     d.take(&[s.owner.wire(r.name())]).await;
     d.policy.refresh().await.unwrap();
-    assert_eq!(d.policy.take_withdrawn(), vec![(s.p.clone(), bo.pid())]);
+    // The policy itself changed too: its new version came into force.
+    assert_eq!(
+        d.policy.take_changed(),
+        Changed::These(vec![
+            (s.p.clone(), s.p.pid.clone()),
+            (s.p.clone(), bo.pid())
+        ])
+    );
     // Bob's key revoked by his context.
     other.adopt(revoking(&s.pp.roots["bob"], 2, &s.pp.bob, &[]));
     other.policy.refresh().await.unwrap();
-    assert_eq!(other.policy.take_withdrawn(), vec![(s.p.clone(), bo.pid())]);
+    assert_eq!(
+        other.policy.take_changed(),
+        Changed::These(vec![(s.p.clone(), bo.pid())])
+    );
 }

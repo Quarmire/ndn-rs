@@ -18,11 +18,14 @@ use ndn_sync::{DataStore, StoreOp};
 use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 
+use crate::changes::{self, Needs};
+use crate::judge::{Pass, locator};
 use crate::lineage::{beyond, carries, fits, keeps_removals, restates, supersedes, union};
 use crate::records::{R, W, key, scan, signer_r, signer_w, stream_r, stream_w};
 use crate::refusal::{self, lagging};
 use crate::revocation::{Revocation, RevocationSource};
 use crate::trust::{Signer, Trust, TrustVerdict};
+use crate::waits::{Need, Waiter, Waits};
 use crate::wire::{CHECKPOINTS_MAX, Checkpoint, PolicyBody, PolicyId};
 
 /// The most parents of one version.
@@ -49,8 +52,8 @@ pub(crate) struct Caps {
     pub budget: usize,
     /// Held steps per `judge` call.
     pub steps: usize,
-    /// Withdrawn (`PolicyId`, oid) pairs queued for `take_withdrawn` (H5).
-    pub withdrawn: usize,
+    /// (`PolicyId`, oid) pairs queued for `take_changed` (C1).
+    pub changed: usize,
 }
 
 impl Default for Caps {
@@ -71,7 +74,7 @@ impl Caps {
         pending_bytes_per_source: 4 << 20,
         budget: 256,
         steps: 65_536,
-        withdrawn: 4_096,
+        changed: 4_096,
     };
 }
 
@@ -104,8 +107,6 @@ pub enum PolicyAlert {
     BadChain {
         name: Name,
     },
-    /// Over 4,096 withdrawals were queued and not taken.
-    Lagged,
     /// Root device only: an in-force version with an ancestor signed by a checkpointed key
     /// outside `Kpre` (A2).
     Tainted {
@@ -159,6 +160,29 @@ pub(crate) enum Body {
     Unread,
 }
 
+/// What step 2 last said of a held `pol` version.
+#[derive(Clone, Debug)]
+pub(crate) enum Authentic {
+    Passed,
+    /// Refused; the certificate to ask for when only that may mend it.
+    Refused(Refused, Option<Name>),
+    /// Not decided: what it waits for.
+    Unproven(Vec<Name>),
+}
+
+/// Why a `pol` version is not in force.
+#[derive(Clone, Debug)]
+pub(crate) enum Unmet {
+    Refused(Refused),
+    Unproven(Vec<Name>),
+}
+
+impl From<Refused> for Unmet {
+    fn from(e: Refused) -> Self {
+        Unmet::Refused(e)
+    }
+}
+
 /// One held version (every authenticated copy at its Name is by one key).
 #[derive(Clone, Debug)]
 pub(crate) struct Ver {
@@ -178,7 +202,7 @@ pub(crate) struct Ver {
     /// `P_ACL`, kept in its tombstone (J1 reads it).
     pub acl: Option<Name>,
     /// Step 2 as last re-run, and the trust generation it ran at.
-    pub auth: Result<(), Refused>,
+    pub auth: Authentic,
     pub auth_gen: u64,
     /// Admission's step 2 of the copy stored last, for the judge to reuse (§13.3a
     /// change 3). In memory only: never in the index record.
@@ -212,6 +236,44 @@ impl Step2 {
 }
 
 impl Ver {
+    /// The version `env`, signed by `signer`, with one copy of it.
+    fn of(
+        env: &ndn_object::Envelope,
+        signer: Signer,
+        copy: ([u8; 32], [u8; 32]),
+        at: u64,
+        body: Body,
+        acl: Option<Name>,
+    ) -> Ver {
+        // An acl, key, cap or data version belongs to the policy its O_POLICY names.
+        let policy = env.policy.clone().filter(|_| env.kind != KIND_POL);
+        let pid = policy
+            .as_ref()
+            .and_then(|p| VersionName::parse(p.clone()).ok())
+            .map_or_else(|| env.name.pid(), |p| p.pid());
+        Ver {
+            v: env.name.clone(),
+            kind: env.kind,
+            parents: env.parents.clone(),
+            policy,
+            stream: StreamKey {
+                key_digest: signer.key_digest,
+                pid,
+                lane: env.lane,
+            },
+            wseq: env.seq,
+            wprev: env.wprev.clone(),
+            signer,
+            copies: vec![copy],
+            at,
+            body,
+            acl,
+            auth: Authentic::Passed,
+            auth_gen: 0,
+            step2: None,
+        }
+    }
+
     /// The policy a version belongs to: its own for `pol`, else its `Pv`'s.
     pub(crate) fn policy_id(&self) -> Option<PolicyId> {
         if self.kind == KIND_POL {
@@ -292,7 +354,7 @@ impl Ver {
             body,
             acl: r.name(12),
             v: vn,
-            auth: Ok(()),
+            auth: Authentic::Passed,
             auth_gen: 0,
             step2: None,
         })
@@ -328,16 +390,57 @@ pub(crate) struct Verified {
     pub at: u64,
 }
 
-/// A copy waiting for step 2.
+/// A copy waiting for step 2, or for a cut's walk to reach it (C5).
 #[derive(Clone, Debug)]
 pub(crate) struct Pending {
     pub wire: Bytes,
     pub name: Name,
     pub w: Name,
     pub face: Option<u64>,
+    /// The Names to fetch for it.
     pub want: Vec<Name>,
+    /// Names whose arrival decides it too, which are not asked for.
+    pub also: Vec<Name>,
+    /// It waits for its writer's context: `want` follows what the policies say.
+    pub lagging: bool,
+    /// Its walk took its last step: the next `refresh` goes on.
+    pub capped: bool,
     pub claimed: [u8; 32],
     pub trust_gen: u64,
+    pub policy: Option<PolicyId>,
+}
+
+impl Pending {
+    pub(crate) fn waits_for(&self, n: &Name) -> bool {
+        self.want.contains(n) || self.also.contains(n)
+    }
+}
+
+/// What a pending copy waits for.
+#[derive(Default)]
+struct Awaits {
+    want: Vec<Name>,
+    also: Vec<Name>,
+    lagging: bool,
+    capped: bool,
+}
+
+/// A version this device stored and has not indexed: step 2 has not passed.
+#[derive(Clone, Debug)]
+pub(crate) struct Unindexed {
+    /// Its admission sequence, or less (`u64::MAX`: `refresh` has not come to it).
+    pub seq: u64,
+    pub key: [u8; 32],
+    pub policy: Option<PolicyId>,
+}
+
+/// The moment a fetch of an owner's trust context began (A2's gate): what was admitted
+/// before it, a checkpoint in that context's reach would have shown.
+#[derive(Clone, Copy, Debug)]
+pub struct Fetching {
+    /// The policy clock (ms) then.
+    pub ms: u64,
+    at: u64,
 }
 
 /// A pending-set quota: which copies it counts, and its count and octet bounds.
@@ -353,7 +456,7 @@ pub(crate) struct Auth {
     pub trust_gen: BTreeMap<[u8; 32], (u64, Option<u64>)>,
     /// Per signing key: why its versions are out of force (revoked, or a source unreadable).
     pub revoked: HashMap<[u8; 32], Option<Refused>>,
-    pub st7: HashMap<Name, Result<(), Refused>>,
+    pub st7: HashMap<Name, Result<(), Unmet>>,
     pub inforce: BTreeSet<Name>,
     pub heads: Option<Vec<VersionName>>,
     /// The manifest Names not yet held (the hold), when one applies.
@@ -437,23 +540,49 @@ pub(crate) struct State {
     /// `acl` and `key` bodies of such a key go.
     pub reissued: HashSet<[u8; 32]>,
     pub at: u64,
-    pub refreshed_at: u64,
+    /// Per owner whose context was fetched fresh: heads admitted up to here may be merged
+    /// (A2).
+    pub gate: HashMap<Name, u64>,
+    /// The next admission sequence `refresh` reads, and the one saved for the next open.
     pub cursor: u64,
+    pub saved: u64,
     pub caps: Caps,
     pub walk_steps: u64,
     /// The valid set per (`PolicyId`, oid) (H5).
     pub heads: HashMap<(PolicyId, Name), crate::heads::HeadSet>,
-    /// `take_withdrawn`'s queue and its members.
-    pub withdrawn: VecDeque<(PolicyId, Name)>,
-    pub withdrawn_set: HashSet<(PolicyId, Name)>,
-    /// Per policy with valid versions: what their verdicts read (M2).
-    pub watch: HashMap<PolicyId, crate::heads::Watch>,
+    /// `take_changed`'s queue (C1).
+    pub changed: changes::Queue,
+    /// Per policy, and per signing key, the held versions that are not `pol` ones, and those
+    /// stored and not indexed (C2).
+    pub members: HashMap<PolicyId, BTreeSet<Name>>,
+    pub by_key: HashMap<[u8; 32], BTreeSet<Name>>,
+    pub unindexed: HashMap<Name, Unindexed>,
+    /// The versions the next `refresh` judges, whatever moved; `pol` ones: their step 2.
+    pub due: BTreeSet<Name>,
+    pub auth_due: BTreeSet<Name>,
+    /// The epoch and the key generations the held versions were judged at.
+    pub seen: HashMap<PolicyId, u64>,
+    pub keys: HashMap<[u8; 32], changes::KeyWatch>,
+    /// What versions wait for.
+    pub waits: Waits,
+    /// Versions, not `pol`, that count; those refused for ever; those refused only because
+    /// their key's certificate ended (with the end, ms).
+    pub valid: HashSet<Name>,
+    pub finals: HashSet<Name>,
+    pub lapsed: HashMap<Name, u64>,
+    /// Keys whose last certificate ended (ms), as step 2 last said (C5).
+    pub ended: HashMap<[u8; 32], u64>,
+    /// Per tip, the lowest link its walk reached (C3).
+    pub front: HashMap<[u8; 32], Name>,
     /// ph4: every rank digest equal.
     #[cfg(test)]
     pub tie: bool,
     /// Full authority recomputations so far (tests).
     #[cfg(test)]
     pub full_recomputes: u64,
+    /// `judge_in` calls so far (tests).
+    #[cfg(test)]
+    pub judgements: u64,
     #[cfg(test)]
     pub auth_checks: u64,
     #[cfg(test)]
@@ -602,6 +731,24 @@ impl Policy {
                     .collect(),
             );
         }
+        // Walks go on where they stopped: at the lowest link each tip reached.
+        let mut front: HashMap<[u8; 32], (u64, &Name)> = HashMap::new();
+        for (name, tids) in &st.chain {
+            let Some(at) = st.vers.get(name).map(|v| v.wseq) else {
+                continue;
+            };
+            for t in tids {
+                let low = front.entry(*t).or_insert((at, name));
+                if at < low.0 {
+                    *low = (at, name);
+                }
+            }
+        }
+        let front = front
+            .into_iter()
+            .map(|(t, (_, n))| (t, n.clone()))
+            .collect();
+        st.front = front;
         for (name, v) in scan(ds, "held")? {
             let r = R::of(&v, &name)?;
             if let (Some(d), Some(owner), Some(pid)) = (r.d32(1), r.name(2), r.name(3)) {
@@ -658,6 +805,7 @@ impl Policy {
             .and_then(|v| <[u8; 8]>::try_from(v.as_ref()).ok())
             .map(u64::from_be_bytes)
             .unwrap_or(0);
+        st.saved = st.cursor;
         let p = Policy {
             inner: Arc::new(Inner {
                 objects,
@@ -784,7 +932,7 @@ impl Policy {
     pub async fn authenticate_packet(&self, wire: &Bytes) -> Result<Signer, Refused> {
         let s = match self.inner.trust.authenticate_packet(wire).await {
             TrustVerdict::Ok(s) => s,
-            TrustVerdict::Refused(e) => return Err(e),
+            TrustVerdict::Refused(e) | TrustVerdict::Renewable { why: e, .. } => return Err(e),
             TrustVerdict::Unproven(want) => return Err(refusal::packet_unproven(&want)),
         };
         for r in self.revocations(&s, &s.person) {
@@ -905,13 +1053,17 @@ impl Policy {
             let ready: Vec<Pending> = {
                 let mut st = self.st();
                 let (r, keep): (Vec<_>, Vec<_>) =
-                    st.pending.drain(..).partition(|p| p.want.contains(&n));
+                    st.pending.drain(..).partition(|p| p.waits_for(&n));
                 st.pending = keep.into();
                 r
             };
             for p in ready {
-                if let Ok(Admitted::Stored(a)) = self.admit_one(p.wire, p.face).await {
-                    woke.push(stored_name(&a).clone());
+                match self.admit_one(p.wire, p.face).await {
+                    Ok(Admitted::Stored(a)) => woke.push(stored_name(&a).clone()),
+                    Ok(Admitted::Tombstoned(v) | Admitted::Verified(v)) => {
+                        woke.push(v.name().clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -950,21 +1102,50 @@ impl Policy {
             trust_gen: g,
             until: self.inner.trust.recheck_at(&env.signer),
         };
-        let claimed = (env.signer, g);
         let signer = match self.inner.trust.authenticate(&wire).await {
             TrustVerdict::Ok(s) => s,
-            TrustVerdict::Unproven(want) => {
-                self.pend(&wire, &name, &w, face, want.clone(), claimed)?;
+            TrustVerdict::Unproven(mut want) => {
+                want.extend(self.context_want(&w).await.unwrap_or_default());
+                let awaits = Awaits {
+                    want: want.clone(),
+                    ..Awaits::default()
+                };
+                self.pend(&wire, &env, face, awaits, g)?;
                 return Ok(Admitted::Pending { want });
             }
             TrustVerdict::Refused(e) if lagging(&e) => {
                 // ndf_7: a listed writer's unheld self-certifying context is adopted by name.
                 let want = self.context_want(&w).await.unwrap_or_default();
-                self.pend(&wire, &name, &w, face, want.clone(), claimed)?;
+                let awaits = Awaits {
+                    want: want.clone(),
+                    lagging: true,
+                    ..Awaits::default()
+                };
+                self.pend(&wire, &env, face, awaits, g)?;
                 Self::evidence_push(&mut self.st(), name.clone(), e.clone());
                 return Ok(Admitted::Pending { want });
             }
-            TrustVerdict::Refused(e) => {
+            TrustVerdict::Renewable {
+                why,
+                ended: Some((s, end)),
+            } if env.kind >= KIND_DATA_MIN => match self.past_end(&wire, &env, &s, end).await? {
+                (Pass::Yes, _) => return self.store(wire, env, s, false, None).await,
+                (Pass::Want(want, _), needs) => {
+                    let awaits = Awaits {
+                        want: want.clone(),
+                        also: needs.stops.into_iter().map(|(_, n)| n).collect(),
+                        lagging: false,
+                        capped: needs.capped,
+                    };
+                    self.pend(&wire, &env, face, awaits, g)?;
+                    return Ok(Admitted::Pending { want });
+                }
+                (Pass::No, _) => {
+                    Self::evidence_push(&mut self.st(), name, why.clone());
+                    return Err(why);
+                }
+            },
+            TrustVerdict::Refused(e) | TrustVerdict::Renewable { why: e, .. } => {
                 Self::evidence_push(&mut self.st(), name, e.clone());
                 return Err(e);
             }
@@ -975,7 +1156,31 @@ impl Policy {
             Self::evidence_push(&mut self.st(), name, e.clone());
             return Err(e);
         }
-        self.store(wire, env, signer, false, read).await
+        self.store(wire, env, signer, false, Some(read)).await
+    }
+
+    /// C5.2: whether a removal of its writer keeps `env`, a data version of `signer`'s key
+    /// ended at `end`, walked as if this copy of it were held.
+    async fn past_end(
+        &self,
+        wire: &Bytes,
+        env: &ndn_object::Envelope,
+        signer: &Signer,
+        end: u64,
+    ) -> Result<(Pass, Needs), Refused> {
+        let copy = copy_of(wire, env.name.name())?;
+        let ver = Ver::of(env, signer.clone(), copy, 0, Body::Plain, None);
+        let mut needs = Needs::default();
+        let Some(p) = ver.policy_id() else {
+            return Ok((Pass::No, needs));
+        };
+        self.st().ended.insert(signer.key_digest, end);
+        self.ensure_auth(&p).await?;
+        if let Some(hold) = self.st().auth.get(&p).and_then(|a| a.hold.clone()) {
+            return Ok((Pass::Want(hold, None), needs));
+        }
+        let pass = self.kept_by_removal(&ver, &p, &mut needs);
+        Ok((pass, needs))
     }
 
     /// Keep an unproven copy, within the quotas; the oldest unpinned copy of the same
@@ -984,12 +1189,18 @@ impl Policy {
     fn pend(
         &self,
         wire: &Bytes,
-        name: &Name,
-        w: &Name,
+        env: &ndn_object::Envelope,
         face: Option<u64>,
-        want: Vec<Name>,
-        (claimed, trust_gen): ([u8; 32], u64),
+        awaits: Awaits,
+        trust_gen: u64,
     ) -> Result<(), Refused> {
+        let (name, w) = (env.name.name(), &env.name.writer());
+        let policy = match env.kind {
+            KIND_POL => Some(PolicyId::of(&env.name)),
+            _ => (env.policy.clone())
+                .and_then(|p| VersionName::parse(p).ok())
+                .map(|p| PolicyId::of(&p)),
+        };
         let mut st = self.st();
         st.pending.retain(|p| p.wire != *wire);
         let caps = st.caps;
@@ -1080,9 +1291,13 @@ impl Policy {
             name: name.clone(),
             w: w.clone(),
             face,
-            want,
-            claimed,
+            want: awaits.want,
+            also: awaits.also,
+            lagging: awaits.lagging,
+            capped: awaits.capped,
+            claimed: env.signer,
             trust_gen,
+            policy,
         });
         Ok(())
     }
@@ -1108,14 +1323,14 @@ impl Policy {
     }
 
     /// Store an authenticated copy (or keep a tombstone or verified Name) and index it.
-    /// `read`: what its step 2 read before it ran.
+    /// `read`: what its step 2 read before it ran (`None`: its key has ended, C5).
     async fn store(
         &self,
         wire: Bytes,
         env: ndn_object::Envelope,
         signer: Signer,
         own_ratify: bool,
-        read: Step2Read,
+        read: Option<Step2Read>,
     ) -> Result<Admitted, Refused> {
         let name = env.name.name().clone();
         let w = env.name.writer();
@@ -1124,13 +1339,10 @@ impl Policy {
             Some(x) if env.kind != KIND_POL => Some(VersionName::parse(x.clone())?),
             _ => None,
         };
-        let pid = pv.as_ref().map_or_else(|| env.name.pid(), VersionName::pid);
         let p = pv
             .as_ref()
             .map_or_else(|| PolicyId::of(&env.name), PolicyId::of);
-        let data =
-            Data::decode(wire.clone()).map_err(|_| refusal::bad_signature(&name, "not a Data"))?;
-        let copy = (data.implicit_digest(), signed_region_digest(&data));
+        let copy = copy_of(&wire, &name)?;
         if a4_kind(env.kind) {
             let revoked = self.revoked_any(&signer, &w);
             let listed = env.kind == KIND_POL && self.listed(&w, &name);
@@ -1167,7 +1379,7 @@ impl Policy {
                 return Ok(Admitted::Verified(env.name));
             }
             if revoked && !held && !whole {
-                return Ok(self.keep_revoked(env, signer, copy, listed, &p, pid));
+                return Ok(self.keep_revoked(env, signer, copy, listed, &p));
             }
             if revoked && tomb && !whole {
                 // A revoked key's tombstone stays one: a re-sent copy is never stored again.
@@ -1199,25 +1411,53 @@ impl Policy {
                         .objects
                         .store()
                         .forget(&full, ndn_object::Forget::Whole);
-                    Self::evidence_push(&mut self.st(), name.clone(), e.clone());
+                    let mut st = self.st();
+                    Self::evidence_push(&mut st, name.clone(), e.clone());
+                    // Held unread until now: these octets are no policy, so it is not held.
+                    if st
+                        .vers
+                        .get(&name)
+                        .is_some_and(|v| matches!(v.body, Body::Unread))
+                    {
+                        unindex(&mut st, &name);
+                        st.auth
+                            .entry(p.clone())
+                            .or_default()
+                            .dirty
+                            .push(name.clone());
+                        drop(st);
+                        self.put_record(vec![StoreOp::Remove(key("idx", Some(&name)))]);
+                    }
                     return Err(e);
                 }
             }
         } else {
             Body::Plain
         };
+        // The store keeps a few copies of one Name: only those are the version's.
+        let kept = !self.st().vers.contains_key(&name) || {
+            let full = name.clone().append_implicit_digest(copy.0);
+            self.inner.objects.store().fetch(&full)?.is_some()
+        };
+        // A marked key's cuts grow with what its record lists.
+        let grows = env.kind >= KIND_DATA_MIN
+            && self.inner.trust.marked(&signer.key_digest)
+            && self.pre_bound(&signer, &name);
         let mut st = self.st();
         st.at += 1;
         let at = st.at;
         let mut upgraded = false;
-        let step2 = Some(Step2 { copy: copy.0, read });
+        let step2 = read.map(|read| Step2 { copy: copy.0, read });
+        let auth_gen = read.map_or(0, |r| r.trust_gen);
         let ver = match st.vers.get(&name) {
             Some(old) => {
                 let mut v = old.clone();
-                if !v.copies.contains(&copy) {
+                if kept && !v.copies.contains(&copy) {
                     v.copies.push(copy);
                 }
                 v.step2 = step2;
+                v.auth = Authentic::Passed;
+                v.auth_gen = auth_gen;
                 if matches!(v.body, Body::Unread | Body::Tomb)
                     && !matches!(body, Body::Unread | Body::Tomb)
                 {
@@ -1229,32 +1469,20 @@ impl Policy {
                 }
                 v
             }
-            None => Ver {
-                v: env.name.clone(),
-                kind: env.kind,
-                parents: env.parents.clone(),
-                policy: env.policy.clone(),
-                stream: StreamKey {
-                    key_digest: signer.key_digest,
-                    pid,
-                    lane: env.lane,
-                },
-                wseq: env.seq,
-                wprev: env.wprev.clone(),
-                signer,
-                copies: vec![copy],
-                at,
-                acl: match &body {
+            None => {
+                let acl = match &body {
                     Body::Full(b) => b.acl.clone(),
                     _ if env.kind == KIND_POL => None,
                     _ => env.acl.clone(),
-                },
-                body,
-                auth: Ok(()),
-                auth_gen: read.trust_gen,
-                step2,
-            },
+                };
+                Ver {
+                    auth_gen,
+                    step2,
+                    ..Ver::of(&env, signer, copy, at, body, acl)
+                }
+            }
         };
+        let stream = ver.stream.clone();
         self.persist(&ver);
         let is_pol = ver.kind == KIND_POL;
         let mut ops: Vec<StoreOp> = index(&mut st, ver).into_iter().collect();
@@ -1270,6 +1498,15 @@ impl Policy {
         }
         // A new held envelope ends what awaited it.
         st.pins.retain(|n| *n != name);
+        changes::arrived(&mut st, &name);
+        if grows {
+            changes::due_below(&mut st, &stream);
+        }
+        if !is_pol {
+            st.finals.remove(&name);
+            st.cache.remove(&name);
+            st.due.insert(name.clone());
+        }
         drop(st);
         self.put_record(ops);
         if is_pol && self.root_of(&p.owner) {
@@ -1288,7 +1525,6 @@ impl Policy {
         copy: ([u8; 32], [u8; 32]),
         listed: bool,
         p: &PolicyId,
-        pid: Name,
     ) -> Admitted {
         let name = env.name.name().clone();
         let owner = env.name.writer();
@@ -1304,27 +1540,7 @@ impl Policy {
         let n = st.tombs.get(&k).copied().unwrap_or(0);
         if listed || n < st.caps.tombs_per_key {
             st.at += 1;
-            let ver = Ver {
-                v: env.name.clone(),
-                kind: env.kind,
-                parents: env.parents.clone(),
-                policy: if is_pol { None } else { env.policy.clone() },
-                stream: StreamKey {
-                    key_digest: signer.key_digest,
-                    pid,
-                    lane: env.lane,
-                },
-                wseq: env.seq,
-                wprev: env.wprev.clone(),
-                signer,
-                copies: vec![copy],
-                at: st.at,
-                body: Body::Tomb,
-                acl,
-                auth: Ok(()),
-                auth_gen: 0,
-                step2: None,
-            };
+            let ver = Ver::of(&env, signer, copy, st.at, Body::Tomb, acl);
             let mut ops: Vec<StoreOp> = Vec::new();
             if !listed {
                 ops.push(count_tomb(&mut st, &name, &k.0, k.1, k.2));
@@ -1340,6 +1556,10 @@ impl Policy {
                     .push(name.clone());
             }
             st.pins.retain(|x| *x != name);
+            changes::arrived(&mut st, &name);
+            if !is_pol {
+                st.due.insert(name);
+            }
             return Admitted::Tombstoned(env.name);
         }
         self.verify_name(&mut st, &name, owner, signer, p, env.kind);
@@ -1471,6 +1691,7 @@ impl Policy {
             }
         }
         st.pins.retain(|x| x != name);
+        changes::arrived(st, name);
         // The verdicts of data naming the policy's versions move with its set (judge reads
         // only `pol` verified Names).
         if kind == KIND_POL {
@@ -1504,57 +1725,188 @@ impl Policy {
             .insert(key("idx", Some(v.v.name())), v.record());
     }
 
-    /// Index a version this device stored itself (an own `put`, or one `refresh` found).
+    /// The held version `name` is signed by a key now governed by `signer`'s context.
+    pub(crate) fn signed_by(&self, name: &Name, signer: Signer) {
+        let mut st = self.st();
+        if let Some(v) = st.vers.get_mut(name) {
+            v.signer = signer;
+            self.persist(v);
+        }
+    }
+
+    /// The stored version `name` stays out of the index: what waits for it is `needs`.
+    fn hold_back(&self, name: &Name, env: &ndn_object::Envelope, needs: Needs) {
+        let policy = match env.kind {
+            KIND_POL => Some(PolicyId::of(&env.name)),
+            _ => (env.policy.clone())
+                .and_then(|p| VersionName::parse(p).ok())
+                .map(|p| PolicyId::of(&p)),
+        };
+        let mut st = self.st();
+        if st.vers.contains_key(name) {
+            return;
+        }
+        let who = Waiter::Version(name.clone());
+        st.waits.clear(&who);
+        if let Some(p) = &policy {
+            let w = env.name.writer();
+            for (why, n) in needs.names.into_iter().chain(needs.stops) {
+                st.waits.add(who.clone(), p, &w, why, n);
+            }
+            st.members
+                .entry(p.clone())
+                .or_default()
+                .insert(name.clone());
+        }
+        st.by_key
+            .entry(env.signer)
+            .or_default()
+            .insert(name.clone());
+        if needs.capped {
+            st.due.insert(name.clone());
+        }
+        let seq = st.unindexed.get(name).map_or(u64::MAX, |u| u.seq);
+        st.unindexed.insert(
+            name.clone(),
+            Unindexed {
+                seq,
+                key: env.signer,
+                policy,
+            },
+        );
+    }
+
+    /// The stored version `name` is looked at again, if it is not indexed.
+    pub(crate) async fn index_again(&self, name: &Name) {
+        if !self.st().unindexed.contains_key(name) {
+            return;
+        }
+        if let Err(e) = self.index_stored(name, false).await {
+            tracing::debug!(%name, why = %e.why, "stored version not indexed");
+        }
+    }
+
+    /// Index a version this device stored itself (an own `put`, or one `refresh` found);
+    /// one step 2 does not pass, for any reason but a final one, waits in `unindexed`.
     pub(crate) async fn index_stored(&self, name: &Name, own_ratify: bool) -> Result<(), Refused> {
         if self.st().vers.contains_key(name) {
             return Ok(());
         }
-        let Some(wire) = self.inner.objects.store().fetch(name)? else {
-            return Ok(());
+        let wire = match self.inner.objects.store().fetch(name) {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                drop_unindexed(&mut self.st(), name);
+                return Ok(());
+            }
+            Err(e) => {
+                // Forgotten by the person: nothing to look at again.
+                if e.reason.next() == ndn_refusal::NextStep::RetryLater {
+                    drop_unindexed(&mut self.st(), name);
+                }
+                return Err(e);
+            }
         };
         let env = envelope(&wire)?;
         let read = Step2Read {
             trust_gen: self.inner.trust.generation(&env.signer),
             until: self.inner.trust.recheck_at(&env.signer),
         };
-        match self.inner.trust.authenticate(&wire).await {
-            TrustVerdict::Ok(s) => {
-                self.store(wire, env, s, own_ratify, read).await?;
+        let signer = |want: Vec<Name>| Needs {
+            names: want.into_iter().map(|n| (Need::Signer, n)).collect(),
+            ..Needs::default()
+        };
+        let refused = |e: Refused, needs: Needs| {
+            if changes::is_final(&e) {
+                drop_unindexed(&mut self.st(), name);
+            } else {
+                self.hold_back(name, &env, needs);
+            }
+            Err(e)
+        };
+        let (s, read) = match self.inner.trust.authenticate(&wire).await {
+            TrustVerdict::Ok(s) => (s, Some(read)),
+            TrustVerdict::Refused(e) => return refused(e, Needs::default()),
+            TrustVerdict::Unproven(mut want) => {
+                let w = env.name.writer();
+                want.extend(self.context_want(&w).await.unwrap_or_default());
+                self.hold_back(name, &env, signer(want));
+                return Ok(());
+            }
+            TrustVerdict::Renewable { why, ended } => {
+                let cert = signer(locator(&wire).into_iter().collect());
+                let Some((s, end)) = ended.filter(|_| env.kind >= KIND_DATA_MIN) else {
+                    return refused(why, cert);
+                };
+                match self.past_end(&wire, &env, &s, end).await? {
+                    (Pass::Yes, _) => (s, None),
+                    (Pass::Want(..), mut needs) => {
+                        needs.names.extend(cert.names);
+                        self.hold_back(name, &env, needs);
+                        return Ok(());
+                    }
+                    (Pass::No, _) => return refused(why, cert),
+                }
+            }
+        };
+        match self.store(wire, env.clone(), s, own_ratify, read).await {
+            Ok(_) => {
+                // Indexed, or kept as a verified Name: `index` has its places.
+                let mut st = self.st();
+                if st.vers.contains_key(name) {
+                    st.unindexed.remove(name);
+                } else {
+                    drop_unindexed(&mut st, name);
+                }
                 Ok(())
             }
-            TrustVerdict::Refused(e) => Err(e),
-            TrustVerdict::Unproven(_) => Ok(()),
+            Err(e) => refused(e, Needs::default()),
         }
     }
 
-    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set,
-    /// re-judge the valid versions whose authority or writer key moved (withdrawing those
-    /// refused now, §4.5), and return the root report's undismissed entries (elsewhere
-    /// empty).
+    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set, judge
+    /// what can have changed since the last call (C2; [`take_changed`](Self::take_changed)
+    /// tells which objects did), and return the root report's undismissed entries
+    /// (elsewhere empty). It judges only: a head another device signed joins
+    /// [`merge_base`](Self::merge_base) once [`refreshed`](Self::refreshed) says so.
     pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused> {
         let cursor = self.st().cursor;
         let (names, next) = self.inner.objects.admitted_since(cursor);
-        for n in names {
+        // A hole in the sequence: no Name's own number is known.
+        let whole = names.len() as u64 == next - cursor;
+        for (i, n) in names.into_iter().enumerate() {
             if let Err(e) = self.index_stored(&n, false).await {
                 tracing::debug!(name = %n, why = %e.why, "stored version not indexed");
             }
+            let seq = if whole { cursor + i as u64 } else { cursor };
+            if let Some(u) = self.st().unindexed.get_mut(&n) {
+                u.seq = u.seq.min(seq);
+            }
         }
-        {
+        let save = {
             let mut st = self.st();
             st.cursor = next;
+            // The next open looks again at what is not indexed.
+            let oldest = st.unindexed.values().map(|u| u.seq).min();
+            let save = oldest.map_or(next, |o| o.min(next));
+            (std::mem::replace(&mut st.saved, save) != save).then_some(save)
+        };
+        if let Some(save) = save {
+            self.inner.records.insert(
+                key("cursor", None),
+                Bytes::copy_from_slice(&save.to_be_bytes()),
+            );
         }
-        self.inner.records.insert(
-            key("cursor", None),
-            Bytes::copy_from_slice(&next.to_be_bytes()),
-        );
-        // Pending copies whose key's generation moved, or whose wants are held.
+        // Pending copies whose key's generation moved, whose wants are here, or whose walk
+        // goes on.
         let retry: Vec<Pending> = {
             let mut st = self.st();
-            let held: HashSet<Name> = st.vers.keys().cloned().collect();
+            let pending = std::mem::take(&mut st.pending);
             let trust = &self.inner.trust;
-            let (r, keep): (Vec<_>, Vec<_>) = st.pending.drain(..).partition(|p| {
-                trust.generation(&p.claimed) != p.trust_gen
-                    || p.want.iter().any(|n| held.contains(n))
+            let (r, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| {
+                p.capped
+                    || trust.generation(&p.claimed) != p.trust_gen
+                    || (p.want.iter().chain(&p.also))
+                        .any(|n| st.vers.contains_key(n) || st.verified.contains_key(n))
             });
             st.pending = keep.into();
             r
@@ -1562,21 +1914,23 @@ impl Policy {
         for p in retry {
             let _ = self.admit_from(p.wire, p.face).await;
         }
-        let ps: BTreeSet<PolicyId> = {
-            let mut st = self.st();
-            let ps: BTreeSet<PolicyId> = st.heads.keys().map(|(p, _)| p.clone()).collect();
-            st.watch.retain(|p, _| ps.contains(p));
-            ps
+        self.judge_due().await?;
+        // A policy version that came meanwhile may name a lagging copy's writer.
+        let lagging: BTreeSet<Name> = {
+            let st = self.st();
+            (st.pending.iter().filter(|p| p.lagging))
+                .map(|p| p.w.clone())
+                .collect()
         };
-        for p in ps {
-            self.ensure_auth(&p).await?;
-            self.recheck(&p).await;
+        for w in lagging {
+            let want = self.context_want(&w).await.unwrap_or_default();
+            for p in self.st().pending.iter_mut() {
+                if p.lagging && p.w == w {
+                    p.want = want.clone();
+                }
+            }
         }
-        let tainted = {
-            let mut st = self.st();
-            st.refreshed_at = st.at;
-            st.tainted.clone()
-        };
+        let tainted = self.st().tainted.clone();
         let mut out = Vec::new();
         for (v, p) in tainted {
             if let Some(carries) = self.carries_beyond(&v) {
@@ -1588,6 +1942,30 @@ impl Policy {
             }
         }
         Ok(out)
+    }
+
+    /// Now, to take before a fresh fetch of an owner's trust context begins and hand to
+    /// [`refreshed`](Self::refreshed) (and ndn-access's `Access::refreshed`) once it ended.
+    pub fn fetching(&self) -> Fetching {
+        Fetching {
+            ms: self.now_ms(),
+            at: self.st().at,
+        }
+    }
+
+    /// A2's gate: `owner`'s trust context was fetched fresh (MustBeFresh, from the owner or
+    /// its newest `RDR` metadata), beginning at `began`, and `version` is the version it
+    /// answered. When that is the version held, the heads admitted before the fetch began may
+    /// be parents of a merge: a revocation signed before them was in its reach. A failed or
+    /// older answer opens nothing. Whether it opened.
+    pub fn refreshed(&self, owner: &Name, began: &Fetching, version: u64) -> bool {
+        if self.inner.trust.context_version(owner) != Some(version) {
+            return false;
+        }
+        let mut st = self.st();
+        let gate = st.gate.entry(owner.clone()).or_default();
+        *gate = (*gate).max(began.at);
+        true
     }
 
     /// Dismiss a root-report entry.
@@ -1621,9 +1999,45 @@ impl Policy {
         {
             self.st().auth_checks += 1;
         }
-        // A key whose trust generation moved, or whose next validity edge the clock passed
-        // (A5), has its versions' step 2 run again.
+        let mut moved = false;
+        // A walk that vouches for a certificate moves its key's generation: what was
+        // authenticated before is so again, until nothing moves (a bound against a
+        // generation others keep moving; the next call goes on).
+        for round in 0..3 {
+            if !self.authenticate_pols(p, round == 0, &mut moved).await {
+                break;
+            }
+        }
+        self.recompute(p, moved);
+        Ok(())
+    }
+
+    /// Run step 2 again for the `pol` versions of `p` whose key's trust generation moved,
+    /// whose next validity edge the clock passed (A5; `edges`: else the next call sees it), or
+    /// whose certificate came. Whether any key was looked at; `moved`: a result is another one.
+    async fn authenticate_pols(&self, p: &PolicyId, edges: bool, moved: &mut bool) -> bool {
         let now = self.inner.trust.now_ms();
+        let due: BTreeSet<Name> = {
+            let mut st = self.st();
+            if st.auth_due.is_empty() {
+                BTreeSet::new()
+            } else {
+                let mine =
+                    |st: &State, n: &Name| st.pols.get(p).is_some_and(|names| names.contains(n));
+                let due: BTreeSet<Name> = (st.auth_due.iter())
+                    .filter(|n| mine(&st, n))
+                    .cloned()
+                    .collect();
+                st.auth_due.retain(|n| !due.contains(n));
+                due
+            }
+        };
+        let due_keys: HashSet<[u8; 32]> = {
+            let st = self.st();
+            (due.iter().filter_map(|n| st.vers.get(n)))
+                .map(|v| v.signer.key_digest)
+                .collect()
+        };
         let moved_keys: Vec<([u8; 32], u64, bool)> = {
             let st = self.st();
             let memo = st.auth.get(p).map(|a| &a.trust_gen);
@@ -1635,18 +2049,19 @@ impl Policy {
                     let g = self.inner.trust.generation(k);
                     match memo.and_then(|m| m.get(k)) {
                         Some((mg, edge)) if *mg == g => {
-                            edge.is_some_and(|u| now >= u).then_some((*k, g, true))
+                            let passed = edges && edge.is_some_and(|u| now >= u);
+                            (passed || due_keys.contains(k)).then_some((*k, g, passed))
                         }
                         _ => Some((*k, g, false)),
                     }
                 })
                 .collect()
         };
-        let mut moved = false;
+        let any = !moved_keys.is_empty();
         for (k, g, edge_passed) in moved_keys {
             // The edge is read before step 2 runs: an edge passed meanwhile re-runs it.
             let edge = self.inner.trust.recheck_at(&k);
-            let stale: Vec<(Name, Bytes)> = {
+            let stale: Vec<(Name, Option<Bytes>)> = {
                 #[allow(unused_mut)]
                 let mut st = self.st();
                 let names: Vec<Name> = st
@@ -1663,39 +2078,51 @@ impl Policy {
                     .into_iter()
                     .filter(|n| {
                         st.vers.get(n).is_some_and(|v| {
-                            !matches!(v.body, Body::Tomb) && (edge_passed || v.auth_gen != g)
+                            !matches!(v.body, Body::Tomb)
+                                && (edge_passed || v.auth_gen != g || due.contains(n))
                         })
                     })
+                    // What the person forgot, or the store cannot read, keeps its result.
                     .filter_map(|n| {
-                        let w = self.inner.objects.store().fetch(&n).ok().flatten()?;
+                        let w = self.inner.objects.store().fetch(&n).ok()?;
                         Some((n, w))
                     })
                     .collect()
             };
             for (n, w) in stale {
-                let r = match self.inner.trust.authenticate(&w).await {
-                    TrustVerdict::Ok(_) => Ok(()),
-                    TrustVerdict::Refused(e) => Err(e),
-                    TrustVerdict::Unproven(_) => {
-                        Err(refusal::foreign_key(&n, "its chain is not held"))
-                    }
+                // Read before step 2 runs, which may move it.
+                let at = self.inner.trust.generation(&k);
+                let r = match w {
+                    // Its envelope is gone from the store: it is asked for by its Name.
+                    None => Authentic::Unproven(vec![n.clone()]),
+                    Some(w) => match self.inner.trust.authenticate(&w).await {
+                        TrustVerdict::Ok(_) => Authentic::Passed,
+                        TrustVerdict::Refused(e) => Authentic::Refused(e, None),
+                        TrustVerdict::Renewable { why, .. } => Authentic::Refused(why, locator(&w)),
+                        TrustVerdict::Unproven(want) => Authentic::Unproven(want),
+                    },
                 };
                 let mut st = self.st();
                 if let Some(v) = st.vers.get_mut(&n) {
-                    moved |= v.auth.is_ok() != r.is_ok();
+                    *moved |= std::mem::discriminant(&v.auth) != std::mem::discriminant(&r);
                     v.auth = r;
-                    v.auth_gen = g;
+                    v.auth_gen = at;
                 }
             }
-            self.st()
-                .auth
-                .entry(p.clone())
-                .or_default()
-                .trust_gen
-                .insert(k, (g, edge));
+            // A certificate step 2 has just taken may have an edge nobody knew of before.
+            let edge = edge.or_else(|| self.inner.trust.recheck_at(&k));
+            let mut st = self.st();
+            let memo = &mut st.auth.entry(p.clone()).or_default().trust_gen;
+            // What was authenticated before this and is not again keeps its own edge.
+            let old = memo.get(&k).and_then(|(_, e)| *e).filter(|_| !edge_passed);
+            memo.insert(k, (g, edge.into_iter().chain(old).min()));
         }
-        self.recompute(p, moved);
-        Ok(())
+        let mut st = self.st();
+        let st = &mut *st;
+        if let (Some(a), Some(keys)) = (st.auth.get_mut(p), st.pol_keys.get(p)) {
+            a.trust_gen.retain(|k, _| keys.contains_key(k));
+        }
+        any
     }
 
     /// A1–A3 and the hold of `p`: in full when a signing key's generations moved, else for
@@ -1791,7 +2218,6 @@ impl Policy {
         }
         let mut a = st.auth.remove(p).unwrap_or_default();
         let old = full.then(|| std::mem::take(&mut a.inforce));
-        let mut changed = false;
         let names: Vec<Name> = if full {
             st.pols.get(p).into_iter().flatten().cloned().collect()
         } else {
@@ -1812,21 +2238,31 @@ impl Policy {
             st.auth_visits += names.len() as u64;
         }
         a.dirty.clear();
+        let mut before = HashMap::new();
         if full {
-            a.st7.clear();
+            before = std::mem::take(&mut a.st7);
         }
+        let (mut stirred, mut turned) = (false, false);
         for n in &names {
             let r = st7(&st, &revoked, n);
-            if let Err(e) = &r
+            await_pol(&mut st, p, n, &r);
+            if let Err(Unmet::Refused(e)) = &r
                 && e.reason == ndn_refusal::Reason::new(ndn_refusal::NextStep::FixRequest, 39)
             {
                 Self::alert(&mut st, PolicyAlert::BadChain { name: n.clone() });
             }
             if r.is_ok() {
-                changed |= a.inforce.insert(n.clone());
+                turned |= a.inforce.insert(n.clone());
             } else {
-                changed |= a.inforce.remove(n);
+                turned |= a.inforce.remove(n);
             }
+            // Whether it is decided at all matters to what names it (step 3).
+            let open = |r: &Result<(), Unmet>| matches!(r, Err(Unmet::Unproven(_)));
+            stirred |= a
+                .st7
+                .get(n)
+                .or(before.get(n))
+                .is_some_and(|old| open(old) != open(&r));
             a.st7.insert(n.clone(), r);
         }
         // Also when a revoked key's versions are first looked at: nothing else moves.
@@ -1839,8 +2275,12 @@ impl Policy {
         a.fp = fp;
         a.computed = true;
         if let Some(old) = old {
-            changed = old != a.inforce;
+            turned = old != a.inforce;
         }
+        if turned {
+            changes::changed(&mut st, p, p.pid.clone());
+        }
+        let mut changed = turned || stirred;
         if hold_due {
             changed |= a.hold != hold;
             a.hold = hold;
@@ -2083,11 +2523,9 @@ impl Policy {
     /// version of `p`, sorted; read from the in-memory index, never the store.
     pub async fn held_data(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
         let st = self.st();
-        let mut out: Vec<VersionName> = st
-            .vers
-            .values()
+        let mut out: Vec<VersionName> = (st.members.get(p).into_iter().flatten())
+            .filter_map(|n| st.vers.get(n))
             .filter(|v| v.kind >= KIND_DATA_MIN && !matches!(v.body, Body::Tomb))
-            .filter(|v| v.policy_id().as_ref() == Some(p))
             .map(|v| v.v.clone())
             .collect();
         out.sort();
@@ -2197,8 +2635,9 @@ impl Policy {
         false
     }
 
-    /// The parents `change` would name for `p` (A2's gate: heads this device signed or
-    /// admitted before its last refresh, none signed by a key a held checkpoint covers;
+    /// The parents `change` would name for `p` (A2's gate: heads this device signed, or
+    /// admitted before the last fresh fetch of `O`'s context began
+    /// ([`refreshed`](Self::refreshed)), none signed by a key a held checkpoint covers;
     /// canonical order, ≤ 8, while the union fits) and their union.
     pub async fn merge_base(
         &self,
@@ -2214,8 +2653,8 @@ impl Policy {
                 let v = &st.vers[h.name()];
                 (v.at, v.signer.key_digest)
             };
-            let refreshed = self.st().refreshed_at;
-            if (k == own || at <= refreshed) && !self.holds_checkpoint_for(&k).await {
+            let gate = self.st().gate.get(&p.owner).copied().unwrap_or(0);
+            if (k == own || at <= gate) && !self.holds_checkpoint_for(&k).await {
                 eligible.push((h, b));
             }
         }
@@ -2822,7 +3261,15 @@ pub(crate) fn unverify(st: &mut State, name: &Name) -> Option<StoreOp> {
 /// record to remove is returned).
 pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
     let name = v.v.name().clone();
-    if let Some(p) = v.policy_id().filter(|_| v.kind == KIND_POL) {
+    if v.kind != KIND_POL {
+        if let Some(p) = v.policy_id() {
+            st.members.entry(p).or_default().insert(name.clone());
+        }
+        st.by_key
+            .entry(v.signer.key_digest)
+            .or_default()
+            .insert(name.clone());
+    } else if let Some(p) = v.policy_id() {
         st.pols.entry(p).or_default().insert(name.clone());
         for q in &v.parents {
             st.children
@@ -3008,12 +3455,82 @@ fn full_unrevoked(st: &State, p: &PolicyId) -> usize {
         .sum()
 }
 
+/// `name` is one of `p`'s and `k`'s versions no more.
+fn disown(st: &mut State, name: &Name, p: Option<&PolicyId>, k: &[u8; 32]) {
+    if let Some(p) = p
+        && let Some(s) = st.members.get_mut(p)
+    {
+        s.remove(name);
+        if s.is_empty() {
+            st.members.remove(p);
+        }
+    }
+    if let Some(s) = st.by_key.get_mut(k) {
+        s.remove(name);
+        if s.is_empty() {
+            st.by_key.remove(k);
+            st.keys.remove(k);
+        }
+    }
+}
+
+/// The stored version `name` is not looked at again.
+fn drop_unindexed(st: &mut State, name: &Name) {
+    if let Some(u) = st.unindexed.remove(name) {
+        disown(st, name, u.policy.as_ref(), &u.key);
+        st.waits.clear(&Waiter::Version(name.clone()));
+        st.due.remove(name);
+    }
+}
+
+/// A copy's implicit digest and signed-region digest.
+fn copy_of(wire: &Bytes, name: &Name) -> Result<([u8; 32], [u8; 32]), Refused> {
+    let data =
+        Data::decode(wire.clone()).map_err(|_| refusal::bad_signature(name, "not a Data"))?;
+    Ok((data.implicit_digest(), signed_region_digest(&data)))
+}
+
+/// What the `pol` version `n` of `p`, standing as `r`, waits for.
+fn await_pol(st: &mut State, p: &PolicyId, n: &Name, r: &Result<(), Unmet>) {
+    let who = Waiter::Version(n.clone());
+    st.waits.clear(&who);
+    let Some(v) = st.vers.get(n) else { return };
+    let needs: Vec<(Need, Name)> = match r {
+        Err(Unmet::Unproven(want)) => {
+            let why = if matches!(v.auth, Authentic::Unproven(_)) && !want.contains(n) {
+                Need::Signer
+            } else {
+                Need::Policy
+            };
+            want.iter().map(|w| (why, w.clone())).collect()
+        }
+        Err(Unmet::Refused(_)) => match &v.auth {
+            Authentic::Refused(_, Some(cert)) => vec![(Need::Signer, cert.clone())],
+            _ => Vec::new(),
+        },
+        Ok(()) => (v.wprev.iter())
+            .filter(|w| !st.vers.contains_key(*w))
+            .map(|w| {
+                let own = VersionName::parse(w.clone()).is_ok_and(|x| x.writer() == p.owner);
+                let why = if own { Need::Before } else { Need::Quiet };
+                (why, w.clone())
+            })
+            .collect(),
+    };
+    for (why, name) in needs {
+        st.waits.add(who.clone(), p, &p.owner, why, name);
+    }
+}
+
 /// Remove `name` from the in-memory index.
 pub(crate) fn unindex(st: &mut State, name: &Name) {
     let Some(v) = st.vers.remove(name) else {
         return;
     };
     crate::heads::forget(st, &v);
+    changes::gone(st, &v);
+    st.cache.remove(name);
+    disown(st, name, v.policy_id().as_ref(), &v.signer.key_digest);
     if let Some(s) = st.oids.get_mut(&v.v.pid()) {
         s.remove(name);
     }
@@ -3043,38 +3560,42 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
 }
 
 /// Steps 1–3, 5 and 6 (`WPREV`, key revocation) of a held `pol` version.
-fn basic(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, v: &Ver) -> Result<(), Refused> {
-    v.auth.clone()?;
+fn basic(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, v: &Ver) -> Result<(), Unmet> {
+    match &v.auth {
+        Authentic::Passed => {}
+        Authentic::Refused(e, _) => return Err(e.clone().into()),
+        Authentic::Unproven(want) => return Err(Unmet::Unproven(want.clone())),
+    }
     if let Some(wp) = &v.wprev
         && let Some(t) = st.vers.get(wp)
         && (t.stream != v.stream || t.wseq >= v.wseq)
     {
-        return Err(refusal::bad_chain(v.v.name()));
+        return Err(refusal::bad_chain(v.v.name()).into());
     }
     if let Some(Some(e)) = revoked.get(&v.signer.key_digest) {
-        return Err(if e.reason.next() == ndn_refusal::NextStep::FixLocal {
+        let e = if e.reason.next() == ndn_refusal::NextStep::FixLocal {
             e.clone()
         } else {
             refusal::revoked(v.v.name())
-        });
+        };
+        return Err(e.into());
     }
     if matches!(v.body, Body::Tomb) {
-        return Err(refusal::revoked(v.v.name()));
+        return Err(refusal::revoked(v.v.name()).into());
     }
     Ok(())
 }
 
 /// Step 7 of a held `pol` version: `basic`, then D3.4 against its held parents that pass
 /// `basic` (one level).
-fn st7(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, n: &Name) -> Result<(), Refused> {
+fn st7(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, n: &Name) -> Result<(), Unmet> {
     let Some(v) = st.vers.get(n) else {
-        return Err(refusal::local(format_args!("{n} is not held")));
+        return Err(Unmet::Unproven(vec![n.clone()]));
     };
     basic(st, revoked, v)?;
     let Body::Full(b) = &v.body else {
-        return Err(refusal::local(format_args!(
-            "{n}: its value is in pieces not held here; fetch them with Objects::value"
-        )));
+        // Its value is in pieces not held here: once they are, it is admitted again.
+        return Err(Unmet::Unproven(vec![n.clone()]));
     };
     for q in &v.parents {
         if let Some(qv) = st.vers.get(q)

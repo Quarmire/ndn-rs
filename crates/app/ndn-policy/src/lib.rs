@@ -7,6 +7,7 @@
 //! held version by §4.1's steps in order. Authority never walks ancestors: a `pol` version
 //! is in force on its own content and its held parents (one level).
 
+mod changes;
 mod cut;
 mod heads;
 mod judge;
@@ -16,11 +17,13 @@ mod records;
 mod refusal;
 mod revocation;
 mod trust;
+mod waits;
 pub mod wire;
+pub use changes::Changed;
 pub use cut::{CutBound, RemovalCut};
 pub use heads::Heads;
 pub use judge::Verdict;
-pub use policy::{Admitted, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted};
+pub use policy::{Admitted, Fetching, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted};
 pub use revocation::{ContextRevocations, Manifest, MarkRevocations, Revocation, RevocationSource};
 pub use trust::{Signer, Trust, TrustVerdict, ValidatorTrust};
 pub use wire::{

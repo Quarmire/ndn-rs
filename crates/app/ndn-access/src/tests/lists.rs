@@ -186,7 +186,7 @@ async fn al2_unresolved_readers_and_wrap_pending() {
         assert!(carol_why.why.contains(&n.to_string()), "{carol_why:?}");
     }
     assert_eq!(packets(&laptop, &a1).len(), 2, "nothing wrapped to Carol");
-    laptop.access.refreshed(&w.ns("carol"));
+    laptop.fetched_fresh(&w.ns("carol"));
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert_eq!(r.version, c1.version);
     assert_eq!(persons(&r.pending), set(&[w.ns("dave")]));
@@ -207,7 +207,7 @@ async fn al2_unresolved_readers_and_wrap_pending() {
         .certify("dave", 0, &wrap_x25519(&dave_pub), u64::MAX)
         .await;
     laptop.insert(&[fixed]);
-    laptop.access.refreshed(&w.ns("dave"));
+    laptop.fetched_fresh(&w.ns("dave"));
     let old = packets(&laptop, &a1);
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert!(r.pending.is_empty(), "{:?}", r.pending);
@@ -335,7 +335,7 @@ async fn al3_history_current_and_whole() {
     let first = made();
     // The readers are wrapped in order, so the packet left is the last one's. Only it is
     // refreshed: each refreshed reader has its 17 lists opened again, slow in a debug build.
-    laptop.access.refreshed(&w.ns(extra.last().unwrap()));
+    laptop.fetched_fresh(&w.ns(extra.last().unwrap()));
     let r = laptop.access.wrap_pending(&p).await.unwrap();
     assert_eq!(r.history_pending, 0);
     assert_eq!(made(), first + 1, "the packet that was left, and no other");

@@ -310,7 +310,7 @@ async fn pa58_lists_and_keep_in_merges() {
     b2.keep = Some(keep(3, 300, false));
     let h2 = laptop.change(p, b2).await;
     owner.take(&[laptop.wire(h2.name())]).await;
-    owner.policy.refresh().await.unwrap();
+    owner.fresh().await;
     // P2: not disposable, k the largest, s the smallest.
     let (parents, merged) = owner.policy.merge_base(p).await.unwrap();
     assert_eq!(parents.len(), 2);
@@ -332,7 +332,7 @@ async fn pa58_lists_and_keep_in_merges() {
     // A head without a list counts as different.
     let h3 = laptop.change(p, body(&[&pp.bob])).await;
     owner.take(&[laptop.wire(h3.name())]).await;
-    owner.policy.refresh().await.unwrap();
+    owner.fresh().await;
     let (_, merged) = owner.policy.merge_base(p).await.unwrap();
     let e = owner.policy.change(&claim, p, merged).await.unwrap_err();
     assert!(is(&e, FixRequest, 49), "{e:?}");

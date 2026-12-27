@@ -126,7 +126,8 @@ fn cut_admits(
 ///
 /// `revocation`: whether the signer's revocation is judged here; without
 /// it (an authentication that leaves revocation to its caller) only the
-/// DataRequiresCut rule applies.
+/// DataRequiresCut rule applies, and not to a key revoked with a cut: there
+/// too the cut decides alone, whatever the clock says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn signer_rule(
     ctx: &SignedTrustContext,
@@ -141,8 +142,11 @@ pub(crate) fn signer_rule(
     let key = key_name_of(locator);
     let revoked = [locator, verifying.name.as_ref()]
         .into_iter()
-        .find(|n| revocation && ctx.is_revoked(n));
-    if let Some(revoked) = revoked {
+        .find(|n| ctx.is_revoked(n));
+    if !revocation && revoked.is_some() && ctx.revocation_cut(&key).is_some() {
+        return SignerRule::Clear;
+    }
+    if let Some(revoked) = revoked.filter(|_| revocation) {
         let refused = |why| {
             SignerRule::Refused(TrustError::Revoked {
                 name: revoked.to_string(),
@@ -485,7 +489,71 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
     false
 }
 
+/// What [`Validator::authenticate_durable`](super::Validator::authenticate_durable)
+/// came to.
+#[derive(Debug)]
+pub struct Authentication {
+    pub result: super::ValidationResult,
+    /// With `Pending`, the certificate (or cut-manifest packet) to fetch.
+    pub missing: Option<Arc<Name>>,
+    /// Whether what was held decides the result: the KeyLocator's certificate
+    /// it used is an anchor's, one vouched for, or one where every certificate
+    /// signature up to such a one verifies; or it was refused before any
+    /// certificate was looked at. `false` with a certificate not held, and with
+    /// one anybody could have served: such a certificate can cause any error,
+    /// so a refusal then says nothing of the packet, and the KeyLocator's
+    /// certificate is to be fetched (again).
+    pub decided: bool,
+    /// The key name and [`public_key_digest`] that verified the packet's own
+    /// signature, also when the result refuses it. With
+    /// [`TrustError::Lapsed`], which is reported only once chain, schema and
+    /// issuers held, it is the key whose certificate ended (or is not valid
+    /// yet).
+    pub signer: Option<(Name, [u8; 32])>,
+}
+
 impl super::Validator {
+    /// Whether `cert` is authentic: its signature verifies under an anchor of
+    /// `ctx`, under a certificate vouched for, or under a held certificate that
+    /// is authentic in turn. Authentic is not authorised: no schema, hierarchy,
+    /// revocation or validity is judged.
+    pub(super) fn is_authentic(&self, ctx: &SignedTrustContext, cert: &Certificate) -> bool {
+        self.climbs(ctx, cert, 0, &mut Vec::new())
+    }
+
+    /// [`Self::is_authentic`], `depth` hops above the first certificate, each
+    /// certificate followed once (`seen`).
+    fn climbs(
+        &self,
+        ctx: &SignedTrustContext,
+        cert: &Certificate,
+        depth: usize,
+        seen: &mut Vec<Arc<Name>>,
+    ) -> bool {
+        let (Some(issuer), Some(region), Some(sig)) =
+            (&cert.issuer, &cert.signed_region, &cert.sig_value)
+        else {
+            return false;
+        };
+        if depth >= MAX_CHAIN || key_name_of(issuer) == cert.key_name() {
+            return false;
+        }
+        let under = |key: &[u8]| self.verified_sigs.verifies(cert.sig_type, region, sig, key);
+        if let Some(anchor) = ctx.anchor_for(issuer) {
+            return under(&anchor.public_key);
+        }
+        if seen.contains(&cert.name) {
+            return false;
+        }
+        seen.push(Arc::clone(&cert.name));
+        self.cert_cache
+            .all_with_kind(issuer)
+            .iter()
+            .any(|(up, vouched)| {
+                under(&up.public_key) && (*vouched || self.climbs(ctx, up, depth + 1, seen))
+            })
+    }
+
     /// Authenticate Data by the durable rule for a layer that judges
     /// revocation itself (a policy layer's step 2, SHAPES-DATA-CORE §13.3):
     /// the walk of [`Self::validate_durable`] — signature, chain to the
@@ -496,19 +564,34 @@ impl super::Validator {
     /// so a key revoked or marked since still authenticates what it signed;
     /// the caller asks its revocation sources. Nothing is recorded.
     ///
-    /// Never fetches: `(Pending, Some(name))` names the certificate (or
-    /// cut-manifest packet) to fetch before authenticating again. A `Valid`
-    /// result carries the signer's key name and its
+    /// Never fetches. A `Valid` result carries the signer's key name and its
     /// [`public_key_digest`] ([`SafeData::signer`](crate::SafeData::signer),
     /// [`SafeData::signer_key_digest`](crate::SafeData::signer_key_digest)).
-    pub async fn authenticate_durable(
-        &self,
-        data: &Data,
-    ) -> (super::ValidationResult, Option<Arc<Name>>) {
+    ///
+    /// Its result is a verdict only when what was held decides it
+    /// ([`Authentication::decided`]). An unverified certificate the walk took
+    /// and refused stays held while it is authentic, so the same packet gets
+    /// the same answer the next time.
+    pub async fn authenticate_durable(&self, data: &Data) -> Authentication {
+        let mut report = super::chain::Report::default();
         let (result, missing) = self
-            .validate_chain_inner(data, false, Rule::Authentic)
+            .validate_reported(data, false, Rule::Authentic, &mut report)
             .await;
         self.bump_for_result(&result);
-        (result, missing)
+        if !report.taken.is_empty() {
+            let ctx = self.keyring.context_for(&data.name);
+            // From the top: one below is authentic only while those above are held.
+            for cert in report.taken.into_iter().rev() {
+                if self.cert_cache.all(&cert.name).is_empty() && self.is_authentic(&ctx, &cert) {
+                    self.cert_cache.insert_unverified(cert);
+                }
+            }
+        }
+        Authentication {
+            decided: !report.walked || report.authentic,
+            result,
+            missing,
+            signer: report.signer,
+        }
     }
 }

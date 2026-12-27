@@ -98,7 +98,8 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
   empty Name. `wrap_pending(p)` wraps the current list's CK, under the same version, only to
   the key Name the version records for a reader while it is still their current key
   (else `AskOwner` 68: call `change_list`), and only if the caller fetched that reader's
-  context MustBeFresh and called `Access::refreshed(reader)` within `REFRESH` (else
+  context MustBeFresh and gave `Access::refreshed(reader, &began, version)` the version it
+  answered, that version is the one held, and the fetch began within `REFRESH` (else
   `RetryLater` 67 naming the context to fetch), then the history left.
 - **L4 history** (`A_FROM`): a newly added reader with `Current` also gets packets under each
   list version that is the `ACL_REF` of a valid data head held under `p`; with `History`, under

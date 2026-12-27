@@ -74,9 +74,11 @@ impl Key {
         key_digest(&self.raw())
     }
 
-    /// The person namespace: the components before the role (`/<p>`).
+    /// The person namespace: the components before the role (`/<p>`, or `/user/<h>`).
     pub(crate) fn person(&self) -> Name {
-        Name::from_components(self.name.components()[..1].iter().cloned())
+        let c = self.name.components();
+        let len = if c[0].value.as_ref() == b"user" { 2 } else { 1 };
+        Name::from_components(c[..len].iter().cloned())
     }
 
     pub(crate) fn anchor(&self) -> Certificate {
@@ -93,14 +95,19 @@ impl Key {
     }
 
     pub(crate) fn certified_by(&self, issuer: &Key, from: u64, until: u64) -> Certificate {
-        let mut c = self.certified_wire(issuer);
+        self.certified_at(issuer, 1, from, until)
+    }
+
+    /// Version `v` of its certificate: a renewal.
+    pub(crate) fn certified_at(&self, issuer: &Key, v: u64, from: u64, until: u64) -> Certificate {
+        let mut c = self.certified_wire(issuer, v);
         c.valid_from = from;
         c.valid_until = until;
         c
     }
 
-    fn certified_wire(&self, issuer: &Key) -> Certificate {
-        let name = self.name.clone().append("NA").append_version(1);
+    fn certified_wire(&self, issuer: &Key, v: u64) -> Certificate {
+        let name = self.name.clone().append("NA").append_version(v);
         let wire = DataBuilder::new(name, &self.raw()).sign_sync(
             SignatureType::SignatureEd25519,
             Some(&issuer.name),
@@ -172,6 +179,12 @@ impl Trust for Counted {
     }
     fn unheld_namespace(&self, name: &Name) -> Option<Name> {
         self.inner.unheld_namespace(name)
+    }
+    fn context_version(&self, person: &Name) -> Option<u64> {
+        self.inner.context_version(person)
+    }
+    fn may_announce(&self, signer: &crate::Signer) -> bool {
+        self.inner.may_announce(signer)
     }
 }
 
@@ -575,9 +588,21 @@ impl Device {
         self.policy.admit(envelope.unwrap()).await.unwrap();
     }
 
-    /// `change` after a refresh (the owner's devices merge what they hold).
+    /// `refresh`, and every owner's context fetched fresh now: the version held.
+    pub(crate) async fn fresh(&self) -> Vec<crate::Tainted> {
+        let began = self.policy.fetching();
+        let report = self.policy.refresh().await.unwrap();
+        for o in ["/o", "/bob", "/carol", "/mallory", "/alice"].map(n) {
+            if let Some(c) = self.keyring.held(&o) {
+                assert!(self.policy.refreshed(&o, &began, c.version()));
+            }
+        }
+        report
+    }
+
+    /// `change` after a fresh fetch (the owner's devices merge what they hold).
     pub(crate) async fn change(&self, p: &PolicyId, body: PolicyBody) -> VersionName {
-        self.policy.refresh().await.unwrap();
+        self.fresh().await;
         let claim = self.claim(&p.pid).await;
         self.policy.change(&claim, p, body).await.unwrap()
     }

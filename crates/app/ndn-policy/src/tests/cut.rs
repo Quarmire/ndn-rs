@@ -20,7 +20,7 @@ fn entry(cuts: Vec<Cut>) -> Removal {
     }
 }
 
-fn tip(v: &VersionName, w: u64, wire: &Bytes) -> Tip {
+pub(crate) fn tip(v: &VersionName, w: u64, wire: &Bytes) -> Tip {
     Tip {
         wseq: w,
         name: v.name().clone(),

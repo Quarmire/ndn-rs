@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use ndn_object::{Draft, KIND_ACL, KIND_KEY, ObjectRoot, Oid, Value, VersionName};
 use ndn_packet::{Name, NameComponent};
-use ndn_policy::{CutBound, PolicyBody, PolicyId, Removal, Verdict};
+use ndn_policy::{CutBound, Fetching, PolicyBody, PolicyId, Removal, Verdict};
 use ndn_refusal::{NextStep, Refused};
 use ndn_security::{ContentKey, PersonEncKey, RecipientKey, reader_tag_for};
 use ndn_signer::OpenedKey;
@@ -556,12 +556,19 @@ impl Access {
         Ok((made, left))
     }
 
-    /// Record that the caller refreshed `person`'s context just now (fetched it with
-    /// MustBeFresh and adopted the result): for [`REFRESH`], `wrap_pending` may wrap to the
-    /// key it lists (L3, "refreshed first"). In memory only.
-    pub fn refreshed(&self, person: &Name) {
-        let now = self.now();
-        self.refreshed.lock().insert(person.clone(), now);
+    /// Record that `person`'s context was fetched with MustBeFresh, beginning at `began`
+    /// ([`ndn_policy::Policy::fetching`], taken before it), and `version` is the version it
+    /// answered. When that is the version held, `wrap_pending` may wrap to the key it lists
+    /// for [`REFRESH`] from `began` (L3, "refreshed first"); a failed or older answer
+    /// records nothing. In memory only. Whether it was recorded.
+    pub fn refreshed(&self, person: &Name, began: &Fetching, version: u64) -> bool {
+        if self.keys.held(person).map(|c| c.version()) != Some(version) {
+            return false;
+        }
+        let mut at = self.refreshed.lock();
+        let at = at.entry(person.clone()).or_default();
+        *at = (*at).max(began.ms);
+        true
     }
 
     /// Whether `person`'s context was refreshed within [`REFRESH`].

@@ -214,8 +214,9 @@ pub(crate) fn not_refreshed(person: &ndn_packet::Name) -> Refused {
         NextStep::RetryLater,
         67,
         format!(
-            "{person}'s context was not refreshed recently; fetch {} with MustBeFresh, call \
-             Access::refreshed, then wrap_pending",
+            "{person}'s context was not refreshed recently; take Policy::fetching, fetch {} with \
+             MustBeFresh, give Access::refreshed the version it answered, then call \
+             wrap_pending",
             names.join(", ")
         ),
     )

@@ -576,8 +576,21 @@ impl Dev {
         self.validator.suspect(&k.name, since).unwrap();
     }
 
+    /// `refresh`, and this device's person's context fetched fresh now: the version held.
     pub(crate) async fn refresh(&self) {
+        let began = self.policy.fetching();
         self.policy.refresh().await.unwrap();
+        let own = self.objects.writer().clone();
+        let held = self.spec.keyring.held(&own).unwrap().version();
+        assert!(self.policy.refreshed(&own, &began, held));
+    }
+
+    /// `person`'s context was fetched fresh now: the version held.
+    pub(crate) fn fetched_fresh(&self, person: &Name) {
+        let began = self.policy.fetching();
+        let held = self.spec.keyring.held(person).unwrap().version();
+        assert!(!self.access.refreshed(person, &began, held + 1), "not held");
+        assert!(self.access.refreshed(person, &began, held));
     }
 
     /// Copy every Data `from` holds under `prefix` and this device does not: certificates

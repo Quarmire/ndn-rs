@@ -2,7 +2,7 @@ mod chain;
 mod durable;
 mod expected;
 
-pub use durable::chain_clear;
+pub use durable::{Authentication, chain_clear};
 pub use expected::{AdmittedContext, ContextExpectation, ExpectContextError, ExpectationOutcome};
 
 use portable_atomic::AtomicU64;
@@ -542,16 +542,18 @@ impl Validator {
     /// The generation of what authenticates a key with
     /// [`public_key_digest`](crate::public_key_digest) `key_digest`
     /// ([`Self::authenticate_durable`]): it moves on every certificate of
-    /// that public key cached or dropped
-    /// ([`CertCache::key_generation`]), every certificate of any key
+    /// that public key vouched for, or a vouched one dropped
+    /// ([`CertCache::key_generation`]), every vouched certificate of any key
     /// dropped or displaced under its name by another copy (an issuer on
     /// the chain, [`CertCache::dropped`]), every change of the keyring
     /// ([`Keyring::generation`]: an adoption, an update with its revocations
     /// and exact lists, a forget, a schema or anchor edit), and every mark
     /// or lift ([`SuspectMarks::epoch`](crate::SuspectMarks::epoch)) —
-    /// never on a certificate of another public key cached. Only ever moves
-    /// up. A verdict about that key's packets stamped with the generation
-    /// read before judging is stale once it moved.
+    /// never on a certificate of another public key vouched for, and never on
+    /// an unverified one, which anyone may serve: whoever fetched one judges
+    /// what waits for it. Only ever moves up. A verdict about that key's
+    /// packets stamped with the generation read before judging is stale once
+    /// it moved.
     pub fn generation(&self, key_digest: &[u8; 32]) -> u64 {
         self.keyring.generation()
             + self.cert_cache.key_generation(key_digest)

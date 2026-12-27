@@ -1,12 +1,14 @@
 //! Revocation sources (§4.4, K1–K6): a key's revocation for one writer's records, kept apart
 //! per source; every revoking source must pass a version (step 6).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ndn_object::Objects;
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 use ndn_security::{Keyring, RecordBound, SignedTrustContext, SuspectMarks};
+use parking_lot::Mutex;
 
 use crate::cut::cuts_of;
 use crate::trust::Signer;
@@ -64,7 +66,13 @@ pub struct MarkRevocations {
     marks: Arc<SuspectMarks>,
     keyring: Arc<Keyring>,
     objects: Arc<Objects>,
+    /// Per key digest, its cuts as last built.
+    built: Mutex<HashMap<[u8; 32], Built>>,
 }
+
+/// A marked key's revocation, and what it was built from: the marks' epoch, the keyring's
+/// generation and the store's admission sequence.
+type Built = ([u64; 3], Revocation);
 
 impl MarkRevocations {
     pub fn new(marks: Arc<SuspectMarks>, keyring: Arc<Keyring>, objects: Arc<Objects>) -> Self {
@@ -72,6 +80,7 @@ impl MarkRevocations {
             marks,
             keyring,
             objects,
+            built: Mutex::default(),
         }
     }
 }
@@ -89,11 +98,25 @@ impl RevocationSource for MarkRevocations {
         {
             return Ok(Revocation::NotRevoked);
         }
+        let from = [
+            self.marks.epoch(),
+            self.keyring.generation(),
+            self.objects.admitted_since(u64::MAX).1,
+        ];
+        if let Some((at, r)) = self.built.lock().get(&signer.key_digest)
+            && *at == from
+        {
+            return Ok(r.clone());
+        }
         let cands = self
             .marks
             .cut_candidates(&signer.key, RecordBound::default())?;
         let (cuts, exact) = cuts_of(&self.objects, &cands, &signer.key_digest);
-        Ok(Revocation::Revoked { cuts, exact })
+        let r = Revocation::Revoked { cuts, exact };
+        self.built
+            .lock()
+            .insert(signer.key_digest, (from, r.clone()));
+        Ok(r)
     }
 
     fn generation(&self, _key_digest: &[u8; 32]) -> u64 {

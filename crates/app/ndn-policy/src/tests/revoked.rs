@@ -120,13 +120,13 @@ async fn pa62_a_key_first_seen_while_authority_is_computed_is_asked_about() {
 }
 
 /// Copy `i` of the version `r` describes, signed by `k` (the same Name, other octets).
-fn copy(k: &Key, r: &Raw, i: u64) -> Bytes {
+pub(crate) fn copy(k: &Key, r: &Raw, i: u64) -> Bytes {
     raw_by(r, |b| {
         k.signer().sign_now(b.freshness(Duration::from_secs(i)))
     })
 }
 
-fn version(w: &Bytes) -> VersionName {
+pub(crate) fn version(w: &Bytes) -> VersionName {
     VersionName::parse((*Data::decode(w.clone()).unwrap().name).clone()).unwrap()
 }
 

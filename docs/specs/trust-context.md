@@ -2500,20 +2500,38 @@ mark too; the owner checks the mark's keys.
 Additive API for a layer that judges revocation itself (SHAPES-DATA-CORE §13.3,
 `ndn-policy`'s step 2); heap does not call it.
 
-- `Validator::authenticate_durable(&Data) -> (ValidationResult, Option<Arc<Name>>)`:
+- `Validator::authenticate_durable(&Data) -> Authentication { result, missing, decided, signer }`:
   the durable walk of §6.3 (signature, chain to the anchors of the context governing
   the name, schema and hierarchy, certificate authorization, revoked issuers,
   DataRequiresCut) **without** the revocation or cut of the packet's own signer and
-  **without** the suspect gate (§6.7). Never fetches: `(Pending, Some(name))` names
-  what to fetch. `SafeData::signer_key_digest` is `public_key_digest` of the raw
+  **without** the suspect gate (§6.7). A signer revoked with a cut is not judged by its
+  certificate's end here either (§3.3.13): the cut decides alone. Never fetches: with
+  `Pending`, `missing` names what to fetch.
+  - **`decided`**: the KeyLocator's certificate used is an anchor's, one vouched for, or one
+    where every certificate signature up to such a one verifies (or the packet was refused
+    before any certificate was looked at). `false`: nothing held decides it, and a refusal
+    says nothing of the packet: a certificate anyone may serve can cause any error. The caller
+    keeps the packet undecided and fetches the KeyLocator's certificate. An authentic
+    unverified certificate a walk refused stays held, so the answer stays the same.
+  - **`signer`**: the key name and digest that verified the packet, also when it is refused.
+    With `Lapsed` (reported only once chain, schema and issuers held) it is the key whose
+    certificate ended. A held renewal whose issuer is missing changes nothing until it is
+    vouched for.
+  `SafeData::signer_key_digest` is `public_key_digest` of the raw
   32-octet Ed25519 key: anchors (`add_anchor`) and cached certificates
   (`CertCache::insert*`) unwrap an SPKI key when they take it.
 - `Keyring::generation()` moves on every adoption, update (so every revocation, cut
   or exact-list change), forget, and schema or anchor edit of a context it judges
   by; never on a no-op re-adoption, and never down.
 - `Validator::generation(key_digest)` = the keyring's generation + the certificate
-  cache's count for that public key (each certificate of it cached or dropped) + the
-  marks' epoch. A certificate of another public key never moves it (P7-5).
+  cache's count for that public key (each certificate of it, or of an issuer above it,
+  vouched for) + its count of vouched certificates of any key dropped or replaced + the
+  marks' epoch. Vouching for another public key's certificate never moves it (P7-5), and an
+  **unverified** certificate moves nothing, whether it comes, is replaced or is dropped:
+  anyone asked can serve one, so whoever fetched it judges what waits for it.
+- `CertCache::certificates_of_key(digest)`: every certificate vouched for of a public key,
+  under every name it is certified under, for a caller that decides by the key alone;
+  `get_by_key_digest` gives the newest one under the name inserted last.
 - `Validator::record_verified(&SafeData) -> Result<Recorded, Refused>` records an
   authenticated packet in §6.7's first-verified record as an **authority record**:
   kept apart from the gate's Data records (stored under the key name plus the

@@ -1,16 +1,18 @@
 //! Step 2 of §4.1: the authentic signer (`Trust`), over the validator's durable path.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use ndn_object::{KIND_DATA_MIN, envelope};
-use ndn_packet::{Data, Interest, Name, SignatureType};
+use ndn_object::{KIND_DATA_MIN, VERSION_DIGEST, envelope};
+use ndn_packet::{Data, Interest, Name, NameComponent, SignatureType};
 use ndn_refusal::Refused;
 use ndn_security::{
     Candidate, Ed25519Verifier, InterestValidationOutcome, KeyRole, RecordBound, TrustError,
     ValidationResult, Validator, VerifyOutcome,
 };
 use ndn_signer::BoxFuture;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use crate::refusal;
@@ -35,7 +37,15 @@ pub struct Signer {
 pub enum TrustVerdict {
     Ok(Signer),
     Refused(Refused),
-    /// Fetch these (at most 4, on the version's KeyLocator chain or its writer's context).
+    /// Refused (`AskOwner` 38) for its key's certificate alone, which another certificate of
+    /// the key may mend: the last one ended, or its issuer is revoked. `ended`: the signer,
+    /// checked as for `Ok`, and the last NotAfter (ms), when the end is all that refuses it
+    /// (signature, chain, schema and issuers hold).
+    Renewable {
+        why: Refused,
+        ended: Option<(Signer, u64)>,
+    },
+    /// Nothing authentic decided it: fetch these (the certificate its KeyLocator names).
     Unproven(Vec<Name>),
 }
 
@@ -78,6 +88,11 @@ pub trait Trust: Send + Sync {
     /// The self-certifying person namespace (`/user/<0xA1: …>`) `name` lies in, when no
     /// held context covers it: it is adopted only by name, from its genesis.
     fn unheld_namespace(&self, name: &Name) -> Option<Name>;
+    /// The version of the trust context held for `person`.
+    fn context_version(&self, person: &Name) -> Option<u64>;
+    /// Whether the context held for the signer's person lets the key sign that person's data
+    /// versions (`/<person>/32=obj/…`): an admin or member device, never a guest or a node.
+    fn may_announce(&self, signer: &Signer) -> bool;
 }
 
 /// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
@@ -88,6 +103,9 @@ pub struct ValidatorTrust {
     /// This device's own key Name (the key its `Objects` signs with).
     own: Name,
     clock: fn() -> u64,
+    /// The key Name behind each digest step 2 passed: a marked key's certificate is never
+    /// vouched for, so the cache does not find it by digest.
+    keys: Mutex<HashMap<[u8; 32], Name>>,
 }
 
 impl ValidatorTrust {
@@ -97,6 +115,7 @@ impl ValidatorTrust {
             validator,
             own,
             clock,
+            keys: Mutex::default(),
         }
     }
 
@@ -112,15 +131,15 @@ impl ValidatorTrust {
                 "it is not signed by an Ed25519 key",
             ));
         }
-        let (r, missing) = self.validator.authenticate_durable(&data).await;
-        let safe = match r {
-            ValidationResult::Valid(safe) => safe,
-            ValidationResult::Pending => {
-                return TrustVerdict::Unproven(
-                    missing.map(|m| vec![(*m).clone()]).unwrap_or_default(),
-                );
+        let a = self.validator.authenticate_durable(&data).await;
+        let safe = match (a.result, a.decided) {
+            (ValidationResult::Valid(safe), _) => safe,
+            (ValidationResult::Invalid(e), true) => {
+                return TrustVerdict::Refused(map(&name, &e));
             }
-            ValidationResult::Invalid(e) => return TrustVerdict::Refused(map(&name, &e)),
+            (ValidationResult::Pending, _) | (ValidationResult::Invalid(_), false) => {
+                return unproven(&data, a.missing);
+            }
         };
         let (Some(key), Some(digest)) = (safe.signer().cloned(), safe.signer_key_digest()) else {
             return TrustVerdict::Refused(refusal::wrong_signer(
@@ -229,6 +248,22 @@ impl std::fmt::Debug for ValidatorTrust {
     }
 }
 
+/// `data` waits for the certificate its KeyLocator names, whatever its walk missed: who asks
+/// for that one finds the issuers. A KeyLocator that is a digest names nothing to ask for.
+fn unproven(data: &Data, missing: Option<Arc<Name>>) -> TrustVerdict {
+    let named = data
+        .sig_info()
+        .and_then(|s| s.key_locator_name())
+        .or(missing);
+    match named {
+        Some(n) => TrustVerdict::Unproven(vec![(*n).clone()]),
+        None => TrustVerdict::Refused(refusal::wrong_signer(
+            &data.name,
+            "its KeyLocator names no key",
+        )),
+    }
+}
+
 /// The key Name before its `KEY` component.
 pub(crate) fn device_of(key: &Name) -> Name {
     let c = key.components();
@@ -292,38 +327,60 @@ impl Trust for ValidatorTrust {
                     "it is not signed by an Ed25519 key",
                 ));
             }
-            let (r, missing) = self.validator.authenticate_durable(&data).await;
-            let safe = match r {
-                ValidationResult::Valid(safe) => safe,
-                ValidationResult::Pending => {
-                    return TrustVerdict::Unproven(
-                        missing.map(|m| vec![(*m).clone()]).unwrap_or_default(),
-                    );
+            let a = self.validator.authenticate_durable(&data).await;
+            // The signer, checked against the version and the contexts held.
+            let checked = |signer: Option<(Name, [u8; 32])>| {
+                let Some((key, key_digest)) = signer else {
+                    return Err(refusal::wrong_signer(
+                        &name,
+                        "no key signs it (a digest or a local trust)",
+                    ));
+                };
+                if key_digest != env.signer {
+                    return Err(refusal::wrong_signer(
+                        &name,
+                        "the signer digest in O_WSEQ is not the verifying key's",
+                    ));
                 }
-                ValidationResult::Invalid(e) => return TrustVerdict::Refused(map(&name, &e)),
-            };
-            let (Some(key), Some(digest)) = (safe.signer().cloned(), safe.signer_key_digest())
-            else {
-                return TrustVerdict::Refused(refusal::wrong_signer(
-                    &name,
-                    "no key signs it (a digest or a local trust)",
-                ));
-            };
-            if digest != env.signer {
-                return TrustVerdict::Refused(refusal::wrong_signer(
-                    &name,
-                    "the signer digest in O_WSEQ is not the verifying key's",
-                ));
-            }
-            let keyring = self.validator.keyring();
-            let person = match keyring.held_for(&key) {
-                Some(ctx) => ctx.namespace().clone(),
-                None => {
-                    return TrustVerdict::Refused(refusal::foreign_key(
+                let Some(ctx) = self.validator.keyring().held_for(&key) else {
+                    return Err(refusal::foreign_key(
                         &name,
                         "no held context certifies the key",
                     ));
+                };
+                Ok(Signer {
+                    device: device_of(&key),
+                    person: ctx.namespace().clone(),
+                    key,
+                    key_digest,
+                })
+            };
+            let safe = match (a.result, a.decided) {
+                (ValidationResult::Valid(safe), _) => safe,
+                (ValidationResult::Invalid(e), true) => {
+                    let why = map(&name, &e);
+                    let ended = match e {
+                        // Ended, not one that is not valid yet: the clock mends that.
+                        TrustError::Lapsed { not_after, now, .. } if not_after <= now => {
+                            match checked(a.signer) {
+                                Ok(s) => Some((s, not_after)),
+                                Err(e) => return TrustVerdict::Refused(e),
+                            }
+                        }
+                        // An issuer: the signer's own revocation is not judged here.
+                        TrustError::Revoked { .. } => None,
+                        _ => return TrustVerdict::Refused(why),
+                    };
+                    return TrustVerdict::Renewable { why, ended };
                 }
+                // No certificate held decides it, whatever it caused.
+                (ValidationResult::Pending, _) | (ValidationResult::Invalid(_), false) => {
+                    return unproven(&data, a.missing);
+                }
+            };
+            let signer = match checked(safe.signer().cloned().zip(safe.signer_key_digest())) {
+                Ok(s) => s,
+                Err(e) => return TrustVerdict::Refused(e),
             };
             if env.kind < KIND_DATA_MIN {
                 // Stage 1c's authority record; a store failure keeps it for this run only.
@@ -331,12 +388,10 @@ impl Trust for ValidatorTrust {
                     tracing::warn!(name = %name, why = %e.why, "authority record not written");
                 }
             }
-            TrustVerdict::Ok(Signer {
-                device: device_of(&key),
-                key,
-                key_digest: digest,
-                person,
-            })
+            self.keys
+                .lock()
+                .insert(signer.key_digest, signer.key.clone());
+            TrustVerdict::Ok(signer)
         })
     }
 
@@ -361,18 +416,26 @@ impl Trust for ValidatorTrust {
     }
 
     fn recheck_at(&self, key_digest: &[u8; 32]) -> Option<u64> {
-        // Certificate validity is in ns, the policy clock in ms: an edge rounds up, so a
-        // re-judge at it sees the certificate's state past the edge.
-        let ms = |ns: u64| ns.div_ceil(1_000_000);
-        let c = self.validator.cert_cache().get_by_key_digest(key_digest)?;
+        // Certificate validity is in ns and holds at NotAfter itself, the policy clock in ms:
+        // each edge is the first whole ms past it, so a re-judge there sees the new state.
         let now = self.now_ms();
-        if now < ms(c.valid_from) {
-            Some(ms(c.valid_from))
-        } else if c.valid_until != u64::MAX && now < ms(c.valid_until) {
-            Some(ms(c.valid_until))
-        } else {
-            None
+        let edge = |from: u64, until: u64| {
+            let (from, end) = (from.div_ceil(1_000_000), until / 1_000_000 + 1);
+            if now < from {
+                Some(from)
+            } else {
+                (until != u64::MAX && now < end).then_some(end)
+            }
+        };
+        let cache = self.validator.cert_cache();
+        if let Some(c) = cache.get_by_key_digest(key_digest) {
+            return edge(c.valid_from, c.valid_until);
         }
+        let key = self.keys.lock().get(key_digest).cloned()?;
+        (cache.all(&key).iter())
+            .filter(|c| <[u8; 32]>::from(Sha256::digest(&c.public_key)) == *key_digest)
+            .filter_map(|c| edge(c.valid_from, c.valid_until))
+            .min()
     }
 
     fn recorded(&self, key: &Name, bound: RecordBound) -> Result<(Vec<Candidate>, u64), Refused> {
@@ -407,5 +470,30 @@ impl Trust for ValidatorTrust {
 
     fn unheld_namespace(&self, name: &Name) -> Option<Name> {
         self.validator.keyring().unheld_personal_namespace(name)
+    }
+
+    fn context_version(&self, person: &Name) -> Option<u64> {
+        self.validator
+            .keyring()
+            .held_for(person)
+            .map(|c| c.version())
+    }
+
+    fn may_announce(&self, signer: &Signer) -> bool {
+        let Some(ctx) = self.validator.keyring().held_for(&signer.key) else {
+            return false;
+        };
+        if *ctx.namespace() != signer.person {
+            return false;
+        }
+        // Any data version of the person: the schema judges the shape, not the ids.
+        let version = signer
+            .person
+            .clone()
+            .append_component(NameComponent::keyword(Bytes::from_static(b"obj")))
+            .append_component(NameComponent::generic(Bytes::from_static(&[0; 16])))
+            .append_component(NameComponent::new(VERSION_DIGEST, vec![0; 32].into()));
+        let cert = self.validator.cert_cache().get_vouched(&signer.key);
+        ctx.authorizes_hop(&version, &signer.key, cert.as_ref().map(|c| &*c.name))
     }
 }

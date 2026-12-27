@@ -230,11 +230,11 @@ pub struct CertCache {
     /// vouched for under before ([`vouched_changes`](Self::vouched_changes)).
     vouched: tokio::sync::watch::Sender<u64>,
     /// Per [`public_key_digest`](crate::public_key_digest): how many times
-    /// a certificate of that public key was cached or dropped
-    /// ([`key_generation`](Self::key_generation)).
+    /// a certificate of that public key was vouched for, or a vouched one
+    /// dropped ([`key_generation`](Self::key_generation)).
     generations: DashMap<[u8; 32], u64>,
-    /// How many times any certificate was dropped, or displaced under its
-    /// name by another copy ([`dropped`](Self::dropped)).
+    /// How many times any certificate vouched for was dropped, or displaced
+    /// under its name by another copy ([`dropped`](Self::dropped)).
     dropped: std::sync::atomic::AtomicU64,
 }
 
@@ -436,10 +436,10 @@ impl CertCache {
             names.push(key_name);
         }
         self.index(&cert);
-        let unverified = self.unverified.remove(&cert.name).map(|(_, c)| c);
+        self.unverified.remove(&cert.name);
         let local = self.local.insert(Arc::clone(&cert.name), cert.clone());
         let new = local.is_none();
-        for old in unverified.iter().chain(local.iter()) {
+        if let Some(old) = &local {
             self.displaced(old, &cert);
         }
         self.cached(&cert, &digest);
@@ -453,32 +453,31 @@ impl CertCache {
     /// reaches a trust anchor through it, and drops it when it cannot vouch
     /// for it. Not taken (`false`) while a certificate vouched for is held
     /// under its name, which a fetched copy never displaces; it replaces an
-    /// unverified one. An Ed25519 key given as SPKI is held raw.
+    /// unverified one. An Ed25519 key given as SPKI is held raw. It moves no
+    /// generation ([`key_generation`](Self::key_generation)): anyone who is
+    /// asked can serve one, so whoever put it here judges what waits for it.
     pub fn insert_unverified(&self, cert: Certificate) -> bool {
         if self.local.contains_key(&cert.name) {
             return false;
         }
         let cert = cert.normalised();
         self.index(&cert);
-        let digest = crate::public_key_digest(&cert.public_key);
-        if let Some(old) = self.unverified.insert(Arc::clone(&cert.name), cert.clone()) {
-            self.displaced(&old, &cert);
-        }
-        self.cached(&cert, &digest);
+        self.unverified.insert(Arc::clone(&cert.name), cert);
         true
     }
 
     /// How many times a certificate whose public key has
-    /// [`public_key_digest`](crate::public_key_digest) `digest` was cached
-    /// (vouched for or unverified) or dropped, or a certificate on a held
-    /// issuer chain above one of that public key was cached (it may move
-    /// which of the key's certificates a durable walk takes): it never
-    /// moves for a certificate of another key that issues nothing held.
+    /// [`public_key_digest`](crate::public_key_digest) `digest` was vouched
+    /// for, or a vouched one dropped, or a certificate on a held issuer chain
+    /// above one of that public key was vouched for (it may move which of the
+    /// key's certificates a durable walk takes): it never moves for a
+    /// certificate of another key that issues nothing held, nor for an
+    /// unverified one, whether it comes, is replaced or is dropped.
     pub fn key_generation(&self, digest: &[u8; 32]) -> u64 {
         self.generations.get(digest).map_or(0, |g| *g.value())
     }
 
-    /// After `cert`, whose public key has `digest`, was cached: its key
+    /// After `cert`, whose public key has `digest`, was vouched for: its key
     /// moves, and so does every held certificate's that `cert`'s key issues,
     /// directly or through held certificates, within
     /// [`MAX_CHAIN`](crate::cert_set::MAX_CHAIN) hops — a durable walk ranks
@@ -515,14 +514,15 @@ impl CertCache {
         }
     }
 
-    /// How many times any certificate was dropped from this cache, or
-    /// displaced under its name by another copy: what a chain walked through
+    /// How many times any certificate vouched for was dropped from this cache,
+    /// or displaced under its name by another copy: what a chain walked through
     /// it (as an issuer of any key) may rest on. Only ever moves up.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// After a certificate of `digest` was cached or dropped.
+    /// After a certificate of `digest` was vouched for, or a vouched one
+    /// dropped.
     fn moved(&self, digest: &[u8; 32]) {
         *self.generations.entry(*digest).or_default() += 1;
     }
@@ -628,9 +628,11 @@ impl CertCache {
             self.by_digest
                 .remove_if(&digest, |_, names| names.is_empty());
         }
-        self.moved(&digest);
-        self.dropped
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if vouched {
+            self.moved(&digest);
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 

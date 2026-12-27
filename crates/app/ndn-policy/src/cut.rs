@@ -21,11 +21,14 @@ pub struct CutBound {
     pub upto: Vec<(StreamKey, u64)>,
 }
 
-/// A removal's cuts, and the streams dropped to fit the wire (refused, fail-closed).
+/// A removal's cuts, the streams dropped to fit the wire (refused, fail-closed), and what may
+/// count and is not kept: held versions still `Unproven`, and the Names, not held here, that
+/// kept versions name by `O_WPREV`. Show both before the owner signs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemovalCut {
     pub cuts: Vec<Cut>,
     pub dropped: Vec<StreamKey>,
+    pub left_out: Vec<Name>,
 }
 
 /// A kept version: its stream position, Name, signed-region digest and `WPREV`.
@@ -152,7 +155,11 @@ pub(crate) fn fit(mut cuts: Vec<Cut>, room: usize) -> RemovalCut {
     while cuts.len() > CUTS_MAX {
         dropped.push(cuts.remove(0).stream);
     }
-    RemovalCut { cuts, dropped }
+    RemovalCut {
+        cuts,
+        dropped,
+        left_out: Vec::new(),
+    }
 }
 
 /// The runs [1, highest tip] of a cut's tips (sorted by `WSEQ`).
