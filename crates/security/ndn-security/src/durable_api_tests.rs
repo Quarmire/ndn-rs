@@ -443,6 +443,31 @@ async fn sc1_an_unverified_certificate_moves_no_generation() {
     assert!((0..3).all(|k| generations()[k] > vouched[k]), "dropped");
 }
 
+/// A signature known to verify under a key isn't verified again under that key, and nothing else
+/// is left out: another key, the schema, a revoked issuer.
+#[tokio::test]
+async fn sc1_a_known_signature_skips_only_itself() {
+    let w = World::new();
+    let known = crate::public_key_digest(&w.dev.raw());
+    let good = w.dev.data(A, b"a");
+    // The same packet with another signature value: nobody verified it, so only the caller's
+    // word makes it pass.
+    let mut wire = good.raw().to_vec();
+    *wire.last_mut().unwrap() ^= 1;
+    let altered = Data::decode(Bytes::from(wire)).unwrap();
+    let is = |a: &crate::Authentication| matches!(a.result, ValidationResult::Valid(_));
+    assert!(!is(&w.v.authenticate_durable(&altered).await));
+    assert!(is(&w.v.authenticate_durable_again(&altered, known).await));
+    assert!(!is(&w
+        .v
+        .authenticate_durable_again(&altered, [1; 32])
+        .await));
+    assert!(is(&w.v.authenticate_durable_again(&good, [1; 32]).await));
+    let elsewhere = w.dev.data("/home/bob/member/z/a", b"a");
+    let a = w.v.authenticate_durable_again(&elsewhere, known).await;
+    assert!(!is(&a), "not its name to sign");
+}
+
 /// sc1's walk half: an authentication decides only on an authentic certificate. A forged
 /// one, whatever error it causes, leaves it undecided; an authentic one that is refused
 /// stays held, so the answer stays.

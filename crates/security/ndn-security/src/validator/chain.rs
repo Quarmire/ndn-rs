@@ -80,6 +80,8 @@ pub(super) struct Report {
     pub(super) signer: Option<(Name, [u8; 32])>,
     /// The unverified certificates it took, the packet's signer's first.
     pub(super) taken: Vec<Certificate>,
+    /// Told to it: the public-key digest the caller verified the packet's own signature under.
+    pub(super) known: Option<[u8; 32]>,
 }
 
 /// Where a walk took the certificate of a hop's key from, which decides
@@ -605,7 +607,10 @@ impl Validator {
         let mut walks = 0;
         let outcome = loop {
             walks += 1;
-            *report = Report::default();
+            *report = Report {
+                known: report.known,
+                ..Report::default()
+            };
             let outcome = self
                 .walk_once(
                     context_name,
@@ -886,6 +891,7 @@ impl Validator {
                         current_signed_region,
                         current_sig_value,
                         current_sig_type,
+                        report.known.as_ref().filter(|_| depth == 0),
                     )
                     .await
                 {
@@ -1488,7 +1494,9 @@ impl Validator {
     /// cached and none verifies, the newest — vouched for first — as the
     /// certificate the signature failed under ([`Sig::Failed`]), as a live
     /// walk refuses a signature its cached certificate does not verify. An
-    /// error when a signature cannot be checked at all.
+    /// error when a signature cannot be checked at all. `known`: of
+    /// [`pick_verifying`].
+    #[allow(clippy::too_many_arguments)]
     async fn durable_cached(
         &self,
         ctx: &SignedTrustContext,
@@ -1496,6 +1504,7 @@ impl Validator {
         signed_region: &[u8],
         sig_value: &[u8],
         sig_type: SignatureType,
+        known: Option<&[u8; 32]>,
     ) -> Result<Option<(Certificate, Source, Sig)>, TrustError> {
         let certs = self.cert_cache.all_with_kind(key);
         let newest = certs
@@ -1512,6 +1521,7 @@ impl Validator {
             signed_region,
             sig_value,
             sig_type,
+            known,
         ) {
             Ok(Some((cert, vouched))) => Ok(Some((cert, Source::of_cache(vouched), Sig::Verified))),
             Ok(None) => Ok(None),

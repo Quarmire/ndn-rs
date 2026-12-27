@@ -57,6 +57,17 @@ pub trait Trust: Send + Sync {
     /// key whose SHA-256 is `s.key_digest`: the policy hands that to
     /// `Objects::admit_authenticated`, which then does not verify it again.
     fn authenticate<'a>(&'a self, data: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
+    /// [`authenticate`](Self::authenticate) again of a copy whose signature this device verified
+    /// under the key of digest `key`, by its implicit digest: that one check may be left out,
+    /// and no other.
+    fn authenticate_again<'a>(
+        &'a self,
+        data: &'a Bytes,
+        key: &'a [u8; 32],
+    ) -> BoxFuture<'a, TrustVerdict> {
+        let _ = key;
+        self.authenticate(data)
+    }
     /// The authentic signer of any packet that is not a version (hold proofs, HP1): a Data
     /// through the validator's durable path (no `OBJECT` reading, no `O_WSEQ`), or a signed
     /// Interest signed by an Ed25519 key whose chain walks, through certificates held, to
@@ -311,8 +322,12 @@ pub(crate) fn map(name: &Name, e: &TrustError) -> Refused {
     }
 }
 
-impl Trust for ValidatorTrust {
-    fn authenticate<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict> {
+impl ValidatorTrust {
+    fn step2<'a>(
+        &'a self,
+        wire: &'a Bytes,
+        known: Option<&'a [u8; 32]>,
+    ) -> BoxFuture<'a, TrustVerdict> {
         Box::pin(async move {
             let env = match envelope(wire) {
                 Ok(e) => e,
@@ -328,7 +343,13 @@ impl Trust for ValidatorTrust {
                     "it is not signed by an Ed25519 key",
                 ));
             }
-            let a = self.validator.authenticate_durable(&data).await;
+            let a = match known {
+                Some(key) => {
+                    let again = self.validator.authenticate_durable_again(&data, *key);
+                    again.await
+                }
+                None => self.validator.authenticate_durable(&data).await,
+            };
             // The signer, checked against the version and the contexts held.
             let checked = |signer: Option<(Name, [u8; 32])>| {
                 let Some((key, key_digest)) = signer else {
@@ -394,6 +415,20 @@ impl Trust for ValidatorTrust {
                 .insert(signer.key_digest, signer.key.clone());
             TrustVerdict::Ok(signer)
         })
+    }
+}
+
+impl Trust for ValidatorTrust {
+    fn authenticate<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict> {
+        self.step2(wire, None)
+    }
+
+    fn authenticate_again<'a>(
+        &'a self,
+        wire: &'a Bytes,
+        key: &'a [u8; 32],
+    ) -> BoxFuture<'a, TrustVerdict> {
+        self.step2(wire, Some(key))
     }
 
     fn authenticate_packet<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict> {

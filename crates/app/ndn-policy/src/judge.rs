@@ -275,7 +275,20 @@ impl Policy {
         let edge = self.inner.trust.recheck_at(&ver.signer.key_digest);
         let tv = match &ver.step2 {
             Some(s) if s.holds_for(&wire, fp[0], now) => None,
-            _ => Some(self.inner.trust.authenticate(&wire).await),
+            _ => {
+                // A copy taken here verified under this key once, and those octets always will;
+                // the store holds others too, which nobody checked.
+                let digest = ndn_packet::Data::decode(wire.clone()).map(|d| d.implicit_digest());
+                let taken = digest.is_ok_and(|d| ver.copies.iter().any(|c| c.0 == d));
+                let trust = &self.inner.trust;
+                Some(if taken {
+                    trust
+                        .authenticate_again(&wire, &ver.signer.key_digest)
+                        .await
+                } else {
+                    trust.authenticate(&wire).await
+                })
+            }
         };
         let until = edge.or_else(|| self.inner.trust.recheck_at(&ver.signer.key_digest));
         let mut ver = ver;

@@ -226,7 +226,9 @@ fn lapsed_at(
 /// set in the future — never hides the re-certification under the new CA.
 /// Each held certificate is ranked once; chains are followed only when
 /// several verify. `sigs`: the validator's memo of certificate signatures
-/// that verified, when there is one.
+/// that verified, when there is one. `known`: the [`public_key_digest`] of a
+/// key this very signature verified under before; it isn't verified again.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_verifying(
     ctx: &SignedTrustContext,
     cache: &CertCache,
@@ -235,6 +237,7 @@ pub(crate) fn pick_verifying(
     region: &[u8],
     sig_value: &[u8],
     sig_type: SignatureType,
+    known: Option<&[u8; 32]>,
 ) -> Result<Option<(Certificate, bool)>, TrustError> {
     if certs.is_empty() {
         return Ok(None);
@@ -248,6 +251,10 @@ pub(crate) fn pick_verifying(
             continue;
         }
         tried.push(&cert.public_key);
+        if known.is_some_and(|d| public_key_digest(&cert.public_key) == *d) {
+            key = Some(cert.public_key.clone());
+            break;
+        }
         match verify_public_key_signature(sig_type, region, sig_value, &cert.public_key) {
             Ok(VerifyOutcome::Valid) => {
                 key = Some(cert.public_key.clone());
@@ -457,6 +464,7 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
                 &region,
                 &sig_value,
                 sig_type,
+                None,
             ) {
                 Ok(Some((cert, _))) => cert,
                 _ => return false,
@@ -619,7 +627,24 @@ impl super::Validator {
     /// and refused stays held while it is authentic, so the same packet gets
     /// the same answer the next time.
     pub async fn authenticate_durable(&self, data: &Data) -> Authentication {
+        self.authenticate_known(data, None).await
+    }
+
+    /// [`Self::authenticate_durable`] of a packet whose own signature the caller
+    /// verified before, under the public key with [`public_key_digest`] `key`:
+    /// signed octets under one key verify for good, so only that check is left
+    /// out. Everything else is judged anew: the certificate, its chain, the
+    /// schema, the issuers' revocation, a lapse.
+    ///
+    /// The caller answers for `data` being, octet for octet, the packet it
+    /// verified (by its implicit digest).
+    pub async fn authenticate_durable_again(&self, data: &Data, key: [u8; 32]) -> Authentication {
+        self.authenticate_known(data, Some(key)).await
+    }
+
+    async fn authenticate_known(&self, data: &Data, known: Option<[u8; 32]>) -> Authentication {
         let mut report = super::chain::Report::default();
+        report.known = known;
         let (result, missing) = self
             .validate_reported(data, false, Rule::Authentic, &mut report)
             .await;

@@ -145,6 +145,14 @@ impl Trust for Counted {
             r
         })
     }
+    fn authenticate_again<'a>(
+        &'a self,
+        data: &'a Bytes,
+        key: &'a [u8; 32],
+    ) -> ndn_signer::BoxFuture<'a, crate::TrustVerdict> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.authenticate_again(data, key)
+    }
     fn authenticate_packet<'a>(
         &'a self,
         wire: &'a Bytes,
