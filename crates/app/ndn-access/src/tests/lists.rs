@@ -13,9 +13,18 @@ use ndn_signer::KeyOpener;
 use super::assert_reason;
 use super::world::*;
 use crate::wire::{From, ListName, key_list_prefix, list_prefix};
+use crate::{Changed, LetGo};
 
 fn persons(c: &[(Name, ndn_refusal::Refused)]) -> BTreeSet<Name> {
     c.iter().map(|(p, _)| p.clone()).collect()
+}
+
+/// The list change of a `let_go` of a collection with a list.
+fn with_list(g: LetGo) -> Changed {
+    match g {
+        LetGo::Listed(c) => c,
+        LetGo::Plain(v) => panic!("no list beside {v:?}"),
+    }
 }
 
 fn set(xs: &[Name]) -> BTreeSet<Name> {
@@ -555,6 +564,7 @@ async fn al5_stale_lists_and_let_go() {
         )
         .await
         .unwrap();
+    let g = with_list(g);
     assert_eq!(laptop.versions(&pol).len(), before + 1);
     let body = laptop.policy.body(&g.policy).await.unwrap();
     assert_eq!(body.acl.as_ref(), Some(g.version.name()));
@@ -600,6 +610,7 @@ async fn al5_let_go_goes_below_a_head_that_may_not_be_merged() {
         .let_go(&p, &w.ns("carol"), bound, &[])
         .await
         .unwrap();
+    let g = with_list(g);
     let env = envelope(&phone.wire(g.policy.name())).unwrap();
     assert_eq!(env.parents, vec![c1.policy.name().clone()]);
     let env = envelope(&phone.wire(g.version.name())).unwrap();
@@ -653,6 +664,7 @@ async fn al5_let_go_gives_nobody_let_go_elsewhere_a_key() {
         .let_go(&p, &w.ns("mallory"), nothing_of(&p), &[])
         .await
         .unwrap();
+    let g = with_list(g);
     assert_eq!(listed(&phone, g.version.name()).await, vec![w.ns("carol")]);
     assert_eq!(
         packets(&phone, g.version.name()).len(),
@@ -660,6 +672,97 @@ async fn al5_let_go_gives_nobody_let_go_elsewhere_a_key() {
         "hers and Alice's"
     );
     assert_eq!(persons(&g.pending), set(&[w.ns("bob"), w.ns("dave")]));
+}
+
+/// Letting someone go from a collection without a list leaves it open: no list is made, and the
+/// others' plain values stand. It needs no encryption key, and a re-key passes it by.
+#[tokio::test]
+async fn al5_let_go_leaves_a_plain_collection_plain() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let bob = w.device("bob", "laptop").await;
+    let carol = w.device("carol", "d").await;
+    let (p, _) = laptop.create("notes", &[w.ns("bob"), w.ns("carol")]).await;
+    let g = laptop
+        .access
+        .let_go(&p, &w.ns("carol"), nothing_of(&p), &[])
+        .await
+        .unwrap();
+    let made = laptop.versions(&list_prefix(&w.ns("alice"), &crate::lid_of(&p)));
+    assert!(made.is_empty(), "{made:?}");
+    assert!(matches!(&g, LetGo::Plain(v) if *v == laptop.head(&p).await));
+    assert_eq!(laptop.acls(&p).await, vec![None]);
+    let members = laptop.policy.members(&p).await.unwrap();
+    assert_eq!(members.removed, vec![w.ns("carol")]);
+    let plain = |d: &'static str| Value::Plain(bytes::Bytes::from_static(d.as_bytes()));
+    for (d, name) in [(&bob, "bob"), (&carol, "carol")] {
+        d.take(&laptop, &w.ns("alice")).await;
+        let v = d
+            .put(
+                g.policy(),
+                Some(oid(&w.ns(name), "x")),
+                Vec::new(),
+                plain("x"),
+            )
+            .await
+            .unwrap();
+        let _ = laptop.sync(d, &w.ns(name)).await;
+        laptop.refresh().await;
+        let verdict = laptop.policy.judge(&v).await;
+        assert_eq!(verdict == Verdict::Valid, name == "bob", "{verdict:?}");
+    }
+    let e2 = w.new_enc("alice").await;
+    let cert = e2.key.clone().append("NDNCERT").append_version(1);
+    let done = laptop.access.reversion(&e2.person_key(cert), &[]).await;
+    assert!(done.unwrap().is_empty());
+    assert_eq!(laptop.acls(&p).await, vec![None]);
+    // Alice's context now lists that key, which this laptop doesn't hold.
+    let ctx = w.publish("alice", |a| a.listed = 1);
+    laptop.adopt(&ctx);
+    laptop.refresh().await;
+    let g = laptop
+        .access
+        .let_go(&p, &w.ns("bob"), nothing_of(&p), &[])
+        .await;
+    assert!(matches!(g, Ok(LetGo::Plain(_))), "{g:?}");
+}
+
+/// Of two heads one names a list: letting someone go keeps the collection sealed.
+#[tokio::test]
+async fn al5_let_go_keeps_a_half_sealed_collection_sealed() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    // Which head comes first goes by Name, so several collections.
+    let tablet = w.device("alice", "tablet").await;
+    let mut ps = Vec::new();
+    for i in 0..6 {
+        let both = [w.ns("bob"), w.ns("carol")];
+        ps.push(laptop.create(&format!("p{i}"), &both).await.0);
+    }
+    tablet.take(&laptop, &w.ns("alice")).await;
+    for p in &ps {
+        let rs = readers(&[w.ns("bob"), w.ns("carol")]);
+        laptop.access.create_list(p, rs).await.unwrap();
+        let (_, mut b) = tablet.policy.merge_base(p).await.unwrap();
+        b.writers.push(w.ns("dave"));
+        b.writers.sort();
+        let claim = tablet.claim(&p.pid).await;
+        tablet.policy.change(&claim, p, b).await.unwrap();
+    }
+    laptop.take(&tablet, &w.ns("alice")).await;
+    for p in &ps {
+        assert_eq!(laptop.policy.policy_heads(p).await.unwrap().len(), 2);
+        let g = laptop
+            .access
+            .let_go(p, &w.ns("carol"), nothing_of(p), &[])
+            .await
+            .unwrap();
+        let g = with_list(g);
+        assert_eq!(laptop.head(p).await, g.policy);
+        assert_eq!(laptop.acls(p).await, vec![Some(g.version.name().clone())]);
+        let who = listed(&laptop, g.version.name()).await;
+        assert!(!who.contains(&w.ns("carol")));
+    }
 }
 
 /// A list gives nobody a key whom a removal in any head names, until it is lifted; one only a

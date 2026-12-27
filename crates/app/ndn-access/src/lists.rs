@@ -42,6 +42,25 @@ pub struct Changed {
     pub added_again: Vec<Name>,
 }
 
+/// What [`Access::let_go`] signed.
+#[derive(Clone, Debug)]
+pub enum LetGo {
+    /// The collection has a list: the removal and a list version without the person.
+    Listed(Changed),
+    /// It has none: the policy version carrying the removal, alone.
+    Plain(VersionName),
+}
+
+impl LetGo {
+    /// The policy version carrying the removal.
+    pub fn policy(&self) -> &VersionName {
+        match self {
+            LetGo::Listed(c) => &c.policy,
+            LetGo::Plain(v) => v,
+        }
+    }
+}
+
 /// L5: the readers of `p`'s current lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Readers {
@@ -347,7 +366,9 @@ impl Access {
         })
     }
 
-    /// `let_go`: one policy change carrying `person`'s removal and a list without them.
+    /// `let_go`: one policy change carrying `person`'s removal, and a list without them if a
+    /// version it builds on names one. If none does, the collection stays open: the removal is
+    /// signed alone, without a list, a key or this person's encryption key.
     ///
     /// First the host looks at what is still owed of the collection (ndn-notice's
     /// `Status::owed`), which this device can't know of, and calls `Policy::removal_cut` with
@@ -369,21 +390,9 @@ impl Access {
         person: &Name,
         bound: CutBound,
         leave_out: &[Name],
-    ) -> Result<Changed, Refused> {
+    ) -> Result<LetGo, Refused> {
         self.owner_only(p)?;
         self.no_hold(p).await?;
-        let heads = self.base(p).await?;
-        let own = self.own_current().await?;
-        let parents = self.open_heads_lists(&heads).await?;
-        let mut readers: Vec<Reader> = if parents.is_empty() {
-            Vec::new()
-        } else {
-            self.readers_of(&heads).await?.agreed
-        };
-        readers.retain(|r| &r.person != person);
-        let still = self.readers_everywhere(p).await?;
-        let (readers, dropped): (Vec<Reader>, Vec<Reader>) =
-            (readers.into_iter()).partition(|r| still.contains(&r.person));
         let cut = self.policy.removal_cut(p, person, bound).await?;
         let lost: Vec<&Name> = (cut.left_out.iter())
             .filter(|n| !leave_out.contains(n))
@@ -407,6 +416,21 @@ impl Access {
                 .sort_by(|x, y| (&x.person, x.rid).cmp(&(&y.person, y.rid)));
             Ok(())
         };
+        let claim = self.claim(&p.pid).await?;
+        let heads = self.base(p).await?;
+        if heads.iter().all(|(_, b)| b.acl.is_none()) {
+            let (_, mut body) = self.policy.merge_base(p).await?;
+            edit(&mut body)?;
+            let v = self.policy.change(&claim, p, body).await?;
+            return Ok(LetGo::Plain(v));
+        }
+        let own = self.own_current().await?;
+        let parents = self.open_heads_lists(&heads).await?;
+        let mut readers = self.readers_of(&heads).await?.agreed;
+        readers.retain(|r| &r.person != person);
+        let still = self.readers_everywhere(p).await?;
+        let (readers, dropped): (Vec<Reader>, Vec<Reader>) =
+            (readers.into_iter()).partition(|r| still.contains(&r.person));
         let mut changed = self
             .change_with(p, &heads, &readers, own, parents, None, edit)
             .await?;
@@ -414,7 +438,7 @@ impl Access {
             .iter()
             .map(|r| (r.person.clone(), refusal::confirm(&r.person)));
         changed.pending.extend(confirm);
-        Ok(changed)
+        Ok(LetGo::Listed(changed))
     }
 
     /// Whom every list the heads of `p` name lists and no head removes without lifting it; the

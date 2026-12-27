@@ -127,6 +127,10 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
   head's list names, and nobody a head's removal names, also of a head that may not be merged
   yet ([policy.md](policy.md) A2) or whose list doesn't open here: whoever was let go there gets
   no new key. The readers left out so are in `Changed.pending` (`AskOwner` 67).
+  When no version the change builds on names a list, the collection is plain and stays so: the
+  change carries the removal alone (`LetGo::Plain`), with no list version, no key packet and no
+  need for `O`'s encryption key. If only some name one, it stays sealed (`LetGo::Listed`). RK5
+  passes a plain collection by.
 - **No key is given while the policy is on hold** ([policy.md](policy.md) §6): a removal the
   revoked device made is out of force until the checkpoint that restates it is here, so nobody
   can tell whom it let go. `create_list`, `change_list`, `let_go`, `wrap_pending` and RK5 answer

@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 pub use held::{HoldProof, Pending};
 pub use keys::{KeyAnswer, PersonKeys, Reader, ValidatorPersonKeys};
 pub use lists::REFRESH;
-pub use lists::{Changed, Readers};
+pub use lists::{Changed, LetGo, Readers};
 pub use opener::LocalOpener;
 pub use rekey::Reissued;
 pub use seal::{Opened, Sealed};
