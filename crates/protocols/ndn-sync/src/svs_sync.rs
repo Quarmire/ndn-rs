@@ -32,7 +32,10 @@
 //!   `[sync_interval ± jitter_ms]`, emitting one Sync Interest. When a
 //!   peer's Interest *covers* the local vector, this timer is reset to a
 //!   fresh window — Interest-storm suppression, so a large group emits
-//!   ≈ one Interest per interval rather than one per member.
+//!   far fewer than one Interest per member and interval. Never past 4 base
+//!   periods after this node's last one (or the time set when it left, if
+//!   later): Sync Interests may be forged, and must not silence a member. A
+//!   group of `N` sends up to `N`/4 Interests per base period.
 //!   With [`SvsConfig::idle_backoff`] set ([`IdleBackoff`], on by default), a
 //!   group idle for some periods stretches its period by doubling up to
 //!   a cap; a local publication, an announce (a face up) or a received vector bringing anything
@@ -377,6 +380,10 @@ pub(crate) struct GroupCore {
     pub(crate) recorded: HashMap<String, (u64, u64)>,
     /// When this group next wants to emit a Sync Interest (periodic or suppressed).
     pub(crate) next_send: Instant,
+    /// The latest `next_send` what is heard may set: [`POSTPONE_MAX`] base
+    /// periods after the last Sync Interest sent here, or the time set when it
+    /// was sent, if later.
+    latest: Instant,
     /// Periodic Interests sent since the group last saw anything new (a local
     /// publication, a newer counter or a newly heard producer); drives
     /// [`SvsConfig::idle_backoff`].
@@ -407,7 +414,9 @@ impl GroupCore {
         let node = SvsNode::with_boot_seq(local_name, config.local_boot, config.local_seq)
             .with_bound(config.max_producers, vouch);
         let local_key = node.local_key().to_string();
-        let next_send = Instant::now() + jitter_interval(&config);
+        let now = Instant::now();
+        let next_send = now + jitter_interval(&config);
+        let latest = next_send.max(now + config.sync_interval * POSTPONE_MAX);
         Self {
             group,
             node,
@@ -417,6 +426,7 @@ impl GroupCore {
             suppressing: false,
             recorded: HashMap::new(),
             next_send,
+            latest,
             idle_periods: 0,
             pending: BTreeMap::new(),
             update_tx,
@@ -434,7 +444,23 @@ impl GroupCore {
     pub(crate) async fn announce(&mut self, send: &mpsc::Sender<Bytes>) {
         self.idle_periods = 0;
         self.emit(send).await;
-        self.next_send = Instant::now() + jitter_interval(&self.config);
+        self.sent();
+    }
+
+    /// A Sync Interest left: the period starts over.
+    fn sent(&mut self) {
+        let now = Instant::now();
+        self.next_send = now + self.period();
+        self.latest = self
+            .next_send
+            .max(now + self.config.sync_interval * POSTPONE_MAX);
+    }
+
+    /// What was heard says what this node would: its own waits a period, but
+    /// never past `latest`, so vectors heard, true or forged, together or
+    /// apart, never silence it.
+    fn postpone(&mut self) {
+        self.next_send = (Instant::now() + self.period()).min(self.latest);
     }
 
     /// The group's `next_send` timer fired: emit the periodic or suppressed
@@ -457,14 +483,16 @@ impl GroupCore {
                 })
                 .collect();
             self.recorded.clear();
-            if !remote_covers_local(&snapshot, &recorded_sv) {
-                self.emit(send).await;
+            if remote_covers_local(&snapshot, &recorded_sv) {
+                self.postpone();
+                return;
             }
+            self.emit(send).await;
         } else {
             self.emit(send).await;
             self.idle_periods = self.idle_periods.saturating_add(1);
         }
-        self.next_send = Instant::now() + self.period();
+        self.sent();
     }
 
     /// The next periodic delay: the jittered base period, stretched by the
@@ -575,12 +603,13 @@ impl GroupCore {
             record_vector(&mut self.recorded, &remote_sv);
             if !self.suppressing {
                 self.suppressing = true;
-                self.next_send = Instant::now() + suppression_delay(&self.config);
+                self.next_send =
+                    (Instant::now() + suppression_delay(&self.config)).min(self.latest);
             }
         } else if covers_local {
             self.suppressing = false;
             self.recorded.clear();
-            self.next_send = Instant::now() + self.period();
+            self.postpone();
         }
     }
 
@@ -592,7 +621,7 @@ impl GroupCore {
         self.recorded.clear();
         self.idle_periods = 0;
         self.emit(send).await;
-        self.next_send = Instant::now() + self.period();
+        self.sent();
     }
 
     /// A local publication whose seq the application numbers itself: the
@@ -604,7 +633,7 @@ impl GroupCore {
         self.recorded.clear();
         self.idle_periods = 0;
         self.emit(send).await;
-        self.next_send = Instant::now() + self.period();
+        self.sent();
     }
 
     /// Two-phase commit (D-44 / N-3): advance the deferred vector for a
@@ -699,6 +728,10 @@ async fn svs_task(
         }
     }
 }
+
+/// The most base periods ([`SvsConfig::sync_interval`]) what is heard postpones
+/// a node's own periodic Sync Interest after the last one it sent.
+const POSTPONE_MAX: u32 = 4;
 
 /// How long the driver waits before re-attempting a gap update the consumer's
 /// (full) channel refused — short enough to feel prompt, long enough not to spin.
@@ -1202,6 +1235,7 @@ mod tests {
         let config = SvsConfig {
             sync_interval: Duration::from_millis(10),
             jitter_ms: 0,
+            local_seq: 1,
             ..Default::default()
         };
 
@@ -1442,6 +1476,151 @@ mod tests {
             quiet.is_err(),
             "covering peer should defer our periodic Interest"
         );
+    }
+
+    /// The entries of one Sync Interest `core` sends now.
+    async fn sent_entries(core: &GroupCore) -> Vec<(String, u64, u64)> {
+        let (tx, mut rx) = mpsc::channel(4);
+        core.emit(&tx).await;
+        let raw = rx.recv().await.unwrap();
+        parse_sync_interest(&core.group, &raw, core.config.dialect)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|e| (e.name.to_string(), e.boot, e.seq))
+            .collect()
+    }
+
+    fn group_core(config: SvsConfig) -> (GroupCore, mpsc::Receiver<SyncUpdate>) {
+        let (tx, rx) = mpsc::channel(16);
+        let core = GroupCore::new(
+            "/test/svs".parse().unwrap(),
+            &"/test/svs/me".parse().unwrap(),
+            config,
+            tx,
+            Arc::new(ObservedState::default()),
+        );
+        (core, rx)
+    }
+
+    /// sy1 (Y1): what is at number 0 is never sent, neither this node's own
+    /// entry nor a producer's heard and not confirmed; a missing entry says it.
+    #[tokio::test]
+    async fn sy1_an_entry_at_zero_is_not_sent() {
+        let deferred = SvsConfig {
+            auto_ack: false,
+            ..Default::default()
+        };
+        let (mut core, _updates) = group_core(deferred.clone());
+        let (tx, mut rx) = mpsc::channel(16);
+        assert_eq!(sent_entries(&core).await, vec![], "a reader names nobody");
+        let invented = peer_sync_interest(&core.group, &[("/test/svs/invented", 7)]);
+        core.on_inbound(&invented, &tx).await;
+        assert_eq!(sent_entries(&core).await, vec![], "heard, not confirmed");
+        core.on_ack("/test/svs/invented", 7).await;
+        assert_eq!(
+            sent_entries(&core).await,
+            vec![("/test/svs/invented".into(), 0, 7)]
+        );
+        // An empty vector still draws the peers' state.
+        core.suppressing = false;
+        let empty = peer_sync_interest(&core.group, &[]);
+        core.on_inbound(&empty, &tx).await;
+        assert!(core.suppressing, "it lacks what is held here");
+        core.on_timer(&tx).await;
+        assert!(rx.try_recv().is_ok());
+        // Under V3 a boot time says something at number 0: a restart, to which
+        // the group answers with what it holds.
+        let v3 = |boot, seq| SvsConfig {
+            dialect: WireDialect::V3,
+            local_boot: boot,
+            local_seq: seq,
+            ..Default::default()
+        };
+        let (restarted, _u) = group_core(v3(2_000, 0));
+        assert_eq!(
+            sent_entries(&restarted).await,
+            vec![("/test/svs/me".into(), 2_000, 0)]
+        );
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let (mut peer, mut peer_updates) = group_core(v3(1_000, 3));
+        peer.node = SvsNode::with_boot_seq(&"/test/svs/peer".parse().unwrap(), 1_000, 3);
+        let (mut restarted, mut updates) = group_core(v3(2_000, 0));
+        restarted.emit(&tx2).await;
+        peer.on_inbound(&rx2.recv().await.unwrap(), &tx2).await;
+        peer.on_timer(&tx2).await;
+        restarted.on_inbound(&rx2.recv().await.unwrap(), &tx2).await;
+        restarted.drain_pending_try();
+        assert_eq!(updates.try_recv().unwrap().high_seq, 3, "one exchange");
+        peer.drain_pending_try();
+        assert!(peer_updates.try_recv().is_err());
+    }
+
+    /// sy2 (Y2): vectors that cover ours, one by one or only together, leave our
+    /// own Sync Interest within 4 base periods of the last; an idle group still
+    /// backs off to 8.
+    #[tokio::test(start_paused = true)]
+    async fn sy2_what_is_heard_never_silences_a_node() {
+        let base = Duration::from_secs(10);
+        let config = SvsConfig {
+            sync_interval: base,
+            jitter_ms: 0,
+            suppression_period: Duration::from_millis(200),
+            local_seq: 5,
+            ..Default::default()
+        };
+        let group: Name = "/test/svs".parse().unwrap();
+        let whole = vec![vec![("/test/svs/me", 5), ("/test/svs/other", 9)]];
+        let parts = vec![vec![("/test/svs/me", 5)], vec![("/test/svs/other", 9)]];
+        for vectors in [whole, parts] {
+            let (send_tx, mut send_rx) = mpsc::channel(16);
+            let (recv_tx, recv_rx) = mpsc::channel(16);
+            let _h = join_svs_group(
+                group.clone(),
+                "/test/svs/me".parse().unwrap(),
+                send_tx,
+                recv_rx,
+                config.clone(),
+            );
+            send_rx.recv().await.unwrap();
+            // The other producer is known, so each part alone lacks something.
+            let known = peer_sync_interest(&group, &[("/test/svs/me", 5), ("/test/svs/other", 9)]);
+            recv_tx.send(known).await.unwrap();
+            let mut last = Instant::now();
+            let mut sent = 0;
+            for _ in 0..40 {
+                for v in &vectors {
+                    recv_tx.send(peer_sync_interest(&group, v)).await.unwrap();
+                }
+                let until = Instant::now() + base / 2;
+                while let Ok(got) = tokio::time::timeout_at(until, send_rx.recv()).await {
+                    got.unwrap();
+                    let gap = last.elapsed();
+                    assert!(gap <= base * 4, "{gap:?} without a Sync Interest");
+                    last = Instant::now();
+                    sent += 1;
+                }
+            }
+            assert!((4..=6).contains(&sent), "{sent} in 20 periods");
+        }
+        // Nothing heard: the back-off goes on to 8 periods.
+        let (send_tx, mut send_rx) = mpsc::channel(16);
+        let (_recv_tx, recv_rx) = mpsc::channel(16);
+        let _h = join_svs_group(
+            group,
+            "/test/svs/me".parse().unwrap(),
+            send_tx,
+            recv_rx,
+            config,
+        );
+        let mut last = Instant::now();
+        let mut longest = Duration::ZERO;
+        for _ in 0..9 {
+            send_rx.recv().await.unwrap();
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        }
+        assert_eq!(longest, base * 8);
     }
 
     #[tokio::test]

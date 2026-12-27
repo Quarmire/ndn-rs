@@ -315,10 +315,14 @@ impl SvsCore {
             .collect()
     }
 
-    /// State vector as [`StateEntry`]s (parsed names) for the wire codec.
+    /// State vector as [`StateEntry`]s (parsed names) for the wire codec,
+    /// without the entries at number 0 of boot time 0: a missing one means the
+    /// same. So a producer heard and not confirmed is not passed on, and a
+    /// node that never published names itself to nobody.
     pub fn state_entries(&self) -> Vec<StateEntry> {
         self.vector
             .iter()
+            .filter(|&(_, at)| *at != (0, 0))
             .map(|(k, &(boot, seq))| StateEntry {
                 name: k.clone(),
                 boot,
