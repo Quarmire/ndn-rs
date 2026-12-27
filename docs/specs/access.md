@@ -218,7 +218,9 @@ envelopes, inline values and `pol`/`acl`/`key`/`cap` versions stay (D4.9).
 malformed access wire or a bound broken; 67 `seal-tampered`; 69 `forget` not allowed; 70
 `reversion` without a rotated key; 71 RK6's readmission too large. `Upgrade` 64 unknown
 critical `ACL` field. `RetryLater` 64 too few fresh proofs; 65 heads name different lists; 66
-stale list; 67 not held yet (or a reader not refreshed); 68 no head may be merged yet.
+stale list; 67 not held yet (or a reader not refreshed); 68 nothing may be merged yet
+([policy.md](policy.md) A2): a change of a list goes below a head that may not be merged, and
+names what that one was made from.
 `AskOwner` 64 `seal-not-a-reader`; 65 not the owner; 66 no list; 67 confirm; 68 recorded key
 not current. `FixLocal` 64 this device failed. Passed through: ndn-security's `enc-*`,
 `unwrap-*` (`AskOwner` 8, `FixRequest` 14, 15, `RetryLater` 2, `UseOtherDevice` 1) and M4's

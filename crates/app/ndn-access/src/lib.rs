@@ -157,6 +157,30 @@ impl Access {
         Ok(out)
     }
 
+    /// What a change of `p` is built on (`Policy::merge_base`), and the bodies: the heads, but
+    /// for one that may not be merged yet what it was made from. Every change of a list starts
+    /// here, so it neither waits for such a head nor names its list. `RetryLater` 68 when
+    /// nothing may be merged, 67 when no version is in force.
+    pub(crate) async fn base(
+        &self,
+        p: &PolicyId,
+    ) -> Result<Vec<(VersionName, PolicyBody)>, Refused> {
+        let (parents, _) = self.policy.merge_base(p).await?;
+        if parents.is_empty() {
+            return Err(if self.policy.policy_heads(p).await?.is_empty() {
+                refusal::not_held(std::slice::from_ref(&p.owner))
+            } else {
+                refusal::refresh_first(&p.pid)
+            });
+        }
+        let mut out = Vec::new();
+        for h in parents {
+            let b = self.policy.body(&h).await?;
+            out.push((h, b));
+        }
+        Ok(out)
+    }
+
     /// A list version's `ACL`, authenticated as its owner's (U3).
     pub(crate) async fn list_value(&self, a: &ListName) -> Result<Got<Acl>, Refused> {
         list_value(&self.policy, &self.objects, a).await

@@ -258,10 +258,7 @@ impl Access {
         readers: Vec<Reader>,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
-        let heads = self.heads(p).await?;
-        if heads.is_empty() {
-            return Err(refusal::not_held(std::slice::from_ref(&p.owner)));
-        }
+        let heads = self.base(p).await?;
         if heads.iter().any(|(_, b)| b.acl.is_some()) {
             return Err(refusal::malformed(format_args!(
                 "the policy {} already has an access list; call change_list",
@@ -280,7 +277,7 @@ impl Access {
         readers: Vec<Reader>,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
-        let heads = self.heads(p).await?;
+        let heads = self.base(p).await?;
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
         self.change_with(p, &heads, &readers, own, parents, None, |_| Ok(()))
@@ -295,13 +292,13 @@ impl Access {
         bound: CutBound,
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
-        let heads = self.heads(p).await?;
+        let heads = self.base(p).await?;
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
         let readers: Vec<Reader> = if parents.is_empty() {
             Vec::new()
         } else {
-            self.readers(p)
+            self.readers_of(&heads)
                 .await?
                 .agreed
                 .into_iter()
@@ -386,8 +383,7 @@ impl Access {
             .first()
             .map(|(h, _)| h.clone())
             .ok_or_else(|| refusal::not_held(std::slice::from_ref(&p.owner)))?;
-        // A2's gate: the policy change merges only heads admitted before the last refresh;
-        // with none eligible nothing is signed.
+        // A2's gate: with nothing that may be merged nothing is signed.
         if self.policy.merge_base(p).await?.0.is_empty() {
             return Err(refusal::refresh_first(&p.pid));
         }
@@ -683,10 +679,14 @@ impl Access {
     /// reader a concurrent change removed is in neither. A list this device cannot open is
     /// an error (fail closed).
     pub async fn readers(&self, p: &PolicyId) -> Result<Readers, Refused> {
-        let heads = self.heads(p).await?;
+        self.readers_of(&self.heads(p).await?).await
+    }
+
+    /// [`Self::readers`] over the lists `heads` name.
+    async fn readers_of(&self, heads: &[(VersionName, PolicyBody)]) -> Result<Readers, Refused> {
         let mut sets: Vec<BTreeMap<Name, From>> = Vec::new();
         let mut added: BTreeSet<Name> = BTreeSet::new();
-        for acl in Access::acls(&heads) {
+        for acl in Access::acls(heads) {
             let Some(acl) = acl else {
                 sets.push(BTreeMap::new());
                 continue;

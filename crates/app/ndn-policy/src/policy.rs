@@ -122,6 +122,16 @@ pub struct Members {
     pub removed: Vec<Name>,
 }
 
+/// [`Policy::may_announce`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MayAnnounce {
+    Yes,
+    No,
+    /// Who else than the owner may is not known: the policy is on hold, or no version of it is
+    /// in force here.
+    NotYet,
+}
+
 /// A root-report entry: `version` carries `carries` because of a version signed by a
 /// checkpointed key outside `Kpre` among its held ancestors (A2, R3l).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -531,6 +541,9 @@ pub(crate) struct State {
     pub budget: HashMap<[u8; 32], (BTreeSet<Name>, Option<Name>)>,
     pub pins: VecDeque<Name>,
     pub pending: VecDeque<Pending>,
+    /// The Names a pending copy waits for that this device stored itself since the last
+    /// `refresh`: `admit` wakes a copy at once, this waits for it.
+    pub landed: HashSet<Name>,
     pub evidence: VecDeque<(Name, Refused)>,
     pub alerts: VecDeque<PolicyAlert>,
     pub held_ended: HashSet<([u8; 32], PolicyId)>,
@@ -543,9 +556,9 @@ pub(crate) struct State {
     /// `acl` and `key` bodies of such a key go.
     pub reissued: HashSet<[u8; 32]>,
     pub at: u64,
-    /// Per owner whose context was fetched fresh: heads admitted up to here may be merged
-    /// (A2).
-    pub gate: HashMap<Name, u64>,
+    /// Per owner whose context was fetched fresh (A2): versions admitted up to here may be
+    /// merged, while the context held is at least of this version (durable `gate` records).
+    pub gate: HashMap<Name, (u64, u64)>,
     /// The next admission sequence `refresh` reads, and the one saved for the next open.
     pub cursor: u64,
     pub saved: u64,
@@ -812,6 +825,17 @@ impl Policy {
                 refusal::local(format_args!("the reissued record {name} is damaged"))
             })?;
             st.reissued.insert(k);
+        }
+        for (name, v) in scan(ds, "gate")? {
+            let r = R::of(&v, &name)?;
+            let (Some(at), Some(version)) = (r.u64(1), r.u64(2)) else {
+                return Err(refusal::local(format_args!(
+                    "the gate record of {name} is damaged"
+                )));
+            };
+            // No version admitted from here on takes a number the gate covers.
+            st.at = st.at.max(at);
+            st.gate.insert(name, (at, version));
         }
         st.cursor = ds
             .get(&key("cursor", None))
@@ -1149,7 +1173,10 @@ impl Policy {
                     let awaits = Awaits {
                         // Each manifest Name is wanted for the hold already.
                         want: if needs.held { Vec::new() } else { want.clone() },
-                        also: needs.stops.into_iter().map(|(_, n)| n).collect(),
+                        // A renewal of its certificate decides it too.
+                        also: (needs.stops.into_iter().map(|(_, n)| n))
+                            .chain(locator(&wire))
+                            .collect(),
                         lagging: false,
                         capped: needs.capped,
                         held: needs.held,
@@ -1459,12 +1486,15 @@ impl Policy {
         };
         // The store keeps a few copies of one Name: only those are the version's, and the one
         // a cut's tip names, by whose digest the cut is walked.
-        let kept = !self.st().vers.contains_key(&name)
-            || {
-                let full = name.clone().append_implicit_digest(copy.0);
-                self.inner.objects.store().fetch(&full)?.is_some()
-            }
-            || self.is_tip(&p, &signer, &w, &name, &copy.1);
+        let mut kept = !self.st().vers.contains_key(&name) || {
+            let full = name.clone().append_implicit_digest(copy.0);
+            self.inner.objects.store().fetch(&full)?.is_some()
+        };
+        if !kept {
+            // A removal admitted since is a head only once the authority is up to date.
+            self.ensure_auth(&p).await?;
+            kept = self.is_tip(&p, &signer, &w, &name, &copy.1);
+        }
         // A marked key's cuts grow with what its record lists.
         let grows = env.kind >= KIND_DATA_MIN
             && self.inner.trust.marked(&signer.key_digest)
@@ -1911,6 +1941,9 @@ impl Policy {
             Ok(_) => {
                 // Indexed, or kept as a verified Name: `index` has its places.
                 let mut st = self.st();
+                if st.pending.iter().any(|p| p.waits_for(name)) {
+                    st.landed.insert(name.clone());
+                }
                 if st.vers.contains_key(name) {
                     st.unindexed.remove(name);
                 } else {
@@ -1968,27 +2001,35 @@ impl Policy {
         }
         // Pending copies whose key's generation moved, whose wants are here, whose policy's
         // hold is over, or whose walk goes on.
-        let retry: Vec<Pending> = {
-            let mut st = self.st();
-            let pending = std::mem::take(&mut st.pending);
-            let trust = &self.inner.trust;
-            let (r, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| {
-                p.capped
-                    || trust.generation(&p.claimed) != p.trust_gen
-                    || (p.held
-                        && (p.policy.as_ref())
-                            .and_then(|q| st.auth.get(q))
-                            .is_none_or(|a| a.hold.is_none()))
-                    || (p.want.iter())
-                        .any(|n| st.vers.contains_key(n) || st.verified.contains_key(n))
-            });
-            st.pending = keep.into();
-            r
-        };
-        for p in retry {
-            let _ = self.admit_from(p.wire, p.face).await;
+        loop {
+            let retry: Vec<Pending> = {
+                let mut st = self.st();
+                let landed = std::mem::take(&mut st.landed);
+                let pending = std::mem::take(&mut st.pending);
+                let trust = &self.inner.trust;
+                let (r, keep): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| {
+                    p.capped
+                        || trust.generation(&p.claimed) != p.trust_gen
+                        || (p.held
+                            && (p.policy.as_ref())
+                                .and_then(|q| st.auth.get(q))
+                                .is_none_or(|a| a.hold.is_none()))
+                        || (p.want.iter())
+                            .any(|n| st.vers.contains_key(n) || st.verified.contains_key(n))
+                        || p.also.iter().any(|n| landed.contains(n))
+                });
+                st.pending = keep.into();
+                r
+            };
+            for p in retry {
+                let _ = self.admit_from(p.wire, p.face).await;
+            }
+            self.judge_due().await?;
+            // What was indexed meanwhile wakes them once more.
+            if self.st().landed.is_empty() {
+                break;
+            }
         }
-        self.judge_due().await?;
         // A policy version that came meanwhile may name a lagging copy's writer.
         let lagging: BTreeSet<Name> = {
             let st = self.st();
@@ -2030,16 +2071,27 @@ impl Policy {
 
     /// A2's gate: `owner`'s trust context was fetched fresh (MustBeFresh, from the owner or
     /// its newest `RDR` metadata), beginning at `began`, and `version` is the version it
-    /// answered. When that is the version held, the heads admitted before the fetch began may
-    /// be parents of a merge: a revocation signed before them was in its reach. A failed or
-    /// older answer opens nothing. Whether it opened.
+    /// answered. When that is the version held, what was admitted before the fetch began may
+    /// be merged, also after a restart: a revocation signed before it was in its reach. A
+    /// failed or older answer opens nothing. Whether it opened.
+    ///
+    /// On `owner`'s root device, where new versions are made, the version held is the answer.
+    /// Anywhere else the fetch must pass this device's own publisher and caches, or the device
+    /// answers itself and the gate protects nothing.
     pub fn refreshed(&self, owner: &Name, began: &Fetching, version: u64) -> bool {
         if self.inner.trust.context_version(owner) != Some(version) {
             return false;
         }
-        let mut st = self.st();
-        let gate = st.gate.entry(owner.clone()).or_default();
-        *gate = (*gate).max(began.at);
+        let moved = {
+            let mut st = self.st();
+            let gate = st.gate.entry(owner.clone()).or_default();
+            let new = (gate.0.max(began.at), gate.1.max(version));
+            (std::mem::replace(gate, new) != new).then_some(new)
+        };
+        if let Some((at, version)) = moved {
+            let record = W::new().u64(1, at).u64(2, version).finish();
+            (self.inner.records).insert(key("gate", Some(owner)), record);
+        }
         true
     }
 
@@ -2612,6 +2664,80 @@ impl Policy {
         Ok(out)
     }
 
+    /// Every held version of `p` that is not a tombstone, of any kind (`oid`: of that object
+    /// alone), and its signer.
+    pub fn versions(&self, p: &PolicyId, oid: Option<&Name>) -> Vec<(VersionName, Signer)> {
+        let st = self.st();
+        let lists = || st.lists.get(p).into_iter().flat_map(|m| m.values());
+        let names: Vec<&Name> = match oid {
+            None => [st.pols.get(p), st.members.get(p)]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect(),
+            Some(oid) => (st.pols.get(p).into_iter().flatten())
+                .filter(|_| *oid == p.pid)
+                .chain(st.oids.get(oid).into_iter().flatten())
+                .chain(lists().flat_map(|k| &k.names))
+                .collect(),
+        };
+        names
+            .into_iter()
+            .filter_map(|n| st.vers.get(n))
+            .filter(|v| !matches!(v.body, Body::Tomb))
+            .filter(|v| oid.is_none_or(|o| v.v.pid() == *o))
+            .filter(|v| v.policy_id().as_ref() == Some(p))
+            .map(|v| (v.v.clone(), v.signer.clone()))
+            .collect()
+    }
+
+    /// Whether the very copy `full` names was taken here: a surplus one a cut's tip names is
+    /// known by its digest though the store kept no octets of it.
+    pub fn holds(&self, full: &Name) -> bool {
+        let Some((last, at)) = full.components().split_last() else {
+            return false;
+        };
+        (self
+            .st()
+            .vers
+            .get(&Name::from_components(at.iter().cloned())))
+        .is_some_and(|v| v.copies.iter().any(|(i, _)| i[..] == last.value[..]))
+    }
+
+    /// Whether the device of `s` may announce in the group of `p` (`docs/specs/notice.md`, Who
+    /// may announce): no source revokes its key, its person's trust context lets it write that
+    /// person's versions, and the person is `O` or a writer of `p` now.
+    pub async fn may_announce(&self, p: &PolicyId, s: &Signer) -> Result<MayAnnounce, Refused> {
+        if self.revoked_any(s, &s.person) || !self.inner.trust.may_announce(s) {
+            return Ok(MayAnnounce::No);
+        }
+        if s.person == p.owner {
+            return Ok(MayAnnounce::Yes);
+        }
+        self.ensure_auth(p).await?;
+        let undecided = {
+            let st = self.st();
+            st.auth
+                .get(p)
+                .is_none_or(|a| a.hold.is_some() || a.inforce.is_empty())
+        };
+        if undecided {
+            return Ok(MayAnnounce::NotYet);
+        }
+        let member = self.members(p).await?.writers.contains(&s.person);
+        Ok(if member {
+            MayAnnounce::Yes
+        } else {
+            MayAnnounce::No
+        })
+    }
+
+    /// Whether `p` is on hold: a held revocation names versions this device lacks (D3.9).
+    pub async fn on_hold(&self, p: &PolicyId) -> Result<bool, Refused> {
+        self.ensure_auth(p).await?;
+        Ok(self.st().auth.get(p).is_some_and(|a| a.hold.is_some()))
+    }
+
     pub(crate) fn heads_of(&self, p: &PolicyId) -> Vec<VersionName> {
         let mut st = self.st();
         if let Some(h) = st.auth.get(p).and_then(|a| a.heads.clone()) {
@@ -2715,28 +2841,58 @@ impl Policy {
         false
     }
 
-    /// The parents `change` would name for `p` (A2's gate: heads this device signed, or
-    /// admitted before the last fresh fetch of `O`'s context began
-    /// ([`refreshed`](Self::refreshed)), none signed by a key a held checkpoint covers;
-    /// canonical order, ≤ 8, while the union fits) and their union.
+    /// The parents `change` would name for `p` and their union (A2's gate): the newest in-force
+    /// versions that may be merged. One may that this device signed, or that was admitted before
+    /// the last fresh fetch of `O`'s context began ([`refreshed`](Self::refreshed)), and whose
+    /// key no held checkpoint covers; the newest are those no other such version comes after,
+    /// through whatever lies between. So a head that may not be merged, a thief's perhaps, holds
+    /// back no change: what it was made from is changed instead, beside it. Canonical order,
+    /// ≤ 8, while the union fits.
     pub async fn merge_base(
         &self,
         p: &PolicyId,
     ) -> Result<(Vec<VersionName>, PolicyBody), Refused> {
         self.ensure_auth(p).await?;
-        let heads = self.head_bodies(p);
         let own = self.inner.objects.key_digest();
-        let mut eligible = Vec::new();
-        for (h, b) in heads {
-            let (at, k) = {
-                let st = self.st();
-                let v = &st.vers[h.name()];
-                (v.at, v.signer.key_digest)
-            };
-            let gate = self.st().gate.get(&p.owner).copied().unwrap_or(0);
-            if (k == own || at <= gate) && !self.holds_checkpoint_for(&k).await {
-                eligible.push((h, b));
+        let gate = {
+            let held = self.inner.trust.context_version(&p.owner);
+            let gate = self.st().gate.get(&p.owner).copied();
+            gate.filter(|(_, version)| held.is_some_and(|h| h >= *version))
+                .map_or(0, |(at, _)| at)
+        };
+        let mut may: BTreeMap<[u8; 32], Vec<(VersionName, Arc<PolicyBody>)>> = BTreeMap::new();
+        {
+            let st = self.st();
+            for n in st.auth.get(p).into_iter().flat_map(|a| &a.inforce) {
+                if let Some(v) = st.vers.get(n)
+                    && let Body::Full(b) = &v.body
+                    && (v.signer.key_digest == own || v.at <= gate)
+                {
+                    let of = may.entry(v.signer.key_digest).or_default();
+                    of.push((v.v.clone(), Arc::clone(b)));
+                }
             }
+        }
+        let keys: Vec<[u8; 32]> = may.keys().copied().collect();
+        for k in keys {
+            if self.holds_checkpoint_for(&k).await {
+                may.remove(&k);
+            }
+        }
+        let mut eligible: Vec<(VersionName, Arc<PolicyBody>)> =
+            may.into_values().flatten().collect();
+        {
+            let st = self.st();
+            let up = |n: &Name| st.vers.get(n).into_iter().flat_map(|v| v.parents.clone());
+            let mut below: HashSet<Name> = HashSet::new();
+            let mut next: Vec<Name> = eligible.iter().flat_map(|(v, _)| up(v.name())).collect();
+            while let Some(n) = next.pop() {
+                if !below.contains(&n) {
+                    next.extend(up(&n));
+                    below.insert(n);
+                }
+            }
+            eligible.retain(|(v, _)| !below.contains(v.name()));
         }
         eligible.sort_by(|a, b| a.0.cmp(&b.0));
         let mut parents: Vec<VersionName> = Vec::new();
@@ -2786,9 +2942,9 @@ impl Policy {
     }
 
     /// A version of `p` with `body` over A2's parents (`merge_base`); refused locally
-    /// (`RetryLater` 38) while `p` has heads and none may be merged, (34) when it does not
-    /// carry them (D3.4), (36) when it does not encode, and (49) when the parents name
-    /// different lists and its `P_ACL` does not supersede them (P1).
+    /// (`RetryLater` 38) while versions of `p` are or may come in force and none may be merged,
+    /// (34) when it does not carry them (D3.4), (36) when it does not encode, and (49) when the
+    /// parents name different lists and its `P_ACL` does not supersede them (P1).
     pub async fn change(
         &self,
         claim: &Claim,
@@ -2797,7 +2953,7 @@ impl Policy {
     ) -> Result<VersionName, Refused> {
         // First: a body made from what `merge_base` answered then is refused for what it lacks.
         let (parents, _) = self.merge_base(p).await?;
-        if parents.is_empty() && !self.head_bodies(p).is_empty() {
+        if parents.is_empty() && self.may_stand(p) {
             return Err(refusal::refresh_first(&p.pid));
         }
         let b = PolicyBody::decode(&body.encode(), p)?;
@@ -2811,6 +2967,25 @@ impl Policy {
         }
         self.lists_merge(&parents, b.acl.as_ref())?;
         self.sign(claim, p, parents, &b, false).await
+    }
+
+    /// Whether a held version of `p` is in force or may come to be: `p` is on hold, or one is
+    /// not decided, or refused only for its certificate.
+    fn may_stand(&self, p: &PolicyId) -> bool {
+        let st = self.st();
+        let Some(a) = st.auth.get(p) else {
+            return false;
+        };
+        !a.inforce.is_empty()
+            || a.hold.is_some()
+            || (st.pols.get(p).into_iter().flatten())
+                .filter_map(|n| st.vers.get(n))
+                .any(|v| {
+                    matches!(
+                        v.auth,
+                        Authentic::Unproven(_) | Authentic::Refused(_, Some(_))
+                    ) || matches!(v.body, Body::Unread)
+                })
     }
 
     /// P1: where `parents` name different `P_ACL`s (a missing one counting as different),

@@ -19,11 +19,13 @@ mod revocation;
 mod trust;
 mod waits;
 pub mod wire;
-pub use changes::Changed;
+pub use changes::{Changed, is_final};
 pub use cut::{CutBound, RemovalCut};
 pub use heads::Heads;
 pub use judge::Verdict;
-pub use policy::{Admitted, Fetching, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted};
+pub use policy::{
+    Admitted, Fetching, MayAnnounce, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted,
+};
 pub use revocation::{ContextRevocations, Manifest, MarkRevocations, Revocation, RevocationSource};
 pub use trust::{Signer, Trust, TrustVerdict, ValidatorTrust};
 pub use wire::{

@@ -127,6 +127,77 @@ async fn pc9_forged_pending_copies_leave_a_writer_s_needs_their_places() {
         .iter()
         .filter(|(n, _)| n.components()[3].value.as_ref() == b"KEY");
     assert_eq!(forged.count(), 32);
+    // In turn: a genuine one among them is asked for before long.
+    let mut asked = std::collections::BTreeSet::new();
+    for minute in 0..4 {
+        set_clock(1_000 + minute * 60_000);
+        let now = d.policy.wanted(&s.p);
+        assert!(now.iter().any(|(n, _)| n == next.name()));
+        let of = (now.into_iter().map(|(n, _)| n))
+            .filter(|n| n.components()[3].value.as_ref() == b"KEY");
+        asked.extend(of);
+    }
+    assert_eq!(asked.len(), 100);
+}
+
+/// The same, with the tip's copy coming right after the removal, before any `refresh`; and it is
+/// known by its digest though the store kept no octets of it.
+#[tokio::test]
+async fn pc9_a_tip_s_copy_right_after_the_removal_counts() {
+    let w = world().await;
+    let d = w.device(false).await;
+    d.take(&w.wires(0..4)).await;
+    for i in 1..=4 {
+        d.take(&[copy(&w.pp.mallory, &w.raws[4], i)]).await;
+    }
+    d.take(&[w.removed(w.removal(5)).await, w.vs[4].1.clone()])
+        .await;
+    w.counts_to(&d, 5, "the tip's copy came last").await;
+    let digest = ndn_packet::Data::decode(w.vs[4].1.clone())
+        .unwrap()
+        .implicit_digest();
+    let full = |d: [u8; 32]| w.vs[4].0.name().clone().append_implicit_digest(d);
+    assert!(d.objects.store().fetch(&full(digest)).unwrap().is_none());
+    assert!(d.policy.holds(&full(digest)));
+    assert!(!d.policy.holds(&full([1; 32])));
+}
+
+/// A pending copy of an ended key waits for the cut's link and for a better certificate too.
+#[tokio::test]
+async fn pc9_a_renewal_wakes_a_copy_that_waits_for_a_link() {
+    let w = world().await;
+    let d = w.device(true).await;
+    d.take(&[w.removed(w.removal(5)).await]).await;
+    assert!(matches!(
+        d.admit(&w.vs[2].1).await.unwrap(),
+        Admitted::Pending { .. }
+    ));
+    let m = &w.pp.mallory;
+    let renewed = m.certified_at(&w.pp.roots["mallory"], 2, 0, u64::MAX);
+    assert!(d.certs.insert_unverified(renewed));
+    d.policy.fetched(&m.name).await;
+    assert!(d.policy.known(&w.vs[2].0));
+}
+
+/// A link stored by the device itself wakes a pending copy whose walk stopped at it, also one it
+/// may not ask for.
+#[tokio::test]
+async fn pc9_a_link_stored_directly_wakes_the_copy_below_it() {
+    let w = world().await;
+    let d = w.device(true).await;
+    d.policy.set_caps(crate::Caps {
+        budget: 0,
+        ..crate::Caps::DEFAULT
+    });
+    d.take(&[w.removed(w.removal(5)).await, w.vs[4].1.clone()])
+        .await;
+    match d.admit(&w.vs[2].1).await.unwrap() {
+        Admitted::Pending { want } => assert!(want.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    d.objects.admit(w.vs[3].1.clone()).unwrap();
+    d.policy.refresh().await.unwrap();
+    assert!(d.policy.known(&w.vs[3].0) && d.policy.known(&w.vs[2].0));
 }
 
 /// A certificate's end that passes while a policy's authority is brought up to date is told
@@ -181,6 +252,105 @@ async fn pc9_a_change_waits_until_a_head_may_be_merged() {
         .await
         .unwrap();
     assert_eq!(d.policy.policy_heads(&s.p).await.unwrap(), vec![v]);
+}
+
+/// The same while no version is in force here but one may come to be: on hold, with its
+/// certificate missing, and with it ended.
+#[tokio::test]
+async fn pc9_a_change_waits_while_a_held_version_may_yet_stand() {
+    let s = setup().await;
+    let refuses = async |d: &Device, what: &str| {
+        d.fresh().await;
+        let claim = d.claim(&s.p.pid).await;
+        assert!(d.policy.policy_heads(&s.p).await.unwrap().is_empty());
+        let e = d.policy.change(&claim, &s.p, body(&[&s.pp.bob])).await;
+        assert!(is(&e.unwrap_err(), RetryLater, 38), "{what}");
+    };
+    // The revocation names a checkpoint this device lacks.
+    let d = Device::new(&s.pp, &s.pp.k3).await;
+    d.take(&[s.pv_wire()]).await;
+    let pen = Pen::new(&s.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let (cp, _) = pen.pol(&po, vec![s.pv.clone()], &body(&[])).await;
+    let listed = full(&pen.objects, &cp);
+    d.adopt(revoking(&s.pp.o_root, 2, &s.pp.k2, &[listed]));
+    refuses(&d, "on hold").await;
+    // Its certificate is not held after a restart.
+    let d = Device::new(&s.pp, &s.pp.k3).await;
+    d.take(&[s.pv_wire()]).await;
+    let d = d.restart(Arc::new(ndn_security::CertCache::new())).await;
+    refuses(&d, "no certificate").await;
+    // Its certificate ended.
+    let d = Device::new(&s.pp, &s.pp.k3).await;
+    d.take(&[s.pv_wire()]).await;
+    d.adopt(context(&s.pp.o_root, 2).with_data_requires_cut("admin"));
+    d.certs
+        .insert(s.pp.k2.certified_by(&s.pp.o_root, 0, 5_000_000_000));
+    refuses(&d, "ended").await;
+}
+
+/// A2: a head that may not be merged keeps nobody from a change: it goes below that head, to the
+/// newest versions that may be, and stands beside it with nothing of it.
+#[tokio::test]
+async fn pc9_a_change_goes_below_a_head_that_may_not_be_merged() {
+    let s = setup().await;
+    let d = Device::new(&s.pp, &s.pp.k3).await;
+    let first = s
+        .owner
+        .change(&s.p, body(&[&s.pp.bob, &s.pp.mallory]))
+        .await;
+    d.take(&[s.pv_wire(), s.owner.wire(first.name())]).await;
+    d.fresh().await;
+    let thief = Pen::new(&s.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let tb = body(&[&s.pp.bob, &s.pp.mallory, &s.pp.carol]);
+    let (t1, t1w) = thief.pol(&po, vec![first.clone()], &tb).await;
+    let (_, t2w) = thief.pol(&po, vec![t1], &tb).await;
+    d.take(&[t1w, t2w]).await;
+    let (parents, mut b) = d.policy.merge_base(&s.p).await.unwrap();
+    assert_eq!(parents, vec![first.clone()], "the newest, not its parent");
+    assert!(!b.writers.contains(&n("/carol")));
+    b = with_removal(b, super::authority::removal("/mallory", 1, None));
+    b.writers.retain(|w| *w != n("/mallory"));
+    let claim = d.claim(&s.p.pid).await;
+    let v = d.policy.change(&claim, &s.p, b).await.unwrap();
+    let m = d.policy.members(&s.p).await.unwrap();
+    assert!(m.removed.contains(&n("/mallory")) && !m.writers.contains(&n("/mallory")));
+    assert_eq!(d.policy.policy_heads(&s.p).await.unwrap().len(), 2);
+    // An own version on top of what may not be merged hides what lies below it.
+    assert_eq!(d.policy.merge_base(&s.p).await.unwrap().0, vec![v]);
+}
+
+/// A2: what a fresh fetch opened stays open across a restart, for what was admitted before it
+/// alone, and only while the context held is no older than the one it answered.
+#[tokio::test]
+async fn pc9_the_gate_outlives_a_restart() {
+    let s = setup().await;
+    let d = Device::new(&s.pp, &s.pp.k3).await;
+    d.take(&[s.pv_wire()]).await;
+    d.adopt(context(&s.pp.o_root, 2));
+    // Numbers of versions since dropped are not given again.
+    d.policy.st().at += 10;
+    d.fresh().await;
+    let certs = Arc::clone(&d.certs);
+    let mut d = d.restart(Arc::clone(&certs)).await;
+    let base = async |d: &Device| d.policy.merge_base(&s.p).await.unwrap().0;
+    assert_eq!(base(&d).await, vec![s.pv.clone()]);
+    let thief = Pen::new(&s.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let (_, tw) = thief
+        .pol(&po, vec![s.pv.clone()], &body(&[&s.pp.carol]))
+        .await;
+    d.take(&[tw]).await;
+    assert_eq!(base(&d).await, vec![s.pv.clone()], "admitted since");
+    // The context went back to an older version (a restored keyring).
+    let keyring = Arc::new(ndn_security::Keyring::new());
+    for root in s.pp.roots.values() {
+        keyring.adopt(Arc::new(context(root, 1))).unwrap();
+    }
+    d.keyring = keyring;
+    let d = d.restart(certs).await;
+    assert!(base(&d).await.is_empty());
 }
 
 /// A revoked key's policy version whose step 2 passes again (a renewed certificate) is in

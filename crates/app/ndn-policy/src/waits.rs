@@ -161,6 +161,16 @@ impl Waits {
         }
     }
 
+    /// How many versions of `p` that `of` names wait for something.
+    pub(crate) fn waiting(&self, p: &PolicyId, of: impl Fn(&Name) -> bool) -> usize {
+        self.of
+            .iter()
+            .filter(|(w, places)| {
+                matches!(w, Waiter::Version(n) if of(n)) && places.iter().any(|x| x.0 == *p)
+            })
+            .count()
+    }
+
     /// Per writer of `p`, the first [`PER_WRITER`] Names to ask for.
     pub(crate) fn wanted(&self, p: &PolicyId) -> BTreeMap<Name, Vec<Name>> {
         self.by

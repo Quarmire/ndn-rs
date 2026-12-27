@@ -184,17 +184,25 @@ change a verdict, or now while something waits for no Name.
 - **A1 In force.** A `pol` version of `p` is in force iff some held copy at its Name is `Valid`
   (step 7). No ancestor is walked, no root sought; an unheld parent never withholds anything.
 - **A2 Heads.** `policy_heads(p)` = in-force versions no in-force version of `p` names as
-  parent. `change` merges, in canonical Name order, ≤ 8 heads that fit one version, among heads
-  this device signed, or admitted before a fresh fetch of `O`'s trust context began. The host
-  takes `fetching()` as it starts that fetch (MustBeFresh) and gives it back with the version
-  answered: `refreshed(O, &began, version)` opens the merge for them only when that is the
-  version held. A failed or older answer opens nothing, nor does `refresh`, and a head that came
-  during the fetch waits for the next one: a thief's head admitted by a device that has not
-  heard of the revocation is not merged for that alone. While `p` has heads and none may be
-  merged (after every restart, until a fetch answers), `change` is refused `RetryLater` 38: a
-  version beside them would carry nothing of theirs. Heads signed by a key marked when
-  admitted after the mark are never merged; while
-  a checkpoint for K is held, `change` never names a K-signed parent. **P1:** parents naming
+  parent. A version **may be merged** that this device signed, or that it admitted before a
+  fresh fetch of `O`'s trust context began. The host takes `fetching()` as it starts that fetch
+  (MustBeFresh) and gives it back with the version answered: `refreshed(O, &began, version)`
+  opens the merge for them only when that is the version held. A failed or older answer opens
+  nothing, nor does `refresh`, and what came during the fetch waits for the next one: a thief's
+  version admitted by a device that has not heard of the revocation is not merged for that
+  alone. What a fetch opened stays open across restarts, while the context held is no older than
+  the one it answered. **On `O`'s root device**, where new versions of the context are made, the
+  host calls `refreshed` with the version it holds. **Any other host** must fetch past its own
+  publisher and caches, or the device answers itself and the gate protects nothing.
+  `change` merges, in canonical Name order, ≤ 8 versions that fit one: the newest in-force ones
+  that may be merged, those no other such version comes after. A head that may not be merged so
+  holds back no change: the new version goes below it, to what it was made from, and stands
+  beside it with nothing of it; removals count at once, and a change after the next fetch merges
+  both. Only when no version may be merged and one is in force or may come to be (on hold, step 2
+  not decided, or refused only for its certificate) is `change` refused `RetryLater` 38, as on a
+  new device before its first fetch: a version made then would carry nothing of theirs. Heads
+  signed by a key marked when admitted after the mark are never merged; while a checkpoint for K
+  is held, `change` never names a K-signed parent. **P1:** parents naming
   different `P_ACL`s (a missing one counts as different) need a `P_ACL` naming a held list
   version that reaches every one through `O_PARENT` edges of held versions of the same list
   (≥ 1 step, ≤ 64), else `FixRequest` 49 (call `change_list`). **P2:** a merge's (and a
@@ -444,7 +452,8 @@ suspect mark's own digests (`SuspectMarks::suspected_digest`), so a restart keep
 verified-Name set), `tomb` (a tombstone counted against its (`O`, key, kind) cap; listed ones are
 not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 `tainted` (the root report), `done` (a `ratify` run done for a policy), `cursor` (the
-`Objects::admitted_since` position before which everything is indexed or final). The verdict
+`Objects::admitted_since` position before which everything is indexed or final), `gate` (per
+owner, how far A2's gate is open, and the context version it was opened with). The verdict
 cache and what versions wait for are in memory.
 
 ## 9. Reasons
@@ -479,7 +488,7 @@ cache and what versions wait for are in memory.
 | 16 live claims for this instance (ledger) | `RetryLater` 35 |
 | 4 open reservations (ledger) | `RetryLater` 36 |
 | a packet's signer not provable yet (`authenticate_packet`; names what to fetch) | `RetryLater` 37 |
-| `change` while the policy has heads and none may be merged (A2) | `RetryLater` 38 |
+| `change` while versions of the policy are or may come in force and none may be merged (A2) | `RetryLater` 38 |
 | claim lapsed (ledger) | `FixLocal` 32 |
 | stream exhausted (ledger) | `FixLocal` 33 |
 | revocation source unreadable | `FixLocal` 34 |

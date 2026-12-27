@@ -561,6 +561,53 @@ async fn al5_stale_lists_and_let_go() {
     assert_eq!(listed(&laptop, g.version.name()).await, vec![w.ns("bob")]);
 }
 
+/// A2's base: a head that came since the owner's context was last fetched (a thief's, maybe)
+/// holds back no removal and gives it no list: both go below it.
+#[tokio::test]
+async fn al5_let_go_goes_below_a_head_that_may_not_be_merged() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[w.ns("mallory")]).await;
+    let c1 = laptop
+        .access
+        .create_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    tablet.take(&laptop, &w.ns("alice")).await;
+    let phone = w.device("alice", "phone").await;
+    phone.take(&laptop, &w.ns("alice")).await;
+    tablet
+        .access
+        .change_list(&p, readers(&[w.ns("bob"), w.ns("carol"), w.ns("mallory")]))
+        .await
+        .unwrap();
+    assert!(phone.sync(&tablet, &w.ns("alice")).await.is_empty());
+    let bound = CutBound {
+        held_before_ms: None,
+        upto: vec![(
+            ndn_signer::StreamKey {
+                key_digest: [1; 32],
+                pid: p.pid.clone(),
+                lane: 0,
+            },
+            0,
+        )],
+    };
+    let g = phone
+        .access
+        .let_go(&p, &w.ns("carol"), bound)
+        .await
+        .unwrap();
+    let env = envelope(&phone.wire(g.policy.name())).unwrap();
+    assert_eq!(env.parents, vec![c1.policy.name().clone()]);
+    let env = envelope(&phone.wire(g.version.name())).unwrap();
+    assert_eq!(env.parents, vec![c1.version.name().clone()]);
+    assert_eq!(listed(&phone, g.version.name()).await, vec![w.ns("bob")]);
+    let m = phone.policy.members(&p).await.unwrap();
+    assert!(m.removed.contains(&w.ns("carol")));
+}
+
 /// al5's second half: a list version Alice's offline laptop wrapped to her old key reaches
 /// the root after `N+1`: stale, re-versioned by the root (which holds the manifest's tops,
 /// its own); RK5's lists are not stale.

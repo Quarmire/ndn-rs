@@ -66,8 +66,9 @@ pub(crate) struct Needs {
     pub ended: Option<u64>,
 }
 
-/// Whether the same octets are refused for ever (C2's last row).
-pub(crate) fn is_final(e: &Refused) -> bool {
+/// Whether the same octets are refused for ever (C2's last row): asking for them again brings
+/// the same answer.
+pub fn is_final(e: &Refused) -> bool {
     match e.reason.next() {
         NextStep::FixRequest => {
             matches!(e.reason.n(), 1..=6 | 36 | 37 | 39 | 41 | 43 | 46 | 48)
@@ -227,6 +228,13 @@ impl Policy {
         st.vers.contains_key(v.name()) || st.verified.contains_key(v.name())
     }
 
+    /// How many versions of `p`, held or stored and not indexed, wait for something to be judged
+    /// and don't count.
+    pub fn unproven(&self, p: &PolicyId) -> usize {
+        let st = self.st();
+        st.waits.waiting(p, |n| !st.valid.contains(n))
+    }
+
     /// What `p`'s versions wait for, to fetch, as the last [`refresh`](Policy::refresh) left
     /// it: every Name a held revocation's manifest lists and this device lacks; the owner's
     /// trust context, when a checkpoint names a key no source revokes here; then up to 64
@@ -252,17 +260,24 @@ impl Policy {
                 .map(|(w, ns)| (w, ns.into()))
                 .collect();
             // A pending copy waits for its signer or a link: before what counts already.
-            // Anyone can make one in a writer's name, so they take half its places at most.
+            // Anyone can make one in a writer's name, so they take half its places at most, and
+            // when they want more, each minute the next of them.
             let mut asked: BTreeMap<&Name, BTreeSet<&Name>> = BTreeMap::new();
             for c in st.pending.iter().filter(|c| c.policy.as_ref() == Some(p)) {
-                let mine = asked.entry(&c.w).or_default();
-                for n in &c.want {
-                    if mine.len() < PER_WRITER / 2 {
-                        mine.insert(n);
-                    }
-                }
+                asked.entry(&c.w).or_default().extend(&c.want);
             }
-            for (w, names) in asked {
+            const HALF: usize = PER_WRITER / 2;
+            let turn = usize::try_from(self.now_ms() / 60_000).unwrap_or(0);
+            for (w, all) in asked {
+                let from = turn.wrapping_mul(HALF) % all.len().max(1);
+                let from = if all.len() > HALF { from } else { 0 };
+                let names: BTreeSet<&Name> = all
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .skip(from)
+                    .take(HALF.min(all.len()))
+                    .collect();
                 let q = per.entry(w.clone()).or_default();
                 q.retain(|n| !names.contains(n));
                 for n in names {

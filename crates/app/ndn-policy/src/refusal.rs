@@ -187,7 +187,7 @@ pub(crate) fn refresh_first(pid: &Name) -> Refused {
         NextStep::RetryLater,
         38,
         format!(
-            "no head of the policy {pid} may be merged yet, and a change that names none would \
+            "no version of the policy {pid} may be merged yet, and a change that names none would \
              drop what they say; fetch the owner's trust context fresh, tell Policy::refreshed, \
              then change it again"
         ),
