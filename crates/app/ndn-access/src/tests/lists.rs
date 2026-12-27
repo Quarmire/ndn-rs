@@ -671,7 +671,7 @@ async fn al5_let_go_gives_nobody_let_go_elsewhere_a_key() {
         2,
         "hers and Alice's"
     );
-    assert_eq!(persons(&g.pending), set(&[w.ns("bob"), w.ns("dave")]));
+    assert_eq!(persons(&g.pending), set(&[w.ns("dave")]), "Bob is let go");
 }
 
 /// Letting someone go from a collection without a list leaves it open: no list is made, and the
@@ -760,8 +760,11 @@ async fn al5_let_go_keeps_a_half_sealed_collection_sealed() {
         let g = with_list(g);
         assert_eq!(laptop.head(p).await, g.policy);
         assert_eq!(laptop.acls(p).await, vec![Some(g.version.name().clone())]);
-        let who = listed(&laptop, g.version.name()).await;
-        assert!(!who.contains(&w.ns("carol")));
+        // The plain head lists nobody, so nobody is listed on; Bob is told of, Carol isn't.
+        assert!(listed(&laptop, g.version.name()).await.is_empty());
+        assert_eq!(persons(&g.pending), set(&[w.ns("bob")]));
+        let why = ndn_refusal::Reason::new(AskOwner, 67);
+        assert!(g.pending.iter().all(|(_, e)| e.reason == why));
     }
 }
 

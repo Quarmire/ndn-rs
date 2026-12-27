@@ -382,8 +382,9 @@ impl Access {
     /// While `p` is on hold nothing is signed (`RetryLater` 70).
     ///
     /// The list names nobody a head's removal names or a head's list lacks, also of a head that
-    /// may not be merged: whoever was let go there gets no new key. A reader left out that way
-    /// is in `Changed::pending` (`AskOwner` 67), for the next `change_list`.
+    /// may not be merged: whoever was let go there gets no new key. Every reader some head's
+    /// list names and the new one doesn't, but for those let go, is in `Changed::pending`
+    /// (`AskOwner` 67), for the next `change_list`.
     pub async fn let_go(
         &self,
         p: &PolicyId,
@@ -427,26 +428,35 @@ impl Access {
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
         let mut readers = self.readers_of(&heads).await?.agreed;
-        readers.retain(|r| &r.person != person);
-        let still = self.readers_everywhere(p).await?;
-        let (readers, dropped): (Vec<Reader>, Vec<Reader>) =
-            (readers.into_iter()).partition(|r| still.contains(&r.person));
+        let (everywhere, mut told) = self.heads_readers(p, &heads).await?;
+        readers.retain(|r| &r.person != person && everywhere.contains(&r.person));
+        told.retain(|x| x != person && !readers.iter().any(|r| r.person == *x));
         let mut changed = self
             .change_with(p, &heads, &readers, own, parents, None, edit)
             .await?;
-        let confirm = dropped
-            .iter()
-            .map(|r| (r.person.clone(), refusal::confirm(&r.person)));
+        let confirm = told.into_iter().map(|x| {
+            let why = refusal::confirm(&x);
+            (x, why)
+        });
         changed.pending.extend(confirm);
         Ok(LetGo::Listed(changed))
     }
 
-    /// Whom every list the heads of `p` name lists and no head removes without lifting it; the
-    /// readers of a list that does not open here are not known, so they are nobody.
-    async fn readers_everywhere(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
-        let heads = self.heads(p).await?;
-        let mut out: Option<BTreeSet<Name>> = None;
-        for acl in Access::acls(&heads) {
+    /// Whom every list the heads of `p` name lists, and whom any of them or of `base`'s lists,
+    /// both without those a head removes and none lifted; the readers of a list that does not
+    /// open here are not known, so they are nobody.
+    async fn heads_readers(
+        &self,
+        p: &PolicyId,
+        base: &[(VersionName, PolicyBody)],
+    ) -> Result<(BTreeSet<Name>, BTreeSet<Name>), Refused> {
+        let of_heads = Access::acls(&self.heads(p).await?);
+        let mut of_base = Access::acls(base);
+        of_base.retain(|a| !of_heads.contains(a));
+        let mut every: Option<BTreeSet<Name>> = None;
+        let mut any: BTreeSet<Name> = BTreeSet::new();
+        let count = of_heads.len();
+        for (i, acl) in of_heads.into_iter().chain(of_base).enumerate() {
             let of: BTreeSet<Name> = match acl.map(|a| ListName::parse(&a)).transpose()? {
                 None => BTreeSet::new(),
                 Some(a) => match self.open_list(&a, |_| refusal::grant_missing("")).await {
@@ -456,15 +466,19 @@ impl Access {
                     Ok(Got::Want(_)) | Err(_) => BTreeSet::new(),
                 },
             };
-            out = Some(match out {
-                None => of,
-                Some(all) => all.intersection(&of).cloned().collect(),
-            });
+            any.extend(of.iter().cloned());
+            if i < count {
+                every = Some(match every {
+                    None => of,
+                    Some(all) => all.intersection(&of).cloned().collect(),
+                });
+            }
         }
         let removed = self.policy.removed(p).await?;
-        let mut out = out.unwrap_or_default();
-        out.retain(|r| !removed.contains(r));
-        Ok(out)
+        let mut every = every.unwrap_or_default();
+        every.retain(|r| !removed.contains(r));
+        any.retain(|r| !removed.contains(r));
+        Ok((every, any))
     }
 
     /// Open this person's packet under every `P_ACL` the heads name (L2: a device that has
