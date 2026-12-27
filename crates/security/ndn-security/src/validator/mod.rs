@@ -236,9 +236,12 @@ impl Validator {
             schema,
             Arc::new(DashMap::new()),
         ));
+        let keyring = Arc::new(Keyring::with_ambient(ambient));
+        let cert_cache = Arc::new(CertCache::new());
+        keyring.tells(&cert_cache);
         Self {
-            keyring: Arc::new(Keyring::with_ambient(ambient)),
-            cert_cache: Arc::new(CertCache::new()),
+            keyring,
+            cert_cache,
             max_chain: 5,
             cert_fetcher: std::sync::OnceLock::new(),
             verified_total: AtomicU64::new(0),
@@ -265,8 +268,10 @@ impl Validator {
         max_chain: usize,
     ) -> Self {
         let ambient = Arc::new(SignedTrustContext::ambient(schema, trust_anchors));
+        let keyring = Arc::new(Keyring::with_ambient(ambient));
+        keyring.tells(&cert_cache);
         Self {
-            keyring: Arc::new(Keyring::with_ambient(ambient)),
+            keyring,
             cert_cache,
             max_chain,
             cert_fetcher: {
@@ -296,6 +301,7 @@ impl Validator {
         cert_fetcher: Option<Arc<CertFetcher>>,
         max_chain: usize,
     ) -> Self {
+        keyring.tells(&cert_cache);
         Self {
             keyring,
             cert_cache,
@@ -384,7 +390,7 @@ impl Validator {
     /// Whether a walk for a packet named `name` must end at a trust anchor:
     /// always but under [`Self::accept_signed`], and under it too for a name
     /// in a person's self-certifying namespace.
-    pub(super) fn anchor_required(&self, name: &Name) -> bool {
+    pub fn anchor_required(&self, name: &Name) -> bool {
         self.require_anchor || crate::self_certifying::in_personal_namespace(name)
     }
 

@@ -2269,10 +2269,13 @@ rules, which bind every validator (a forwarder's validation stage and a
 device's data layer alike):
 
 1. Only a walk that reached an anchor admits a fetched certificate to the
-   certificates vouched for: every unverified one it verified up to it,
-   but none whose name another held context governs than the one the walk
-   judged by: what a context lets its keys certify outside its namespace
-   counts under that context alone.
+   certificates vouched for: every unverified one it verified up to it
+   whose name the context the walk judged by governs. What a context lets
+   its keys certify outside its namespace counts under that context alone;
+   the ambient context vouches for names no held context governs, and what
+   a walk vouched for under a namespace before its context was adopted is
+   unverified from the adoption on. A certificate its holder inserted
+   stays.
    A fetched copy never displaces a certificate vouched for under its
    name, and an unverified one never answers a KeyDigest lookup. A walk
    takes a key's certificate vouched for first, an unverified one only

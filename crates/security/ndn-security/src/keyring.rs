@@ -9,7 +9,7 @@
 //! [`context_for`]: Keyring::context_for
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use portable_atomic::AtomicU64;
 
@@ -19,6 +19,7 @@ use ndn_packet::Name;
 use bytes::Bytes;
 use ndn_packet::Data;
 
+use crate::cert_cache::CertCache;
 use crate::self_certifying::{Genesis, SelfCertifyingNameError, self_certifying_digest};
 use crate::trust_context::SignedTrustContext;
 
@@ -264,6 +265,9 @@ struct Held {
     /// adoption or forget, raised first to the edit stamp of a context it
     /// replaces or drops; see [`generation`](Keyring::generation).
     changed: AtomicU64,
+    /// The caches of the validators judging by this keyring: what a walk
+    /// vouched for there in a namespace is unverified once its context comes.
+    caches: RwLock<Vec<Weak<CertCache>>>,
     /// No anchors, an empty schema: judges every name in a person's
     /// namespace not held, and accepts none of them.
     unheld: Arc<SignedTrustContext>,
@@ -332,6 +336,7 @@ impl Keyring {
                 contexts: DashMap::with_shard_amount(HELD_SHARDS),
                 revocation_listeners: RwLock::new(Vec::new()),
                 adoption_listeners: RwLock::new(Vec::new()),
+                caches: RwLock::new(Vec::new()),
                 revocation_epoch: AtomicU64::new(0),
                 changed: AtomicU64::new(0),
                 unheld: Arc::new(SignedTrustContext::deny_all()),
@@ -494,6 +499,13 @@ impl Keyring {
                 revoked
             }
         };
+        // In force already: a walk ending now finds it, and vouches for nothing there.
+        let caches = (self.held.caches.read())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for cache in caches.iter().filter_map(Weak::upgrade) {
+            cache.unvouch_walked(ctx.namespace());
+        }
         self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
@@ -599,6 +611,16 @@ impl Keyring {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::new(listener));
+    }
+
+    /// `cache` is judged from by this keyring's contexts: it hears of each
+    /// namespace adopted ([`CertCache::unvouch_walked`]).
+    pub(crate) fn tells(&self, cache: &Arc<CertCache>) {
+        let mut caches = (self.held.caches.write()).unwrap_or_else(PoisonError::into_inner);
+        caches.retain(|c| c.strong_count() > 0);
+        if !caches.iter().any(|c| c.as_ptr() == Arc::as_ptr(cache)) {
+            caches.push(Arc::downgrade(cache));
+        }
     }
 
     fn notify_adopted(&self, ctx: &Arc<SignedTrustContext>) {

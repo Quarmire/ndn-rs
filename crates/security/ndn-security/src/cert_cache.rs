@@ -1,6 +1,6 @@
 use crate::TrustError;
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use ndn_packet::tlv_type;
 use ndn_packet::{Data, Name, SignatureType};
 use ndn_tlv::TlvReader;
@@ -216,6 +216,8 @@ fn decode_validity_period(signed_region: &[u8]) -> (u64, u64) {
 pub struct CertCache {
     /// Certificates vouched for, by name.
     local: DashMap<Arc<Name>, Certificate>,
+    /// Those of them a walk vouched for, not their holder.
+    walked: DashSet<Arc<Name>>,
     /// Fetched certificates no walk has vouched for yet, by name.
     unverified: DashMap<Arc<Name>, Certificate>,
     /// Key name → names of its cached certificates, of either kind.
@@ -242,6 +244,7 @@ impl CertCache {
     pub fn new() -> Self {
         Self {
             local: DashMap::new(),
+            walked: DashSet::new(),
             unverified: DashMap::new(),
             by_key: DashMap::new(),
             by_digest: DashMap::new(),
@@ -437,6 +440,7 @@ impl CertCache {
         }
         self.index(&cert);
         self.unverified.remove(&cert.name);
+        self.walked.remove(&cert.name);
         let local = self.local.insert(Arc::clone(&cert.name), cert.clone());
         let new = local.is_none();
         if let Some(old) = &local {
@@ -546,6 +550,25 @@ impl CertCache {
             return;
         }
         self.insert(cert.clone());
+        self.walked.insert(Arc::clone(&cert.name));
+    }
+
+    /// The context of `namespace` was just adopted: what walks vouched for
+    /// under it before, by the anchors a node holds for names no context
+    /// governs, is unverified from now on. What its holder inserted stays.
+    pub(crate) fn unvouch_walked(&self, namespace: &Name) {
+        let of: Vec<Arc<Name>> = (self.walked.iter())
+            .filter(|n| n.has_prefix(namespace))
+            .map(|n| Arc::clone(&n))
+            .collect();
+        for name in of {
+            if self.walked.remove(&name).is_some()
+                && let Some((_, cert)) = self.local.remove(&name)
+            {
+                self.unindex(&cert, true);
+                self.insert_unverified(cert);
+            }
+        }
     }
 
     /// Drop `cert` if it is held unverified as exactly this copy (the same
@@ -629,6 +652,7 @@ impl CertCache {
                 .remove_if(&digest, |_, names| names.is_empty());
         }
         if vouched {
+            self.walked.remove(&cert.name);
             self.moved(&digest);
             self.dropped
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -578,6 +578,62 @@ async fn sc1_a_chain_the_walk_does_not_follow_decides_nothing() {
     }
 }
 
+/// What a walk vouched for in a namespace whose context was not held yet is unverified once it
+/// is: that context alone says who certifies there. Under another person's context nothing
+/// outside that person's namespace is vouched for at all.
+#[tokio::test]
+async fn sc1_an_adoption_leaves_nothing_vouched_for_by_others() {
+    let w = World::new();
+    let (bob, theirs) = (n("/home/bob"), Key::new("/mallory/member/d/KEY/1", 41));
+    let mut open = TrustSchema::new();
+    open.add_rule(crate::SchemaRule::parse("/<**r> => /<**k>").unwrap());
+    let ctx = SignedTrustContext::hierarchical(n("/mallory"))
+        .with_version(1)
+        .schema_authoritative();
+    assert!(ctx.add_anchor(theirs.anchor()));
+    ctx.set_schema(open.clone());
+    let op = Key::new("/operator/KEY/1", 91);
+    let keyring = Arc::new(Keyring::new());
+    keyring.ambient().add_anchor(op.anchor());
+    keyring.ambient().set_schema(open);
+    keyring.adopt(Arc::new(ctx)).unwrap();
+    let certs = Arc::new(CertCache::new());
+    let v = Validator::with_keyring(Arc::clone(&keyring), Arc::clone(&certs), None, 5);
+    let (a, b, own) = (
+        Key::new("/home/bob/member/e/KEY/5", 13),
+        Key::new("/home/bob/member/f/KEY/6", 14),
+        Key::new("/home/bob/member/g/KEY/7", 15),
+    );
+    for (k, by) in [(&a, &theirs), (&b, &op)] {
+        assert!(certs.insert_unverified(k.certified_by(by)));
+    }
+    certs.insert(own.certified_by(&op));
+    let valid = async |d: &Data| {
+        let r = v.validate_durable_cached(d).await.0;
+        assert!(matches!(r, ValidationResult::Valid(_)), "{}", verdict(&r));
+    };
+    valid(&a.data("/mallory/member/d/x", b"x")).await;
+    assert!(!certs.holds_vouched(&a.name), "under Mallory's context");
+    let x = b.data("/home/bob/member/f/x", b"x");
+    valid(&x).await;
+    assert!(certs.holds_vouched(&b.name), "no context governs it yet");
+    let g = v.generation(&b.digest());
+    keyring.adopt(Arc::new(context(&w.root, 1))).unwrap();
+    assert!(!certs.holds_vouched(&b.name));
+    assert_eq!(certs.all(&b.name).len(), 1, "held as unverified");
+    assert!(v.generation(&b.digest()) > g);
+    assert!(certs.holds_vouched(&own.name), "its holder put it there");
+    assert!(!v.authenticate_durable(&x).await.decided);
+    // What Bob's own context vouches for stays through a newer version of it.
+    let c = Key::new("/home/bob/member/h/KEY/8", 16);
+    assert!(certs.insert_unverified(c.certified_by(&w.root)));
+    valid(&c.data("/home/bob/member/h/x", b"x")).await;
+    let held = keyring.held(&bob).unwrap();
+    let next = Arc::new(context(&w.root, 2));
+    keyring.adopt_update_from(&held, next).unwrap();
+    assert!(certs.holds_vouched(&c.name));
+}
+
 /// The lapse of a key whose role needs a cut: told with the key that verified the packet, a
 /// forged renewal aside; none for a key the context revokes with a cut.
 #[tokio::test]

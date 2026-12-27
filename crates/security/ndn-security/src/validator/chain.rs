@@ -1123,9 +1123,10 @@ impl Validator {
     /// the suspect's key up, with a suspect — verified up to it, and is
     /// vouched for from now on, unless one of the walk's `keys` is marked
     /// suspected (the suspect gate refuses the packet: nothing it took is
-    /// vouched for), and unless another held context than the walk's `ctx`
-    /// governs its name: the cache is shared, and what `ctx` lets its keys
-    /// certify in another namespace counts under `ctx` alone, walk by walk.
+    /// vouched for), and unless its name is another context's to judge than
+    /// the walk's `ctx`, held or not: the cache is shared, and what `ctx` lets
+    /// its keys certify outside its namespace counts under `ctx` alone, walk
+    /// by walk.
     /// With a suspect, the bytes signed under the suspect's key are forged:
     /// the refusal.
     fn reached_anchor(
@@ -1138,9 +1139,16 @@ impl Validator {
         if !self.walks_a_marked_key(keys) {
             let from = suspect.as_ref().map_or(0, |s| s.from);
             for (cert, _) in &taken[from..] {
-                let held = self.keyring.held_for(&cert.name);
-                if held.is_none_or(|c| c.namespace() == ctx.namespace()) {
+                let governs = || match self.keyring.held_for(&cert.name) {
+                    Some(c) => c.namespace() == ctx.namespace(),
+                    None => std::ptr::eq(ctx, &**self.keyring.ambient()),
+                };
+                if governs() {
                     self.cert_cache.admit(cert);
+                    // A context adopted meanwhile found nothing to take back yet.
+                    if !governs() {
+                        self.cert_cache.unvouch_walked(&cert.name);
+                    }
                 }
             }
         }
