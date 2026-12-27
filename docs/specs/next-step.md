@@ -166,6 +166,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-access` | `RetryLater` 66 | the list is stale (`seal`) |
 | `ndn-access` | `RetryLater` 67 | something the call needs is not held yet (a reader's context or key certificate, the policy), or a reader's context not refreshed within `REFRESH`; a pending reader's reason |
 | `ndn-access` | `RetryLater` 68 | no version of the policy may be merged yet: refresh first (`change_list`) |
+| `ndn-access` | `RetryLater` 69 | `let_go` would lose versions of the person not judged or not held yet: fetch them, or have the owner agree by name |
 | `ndn-access` | `AskOwner` 64 | `seal-not-a-reader` |
 | `ndn-access` | `AskOwner` 65 | a list change by a device whose person is not the policy's owner |
 | `ndn-access` | `AskOwner` 66 | no access list (`seal`) |

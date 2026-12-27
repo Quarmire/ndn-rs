@@ -677,7 +677,8 @@ impl Policy {
 
     /// C4: a cut of `person`'s held valid data versions under `p` within `bound`; tips and
     /// streams past the wire's room are dropped and named. A bound with neither
-    /// `held_before_ms` nor `upto` bounds nothing: `FixRequest` 42.
+    /// `held_before_ms` nor `upto` bounds nothing: `FixRequest` 42. While `p` is on hold no
+    /// version of theirs is decided, and a cut made then would keep none: `RetryLater` 39.
     pub async fn removal_cut(
         &self,
         p: &PolicyId,
@@ -689,7 +690,9 @@ impl Policy {
                 "a removal cut needs held_before_ms or upto; neither bounds it",
             ));
         }
-        self.ensure_auth(p).await?;
+        if self.on_hold(p).await? {
+            return Err(refusal::cut_on_hold(&p.pid));
+        }
         let vs: Vec<Ver> = {
             let st = self.st();
             st.members

@@ -321,6 +321,69 @@ async fn pc9_a_change_goes_below_a_head_that_may_not_be_merged() {
     assert_eq!(d.policy.merge_base(&s.p).await.unwrap().0, vec![v]);
 }
 
+/// A2: a head another one comes after only through a version out of force is merged too, or it
+/// would stay a head for good.
+#[tokio::test]
+async fn pc9_a_head_below_another_is_merged_with_it() {
+    let s = setup().await;
+    let d = Device::new(&s.pp, &s.pp.k1).await;
+    let po = oid(&n("/o"), "photos");
+    let writers = body(&[&s.pp.bob]);
+    let (phone, tablet) = (Pen::new(&s.pp.k2), Pen::new(&s.pp.k3));
+    let (a, aw) = phone.pol(&po, vec![s.pv.clone()], &writers).await;
+    let (x, xw) = tablet.pol(&po, vec![a.clone()], &writers).await;
+    let (b, bw) = phone.pol(&po, vec![x], &writers).await;
+    d.take(&[s.pv_wire(), aw, xw, bw]).await;
+    // The tablet's certificate ended.
+    d.adopt(context(&s.pp.o_root, 2).with_data_requires_cut("admin"));
+    d.certs
+        .insert(s.pp.k3.certified_by(&s.pp.o_root, 0, 5_000_000_000));
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(d.policy.policy_heads(&s.p).await.unwrap(), both);
+    let v = d.change(&s.p, writers).await;
+    assert_eq!(d.policy.policy_heads(&s.p).await.unwrap(), vec![v]);
+}
+
+/// During a hold no version of a person is decided, so no removal's cut is made of them.
+#[tokio::test]
+async fn pc9_no_cut_is_made_during_a_hold() {
+    let s = setup().await;
+    let d = Device::new(&s.pp, &s.pp.k3).await;
+    d.take(&[s.pv_wire()]).await;
+    let (_, bw) = s.bob.data(&s.pv, &oid(&n("/bob"), "x"), b"1").await;
+    d.take(&[bw]).await;
+    d.fresh().await;
+    let own = d.change(&s.p, body(&[&s.pp.bob])).await;
+    let bob = n("/bob");
+    let bound = CutBound {
+        held_before_ms: None,
+        upto: vec![(
+            super::authority::stream(&s.pp.bob, &s.p.pid, 0),
+            u64::MAX >> 1,
+        )],
+    };
+    let cut = d
+        .policy
+        .removal_cut(&s.p, &bob, bound.clone())
+        .await
+        .unwrap();
+    assert!(!cut.cuts.is_empty());
+    let pen = Pen::new(&s.pp.k1);
+    let po = oid(&n("/o"), "photos");
+    let (cp, cw) = pen.pol(&po, vec![s.pv.clone()], &body(&[&s.pp.bob])).await;
+    let listed = full(&pen.objects, &cp);
+    d.adopt(revoking(&s.pp.o_root, 2, &s.pp.k2, &[listed]));
+    assert!(d.policy.on_hold(&s.p).await.unwrap());
+    // A change that cuts nothing goes through; a cut waits.
+    let e = d.policy.removal_cut(&s.p, &bob, bound.clone()).await;
+    assert!(is(&e.unwrap_err(), RetryLater, 39));
+    assert_eq!(d.policy.merge_base(&s.p).await.unwrap().0, vec![own]);
+    d.take(&[cw]).await;
+    assert!(!d.policy.on_hold(&s.p).await.unwrap());
+    assert!(d.policy.removal_cut(&s.p, &bob, bound).await.is_ok());
+}
+
 /// A2: what a fresh fetch opened stays open across a restart, for what was admitted before it
 /// alone, and only while the context held is no older than the one it answered.
 #[tokio::test]
@@ -351,6 +414,15 @@ async fn pc9_the_gate_outlives_a_restart() {
     d.keyring = keyring;
     let d = d.restart(certs).await;
     assert!(base(&d).await.is_empty());
+    // An answer of that older version is no fresh one, and opens nothing for later.
+    let began = d.policy.fetching();
+    assert!(!d.policy.refreshed(&n("/o"), &began, 1));
+    d.adopt(context(&s.pp.o_root, 2));
+    assert_eq!(
+        base(&d).await,
+        vec![s.pv.clone()],
+        "as it was opened before"
+    );
 }
 
 /// A revoked key's policy version whose step 2 passes again (a renewed certificate) is in

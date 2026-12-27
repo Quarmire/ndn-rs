@@ -551,6 +551,7 @@ async fn al5_stale_lists_and_let_go() {
                 held_before_ms: None,
                 upto,
             },
+            &[],
         )
         .await
         .unwrap();
@@ -596,7 +597,7 @@ async fn al5_let_go_goes_below_a_head_that_may_not_be_merged() {
     };
     let g = phone
         .access
-        .let_go(&p, &w.ns("carol"), bound)
+        .let_go(&p, &w.ns("carol"), bound, &[])
         .await
         .unwrap();
     let env = envelope(&phone.wire(g.policy.name())).unwrap();
@@ -606,6 +607,119 @@ async fn al5_let_go_goes_below_a_head_that_may_not_be_merged() {
     assert_eq!(listed(&phone, g.version.name()).await, vec![w.ns("bob")]);
     let m = phone.policy.members(&p).await.unwrap();
     assert!(m.removed.contains(&w.ns("carol")));
+}
+
+fn nothing_of(p: &ndn_policy::PolicyId) -> CutBound {
+    CutBound {
+        held_before_ms: None,
+        upto: vec![(
+            ndn_signer::StreamKey {
+                key_digest: [1; 32],
+                pid: p.pid.clone(),
+                lane: 0,
+            },
+            0,
+        )],
+    }
+}
+
+/// Whoever another of the owner's devices let go, by a removal or a list alone, gets no new key
+/// from a device that may not merge that change yet.
+#[tokio::test]
+async fn al5_let_go_gives_nobody_let_go_elsewhere_a_key() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop
+        .create("photos", &[w.ns("mallory"), w.ns("bob")])
+        .await;
+    let all = ["bob", "carol", "mallory", "dave"].map(|x| w.ns(x));
+    let access = &laptop.access;
+    access.create_list(&p, readers(&all)).await.unwrap();
+    tablet.take(&laptop, &w.ns("alice")).await;
+    let phone = w.device("alice", "phone").await;
+    phone.take(&laptop, &w.ns("alice")).await;
+    // The tablet removes Bob, and lists Dave no more.
+    let t = &tablet.access;
+    t.let_go(&p, &w.ns("bob"), nothing_of(&p), &[])
+        .await
+        .unwrap();
+    t.change_list(&p, readers(&[w.ns("carol"), w.ns("mallory")]))
+        .await
+        .unwrap();
+    assert!(phone.sync(&tablet, &w.ns("alice")).await.is_empty());
+    let g = phone
+        .access
+        .let_go(&p, &w.ns("mallory"), nothing_of(&p), &[])
+        .await
+        .unwrap();
+    assert_eq!(listed(&phone, g.version.name()).await, vec![w.ns("carol")]);
+    assert_eq!(
+        packets(&phone, g.version.name()).len(),
+        2,
+        "hers and Alice's"
+    );
+    assert_eq!(persons(&g.pending), set(&[w.ns("bob"), w.ns("dave")]));
+}
+
+/// A removal that would lose what the person wrote and this device cannot judge yet is signed
+/// only once the owner agreed to it by name.
+#[tokio::test]
+async fn al5_let_go_loses_no_version_unasked() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, pv) = laptop.create("photos", &[w.ns("bob")]).await;
+    let bob = w.device("bob", "phone").await;
+    bob.take(&laptop, &w.ns("alice")).await;
+    let root = ndn_object::ObjectRoot([3; 16]);
+    let v1 = bob
+        .put(
+            &pv,
+            Some(sealed_oid(root)),
+            Vec::new(),
+            Value::Plain(bytes::Bytes::from_static(b"1")),
+        )
+        .await
+        .unwrap();
+    let v2 = bob
+        .put(
+            &pv,
+            Some(sealed_oid(root)),
+            Vec::new(),
+            Value::Plain(bytes::Bytes::from_static(b"2")),
+        )
+        .await
+        .unwrap();
+    // Only the second is here: it names the first.
+    laptop.policy.admit(bob.wire(v2.name())).await.unwrap();
+    let e = envelope(&bob.wire(v2.name())).unwrap();
+    let stream = ndn_signer::StreamKey {
+        key_digest: e.signer,
+        pid: pv.pid(),
+        lane: e.lane,
+    };
+    let bound = CutBound {
+        held_before_ms: None,
+        upto: vec![(stream, e.seq)],
+    };
+    let refused = laptop
+        .access
+        .let_go(&p, &w.ns("bob"), bound.clone(), &[])
+        .await;
+    assert_reason(refused, RetryLater, 69);
+    assert!(laptop.policy.members(&p).await.unwrap().removed.is_empty());
+    let cut = laptop
+        .policy
+        .removal_cut(&p, &w.ns("bob"), bound.clone())
+        .await;
+    let left = cut.unwrap().left_out;
+    assert_eq!(left, vec![v1.name().clone()]);
+    let access = &laptop.access;
+    (access.let_go(&p, &w.ns("bob"), bound, &left).await).unwrap();
+    assert_eq!(
+        laptop.policy.members(&p).await.unwrap().removed,
+        vec![w.ns("bob")]
+    );
 }
 
 /// al5's second half: a list version Alice's offline laptop wrapped to her old key reaches

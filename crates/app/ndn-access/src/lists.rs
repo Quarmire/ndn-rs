@@ -285,27 +285,41 @@ impl Access {
     }
 
     /// `let_go`: one policy change carrying `person`'s removal and a list without them.
+    ///
+    /// `leave_out`: the versions of theirs the owner agreed to lose, of those
+    /// `Policy::removal_cut` reports as left out. A standing removal is never cut again, so
+    /// while any other is left out nothing is signed (`RetryLater` 69).
+    ///
+    /// The list names nobody a head's removal names or a head's list lacks, also of a head that
+    /// may not be merged: whoever was let go there gets no new key. A reader left out that way
+    /// is in `Changed::pending` (`AskOwner` 67), for the next `change_list`.
     pub async fn let_go(
         &self,
         p: &PolicyId,
         person: &Name,
         bound: CutBound,
+        leave_out: &[Name],
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
         let heads = self.base(p).await?;
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
-        let readers: Vec<Reader> = if parents.is_empty() {
+        let mut readers: Vec<Reader> = if parents.is_empty() {
             Vec::new()
         } else {
-            self.readers_of(&heads)
-                .await?
-                .agreed
-                .into_iter()
-                .filter(|r| &r.person != person)
-                .collect()
+            self.readers_of(&heads).await?.agreed
         };
+        readers.retain(|r| &r.person != person);
+        let still = self.readers_everywhere(p).await?;
+        let (readers, dropped): (Vec<Reader>, Vec<Reader>) =
+            (readers.into_iter()).partition(|r| still.contains(&r.person));
         let cut = self.policy.removal_cut(p, person, bound).await?;
+        let lost: Vec<&Name> = (cut.left_out.iter())
+            .filter(|n| !leave_out.contains(n))
+            .collect();
+        if !lost.is_empty() {
+            return Err(refusal::left_out(person, &lost));
+        }
         let mut rid = [0u8; 16];
         getrandom::getrandom(&mut rid)
             .map_err(|e| refusal::local(format_args!("the system random source failed ({e})")))?;
@@ -314,15 +328,48 @@ impl Access {
             rid,
             cuts: cut.cuts,
         };
-        self.change_with(p, &heads, &readers, own, parents, None, move |b| {
+        let edit = move |b: &mut PolicyBody| {
             // A removed person is no writer of the version that removes them.
             b.writers.retain(|w| *w != removal.person);
             b.removes.push(removal);
             b.removes
                 .sort_by(|x, y| (&x.person, x.rid).cmp(&(&y.person, y.rid)));
             Ok(())
-        })
-        .await
+        };
+        let mut changed = self
+            .change_with(p, &heads, &readers, own, parents, None, edit)
+            .await?;
+        let confirm = dropped
+            .iter()
+            .map(|r| (r.person.clone(), refusal::confirm(&r.person)));
+        changed.pending.extend(confirm);
+        Ok(changed)
+    }
+
+    /// Whom every list the heads of `p` name lists and no head removes without lifting it; the
+    /// readers of a list that does not open here are not known, so they are nobody.
+    async fn readers_everywhere(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
+        let heads = self.heads(p).await?;
+        let mut out: Option<BTreeSet<Name>> = None;
+        for acl in Access::acls(&heads) {
+            let of: BTreeSet<Name> = match acl.map(|a| ListName::parse(&a)).transpose()? {
+                None => BTreeSet::new(),
+                Some(a) => match self.open_list(&a, |_| refusal::grant_missing("")).await {
+                    Ok(Got::Yes((_, _, rl))) => {
+                        rl.readers.iter().map(|e| e.person.clone()).collect()
+                    }
+                    Ok(Got::Want(_)) | Err(_) => BTreeSet::new(),
+                },
+            };
+            out = Some(match out {
+                None => of,
+                Some(all) => all.intersection(&of).cloned().collect(),
+            });
+        }
+        let removed = self.policy.members(p).await?.removed;
+        let mut out = out.unwrap_or_default();
+        out.retain(|r| !removed.contains(r));
+        Ok(out)
     }
 
     /// Open this person's packet under every `P_ACL` the heads name (L2: a device that has

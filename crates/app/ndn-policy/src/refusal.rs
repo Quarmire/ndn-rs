@@ -194,6 +194,19 @@ pub(crate) fn refresh_first(pid: &Name) -> Refused {
     )
 }
 
+/// `RetryLater` 39: a removal's cut asked for while the policy is on hold.
+pub(crate) fn cut_on_hold(pid: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        39,
+        format!(
+            "the policy {pid} is on hold until the versions a revocation lists are here, and a \
+             cut made now would keep nothing the person wrote; fetch what Policy::wanted names, \
+             then remove them again"
+        ),
+    )
+}
+
 /// `FixLocal` 34: a revocation source cannot read.
 pub(crate) fn source_unreadable(why: impl std::fmt::Display) -> Refused {
     refused(

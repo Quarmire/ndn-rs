@@ -195,7 +195,8 @@ change a verdict, or now while something waits for no Name.
   host calls `refreshed` with the version it holds. **Any other host** must fetch past its own
   publisher and caches, or the device answers itself and the gate protects nothing.
   `change` merges, in canonical Name order, ≤ 8 versions that fit one: the newest in-force ones
-  that may be merged, those no other such version comes after. A head that may not be merged so
+  that may be merged, those no other such version comes after, and every head that may be: one
+  left out would stay a head for good. A head that may not be merged so
   holds back no change: the new version goes below it, to what it was made from, and stands
   beside it with nothing of it; removals count at once, and a change after the next fetch merges
   both. Only when no version may be merged and one is in force or may come to be (on hold, step 2
@@ -489,6 +490,7 @@ cache and what versions wait for are in memory.
 | 4 open reservations (ledger) | `RetryLater` 36 |
 | a packet's signer not provable yet (`authenticate_packet`; names what to fetch) | `RetryLater` 37 |
 | `change` while versions of the policy are or may come in force and none may be merged (A2) | `RetryLater` 38 |
+| `removal_cut` while the policy is on hold: no version of the person is decided, and the cut would keep none (C4) | `RetryLater` 39 |
 | claim lapsed (ledger) | `FixLocal` 32 |
 | stream exhausted (ledger) | `FixLocal` 33 |
 | revocation source unreadable | `FixLocal` 34 |

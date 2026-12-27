@@ -2085,7 +2085,11 @@ impl Policy {
         let moved = {
             let mut st = self.st();
             let gate = st.gate.entry(owner.clone()).or_default();
-            let new = (gate.0.max(began.at), gate.1.max(version));
+            // This device knew a newer context once: an older answer is no fresh one.
+            if version < gate.1 {
+                return false;
+            }
+            let new = (gate.0.max(began.at), version);
             (std::mem::replace(gate, new) != new).then_some(new)
         };
         if let Some((at, version)) = moved {
@@ -2845,9 +2849,9 @@ impl Policy {
     /// versions that may be merged. One may that this device signed, or that was admitted before
     /// the last fresh fetch of `O`'s context began ([`refreshed`](Self::refreshed)), and whose
     /// key no held checkpoint covers; the newest are those no other such version comes after,
-    /// through whatever lies between. So a head that may not be merged, a thief's perhaps, holds
-    /// back no change: what it was made from is changed instead, beside it. Canonical order,
-    /// ≤ 8, while the union fits.
+    /// through whatever lies between, and any head: a head left out would stay one for good. So
+    /// a head that may not be merged, a thief's perhaps, holds back no change: what it was made
+    /// from is changed instead, beside it. Canonical order, ≤ 8, while the union fits.
     pub async fn merge_base(
         &self,
         p: &PolicyId,
@@ -2881,6 +2885,7 @@ impl Policy {
         }
         let mut eligible: Vec<(VersionName, Arc<PolicyBody>)> =
             may.into_values().flatten().collect();
+        let heads: BTreeSet<VersionName> = self.heads_of(p).into_iter().collect();
         {
             let st = self.st();
             let up = |n: &Name| st.vers.get(n).into_iter().flat_map(|v| v.parents.clone());
@@ -2892,7 +2897,7 @@ impl Policy {
                     below.insert(n);
                 }
             }
-            eligible.retain(|(v, _)| !below.contains(v.name()));
+            eligible.retain(|(v, _)| heads.contains(v) || !below.contains(v.name()));
         }
         eligible.sort_by(|a, b| a.0.cmp(&b.0));
         let mut parents: Vec<VersionName> = Vec::new();

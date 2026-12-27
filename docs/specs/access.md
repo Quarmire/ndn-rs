@@ -115,8 +115,14 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
   `AskOwner` 38) or a key Name its `A_READERS` records is revoked in that person's newest held
   context: Name comparisons only. `refresh_targets()` lists the persons whose contexts must be
   refreshed at least once per `REFRESH` (600 s), off the seal path; the pin-7 service runs it.
-- **`let_go(p, person, bound)`**: one policy change carrying `person`'s `P_REMOVE` entry (from
-  `removal_cut`) and `P_ACL` = a new list version without them.
+- **`let_go(p, person, bound, leave_out)`**: one policy change carrying `person`'s `P_REMOVE`
+  entry (from `removal_cut`) and `P_ACL` = a new list version without them. A standing entry is
+  never cut again, so while `removal_cut` reports a version left out that `leave_out` doesn't
+  name nothing is signed (`RetryLater` 69): the host calls `removal_cut` first, shows the owner
+  what would be lost, and passes on what they agreed to. The new list names only whom every
+  head's list names, and nobody a head's removal names, also of a head that may not be merged
+  yet ([policy.md](policy.md) A2) or whose list doesn't open here: whoever was let go there gets
+  no new key. The readers left out so are in `Changed.pending` (`AskOwner` 67).
 
 ## 5. Re-key on device revocation (RK1–RK7)
 
@@ -220,7 +226,7 @@ malformed access wire or a bound broken; 67 `seal-tampered`; 69 `forget` not all
 critical `ACL` field. `RetryLater` 64 too few fresh proofs; 65 heads name different lists; 66
 stale list; 67 not held yet (or a reader not refreshed); 68 nothing may be merged yet
 ([policy.md](policy.md) A2): a change of a list goes below a head that may not be merged, and
-names what that one was made from.
+names what that one was made from; 69 `let_go` would lose versions the owner didn't agree to.
 `AskOwner` 64 `seal-not-a-reader`; 65 not the owner; 66 no list; 67 confirm; 68 recorded key
 not current. `FixLocal` 64 this device failed. Passed through: ndn-security's `enc-*`,
 `unwrap-*` (`AskOwner` 8, `FixRequest` 14, 15, `RetryLater` 2, `UseOtherDevice` 1) and M4's

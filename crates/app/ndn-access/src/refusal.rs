@@ -189,6 +189,23 @@ pub(crate) fn refresh_first(pid: &ndn_packet::Name) -> Refused {
     )
 }
 
+/// `RetryLater` 69: a removal would leave out versions of the person that may count.
+pub(crate) fn left_out(person: &ndn_packet::Name, names: &[&ndn_packet::Name]) -> Refused {
+    let shown: Vec<String> = names.iter().take(4).map(ToString::to_string).collect();
+    refused(
+        NextStep::RetryLater,
+        69,
+        format!(
+            "{} versions {person} may have written are not judged or not held yet, and removing \
+             them now would lose those for everyone ({}{}); fetch what is missing and try again, \
+             or give let_go the names Policy::removal_cut lists to leave them out",
+            names.len(),
+            shown.join(", "),
+            if names.len() > 4 { ", …" } else { "" },
+        ),
+    )
+}
+
 /// `RetryLater` 67: something this call needs is not held here yet (a reader's context or
 /// key certificate, the policy); names what to fetch.
 pub(crate) fn not_held(want: &[ndn_packet::Name]) -> Refused {
