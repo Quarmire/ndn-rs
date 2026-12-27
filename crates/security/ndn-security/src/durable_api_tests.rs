@@ -551,6 +551,33 @@ async fn sc1_a_walk_vouches_for_no_other_context_s_certificate() {
     assert!(w.certs.holds_vouched(&own.name));
 }
 
+/// A chain of issuers longer than the walk follows is authentic to nobody: the walk refuses
+/// every packet under it, so it must not decide one.
+#[tokio::test]
+async fn sc1_a_chain_the_walk_does_not_follow_decides_nothing() {
+    // The walk ends at the root as its fifth key, so with two of the thief's between.
+    for (between, follows) in [(2, true), (3, false), (5, false)] {
+        let w = World::new();
+        // An old key of the device, vouched for, and the thief's below it, each certifying the
+        // next.
+        let mut above = Key::new("/home/bob/member/d/KEY/old", 50);
+        w.certs.insert(above.certified_by(&w.root));
+        for i in 0..between {
+            let next = Key::new(&format!("/home/bob/member/d/KEY/t{i}"), 51 + i);
+            assert!(w.certs.insert_unverified(next.certified_by(&above)));
+            above = next;
+        }
+        let new = Key::new("/home/bob/member/d/KEY/new", 60);
+        let forged = new.certified_by_v(&above, 9);
+        assert!(w.certs.insert_unverified(forged.clone()));
+        assert_eq!(w.v.is_genuine(&forged), follows, "{between} between");
+        let data = new.data("/home/bob/member/d/x", b"x");
+        let a = w.v.authenticate_durable(&data).await;
+        assert_eq!(a.decided, follows, "{between}: {}", verdict(&a.result));
+        assert_eq!(matches!(a.result, ValidationResult::Valid(_)), follows);
+    }
+}
+
 /// The lapse of a key whose role needs a cut: told with the key that verified the packet, a
 /// forged renewal aside; none for a key the context revokes with a cut.
 #[tokio::test]

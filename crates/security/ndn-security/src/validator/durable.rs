@@ -538,7 +538,8 @@ impl super::Validator {
     }
 
     /// [`Self::is_authentic`], `depth` hops above the first certificate, each
-    /// certificate followed once (`seen`).
+    /// certificate followed once (`seen`). No further than the walk follows
+    /// ([`max_chain`](Self::with_keyring)): it refuses every packet under a longer chain.
     fn climbs(
         &self,
         ctx: &SignedTrustContext,
@@ -551,7 +552,8 @@ impl super::Validator {
         else {
             return false;
         };
-        if depth >= MAX_CHAIN || key_name_of(issuer) == cert.key_name() {
+        // The walk looks for the issuer one hop on.
+        if depth + 1 >= self.max_chain || key_name_of(issuer) == cert.key_name() {
             return false;
         }
         // The walk's own rule for a certificate hop, so that what is authentic here is never
@@ -572,7 +574,30 @@ impl super::Validator {
         self.cert_cache
             .all_with_kind(issuer)
             .iter()
-            .any(|(up, vouched)| by(up) && (*vouched || self.climbs(ctx, up, depth + 1, seen)))
+            .any(|(up, vouched)| {
+                by(up)
+                    && if *vouched {
+                        self.ends(ctx, up, depth + 1)
+                    } else {
+                        self.climbs(ctx, up, depth + 1, seen)
+                    }
+            })
+    }
+
+    /// Whether the walk, `depth` hops up at `cert`, reaches the end of what is
+    /// held above it: an anchor, or an issuer not held, for which it waits.
+    fn ends(&self, ctx: &SignedTrustContext, cert: &Certificate, depth: usize) -> bool {
+        let mut issuer = cert.issuer.clone();
+        for _ in depth + 1..self.max_chain {
+            let Some(i) = issuer.filter(|i| ctx.anchor_for(i).is_none()) else {
+                return true;
+            };
+            let Some((up, _)) = self.cert_cache.resolve(&i) else {
+                return true;
+            };
+            issuer = up.issuer;
+        }
+        false
     }
 
     /// Authenticate Data by the durable rule for a layer that judges
