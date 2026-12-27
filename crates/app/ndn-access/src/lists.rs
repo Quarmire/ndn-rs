@@ -37,6 +37,9 @@ pub struct Changed {
     pub pending: Vec<(Name, Refused)>,
     /// History packets left for `wrap_pending` (L4).
     pub history_pending: u32,
+    /// Readers `change_list` lists though a current list had dropped them: show the owner
+    /// before anyone relies on the new list.
+    pub added_again: Vec<Name>,
 }
 
 /// L5: the readers of `p`'s current lists.
@@ -265,12 +268,47 @@ impl Access {
                 p.pid
             )));
         }
+        self.none_removed(p, &readers).await?;
         let own = self.own_current().await?;
         self.change_with(p, &heads, &readers, own, Vec::new(), None, |_| Ok(()))
             .await
     }
 
-    /// L2: a new list version of `p` with exactly `readers`, a fresh CK and tag key.
+    /// No reader of a new list is named by a head's removal that no readmit lifts (`AskOwner`
+    /// 69): who was let go gets a key again only once the owner lets them back.
+    async fn none_removed(&self, p: &PolicyId, readers: &[Reader]) -> Result<(), Refused> {
+        let removed = self.policy.members(p).await?.removed;
+        match readers.iter().find(|r| removed.contains(&r.person)) {
+            Some(r) => Err(refusal::was_let_go(&r.person)),
+            None => Ok(()),
+        }
+    }
+
+    /// Those of `readers` a current list of `p` lacks though another current one, or one it
+    /// supersedes, listed them.
+    async fn added_again(&self, p: &PolicyId, readers: &[Reader]) -> Result<Vec<Name>, Refused> {
+        let mut now: Vec<BTreeSet<Name>> = Vec::new();
+        let mut ever: BTreeSet<Name> = BTreeSet::new();
+        for acl in Access::acls(&self.heads(p).await?).into_iter().flatten() {
+            let a = ListName::parse(&acl)?;
+            if let Ok(Got::Yes((_, _, rl))) =
+                self.open_list(&a, |_| refusal::grant_missing("")).await
+            {
+                let of: BTreeSet<Name> = rl.readers.iter().map(|e| e.person.clone()).collect();
+                ever.extend(of.iter().cloned());
+                ever.extend(self.superseded_readers(&a).await?);
+                now.push(of);
+            }
+        }
+        Ok((readers.iter().map(|r| &r.person))
+            .filter(|r| ever.contains(*r) && now.iter().any(|of| !of.contains(*r)))
+            .cloned()
+            .collect())
+    }
+
+    /// L2: a new list version of `p` with exactly `readers`, a fresh CK and tag key. Refused for
+    /// a reader somebody let go (`AskOwner` 69); one only another list dropped is taken, and
+    /// named in [`Changed::added_again`].
     pub async fn change_list(
         &self,
         p: &PolicyId,
@@ -280,15 +318,26 @@ impl Access {
         let heads = self.base(p).await?;
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
-        self.change_with(p, &heads, &readers, own, parents, None, |_| Ok(()))
-            .await
+        self.none_removed(p, &readers).await?;
+        let added_again = self.added_again(p, &readers).await?;
+        let changed = self
+            .change_with(p, &heads, &readers, own, parents, None, |_| Ok(()))
+            .await?;
+        Ok(Changed {
+            added_again,
+            ..changed
+        })
     }
 
     /// `let_go`: one policy change carrying `person`'s removal and a list without them.
     ///
-    /// `leave_out`: the versions of theirs the owner agreed to lose, of those
-    /// `Policy::removal_cut` reports as left out. A standing removal is never cut again, so
-    /// while any other is left out nothing is signed (`RetryLater` 69).
+    /// First the host looks at what is still owed of the collection (ndn-notice's
+    /// `Status::owed`), which this device can't know of, and calls `Policy::removal_cut` with
+    /// this `bound`; it shows the owner its `left_out` and `dropped`: those versions are lost to
+    /// everyone. `leave_out`: the ones of `left_out` the owner agreed to lose. A standing
+    /// removal is never cut again, so while any other is left out nothing is signed
+    /// (`RetryLater` 69). What is `dropped` is only reported: a writer with more streams than
+    /// a cut has room for could otherwise never be removed.
     ///
     /// The list names nobody a head's removal names or a head's list lacks, also of a head that
     /// may not be merged: whoever was let go there gets no new key. A reader left out that way
@@ -464,6 +513,7 @@ impl Access {
             policy,
             pending,
             history_pending,
+            added_again: Vec::new(),
         })
     }
 
@@ -653,9 +703,15 @@ impl Access {
             Got::Want(w) => return Err(refusal::not_held(&w)),
         };
         let claim = self.claim(&pv.pid()).await?;
-        let mut pending = Vec::new();
+        let removed = self.policy.members(p).await?.removed;
+        let (gone, listed): (Vec<_>, Vec<_>) =
+            (rl.readers.iter()).partition(|e| removed.contains(&e.person));
+        let mut pending: Vec<(Name, Refused)> = gone
+            .iter()
+            .map(|e| (e.person.clone(), refusal::was_let_go(&e.person)))
+            .collect();
         let mut drafts = Vec::new();
-        for e in &rl.readers {
+        for e in &listed {
             let current = match self.keys.current(&e.person).await {
                 KeyAnswer::Key(k) => k,
                 KeyAnswer::Unproven(w) => {
@@ -698,7 +754,7 @@ impl Access {
         self.put(drafts).await?;
         let mut budget = HISTORY_MAX;
         let mut history_pending = 0;
-        for e in &rl.readers {
+        for e in listed {
             if e.from == From::Now || e.key.is_empty() {
                 continue;
             }
@@ -718,6 +774,7 @@ impl Access {
             policy: pv,
             pending,
             history_pending,
+            added_again: Vec::new(),
         })
     }
 
@@ -771,6 +828,17 @@ impl Access {
                 .collect(),
             Got::Want(w) => return Ok(Got::Want(w)),
         };
+        let before = self.superseded_readers(a).await?;
+        let added = set
+            .keys()
+            .filter(|p| !before.contains(*p))
+            .cloned()
+            .collect();
+        Ok(Got::Yes((set, added)))
+    }
+
+    /// The readers of the list versions `a` supersedes, as [`Self::list_readers`] walks them.
+    async fn superseded_readers(&self, a: &ListName) -> Result<BTreeSet<Name>, Refused> {
         let mut before: BTreeSet<Name> = BTreeSet::new();
         let mut queue: Vec<Name> = self
             .envelope_of(&a.name())?
@@ -796,12 +864,7 @@ impl Access {
                 }
             }
         }
-        let added = set
-            .keys()
-            .filter(|p| !before.contains(*p))
-            .cloned()
-            .collect();
-        Ok(Got::Yes((set, added)))
+        Ok(before)
     }
 
     /// L7: whether `p`'s current list is stale (any current list, when heads disagree).

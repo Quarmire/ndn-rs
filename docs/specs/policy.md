@@ -273,11 +273,15 @@ change a verdict, or now while something waits for no Name.
   `FixRequest` 42; neither `held_before_ms` nor `upto` → `FixRequest` 42). Only versions
   `judge` finds `Valid`, or refuses for their key's ended certificate alone (§4a), are kept.
   `RemovalCut.left_out` lists what is not kept though it may count: held versions still
-  `Unproven`, and `WPREV` Names not held; the host shows them before the owner signs. Of several
-  copies at one Name it takes the one a standing removal's tip names. Per stream, kept data versions of the person under `p` that no other
+  `Unproven`, and `WPREV` Names not held. The host looks first at what is still owed
+  (ndn-notice's `Status.owed`), which no cut can know of, and shows the owner `left_out` and
+  `dropped` before they sign. Of several
+  copies at one Name it takes the one a standing removal's tip names. Per stream, kept data
+  versions of the person under `p` that no other
   kept version names by `WPREV` are tips; runs = [1, tip wseq], coalesced. If the entry would
   break the wire bounds, tips are dropped lowest `WSEQ` first, then streams lowest key digest
-  first; `RemovalCut.dropped` names them, and what is dropped is refused.
+  first; `RemovalCut.dropped` names them, and what is dropped is refused. It is reported and
+  never refuses the removal: a writer must not make itself irremovable by writing much.
 - **C5** `KeepPolicy` stays `Everything` in stage 3.
 
 ## 4a. What a removal keeps outlives the certificate

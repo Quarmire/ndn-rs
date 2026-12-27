@@ -679,6 +679,11 @@ impl Policy {
     /// streams past the wire's room are dropped and named. A bound with neither
     /// `held_before_ms` nor `upto` bounds nothing: `FixRequest` 42. While `p` is on hold no
     /// version of theirs is decided, and a cut made then would keep none: `RetryLater` 39.
+    ///
+    /// The host looks first at what is still owed of the collection (ndn-notice's
+    /// `Status::owed`), and shows the owner `left_out` and `dropped` before they sign: those
+    /// versions are lost to everyone. Neither refuses the removal here, or a writer could make
+    /// itself irremovable.
     pub async fn removal_cut(
         &self,
         p: &PolicyId,

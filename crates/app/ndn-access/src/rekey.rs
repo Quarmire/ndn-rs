@@ -262,7 +262,11 @@ impl Access {
                     }
                 }
             }
-            work.push((p, heads, tops, intersect(&sets, &added)));
+            let removed = self.policy.members(&p).await?.removed;
+            let mut readers = intersect(&sets, &added);
+            readers.agreed.retain(|r| !removed.contains(&r.person));
+            readers.confirm.retain(|r| !removed.contains(&r.person));
+            work.push((p, heads, tops, readers));
         }
         let mut out = Vec::new();
         for (p, heads, tops, readers) in work {

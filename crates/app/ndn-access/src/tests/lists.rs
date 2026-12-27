@@ -662,6 +662,53 @@ async fn al5_let_go_gives_nobody_let_go_elsewhere_a_key() {
     assert_eq!(persons(&g.pending), set(&[w.ns("bob"), w.ns("dave")]));
 }
 
+/// A list gives nobody a key whom a removal in any head names, until it is lifted; one only a
+/// list dropped may be listed again, and is told.
+#[tokio::test]
+async fn al5_change_list_gives_nobody_let_go_a_key() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[w.ns("bob")]).await;
+    let all = ["bob", "carol", "dave"].map(|x| w.ns(x));
+    let access = &laptop.access;
+    access.create_list(&p, readers(&all)).await.unwrap();
+    tablet.take(&laptop, &w.ns("alice")).await;
+    let phone = w.device("alice", "phone").await;
+    phone.take(&laptop, &w.ns("alice")).await;
+    let t = &tablet.access;
+    t.let_go(&p, &w.ns("bob"), nothing_of(&p), &[])
+        .await
+        .unwrap();
+    t.change_list(&p, readers(&[w.ns("carol")])).await.unwrap();
+    assert!(phone.sync(&tablet, &w.ns("alice")).await.is_empty());
+    let packets_now = || phone.versions(&key_list_prefix(&w.ns("alice"), &crate::wire::lid_of(&p)));
+    let before = packets_now().len();
+    let refused = phone.access.change_list(&p, readers(&all)).await;
+    let e = refused.as_ref().unwrap_err().clone();
+    assert!(e.why.contains("/bob") && e.why.contains("let go") && e.why.contains("lift"));
+    assert_reason(refused, AskOwner, 69);
+    assert_eq!(packets_now().len(), before, "nothing was signed");
+    let again = readers(&[w.ns("carol"), w.ns("dave"), w.ns("mallory")]);
+    let c = phone.access.change_list(&p, again).await.unwrap();
+    assert_eq!(c.added_again, vec![w.ns("dave")], "Mallory is new");
+    // The device that dropped him merges both and lists him: told there too.
+    let c = t
+        .change_list(&p, readers(&[w.ns("carol"), w.ns("dave")]))
+        .await;
+    assert_eq!(c.unwrap().added_again, vec![w.ns("dave")]);
+    // Lifted, Bob may read again.
+    let (_, mut body) = tablet.policy.merge_base(&p).await.unwrap();
+    body.readmits = vec![ndn_policy::Readmit {
+        person: w.ns("bob"),
+        rid: body.removes[0].rid,
+        from: Vec::new(),
+    }];
+    let claim = tablet.claim(&p.pid).await;
+    tablet.policy.change(&claim, &p, body).await.unwrap();
+    t.change_list(&p, readers(&all)).await.unwrap();
+}
+
 /// A removal that would lose what the person wrote and this device cannot judge yet is signed
 /// only once the owner agreed to it by name.
 #[tokio::test]

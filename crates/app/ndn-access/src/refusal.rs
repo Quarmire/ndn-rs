@@ -252,6 +252,18 @@ pub(crate) fn confirm(person: &ndn_packet::Name) -> Refused {
     )
 }
 
+/// `AskOwner` 69: a reader a removal in force names.
+pub(crate) fn was_let_go(person: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        69,
+        format!(
+            "{person} was let go from this collection, so no list gives them a key; to let them \
+             back, lift the removal first (readmit them in the policy), then list them"
+        ),
+    )
+}
+
 /// `RetryLater` 2 (`enc-grant-missing`, ndn-security's reason): this device does not hold its
 /// person's current key.
 pub(crate) fn grant_missing(why: impl std::fmt::Display) -> Refused {

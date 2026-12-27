@@ -172,6 +172,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-access` | `AskOwner` 66 | no access list (`seal`) |
 | `ndn-access` | `AskOwner` 67 | `confirm`: a reader only some merged lists carry (L5, RK5) |
 | `ndn-access` | `AskOwner` 68 | a listed reader whose recorded key is empty or no longer current; `change_list` lists them again (L3) |
+| `ndn-access` | `AskOwner` 69 | a reader who was let go: lift the removal (readmit them) before listing them |
 | `ndn-access` | `RetryLater` 2, `UseOtherDevice` 1 | ndn-security's `enc-grant-missing` (L1, L2) and a history list version no key here opens (L4) |
 | `ndn-access` | `FixLocal` 64 | this device failed: its random source, its own store, or it holds no context of its own person |
 
