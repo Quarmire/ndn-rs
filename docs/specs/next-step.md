@@ -175,11 +175,16 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-access` | `AskOwner` 69 | a reader who was let go: lift the removal (readmit them) before listing them |
 | `ndn-access` | `RetryLater` 2, `UseOtherDevice` 1 | ndn-security's `enc-grant-missing` (L1, L2) and a history list version no key here opens (L4) |
 | `ndn-access` | `FixLocal` 64 | this device failed: its random source, its own store, or it holds no context of its own person |
+| `ndn-notice` | `FixRequest` 96 | a malformed `NOTICE` or notice Name, or a bound broken |
+| `ndn-notice` | `FixRequest` 97 | a Name the announcer may not list, or an owner under `/localhost` or `/localhop` |
+| `ndn-notice` | `Upgrade` 96 | an unknown critical field in `NOTICE` |
+| `ndn-notice` | `AskOwner` 96 | this device may not announce in the collection |
+| `ndn-notice` | `FixLocal` 96 | this device's own notices, records or store failed, or were opened wrongly |
 
 Numbers are global per class. **32–63 in each class** belong to the refounding's object
 layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
-[policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); other modules
-take numbers below 32 or from 96.
+[policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); **96–127** to
+`ndn-notice` ([notice.md](notice.md)); other modules take numbers below 32 or from 128.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.
 

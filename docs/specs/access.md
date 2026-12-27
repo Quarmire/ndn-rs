@@ -253,8 +253,8 @@ refusals ([next-step.md](next-step.md) §6).
 - R3a closed by J1. R4b a writer that has not seen a list change seals under the previous
   list, which a removed reader opens. R4c a reader's device revocation makes lists naming them
   stale and writers wait until the owner re-versions (L7's refresh bounds the window). R4d
-  packets and list versions travel by notices (stage 5) or as held copies. R4f `P_ACL` may name
-  an unpublished list version. R4g new devices never receive retired keys, so history wrapped
+  is closed: packets and list versions travel by [notices](notice.md) and as held copies. R4f
+  `P_ACL` may name an unpublished list version. R4g new devices never receive retired keys, so history wrapped
   only to one is unreadable there. R4h hold proofs assume `k` honest lowest-ranked holders; a
   member may grind a device name; proofs are lost on restart. R4i `O`'s other devices open
   re-keyed lists only after `N+1` and their grant. R4j anything sealed through `agree` is outside
