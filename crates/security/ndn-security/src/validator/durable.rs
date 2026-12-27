@@ -13,7 +13,7 @@ use crate::cert_cache::{CertCache, Certificate};
 use crate::cert_name::{is_cert_name, is_reserved_non_cert, key_name_of};
 use crate::cut_manifest::{CutManifests, ManifestLookup};
 use crate::trust_context::{
-    RevocationCut, SignedTrustContext, public_key_digest, signed_region_digest,
+    Certifies, RevocationCut, SignedTrustContext, public_key_digest, signed_region_digest,
 };
 use crate::verifier::{VerifyOutcome, verify_public_key_signature};
 
@@ -528,6 +528,15 @@ impl super::Validator {
         self.climbs(ctx, cert, 0, &mut Vec::new())
     }
 
+    /// Whether what is held shows `cert` to be genuine: signed, up to an anchor
+    /// of the context governing its name or to a certificate vouched for, by
+    /// issuers that context lets certify it. Not whether it is accepted: it may
+    /// have ended, or an issuer be revoked. A certificate anyone served is
+    /// worth keeping, and giving to others, only when it is.
+    pub fn is_genuine(&self, cert: &Certificate) -> bool {
+        self.is_authentic(&self.keyring.context_for(&cert.name), cert)
+    }
+
     /// [`Self::is_authentic`], `depth` hops above the first certificate, each
     /// certificate followed once (`seen`).
     fn climbs(
@@ -542,15 +551,19 @@ impl super::Validator {
         else {
             return false;
         };
-        if depth >= MAX_CHAIN
-            || key_name_of(issuer) == cert.key_name()
-            || !ctx.authorizes_certification(&cert.name, issuer)
-        {
+        if depth >= MAX_CHAIN || key_name_of(issuer) == cert.key_name() {
             return false;
         }
-        let under = |key: &[u8]| self.verified_sigs.verifies(cert.sig_type, region, sig, key);
+        // The walk's own rule for a certificate hop, so that what is authentic here is never
+        // refused there for its issuer.
+        let by = |up: &Certificate| {
+            ctx.certifies(&cert.name, issuer, &up.name) == Certifies::Yes
+                && self
+                    .verified_sigs
+                    .verifies(cert.sig_type, region, sig, &up.public_key)
+        };
         if let Some(anchor) = ctx.anchor_for(issuer) {
-            return under(&anchor.public_key);
+            return by(&anchor);
         }
         if seen.contains(&cert.name) {
             return false;
@@ -559,9 +572,7 @@ impl super::Validator {
         self.cert_cache
             .all_with_kind(issuer)
             .iter()
-            .any(|(up, vouched)| {
-                under(&up.public_key) && (*vouched || self.climbs(ctx, up, depth + 1, seen))
-            })
+            .any(|(up, vouched)| by(up) && (*vouched || self.climbs(ctx, up, depth + 1, seen)))
     }
 
     /// Authenticate Data by the durable rule for a layer that judges

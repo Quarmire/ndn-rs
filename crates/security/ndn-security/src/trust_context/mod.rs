@@ -1919,6 +1919,20 @@ impl SignedTrustContext {
             || (self.ca_endpoints.contains(&issuer_id) && subject.has_prefix(&self.namespace))
     }
 
+    /// Whether the key `issuer`, whose certificate (or anchor) is
+    /// `issuer_cert`, may certify `cert` under this context, or which of its
+    /// two rules refuses it: the one predicate of a certificate hop.
+    pub(crate) fn certifies(&self, cert: &Name, issuer: &Name, issuer_cert: &Name) -> Certifies {
+        if !self.authorizes_certification(cert, issuer) {
+            Certifies::NotAnIssuer
+        } else if self.schema_authoritative && !self.authorizes_hop(cert, issuer, Some(issuer_cert))
+        {
+            Certifies::NotBySchema
+        } else {
+            Certifies::Yes
+        }
+    }
+
     /// Whether this is an ambient context judging `/user/<x>` names by the
     /// shared-`/user` floor ([`user_floor_allows`]).
     pub(crate) fn has_shared_user_floor(&self) -> bool {
@@ -2543,6 +2557,16 @@ fn under_shared_user(name: &Name) -> bool {
         && comps[0].typ == ndn_packet::tlv_type::NAME_COMPONENT
         && comps[0].value.as_ref() == crate::self_certifying::PERSONAL_PREFIX
         && !crate::cert_name::is_key_component(&comps[1])
+}
+
+/// [`SignedTrustContext::certifies`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Certifies {
+    Yes,
+    /// [`SignedTrustContext::authorizes_certification`] refuses the issuer.
+    NotAnIssuer,
+    /// The authoritative schema refuses the hop.
+    NotBySchema,
 }
 
 /// The ambient context's shared-`/user` floor: `signer` (a key or

@@ -67,6 +67,7 @@ impl CaExchange for CaWire {
 struct Namespace {
     ca: Arc<CaState>,
     ca_cert: ndn_security::Certificate,
+    ca_key: Arc<dyn Signer>,
     context: Data,
     fingerprint: [u8; 32],
     _dir: tempfile::TempDir,
@@ -84,6 +85,7 @@ async fn namespace(policy: impl FnOnce(Name) -> Box<dyn ndn_cert::IssuancePolicy
         .unwrap();
     let ca_key = ca_key_name(&ns());
     let mgr = SecurityManager::new();
+    let ca_signer = pib.get_signer(&ca_key).unwrap();
     mgr.register_signer(ca_key.clone(), pib.get_signer(&ca_key).unwrap());
     mgr.cert_cache().insert(root.ca_cert.clone());
     let ca_cert = root.ca_cert.clone();
@@ -111,6 +113,7 @@ async fn namespace(policy: impl FnOnce(Name) -> Box<dyn ndn_cert::IssuancePolicy
     Namespace {
         ca: Arc::new(CaState::new(config, Arc::new(mgr))),
         ca_cert,
+        ca_key: ca_signer,
         context: Data::decode(root.init.context_data.raw().clone()).unwrap(),
         fingerprint: anchor_fingerprint(&root.init.anchor),
         _dir: dir,
@@ -366,6 +369,53 @@ async fn a_member_that_renews_before_expiry_keeps_its_data_accepted_across_the_o
     assert!(
         matches!(result, ValidationResult::Invalid(TrustError::Lapsed { .. })),
         "a member that did not renew was accepted past its certificate: {result:?}"
+    );
+}
+
+/// sc1 (SHAPES-DATA-CORE §13.5, CC1), under the generated schema: a device's old key certifies no
+/// new key of the same device. Its thief's certificate for the new key, with the real public key
+/// and a later NotBefore, decides nothing and is not genuine, before and beside the CA's.
+#[tokio::test]
+async fn sc1_an_old_key_of_the_device_certifies_no_new_one() {
+    let ns = namespace(role_policy).await;
+    let old = enroll(&ns, "member", "member-aa", "laptop", 1).await;
+    // Its new key, certified by the CA, as after the old one expired.
+    let name: Name = "/home/bob/member/laptop/KEY/2".parse().unwrap();
+    let key = Arc::new(Ed25519Signer::from_seed(&[2; 32], name.clone()));
+    let day = 86_400_000_000_000;
+    let from = cert_of(&old.cert).valid_from;
+    let certified = async |by: &dyn Signer, version: u64, from: u64| {
+        let at = name.clone().append("NDNCERT").append_version(version);
+        let wire =
+            ndn_security::encode_cert_data(&at, &key.public_key_bytes(), by, from, from + 30 * day)
+                .await
+                .unwrap();
+        Data::decode(wire).unwrap()
+    };
+    let new = Device {
+        keyring: Arc::clone(&old.keyring),
+        cert: certified(ns.ca_key.as_ref(), 1, from).await,
+        key: Arc::clone(&key) as Arc<dyn Signer>,
+    };
+    let genuine = cert_of(&new.cert);
+    let forged = cert_of(&certified(old.key.as_ref(), 2, from + day).await);
+    let certs = Arc::new(CertCache::new());
+    certs.insert(ns.ca_cert.clone());
+    certs.insert(cert_of(&old.cert));
+    let reader = Validator::with_keyring(Arc::clone(&new.keyring), Arc::clone(&certs), None, 5);
+    let data = signed_by(&new, "laptop");
+    assert!(certs.insert_unverified(forged.clone()));
+    let a = reader.authenticate_durable(&data).await;
+    assert!(!a.decided, "{:?}", a.result);
+    assert!(!reader.is_genuine(&forged));
+    assert!(reader.is_genuine(&genuine));
+    // Dropped with the walk, it no longer stands before the CA's.
+    assert!(certs.insert_unverified(genuine));
+    let a = reader.authenticate_durable(&data).await;
+    assert!(
+        a.decided && matches!(a.result, ValidationResult::Valid(_)),
+        "{:?}",
+        a.result
     );
 }
 

@@ -2508,8 +2508,9 @@ Additive API for a layer that judges revocation itself (SHAPES-DATA-CORE §13.3,
   judged by its certificate's end here either (§3.3.13): the cut decides alone. Never fetches: with
   `Pending`, `missing` names what to fetch.
   - **`decided`**: every certificate used is an anchor's, one vouched for, or one signed, up to
-    such a one, by issuers the context lets certify it (any person's vouched device can sign a
-    certificate for any key), or the packet was refused before any certificate was looked at.
+    such a one, by issuers the context lets certify it, its authoritative schema included (any
+    person's vouched device can sign a certificate for any key, and a device's old key one for its
+    new key), or the packet was refused before any certificate was looked at.
     `false`: nothing held decides it, and a refusal
     says nothing of the packet: a certificate anyone may serve can cause any error. The caller
     keeps the packet undecided and fetches the KeyLocator's certificate. An authentic

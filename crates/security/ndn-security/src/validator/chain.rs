@@ -7,6 +7,7 @@ use ndn_packet::{Data, Interest, KeyLocator, Name, SignatureType};
 use crate::cert_cache::Certificate;
 use crate::cert_name::{is_cert_name, is_cert_of, is_reserved_non_cert, key_name_of};
 use crate::safe_data::TrustPath;
+use crate::trust_context::Certifies;
 use crate::verifier::{DIGEST_NO_SIGNER, not_public_key, verify_by_sig_type};
 use crate::{SafeData, SignedTrustContext, TrustError, VerifyOutcome};
 
@@ -652,7 +653,6 @@ impl Validator {
         report: &mut Report,
     ) -> WalkOutcome {
         let ctx = self.keyring.context_for(context_name);
-        let authoritative = ctx.schema_is_authoritative();
         // Durable walks are for Data; a walk without a packet is live.
         let durable = rule != Rule::Live && packet.is_some();
         // Whether the packet's own signer's revocation is judged here.
@@ -704,23 +704,30 @@ impl Validator {
             (!ctx.authorizes_hop(context_name, &first_key, None))
                 .then(|| Hop::Packet(context_name.clone()))
         };
-        let hop_refused = |hop: &Option<Hop>, signer: &Name, signer_cert: &Name| match hop {
-            Some(Hop::Packet(name)) if !ctx.authorizes_hop(name, signer, Some(signer_cert)) => {
-                Some(WalkOutcome::Invalid(TrustError::SchemaMismatch))
-            }
-            // Every certificate hop is authorized by the context's
-            // certification rule (anchor, identity prefix, or the context's
-            // CA within its namespace), so an enrolled device cannot certify
-            // another device's key.
-            Some(Hop::Cert(cert)) if !ctx.authorizes_certification(cert, signer) => {
-                let why = if ctx.has_shared_user_floor() {
-                    // The ambient context refuses only across /user/<x>.
+        let hop_refused = |hop: &Option<Hop>, signer: &Name, signer_cert: &Name| {
+            let cert = match hop {
+                None => return None,
+                Some(Hop::Packet(name)) => {
+                    return (!ctx.authorizes_hop(name, signer, Some(signer_cert)))
+                        .then_some(WalkOutcome::Invalid(TrustError::SchemaMismatch));
+                }
+                Some(Hop::Cert(cert)) => cert,
+            };
+            let why = match ctx.certifies(cert, signer, signer_cert) {
+                Certifies::Yes => return None,
+                // Every certificate hop is authorized by the context's
+                // certification rule (anchor, identity prefix, or the context's
+                // CA within its namespace), so an enrolled device cannot certify
+                // another device's key. The ambient context refuses only across
+                // /user/<x>.
+                Certifies::NotAnIssuer if ctx.has_shared_user_floor() => {
                     "/user is shared by every person, so under the trust anchors this node \
                      holds for names no adopted context covers, a key under one /user/<x> \
                      certifies no key under another /user/<y>; adopt the trust context of the \
                      certificate's /user/<y>, or add its own root as a trust anchor"
                         .to_string()
-                } else {
+                }
+                Certifies::NotAnIssuer => {
                     let cas: Vec<String> = ctx.ca_endpoints().iter().map(Name::to_string).collect();
                     format!(
                         "under the trust context for {ns} a key certifies only names under its \
@@ -734,30 +741,21 @@ impl Validator {
                             cas.join(", ")
                         },
                     )
-                };
-                Some(WalkOutcome::Invalid(TrustError::CertNotAuthorized {
-                    cert: cert.to_string(),
-                    issuer: signer.to_string(),
-                    why,
-                }))
-            }
-            // An authoritative schema also governs every certificate hop, as
-            // LVS validation does: e.g. a device key is accepted only when the
-            // CA certified it, not when another device self-issued it.
-            Some(Hop::Cert(cert))
-                if authoritative && !ctx.authorizes_hop(cert, signer, Some(signer_cert)) =>
-            {
-                Some(WalkOutcome::Invalid(TrustError::CertNotAuthorized {
-                    cert: cert.to_string(),
-                    issuer: signer.to_string(),
-                    why: format!(
-                        "the trust schema does not let this issuer certify it (see why with \
-                         `ndn-fwd schema explain {cert} {signer}`); re-enroll the key with the \
-                         CA the schema names"
-                    ),
-                }))
-            }
-            _ => None,
+                }
+                // An authoritative schema also governs every certificate hop, as
+                // LVS validation does: e.g. a device key is accepted only when the
+                // CA certified it, not when another device self-issued it.
+                Certifies::NotBySchema => format!(
+                    "the trust schema does not let this issuer certify it (see why with \
+                     `ndn-fwd schema explain {cert} {signer}`); re-enroll the key with the \
+                     CA the schema names"
+                ),
+            };
+            Some(WalkOutcome::Invalid(TrustError::CertNotAuthorized {
+                cert: cert.to_string(),
+                issuer: signer.to_string(),
+                why,
+            }))
         };
 
         let mut current_signed_region: &[u8] = first_signed_region;
