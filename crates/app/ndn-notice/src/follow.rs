@@ -70,6 +70,11 @@ impl Asks {
     pub(crate) fn idle(&self) -> bool {
         self.searches.is_empty() && self.owed == 0
     }
+
+    /// The asks in flight for what is owed of `person`.
+    pub(crate) fn of(&self, person: &Name) -> usize {
+        self.per.get(person).copied().unwrap_or(0)
+    }
 }
 
 /// Where something is asked: by its own name, or as this device's held copy.
@@ -227,11 +232,9 @@ impl Inner {
             return;
         };
         g.asked.retain(|n| !had.contains(n));
-        for q in (g.owed.iter_mut())
-            .filter(|((w, d), _)| w == d)
-            .map(|(_, q)| q)
-        {
-            q.reset(|_| true, Vec::new());
+        // Each queue once: what is still wanted keeps its pause, or the ask in flight.
+        for ((w, _), q) in g.owed.iter_mut().filter(|((w, d), _)| w == d) {
+            q.reset(|_| true, by.remove(w).unwrap_or_default());
         }
         for (w, of) in by {
             g.owed
@@ -904,8 +907,10 @@ impl Inner {
                         Round::Again
                     };
                 }
-                // Kept for later: another copy says no more.
-                Ok(false) => return Round::Again,
+                // Kept for later: another copy of these octets says no more, but at a bare name
+                // the next source may hold others.
+                Ok(false) if digest.is_some() => return Round::Again,
+                Ok(false) => {}
                 Err(e) => {
                     tracing::debug!(%name, why = %e.why, "version refused");
                     if is_final(&e)

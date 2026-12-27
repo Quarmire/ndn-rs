@@ -120,9 +120,14 @@ impl Queue {
         Some(what)
     }
 
-    /// `what` was asked for and is still owed.
+    /// `what` was asked for and is still owed. Only of the ask in flight: one owed anew since
+    /// then waits for its own.
     pub(crate) fn missed(&mut self, what: &Owe, now: Instant) {
-        if let Some(i) = self.items.get_mut(what) {
+        if let Some(i) = self
+            .items
+            .get_mut(what)
+            .filter(|i| i.state == Where::Asking)
+        {
             let at = now + doubled(PAUSE, i.tries, PAUSE_MAX);
             i.tries += 1;
             i.state = Where::Paused(at);
@@ -132,7 +137,11 @@ impl Queue {
 
     /// `what` is not asked for again before something happens.
     pub(crate) fn park(&mut self, what: &Owe) {
-        if let Some(i) = self.items.get_mut(what) {
+        if let Some(i) = self
+            .items
+            .get_mut(what)
+            .filter(|i| i.state == Where::Asking)
+        {
             i.state = Where::Parked;
         }
     }

@@ -451,6 +451,90 @@ async fn nf6_a_pending_version_stays_owed() {
     until("it counts", LONG * 3, async || c.valid(&v).await).await;
 }
 
+/// What arrives meanwhile neither starts an ask in flight again nor ends its pause: a
+/// certificate nobody gives would take every place its person has.
+#[tokio::test(start_paused = true)]
+async fn nf6_arrivals_ask_nothing_twice() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let opts = Opts {
+        without: vec![w.pp.bob2.name.clone()],
+        ..Opts::default()
+    };
+    let c = w.device_with(&w.pp.carol, opts).await;
+    let (b, lost) = (w.device(&w.pp.bob).await, w.device(&w.pp.bob2).await);
+    follows(&c, &p, &pv).await;
+    follows(&b, &p, &pv).await;
+    follows(&lost, &p, &pv).await;
+    w.hub.online(&lost.device(), false);
+    let v = lost.put(&pv, "a", b"a").await;
+    let wire = lost.objects.store().fetch(v.name()).unwrap().unwrap();
+    let _ = c.policy.admit(wire).await;
+    c.notices.want(&p, &[]);
+    until("asked for", LONG, async || c.asked_for(&w.pp.bob2.name) > 0).await;
+    for i in 0..40u32 {
+        o.put(&pv, &format!("o{i}"), b"o").await;
+        sleep(Duration::from_millis(200)).await;
+    }
+    let open = c.notices.inner.st.lock().asks.of(&n("/bob"));
+    assert!(open <= 1, "{open} asks for one certificate");
+    let of_bob = b.put(&pv, "b", b"b").await;
+    until("Bob's other version", Duration::from_secs(20), async || {
+        c.valid(&of_bob).await
+    })
+    .await;
+}
+
+/// A store that says yes and keeps nothing is asked for with pauses, not as fast as others
+/// answer.
+#[tokio::test(start_paused = true)]
+async fn nf6_a_store_that_keeps_nothing_is_asked_for_with_pauses() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let (b, c) = (w.device(&w.pp.bob).await, w.device(&w.pp.carol).await);
+    follows(&b, &p, &pv).await;
+    follows(&c, &p, &pv).await;
+    let of = n("/bob").append_component(NameComponent::keyword(Bytes::from_static(b"obj")));
+    c.disks[0].swallow(&of);
+    let first = b.put(&pv, "a", b"a").await;
+    b.put(&pv, "b", b"b").await;
+    until("asked for", LONG, async || c.asked_for(first.name()) > 0).await;
+    secs(5).await;
+    let n = c.asked_for(first.name());
+    assert!(n < 20, "{n} asks in five seconds");
+}
+
+/// A well-formed forgery at a bare name, by a key nobody has, waits for its certificate; the
+/// members are asked all the same.
+#[tokio::test(start_paused = true)]
+async fn nf6_a_forgery_that_waits_hides_no_genuine_copy() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let opts = Opts {
+        hold: true,
+        ..Opts::default()
+    };
+    let b = w.device_with(&w.pp.bob, opts).await;
+    follows(&b, &p, &pv).await;
+    let wire = |v: &VersionName| b.objects.store().fetch(v.name()).unwrap().unwrap();
+    let first = b.put(&pv, "a", b"a").await;
+    let second = b.put(&pv, "a2", b"b").await;
+    let genuine = wire(&first);
+    o.policy.admit(genuine.clone()).await.unwrap();
+    w.hub.online(&b.device(), false);
+    let content = Data::decode(genuine).unwrap().content().unwrap().clone();
+    let nobody = b.device().append("KEY").append("none");
+    let lie = forged(&w.pp.mallory, &nobody, first.name(), &content);
+    w.hub.cache(first.name(), lie);
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    // Only the later one is announced: the earlier is known by its bare name.
+    let full = publish(&w.hub, &wire(&second));
+    Hand::new(&w.hub, &w.pp.bob, &p).say(vec![full]);
+    until("the later one", LONG, async || c.has(second.name())).await;
+    until("the genuine one", LONG, async || c.valid(&first).await).await;
+}
+
 /// Contexts whose members' data needs a certificate that has not ended.
 fn lists_roles(w: &World, d: &Dev, p: &str, version: u64) {
     d.adopt(w.pp.context(p, version).with_data_requires_cut("member"));

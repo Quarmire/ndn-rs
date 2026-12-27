@@ -273,6 +273,8 @@ struct DiskState {
     /// Since the last sync: what stood at each name written.
     undo: BTreeMap<Name, Option<Bytes>>,
     fail_sync: bool,
+    /// Writes that name something under these are lost.
+    swallow: Vec<Name>,
     /// The process that may write.
     run: u64,
 }
@@ -280,6 +282,11 @@ struct DiskState {
 impl Disk {
     pub(crate) fn fail_sync(&self, on: bool) {
         self.st.lock().fail_sync = on;
+    }
+
+    /// From now on what is written under `prefix` is lost without a word.
+    pub(crate) fn swallow(&self, prefix: &Name) {
+        self.st.lock().swallow.push(prefix.clone());
     }
 
     /// Everything written since the last sync is gone.
@@ -344,6 +351,13 @@ impl Mounted {
         }
         if let Some(l) = &mut *left {
             *l -= 1;
+        }
+        let lost = |op: &StoreOp| match op {
+            StoreOp::Insert(n, _) => st.swallow.iter().any(|s| n.has_prefix(s)),
+            StoreOp::Remove(_) => false,
+        };
+        if ops.iter().any(lost) {
+            return;
         }
         self.disk.writes.fetch_add(1, Ordering::SeqCst);
         for op in ops {
