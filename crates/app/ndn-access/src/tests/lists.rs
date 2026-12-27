@@ -709,6 +709,52 @@ async fn al5_change_list_gives_nobody_let_go_a_key() {
     t.change_list(&p, readers(&all)).await.unwrap();
 }
 
+/// A hold hides who is a member, not who was let go: no list gives them a key meanwhile.
+#[tokio::test]
+async fn al5_a_hold_gives_nobody_let_go_a_key() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, pv) = laptop.create("photos", &[w.ns("bob")]).await;
+    let (q, _) = laptop.create("notes", &[w.ns("bob")]).await;
+    let access = &laptop.access;
+    let two = readers(&[w.ns("bob"), w.ns("carol")]);
+    access.create_list(&p, two.clone()).await.unwrap();
+    access
+        .let_go(&p, &w.ns("bob"), nothing_of(&p), &[])
+        .await
+        .unwrap();
+    // The plain one: a removal without a list.
+    let (_, mut b) = laptop.policy.merge_base(&q).await.unwrap();
+    b.writers.clear();
+    b.removes = vec![ndn_policy::Removal {
+        person: w.ns("bob"),
+        rid: [1; 16],
+        cuts: Vec::new(),
+    }];
+    let claim = laptop.claim(&q.pid).await;
+    laptop.policy.change(&claim, &q, b).await.unwrap();
+    // A revocation lists versions of both that are not here.
+    let absent = |p: &ndn_policy::PolicyId| {
+        let c = pv.name().components();
+        let at = Name::from_components(c[..c.len() - 1 - pv.pid().len()].iter().cloned());
+        (p.pid.components().iter().cloned())
+            .fold(at, Name::append_component)
+            .append_component(ndn_packet::NameComponent::new(
+                162,
+                bytes::Bytes::from_static(&[9; 32]),
+            ))
+            .append_implicit_digest([9; 32])
+    };
+    let ctx = w.revoke_device("alice", "tablet", &[absent(&p), absent(&q)], |_| {});
+    laptop.adopt(&ctx);
+    laptop.refresh().await;
+    for x in [&p, &q] {
+        assert!(laptop.policy.on_hold(x).await.unwrap());
+    }
+    assert_reason(access.create_list(&q, two.clone()).await, AskOwner, 69);
+    assert_reason(access.change_list(&p, two).await, AskOwner, 69);
+}
+
 /// A removal that would lose what the person wrote and this device cannot judge yet is signed
 /// only once the owner agreed to it by name.
 #[tokio::test]

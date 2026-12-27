@@ -273,7 +273,8 @@ change a verdict, or now while something waits for no Name.
   `FixRequest` 42; neither `held_before_ms` nor `upto` → `FixRequest` 42). Only versions
   `judge` finds `Valid`, or refuses for their key's ended certificate alone (§4a), are kept.
   `RemovalCut.left_out` lists what is not kept though it may count: held versions still
-  `Unproven`, and `WPREV` Names not held. The host looks first at what is still owed
+  `Unproven`, or refused only until another certificate or context comes, and `WPREV` Names
+  not held. The host looks first at what is still owed
   (ndn-notice's `Status.owed`), which no cut can know of, and shows the owner `left_out` and
   `dropped` before they sign. Of several
   copies at one Name it takes the one a standing removal's tip names. Per stream, kept data
@@ -425,6 +426,7 @@ impl Policy {
     pub async fn policy_heads(&self, p) -> Result<Vec<VersionName>, Refused>;
     pub async fn heads(&self, p, oid: &Name) -> Result<Heads, Refused>;
     pub async fn members(&self, p) -> Result<Members, Refused>;
+    pub async fn removed(&self, p) -> Result<BTreeSet<Name>, Refused>;  // members' `removed`, also during a hold
     pub async fn removal_cut(&self, p, person, bound: CutBound) -> Result<RemovalCut, Refused>;
     pub async fn revocation_cut(&self, key, bound: RecordBound) -> Result<Vec<Cut>, Refused>;
     pub fn take_alerts(&self) -> Vec<PolicyAlert>;          // ≤ 64

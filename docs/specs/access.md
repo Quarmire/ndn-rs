@@ -126,7 +126,8 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
   head's list names, and nobody a head's removal names, also of a head that may not be merged
   yet ([policy.md](policy.md) A2) or whose list doesn't open here: whoever was let go there gets
   no new key. The readers left out so are in `Changed.pending` (`AskOwner` 67).
-- **No list gives a key to anyone a head's removal names** until a readmit lifts it:
+- **No list gives a key to anyone a head's removal names** until a readmit lifts it, during a
+  hold neither:
   `create_list` and `change_list` refuse such a reader (`AskOwner` 69), `wrap_pending` tells
   them in `pending`, RK5 leaves them out. A reader only another list dropped may be listed
   again, and is named in `Changed.added_again` for the host to show.

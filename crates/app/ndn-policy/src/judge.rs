@@ -682,8 +682,8 @@ impl Policy {
     ///
     /// The host looks first at what is still owed of the collection (ndn-notice's
     /// `Status::owed`), and shows the owner `left_out` and `dropped` before they sign: those
-    /// versions are lost to everyone. Neither refuses the removal here, or a writer could make
-    /// itself irremovable.
+    /// versions are lost to everyone, also ones that a new certificate would have made count.
+    /// Neither refuses the removal here, or a writer could make itself irremovable.
     pub async fn removal_cut(
         &self,
         p: &PolicyId,
@@ -791,7 +791,15 @@ impl Policy {
             let name = v.v.name();
             let counts = match verdict {
                 Verdict::Valid => true,
-                Verdict::Refused(_) => self.st().lapsed.contains_key(name),
+                Verdict::Refused(_) => {
+                    let st = self.st();
+                    let lapsed = st.lapsed.contains_key(name);
+                    // Another certificate or context may make it count again.
+                    if !lapsed && st.waits.waits_for_signer(name) {
+                        left_out.insert(name.clone());
+                    }
+                    lapsed
+                }
                 Verdict::Unproven { .. } => {
                     left_out.insert(name.clone());
                     false

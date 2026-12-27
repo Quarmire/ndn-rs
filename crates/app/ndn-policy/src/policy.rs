@@ -2822,16 +2822,7 @@ impl Policy {
             return Ok(Members::default());
         }
         let bodies = self.head_bodies(p);
-        let removed: BTreeSet<Name> = bodies
-            .iter()
-            .flat_map(|(_, b)| {
-                b.removes
-                    .iter()
-                    .filter(|e| !b.lifts(e))
-                    .map(|e| e.person.clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let removed = removed_in(&bodies);
         let mut writers: BTreeSet<Name> = bodies
             .iter()
             .flat_map(|(_, b)| b.writers.iter().cloned())
@@ -2842,6 +2833,12 @@ impl Policy {
             writers: writers.into_iter().collect(),
             removed: removed.into_iter().collect(),
         })
+    }
+
+    /// The persons an entry of a head of `p` that it does not lift names, also during a hold.
+    pub async fn removed(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
+        self.ensure_auth(p).await?;
+        Ok(removed_in(&self.head_bodies(p)))
     }
 
     /// Whether an in-force version carrying `P_CHECKPOINT(key)`, signed by a key outside its
@@ -3619,6 +3616,14 @@ fn packet_list(v: &VersionName) -> Option<Name> {
             .append_component(NameComponent::generic(Bytes::copy_from_slice(&v.root().0)))
             .append_component(NameComponent::new(VERSION_DIGEST, vd.value.clone())),
     )
+}
+
+/// The persons an entry of `bodies` names that its own body does not lift.
+fn removed_in(bodies: &[(VersionName, Arc<PolicyBody>)]) -> BTreeSet<Name> {
+    (bodies.iter())
+        .flat_map(|(_, b)| b.removes.iter().filter(|e| !b.lifts(e)))
+        .map(|e| e.person.clone())
+        .collect()
 }
 
 /// The held `pol`, `acl` and `key` versions of `p` (what A4 reduces), tombstones included.

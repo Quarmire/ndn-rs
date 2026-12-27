@@ -282,6 +282,40 @@ async fn pc8b_a_removal_after_the_end_brings_them_back() {
     assert_eq!(of(at(4)).await, vec![w.vs[2].0.name().clone()]);
 }
 
+/// A person recovers: the CA of her device is revoked, and the new certificate is not here yet.
+/// What she wrote is refused only until it comes, so a removal's cut names it as left out.
+#[tokio::test]
+async fn pc8b_what_waits_for_a_new_certificate_is_left_out_by_name() {
+    let w = world().await;
+    let (m, root) = (&w.pp.mallory, &w.pp.roots["mallory"]);
+    let ca = Key::new("/mallory/KEY/ca", 47);
+    let d = w.device(false).await;
+    d.certs.insert(ca.certified_by(root, 0, u64::MAX));
+    d.certs.insert(m.certified_by(&ca, 0, u64::MAX));
+    d.take(&w.wires(0..3)).await;
+    assert!(valid(&d.judge(&w.vs[0].0).await));
+    d.adopt(revoking(root, 3, &ca, &[]));
+    for (v, _) in &w.vs[..3] {
+        refused(&d.judge(v).await, AskOwner, 38);
+    }
+    let bound = CutBound {
+        held_before_ms: None,
+        upto: vec![(stream(m, &w.p.pid, 0), 9)],
+    };
+    let cut = (d.policy.removal_cut(&w.p, &m.person(), bound.clone()).await).unwrap();
+    let mut all: Vec<_> = w.vs[..3].iter().map(|(v, _)| v.name().clone()).collect();
+    all.sort();
+    assert_eq!(cut.left_out, all);
+    // It came: they are kept.
+    d.certs.insert(m.certified_by(root, 0, u64::MAX));
+    let cut = d
+        .policy
+        .removal_cut(&w.p, &m.person(), bound)
+        .await
+        .unwrap();
+    assert!(cut.left_out.is_empty() && !cut.cuts.is_empty());
+}
+
 /// What a thief of the ended key signs now: nothing of it is taken, or listed by a later cut.
 #[tokio::test]
 async fn pc8c_nothing_signed_after_the_end_is_taken() {

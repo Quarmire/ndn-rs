@@ -262,7 +262,7 @@ impl Access {
                     }
                 }
             }
-            let removed = self.policy.members(&p).await?.removed;
+            let removed = self.policy.removed(&p).await?;
             let mut readers = intersect(&sets, &added);
             readers.agreed.retain(|r| !removed.contains(&r.person));
             readers.confirm.retain(|r| !removed.contains(&r.person));

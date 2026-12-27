@@ -277,7 +277,7 @@ impl Access {
     /// No reader of a new list is named by a head's removal that no readmit lifts (`AskOwner`
     /// 69): who was let go gets a key again only once the owner lets them back.
     async fn none_removed(&self, p: &PolicyId, readers: &[Reader]) -> Result<(), Refused> {
-        let removed = self.policy.members(p).await?.removed;
+        let removed = self.policy.removed(p).await?;
         match readers.iter().find(|r| removed.contains(&r.person)) {
             Some(r) => Err(refusal::was_let_go(&r.person)),
             None => Ok(()),
@@ -316,9 +316,9 @@ impl Access {
     ) -> Result<Changed, Refused> {
         self.owner_only(p)?;
         let heads = self.base(p).await?;
+        self.none_removed(p, &readers).await?;
         let own = self.own_current().await?;
         let parents = self.open_heads_lists(&heads).await?;
-        self.none_removed(p, &readers).await?;
         let added_again = self.added_again(p, &readers).await?;
         let changed = self
             .change_with(p, &heads, &readers, own, parents, None, |_| Ok(()))
@@ -415,7 +415,7 @@ impl Access {
                 Some(all) => all.intersection(&of).cloned().collect(),
             });
         }
-        let removed = self.policy.members(p).await?.removed;
+        let removed = self.policy.removed(p).await?;
         let mut out = out.unwrap_or_default();
         out.retain(|r| !removed.contains(r));
         Ok(out)
@@ -703,7 +703,7 @@ impl Access {
             Got::Want(w) => return Err(refusal::not_held(&w)),
         };
         let claim = self.claim(&pv.pid()).await?;
-        let removed = self.policy.members(p).await?.removed;
+        let removed = self.policy.removed(p).await?;
         let (gone, listed): (Vec<_>, Vec<_>) =
             (rl.readers.iter()).partition(|e| removed.contains(&e.person));
         let mut pending: Vec<(Name, Refused)> = gone

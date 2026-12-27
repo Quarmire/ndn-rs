@@ -161,6 +161,12 @@ impl Waits {
         }
     }
 
+    /// Whether the version `name` waits for a certificate or a trust context.
+    pub(crate) fn waits_for_signer(&self, name: &Name) -> bool {
+        (self.of.get(&Waiter::Version(name.clone())))
+            .is_some_and(|places| places.iter().any(|x| x.2 == Need::Signer))
+    }
+
     /// How many versions of `p` that `of` names wait for something.
     pub(crate) fn waiting(&self, p: &PolicyId, of: impl Fn(&Name) -> bool) -> usize {
         self.of
