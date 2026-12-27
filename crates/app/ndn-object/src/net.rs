@@ -1,16 +1,18 @@
 //! Serve and fetch by exact name over an [`ndn_app::Node`] (`docs/specs/object.md`, Net).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_app::{Node, Reply};
 use ndn_packet::encode::InterestBuilder;
-use ndn_packet::{Interest, Name};
+use ndn_packet::{Data, Interest, Name};
 use ndn_refusal::Refused;
 use tokio_util::sync::CancellationToken;
 
+use crate::held::{answers, copy_ask};
 use crate::refusal;
-use crate::store::{Store, is_local};
+use crate::store::{Store, admissible, is_local};
 use crate::wire::sha256;
 
 /// The largest reply `fetch` accepts, in octets.
@@ -18,8 +20,10 @@ pub const REPLY_MAX: usize = 8800;
 
 /// Serves a [`Store`] and fetches by exact name.
 pub struct Net {
-    node: Node,
+    node: Arc<Node>,
     lifetime: Duration,
+    /// Devices asked in turn for their held copy when the name itself brings nothing.
+    holders: Vec<Name>,
 }
 
 impl std::fmt::Debug for Net {
@@ -49,10 +53,33 @@ fn of_the_network(name: &Name) -> Result<(), Refused> {
     Ok(())
 }
 
+/// `name`, with `digest` as its implicit digest when given.
+fn with_digest(name: &Name, digest: Option<[u8; 32]>) -> Name {
+    match digest {
+        Some(d) => name.clone().append_implicit_digest(d),
+        None => name.clone(),
+    }
+}
+
 impl Net {
     /// Fetches with Interests of `lifetime`.
     pub fn new(node: Node, lifetime: Duration) -> Self {
-        Net { node, lifetime }
+        Net {
+            node: Arc::new(node),
+            lifetime,
+            holders: Vec::new(),
+        }
+    }
+
+    /// This `Net` with `holders` (device names) as further sources: `fetch`, and so
+    /// `Objects::fetch` and `Objects::value`, asks the name itself, then each holder for its
+    /// held copy, one after another until one brings it.
+    pub fn with_sources(&self, holders: Vec<Name>) -> Net {
+        Net {
+            node: Arc::clone(&self.node),
+            lifetime: self.lifetime,
+            holders,
+        }
     }
 
     /// Answer Interests under `prefix` from `store` until `cancel`. A `CanBePrefix` Interest
@@ -86,8 +113,9 @@ impl Net {
 
     /// One exact-name Interest (with the implicit digest when given). A reply is taken only
     /// if its Name is `name`, its implicit digest is `digest` when given, and it is at most
-    /// [`REPLY_MAX`] octets; otherwise the wait goes on until the lifetime ends (`RetryLater`
-    /// 2). Nothing is stored.
+    /// [`REPLY_MAX`] octets; otherwise the wait goes on until the lifetime ends or a Nack
+    /// says there is no way there (`RetryLater` 2). Then [`with_sources`](Self::with_sources)'
+    /// holders are asked. Nothing is stored.
     pub async fn fetch(&self, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused> {
         self.fetch_where(name, digest, |_| true).await
     }
@@ -101,24 +129,81 @@ impl Net {
         accept: impl Fn(&Bytes) -> bool,
     ) -> Result<Bytes, Refused> {
         of_the_network(name)?;
-        let asked = match digest {
-            Some(d) => name.clone().append_implicit_digest(d),
-            None => name.clone(),
-        };
-        let wire = InterestBuilder::new(asked).lifetime(self.lifetime).build();
-        let interest = Interest::decode(wire.clone()).map_err(|e| {
-            refusal::local(format_args!("an Interest for {name} did not encode ({e})"))
-        })?;
-        self.send(name, wire, &interest, self.lifetime, |raw| {
-            digest.is_none_or(|d| sha256(raw) == d) && accept(raw)
+        let mut last = self
+            .ask(&with_digest(name, digest), |d| {
+                let raw = d.raw();
+                (*d.name == *name && digest.is_none_or(|x| sha256(raw) == x) && accept(raw))
+                    .then(|| raw.clone())
+            })
+            .await;
+        for h in &self.holders {
+            if last.is_ok() {
+                break;
+            }
+            last = self.held_where(h, name, digest, &accept).await;
+        }
+        last
+    }
+
+    /// `holder`'s held copy of `name`: the packet carried by its answer to
+    /// `/<holder>/32=held/<nonce>/<name>`, under a nonce no cache has seen. The answer counts
+    /// only if the packet in it has the wanted name (and `digest`, when given); a key's Name
+    /// (`…/KEY/<id>`) and `<ns>/32=trust-context` stand for the newest certificate and
+    /// context version the holder has. The answer proves nothing else: check the packet as
+    /// any copy. `RetryLater` 2 when nothing right came.
+    pub async fn fetch_held(
+        &self,
+        holder: &Name,
+        name: &Name,
+        digest: Option<[u8; 32]>,
+    ) -> Result<Bytes, Refused> {
+        self.held_where(holder, name, digest, &|_: &Bytes| true)
+            .await
+    }
+
+    async fn held_where(
+        &self,
+        holder: &Name,
+        name: &Name,
+        digest: Option<[u8; 32]>,
+        accept: &impl Fn(&Bytes) -> bool,
+    ) -> Result<Bytes, Refused> {
+        of_the_network(holder)?;
+        of_the_network(name)?;
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|e| refusal::local(format_args!("the system random source failed ({e})")))?;
+        let asked = copy_ask(holder, nonce, &with_digest(name, digest));
+        self.ask(&asked, |d| {
+            let packet = d.content().filter(|_| *d.name == asked)?;
+            let inner = admissible(packet).ok()?;
+            (answers(name, &inner.name)
+                && digest.is_none_or(|x| sha256(packet) == x)
+                && accept(packet))
+            .then(|| packet.clone())
         })
         .await
     }
 
+    /// One Interest for exactly `asked`, and what `take` takes of the replies.
+    async fn ask(
+        &self,
+        asked: &Name,
+        take: impl Fn(&Data) -> Option<Bytes>,
+    ) -> Result<Bytes, Refused> {
+        let wire = InterestBuilder::new(asked.clone())
+            .lifetime(self.lifetime)
+            .build();
+        let interest = Interest::decode(wire.clone()).map_err(|e| {
+            refusal::local(format_args!("an Interest for {asked} did not encode ({e})"))
+        })?;
+        self.send(wire, &interest, self.lifetime, take).await
+    }
+
     /// Send `interest` (an encoded Interest, signed or not) as it is and take the first
     /// reply whose Name is the Interest's whole Name and that is at most [`REPLY_MAX`]
-    /// octets, waiting at most the Interest's lifetime (else `RetryLater` 2). Nothing is
-    /// stored.
+    /// octets, waiting at most the Interest's lifetime (else, or on a Nack, `RetryLater` 2).
+    /// Nothing is stored.
     pub async fn express(&self, interest: Bytes) -> Result<Bytes, Refused> {
         let i = Interest::decode(interest.clone()).map_err(|e| {
             refusal::local(format_args!("an Interest to express did not decode ({e})"))
@@ -126,19 +211,22 @@ impl Net {
         let name = (*i.name).clone();
         of_the_network(&name)?;
         let wait = i.lifetime().unwrap_or(self.lifetime);
-        self.send(&name, interest, &i, wait, |_| true).await
+        self.send(interest, &i, wait, |d| {
+            (*d.name == name).then(|| d.raw().clone())
+        })
+        .await
     }
 
-    /// Send `wire` (`interest` decoded) and wait up to `wait` for a reply named `name` that
-    /// `accept` takes.
+    /// Send `wire` (`interest` decoded) and wait up to `wait` for a reply of at most
+    /// [`REPLY_MAX`] octets `take` takes something of. A Nack ends the wait.
     async fn send(
         &self,
-        name: &Name,
         wire: Bytes,
         interest: &Interest,
         wait: Duration,
-        accept: impl Fn(&Bytes) -> bool,
+        take: impl Fn(&Data) -> Option<Bytes>,
     ) -> Result<Bytes, Refused> {
+        let name = &*interest.name;
         let conn = self.node.connection();
         let Some(mut replies) = conn.replies() else {
             return Err(refusal::local(
@@ -151,14 +239,16 @@ impl Net {
             .map_err(|_| refusal::timed_out(name))?;
         let listen = async {
             while let Some(reply) = replies.recv().await {
-                if let Reply::Data(data, _) = reply {
-                    let raw = data.raw();
-                    if *data.name == *name && raw.len() <= REPLY_MAX && accept(raw) {
-                        return Some(raw.clone());
-                    }
-                    // Not the answer: keep listening for one until the lifetime ends.
-                    replies.expect(interest);
+                let Reply::Data(data, _) = reply else {
+                    return None;
+                };
+                if data.raw().len() <= REPLY_MAX
+                    && let Some(got) = take(&data)
+                {
+                    return Some(got);
                 }
+                // Not the answer: keep listening for one until the lifetime ends.
+                replies.expect(interest);
             }
             None
         };

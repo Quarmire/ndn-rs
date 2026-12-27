@@ -10,6 +10,7 @@
 //! lane, seq) that the [`LocalLedger`] never issues twice, across a crash. It judges no
 //! authority (that is `ndn-policy`).
 
+mod held;
 mod ledger;
 mod net;
 mod objects;
@@ -18,6 +19,7 @@ mod refusal;
 mod store;
 mod wire;
 
+pub use held::{HeldAsk, held_answer, held_ask};
 pub use ledger::{LocalLedger, key_digest};
 pub use net::{Net, REPLY_MAX};
 pub use objects::{Admitted, Alert, Draft, Objects, Value};

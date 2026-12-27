@@ -1,5 +1,5 @@
 //! Unit tests (`docs/specs/object.md`, Tests): st1–st7, pc1, w1–w4, p1–p6, lg1–lg14, lc1–lc8,
-//! or1–or3.
+//! or1–or3, no1–no3.
 //! c1 is `tests/corpus.rs`.
 
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use ndn_sync::{DataStore, MemoryStore, StoreOp};
 
 use crate::{Draft, LocalLedger, ObjectRoot, Objects, Oid, Store, Value, VersionName};
 
+mod held;
 mod ledger;
 mod ledger_crash;
 mod pieces;

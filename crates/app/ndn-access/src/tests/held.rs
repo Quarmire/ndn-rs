@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_object::{KeepPolicy, Value, VersionName, envelope};
+use ndn_object::{HeldAsk, KeepPolicy, Value, VersionName, envelope, held_answer, held_ask};
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
-use ndn_packet::{Data, Name};
+use ndn_packet::{Data, Interest, Name, NameComponent};
 use ndn_policy::{Keep, PolicyBody, PolicyId};
 use ndn_refusal::{NextStep, Refused};
 use ndn_security::{Certificate, Ed25519Signer};
@@ -77,6 +77,49 @@ async fn create_keep(
     let p = d.policy.create(&claim, o, body).await.unwrap();
     let v = d.policy.policy_heads(&p).await.unwrap()[0].clone();
     (p, v)
+}
+
+/// One handler on `/<D>/32=held` answers a hold proof's ask and a held-copy ask, each by its
+/// shape, and neither parses as the other.
+#[tokio::test]
+async fn no2_one_handler_answers_proofs_and_copies() {
+    let w = World::new().await;
+    let al = w.device("alice", "laptop").await;
+    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let doc = oid(al.person(), "doc");
+    let v = al
+        .put(&pv, Some(doc), vec![], payload(1, 10_000))
+        .await
+        .unwrap();
+    let bl = w.device("bob", "laptop").await;
+    bl.take(&al, &w.ns("alice")).await;
+    let holder = dev(&bl);
+    let handle = async |ask: &Bytes| -> Option<Bytes> {
+        let i = Interest::decode(ask.clone()).unwrap();
+        match held_ask(&holder, &i)? {
+            HeldAsk::Copy { .. } => held_answer(bl.objects.store(), &i),
+            HeldAsk::Proof => bl.access.answer(ask, 1).await.unwrap(),
+        }
+    };
+
+    let (ask, pending) = al.access.ask(&v, &holder).await.unwrap();
+    let answer = handle(&ask).await.expect("a proof");
+    al.access.accept(pending, &answer).await.unwrap();
+
+    let name = [
+        NameComponent::keyword(Bytes::from_static(b"held")),
+        NameComponent::generic(Bytes::from_static(&[9; 8])),
+        NameComponent::generic(v.name().encode_to_tlv()),
+    ]
+    .into_iter()
+    .fold(holder.clone(), Name::append_component);
+    assert!(AskName::parse(&name).is_err(), "no proof's ask");
+    let copy = handle(&InterestBuilder::new(name.clone()).build())
+        .await
+        .expect("a copy");
+    let copy = Data::decode(copy).unwrap();
+    assert_eq!(*copy.name, name);
+    assert_eq!(*copy.content().unwrap(), al.wire(v.name()));
 }
 
 #[tokio::test]

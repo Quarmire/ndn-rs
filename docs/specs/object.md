@@ -209,6 +209,10 @@ impl Net {
     pub async fn fetch_where(&self, name: &Name, digest: Option<[u8; 32]>, accept: impl Fn(&Bytes) -> bool) -> Result<Bytes, Refused>;
     // An encoded (e.g. signed) Interest sent as is; the reply named its whole Name, within its lifetime.
     pub async fn express(&self, interest: Bytes) -> Result<Bytes, Refused>;
+    // `holder`'s held copy of `name` (§5.1).
+    pub async fn fetch_held(&self, holder: &Name, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused>;
+    // As this Net; `fetch` asks the name itself, then each holder for its held copy, in turn.
+    pub fn with_sources(&self, holders: Vec<Name>) -> Net;
 }
 ```
 
@@ -226,8 +230,33 @@ impl Net {
 - It sends one exact-name Interest, with the implicit digest appended when given.
 - It takes a reply only when its Name equals `name`, its implicit digest is `digest` (when
   given), and it is at most 8,800 octets.
-- Otherwise it keeps listening until the lifetime ends, then `RetryLater` 2.
+- Otherwise it keeps listening until the lifetime ends, or until a Nack says there is no way
+  there, then `RetryLater` 2.
+- On a `Net` made by `with_sources` it then asks each holder in turn for its held copy, so
+  `Objects::fetch` and `Objects::value` find what the name alone does not bring.
 - It **stores nothing**: the caller decides.
+
+### 5.1 Held copies
+
+`/<H>/32=held/<nonce>/<X>` asks the device `H` for the packet it holds at a name: `nonce` is 8
+random octets, `X` one GenericNameComponent whose value is the wanted packet's Name TLV (with
+its implicit digest when known). A copy so needs no route for its own name, only one for `H`,
+and the nonce keeps every cache out of it.
+
+- **Answer.** `held_answer(store, ask)`: a DigestSha256 Data named as the ask, FreshnessPeriod
+  0, whose Content is the packet held at exactly that name. A key's Name (`…/KEY/<id>`) is
+  answered with the newest certificate held under it (`…/<issuer>/v=<n>`, highest `n`), and
+  `<ns>/32=trust-context` with the newest context version.
+- It answers nothing for a packet over 8,000 octets, a host-scoped name, a `32=cap` name, or
+  what the store does not hold. It judges nothing: **the caller decides whether this device
+  answers at all**, since an answer shows that it holds the collection.
+- **Ask.** `Net::fetch_held` takes an answer only when its Name is the ask's and the packet in
+  it has the wanted name, and digest when known. The wrapper proves nothing: admit the packet
+  as any copy.
+- **One handler.** A hold proof ([access.md](access.md) §8) has the same prefix and at least
+  five components after `32=held`, a held copy exactly two. A node gives a prefix to one
+  handler, so the host sends each ask by `held_ask(device, ask)` to `held_answer` (`Copy`) or
+  `Access::answer` (`Proof`).
 
 ## 6. Objects (M1b)
 
@@ -381,7 +410,7 @@ Each refusal is an `ndn_refusal::Refused` whose `why` names what was wrong and w
 | `put_many` over its bounds, value > 64 MiB | `FixRequest` 7 | split the work into smaller batches or smaller values |
 | unknown critical field or reserved kind | `Upgrade` 1 | the writer is newer than this software |
 | `Forgotten` | `RetryLater` 1 | forgotten here; fetch it again from another holder |
-| fetch timed out / nobody answered | `RetryLater` 2 | nobody answered within the Interest lifetime |
+| fetch timed out, Nacked, or nobody answered | `RetryLater` 2 | the network has no way to it now, or the wait ended; try again later, or ask another device that holds it |
 | value incomplete, offline | `RetryLater` 3 | a piece is not held; try again with a network |
 | store record unreadable, sync failed (sticky), random source failed | `FixLocal` 1 | restore the store from a copy / repair the storage and reopen |
 | stored piece damaged, no network | `FixLocal` 2 | read the value again with a network to replace it |
@@ -427,6 +456,8 @@ Unit tests, written first and seen failing:
 - or1–or3 (`src/tests/retention.rs`, SHAPES-DATA-CORE §13.4: `Heads` and holders,
   `reserve_sealed_root`, rule 4's read order under a hooked `DataStore` racing `forget`
   and re-insert at every read and in 1,000 random interleavings);
+- no1–no3 (`src/tests/held.rs`, SHAPES-DATA-CORE §13.5: held copies, their asks beside hold
+  proofs' — one handler for both in `ndn-access`'s `src/tests/held.rs` —, a Nack, sources);
 - c1 (`tests/corpus`, frozen envelopes under a fixed Ed25519 key; 42-octet `O_WSEQ` since
   stage 3).
 

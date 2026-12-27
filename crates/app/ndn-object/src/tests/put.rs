@@ -304,7 +304,7 @@ fn alice_again(s: &Store) -> Result<Objects, ndn_refusal::Refused> {
 }
 
 /// A `Node` over an in-process face whose far end the test drives.
-fn node() -> (Node, InProcFace) {
+pub(crate) fn node() -> (Node, InProcFace) {
     let (face, handle) = InProcFace::new(FaceId(7), 64);
     (
         Node::from_connection(Arc::new(InProcConnection::new(handle))),

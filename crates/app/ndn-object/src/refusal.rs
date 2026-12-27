@@ -111,12 +111,15 @@ pub(crate) fn forgotten(name: &Name, holders: &[Name]) -> Refused {
     refused(NextStep::RetryLater, 1, why)
 }
 
-/// `RetryLater` 2: nobody answered.
+/// `RetryLater` 2: nobody answered, or a Nack said nobody there will.
 pub(crate) fn timed_out(name: &Name) -> Refused {
     refused(
         NextStep::RetryLater,
         2,
-        format!("nobody answered for {name} within the Interest lifetime"),
+        format!(
+            "nobody answered for {name} (the network has no way to it now, or the wait ended); \
+             try again later, or ask another device that holds it"
+        ),
     )
 }
 
