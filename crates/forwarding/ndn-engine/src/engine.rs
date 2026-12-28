@@ -44,7 +44,7 @@ use crate::observability::targets as t;
 use crate::stages::ErasedStrategy;
 
 use crate::Fib;
-use crate::dispatcher::InboundPacket;
+use crate::dispatcher::{InboundPacket, Inbox};
 use crate::rib::Rib;
 use crate::routing::RoutingManager;
 
@@ -349,9 +349,9 @@ pub struct EngineInner {
     /// Active on both native and wasm — wasm engines forward signed Interests
     /// (NDNCERT in-browser, dashboard mgmt) and need the same integrity floor.
     pub replay_guard: Option<Arc<ndn_security::ReplayGuard>>,
-    /// `OnceLock` because the sender is created by `PacketDispatcher::spawn`
-    /// after `Arc<EngineInner>` exists.
-    pub(crate) pipeline_tx: OnceLock<mpsc::Sender<InboundPacket>>,
+    /// What waits to be forwarded. `OnceLock` because it is made by
+    /// `PacketDispatcher::spawn` after `Arc<EngineInner>` exists.
+    pub(crate) inbox: OnceLock<Arc<Inbox>>,
     /// Force Data validation on program faces as they are added (see
     /// `EngineConfig::require_local_validation`).
     pub(crate) require_local_validation: bool,
@@ -1041,11 +1041,7 @@ impl ForwarderEngine {
         self.inner.runtime.spawn(Box::pin(
             crate::dispatcher::run_face_reader(
                 erased,
-                self.inner
-                    .pipeline_tx
-                    .get()
-                    .expect("pipeline_tx initialized")
-                    .clone(),
+                Arc::clone(self.inner.inbox.get().expect("the pipeline runs")),
                 Arc::clone(&self.inner.pit),
                 crate::dispatcher::FaceRunnerCtx {
                     face_id,
@@ -1136,9 +1132,11 @@ impl ForwarderEngine {
         discovery.on_face_up(face_id, &*discovery_ctx);
     }
 
-    /// Inject a raw packet into the pipeline as if it arrived from `face_id`.
+    /// Inject a raw packet into the pipeline as if it arrived from `face_id`. It never waits for
+    /// room: a packet there is none for is lost, as one a face's reader brings, counted
+    /// `in_drops` at the face that lost it.
     ///
-    /// Returns `Err(())` if the pipeline channel is closed.
+    /// Returns `Err(())` once the pipeline has ended.
     pub async fn inject_packet(
         &self,
         raw: bytes::Bytes,
@@ -1156,18 +1154,17 @@ impl ForwarderEngine {
             feature.note_receive(&raw);
         }
 
-        let tx = match self.inner.pipeline_tx.get() {
-            Some(tx) => tx,
-            None => return Err(()),
-        };
-        tx.send(InboundPacket {
+        let inbox = self.inner.inbox.get().ok_or(())?;
+        let packet = InboundPacket {
             raw,
             face_id,
             arrival,
             meta,
-        })
-        .await
-        .map_err(|_| ())
+        };
+        match inbox.bring(packet, &self.inner.face_states) {
+            true => Ok(()),
+            false => Err(()),
+        }
     }
 
     pub fn face_token(&self, face_id: FaceId) -> Option<CancellationToken> {

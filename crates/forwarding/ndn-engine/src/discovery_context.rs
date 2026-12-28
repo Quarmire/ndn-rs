@@ -139,10 +139,10 @@ impl FaceLifecycleContext for EngineDiscoveryContext {
             )));
         }
 
-        let pipeline_tx = match inner.pipeline_tx.get() {
-            Some(tx) => tx.clone(),
+        let inbox = match inner.inbox.get() {
+            Some(inbox) => Arc::clone(inbox),
             None => {
-                warn!("DiscoveryContext::add_face: pipeline_tx not yet initialized");
+                warn!("DiscoveryContext::add_face: the pipeline does not run yet");
                 return FaceId(0);
             }
         };
@@ -150,7 +150,7 @@ impl FaceLifecycleContext for EngineDiscoveryContext {
             .runtime
             .spawn(Box::pin(crate::dispatcher::run_face_reader(
                 face,
-                pipeline_tx,
+                inbox,
                 Arc::clone(&inner.pit),
                 crate::dispatcher::FaceRunnerCtx {
                     face_id,

@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
 use ndn_packet::lp::is_lp_packet;
@@ -13,7 +12,7 @@ use ndn_transport::{FaceAddr, FaceError, FaceKind, FacePersistency, SIDE_MARKER}
 
 use crate::observability::targets as t;
 
-use super::{FaceRunnerCtx, InboundPacket};
+use super::{FaceRunnerCtx, InboundPacket, Inbox};
 
 pub(crate) fn inbound_meta_from_face_addr(
     src_addr: Option<FaceAddr>,
@@ -199,7 +198,7 @@ async fn ready_now<F: Future>(read: &mut Pin<&mut F>) -> Option<F::Output> {
 
 pub(crate) async fn run_face_reader(
     face: Arc<ndn_transport::Face>,
-    tx: mpsc::Sender<InboundPacket>,
+    inbox: Arc<Inbox>,
     pit: Arc<ndn_store::Pit>,
     ctx: FaceRunnerCtx,
 ) {
@@ -414,20 +413,14 @@ pub(crate) async fn run_face_reader(
 
                 let meta = inbound_meta_from_face_addr(src_addr);
 
-                match tx.try_send(InboundPacket {
+                let packet = InboundPacket {
                     raw,
                     face_id,
                     arrival,
                     meta,
-                }) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        if let Some(state) = face_states.get(&face_id) {
-                            state.counters.in_drops.fetch_add(1, Ordering::Relaxed);
-                        }
-                        debug!(target: t::FWD_PIPELINE, face=%face_id, "pipeline full, dropping inbound packet");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                };
+                if !inbox.bring(packet, &face_states) {
+                    break;
                 }
             }
             Err(FaceError::Closed) => {
@@ -471,7 +464,7 @@ pub(crate) async fn run_face_reader(
             side.remove_face(face_id);
             debug!(target: t::FACE_SYSTEM, face=%face_id, "app face stopped sending: its routes removed");
             if errored {
-                drop(tx);
+                drop(inbox);
                 drop(face);
                 tokio::select! {
                     biased;

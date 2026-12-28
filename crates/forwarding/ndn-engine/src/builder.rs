@@ -39,6 +39,8 @@ use crate::{
 /// starting from [`EngineBuilder`] and overriding individual fields, so newly
 /// added fields keep their defaults rather than needing every caller updated.
 pub struct EngineConfig {
+    /// The most packets that wait to be forwarded, of all faces. One face may have them all while
+    /// no other needs room; past it the face with the most loses its newest.
     pub pipeline_channel_cap: usize,
     pub cs_capacity_bytes: usize,
     /// Cache Data that no validator ever checked (see
@@ -714,7 +716,7 @@ impl EngineBuilder {
             security: self.security,
             validator: engine_validator.clone(),
             replay_guard: replay_guard.clone(),
-            pipeline_tx: OnceLock::new(),
+            inbox: OnceLock::new(),
             require_local_validation: self.config.require_local_validation,
             egress_factory: self.egress_factory,
             face_states: Arc::clone(&face_states),
@@ -851,9 +853,9 @@ impl EngineBuilder {
             data_plane: self.config.data_plane,
         };
 
-        let pipeline_tx = dispatcher.spawn(cancel.clone(), &mut tasks);
+        let inbox = dispatcher.spawn(cancel.clone(), &mut tasks);
 
-        let _ = inner.pipeline_tx.set(pipeline_tx);
+        let _ = inner.inbox.set(inbox);
 
         // Reassembly sweeper.
         //

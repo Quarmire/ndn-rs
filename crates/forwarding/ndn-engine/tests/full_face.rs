@@ -54,6 +54,42 @@ async fn nobody_waits_for_a_program_that_does_not_read() {
     assert_eq!(drops(READS), 0);
 }
 
+/// A program that sends more than can be forwarded loses its own packets: another's is forwarded,
+/// and soon.
+#[tokio::test]
+async fn a_flood_does_not_take_the_place_of_others() {
+    const ROOM: usize = 64;
+    let (mute, floods) = InProcFace::new(MUTE, 4_096);
+    let (reads, asks) = InProcFace::new(READS, 16);
+    let config = EngineConfig {
+        pipeline_channel_cap: ROOM,
+        ..one_thread()
+    };
+    let builder = EngineBuilder::new(config).face(mute).face(reads);
+    let (engine, _shutdown) = builder.build().await.expect("an engine");
+    for round in 0..20 {
+        // All of it is there before anything is forwarded.
+        tokio::task::unconstrained(async {
+            for i in 0..100 {
+                floods.send(nobodys(i)).await.unwrap();
+            }
+            asks.send(nobodys(round)).await.unwrap();
+        })
+        .await;
+        let nack = tokio::time::timeout(Duration::from_secs(1), asks.recv()).await;
+        assert!(
+            nack.is_ok(),
+            "the packet of the other is lost in round {round}"
+        );
+    }
+    let states = engine.face_states();
+    let lost = |face| {
+        let state = states.get(&face).expect("it is there");
+        state.counters.in_drops.load(Ordering::Relaxed)
+    };
+    assert!(lost(MUTE) > 0 && lost(READS) == 0);
+}
+
 /// The senders have their turn while packets wait to be forwarded: a program that reads is given
 /// more than its queue holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

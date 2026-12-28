@@ -300,7 +300,7 @@ impl WasmEngineBuilder {
             network_region: Arc::new(crate::stages::strategy::NetworkRegionTable::new(Vec::new())),
             validator: validator.clone(),
             replay_guard: replay_guard.clone(),
-            pipeline_tx: OnceLock::new(),
+            inbox: OnceLock::new(),
             require_local_validation: false,
             egress_factory: None,
             face_states: Arc::clone(&face_states),
@@ -403,8 +403,8 @@ impl WasmEngineBuilder {
             data_plane: crate::dispatcher::DataPlane::Shared,
         };
 
-        let pipeline_tx = dispatcher.spawn(cancel.clone(), &mut tasks);
-        let _ = inner.pipeline_tx.set(pipeline_tx);
+        let inbox = dispatcher.spawn(cancel.clone(), &mut tasks);
+        let _ = inner.inbox.set(inbox);
 
         {
             let face_states_clone = Arc::clone(&face_states);

@@ -33,10 +33,14 @@ use crate::engine::TaskTracker;
 use crate::observability::targets as t;
 use crate::pipeline::{Action, PacketContext};
 
-use super::{InboundPacket, PacketDispatcher};
+use super::{InboundPacket, Inbox, PacketDispatcher};
 
 /// NDT dispatch depth: hash the first 2 name components (NDN-DPDK default).
 const NDT_START_DEPTH: usize = 2;
+
+/// The packets that wait at one worker. Few: what waits, waits in the [`Inbox`], where the faces
+/// take turns.
+const AT_WORKER: usize = 64;
 
 /// A decoded packet handed from the RX/decode front-end to a forwarding worker.
 struct WorkerMsg {
@@ -75,7 +79,7 @@ impl PacketDispatcher {
     /// runs `workers` worker tasks over the shared PIT.
     pub(super) fn spawn_partitioned(
         self: &Arc<Self>,
-        rx: mpsc::Receiver<InboundPacket>,
+        inbox: Arc<Inbox>,
         cancel: CancellationToken,
         tasks: &mut TaskTracker,
         workers: usize,
@@ -89,7 +93,7 @@ impl PacketDispatcher {
         // One inbox per worker; the router fans packets in by NDT.
         let mut worker_txs = Vec::with_capacity(workers);
         for id in 0..workers {
-            let (wtx, wrx) = mpsc::channel::<WorkerMsg>(self.channel_cap);
+            let (wtx, wrx) = mpsc::channel::<WorkerMsg>(AT_WORKER);
             worker_txs.push(wtx);
             let w = Arc::clone(self);
             let wc = cancel.clone();
@@ -104,7 +108,7 @@ impl PacketDispatcher {
 
         let r = Arc::clone(self);
         tasks.spawn(
-            async move { r.run_partitioned_router(rx, worker_txs, ndt, cancel).await }.instrument(
+            async move { r.run_partitioned_router(&inbox, worker_txs, ndt, cancel).await }.instrument(
                 tracing::info_span!(target: t::FWD_PIPELINE, "fwd_router", workers = workers as u32),
             ),
         );
@@ -115,43 +119,46 @@ impl PacketDispatcher {
     /// fragments are terminal here (decode never yields a forwarding action).
     async fn run_partitioned_router(
         &self,
-        mut rx: mpsc::Receiver<InboundPacket>,
+        inbox: &Inbox,
         worker_txs: Vec<mpsc::Sender<WorkerMsg>>,
         ndt: Ndt,
         cancel: CancellationToken,
     ) {
-        loop {
-            let pkt = tokio::select! {
+        let mut batch = Vec::with_capacity(AT_WORKER);
+        'runs: loop {
+            tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                pkt = rx.recv() => match pkt {
-                    Some(p) => p,
-                    None => break,
-                },
-            };
-            let InboundPacket {
-                raw,
-                face_id,
-                arrival,
-                meta,
-            } = pkt;
-            let endpoint_id = meta.endpoint_id();
-            if let Action::Continue(ctx) =
-                self.decode
-                    .decode_inbound(raw, face_id, arrival, endpoint_id)
-            {
-                let worker = ctx.name.as_deref().map_or(0, |n| ndt.worker_for(n));
-                // Backpressure on the chosen worker; an error means it stopped
-                // (shutdown), so the router winds down too.
-                if worker_txs[worker]
-                    .send(WorkerMsg { ctx, meta })
-                    .await
-                    .is_err()
-                {
+                more = inbox.take(&mut batch, AT_WORKER) => if more.is_none() {
                     break;
+                },
+            }
+            for packet in batch.drain(..) {
+                let InboundPacket {
+                    raw,
+                    face_id,
+                    arrival,
+                    meta,
+                } = packet;
+                let endpoint_id = meta.endpoint_id();
+                if let Action::Continue(ctx) =
+                    self.decode
+                        .decode_inbound(raw, face_id, arrival, endpoint_id)
+                {
+                    let worker = ctx.name.as_deref().map_or(0, |n| ndt.worker_for(n));
+                    // Backpressure on the chosen worker; an error means it stopped
+                    // (shutdown), so the router winds down too.
+                    if worker_txs[worker]
+                        .send(WorkerMsg { ctx, meta })
+                        .await
+                        .is_err()
+                    {
+                        break 'runs;
+                    }
                 }
             }
         }
+        inbox.close();
     }
 
     /// Forwarding worker: drain decoded packets and run the forwarding path.

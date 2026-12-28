@@ -1,4 +1,5 @@
 mod inbound;
+mod inbox;
 mod outbound;
 #[cfg(feature = "partitioned-fwd")]
 mod partitioned;
@@ -25,6 +26,7 @@ use crate::stages::{
 
 pub use inbound::APP_FACE_DRAIN;
 pub(crate) use inbound::run_face_reader;
+pub(crate) use inbox::Inbox;
 
 pub(crate) struct FaceRunnerCtx {
     pub(crate) face_id: FaceId,
@@ -117,12 +119,8 @@ pub struct PacketDispatcher {
 }
 
 impl PacketDispatcher {
-    pub(crate) fn spawn(
-        self,
-        cancel: CancellationToken,
-        tasks: &mut TaskTracker,
-    ) -> mpsc::Sender<InboundPacket> {
-        let (tx, rx) = mpsc::channel::<InboundPacket>(self.channel_cap);
+    pub(crate) fn spawn(self, cancel: CancellationToken, tasks: &mut TaskTracker) -> Arc<Inbox> {
+        let inbox = Arc::new(Inbox::new(self.channel_cap));
         let dispatcher = Arc::new(self);
 
         for face_id in dispatcher.face_table.face_ids() {
@@ -184,7 +182,7 @@ impl PacketDispatcher {
                     );
                 }
 
-                let tx2 = tx.clone();
+                let to = Arc::clone(&inbox);
                 let pit = Arc::clone(&dispatcher.pit_check.pit);
                 let reader_ctx = FaceRunnerCtx {
                     face_id,
@@ -201,7 +199,7 @@ impl PacketDispatcher {
                 };
                 tasks.spawn(
                     async move {
-                        run_face_reader(face, tx2, pit, reader_ctx).await;
+                        run_face_reader(face, to, pit, reader_ctx).await;
                     }
                     .instrument(tracing::info_span!(
                         target: crate::observability::targets::FACE_SYSTEM,
@@ -216,9 +214,9 @@ impl PacketDispatcher {
         #[cfg(feature = "partitioned-fwd")]
         match dispatcher.data_plane {
             DataPlane::Partitioned { workers } => {
-                dispatcher.spawn_partitioned(rx, cancel2, tasks, workers.max(1));
+                dispatcher.spawn_partitioned(Arc::clone(&inbox), cancel2, tasks, workers.max(1));
             }
-            DataPlane::Shared => dispatcher.spawn_shared_pipeline(rx, cancel2, tasks),
+            DataPlane::Shared => dispatcher.spawn_shared_pipeline(&inbox, cancel2, tasks),
         }
         #[cfg(not(feature = "partitioned-fwd"))]
         {
@@ -228,7 +226,7 @@ impl PacketDispatcher {
                     "data_plane=partitioned requested but the `partitioned-fwd` feature is not built; using the shared runtime"
                 );
             }
-            dispatcher.spawn_shared_pipeline(rx, cancel2, tasks);
+            dispatcher.spawn_shared_pipeline(&inbox, cancel2, tasks);
         }
 
         if dispatcher.validation.validator.is_some() {
@@ -245,26 +243,29 @@ impl PacketDispatcher {
             );
         }
 
-        tx
+        inbox
     }
 
-    /// Spawn the shared (default) data-plane: one pipeline task draining the
-    /// inbound channel over the single PIT.
+    /// Spawn the shared (default) data-plane: `pipeline_threads` tasks that take
+    /// what waits over the single PIT. No more is in hand than they work on, so
+    /// what waits, waits where the faces take turns.
     fn spawn_shared_pipeline(
         self: &Arc<Self>,
-        rx: mpsc::Receiver<InboundPacket>,
+        inbox: &Arc<Inbox>,
         cancel: CancellationToken,
         tasks: &mut TaskTracker,
     ) {
-        let d = Arc::clone(self);
-        tasks.spawn(
-            async move {
-                d.run_pipeline(rx, cancel).await;
-            }
-            .instrument(tracing::info_span!(
-                target: crate::observability::targets::FWD_PIPELINE,
-                "pipeline_dispatch",
-            )),
-        );
+        for _ in 0..self.pipeline_threads {
+            let (d, inbox, cancel) = (Arc::clone(self), Arc::clone(inbox), cancel.clone());
+            tasks.spawn(
+                async move {
+                    d.run_pipeline(&inbox, cancel).await;
+                }
+                .instrument(tracing::info_span!(
+                    target: crate::observability::targets::FWD_PIPELINE,
+                    "pipeline_dispatch",
+                )),
+            );
+        }
     }
 }

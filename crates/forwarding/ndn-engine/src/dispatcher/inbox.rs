@@ -1,0 +1,276 @@
+//! The packets that wait to be forwarded, by the face they came over.
+//!
+//! The faces take **turns**: whoever sends much waits behind what he sent, and nobody else does. When
+//! as many wait as may, the face with the most loses its newest, so one that floods loses its own
+//! packets and never another's. One face alone may use all the room.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+
+use ndn_transport::FaceId;
+use tokio::sync::Notify;
+use tracing::debug;
+
+use super::InboundPacket;
+use crate::engine::FaceState;
+use crate::observability::targets as t;
+
+/// The most packets of one face taken in one turn.
+const TURN: usize = 8;
+
+/// Empty queues kept to be used again, so that a packet that finds nothing waiting allocates none.
+const SPARE: usize = 16;
+
+pub(crate) struct Inbox {
+    st: Mutex<Waiting>,
+    /// The most packets that wait, of all faces.
+    cap: usize,
+    /// Told when packets wait.
+    came: Notify,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// The packets of each face that has any.
+    of: HashMap<FaceId, VecDeque<InboundPacket>>,
+    /// Those faces, the next one first.
+    turns: VecDeque<FaceId>,
+    /// All packets.
+    len: usize,
+    spare: Vec<VecDeque<InboundPacket>>,
+    closed: bool,
+}
+
+/// What became of a packet put in an [`Inbox`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Put {
+    Waits,
+    /// There was no room: this face lost a packet, the one just put or its newest.
+    Lost(FaceId),
+    /// Nothing is forwarded any more.
+    Closed,
+}
+
+impl Inbox {
+    pub(crate) fn new(cap: usize) -> Inbox {
+        Inbox {
+            st: Mutex::default(),
+            cap: cap.max(1),
+            came: Notify::new(),
+        }
+    }
+
+    /// `packet` waits to be forwarded. Never waits for room.
+    pub(crate) fn put(&self, packet: InboundPacket) -> Put {
+        let mut st = self.st.lock().unwrap();
+        if st.closed {
+            return Put::Closed;
+        }
+        let mut lost = None;
+        if st.len >= self.cap {
+            let face = st.has_most(packet.face_id);
+            if face == packet.face_id {
+                return Put::Lost(face);
+            }
+            st.drop_newest(face);
+            lost = Some(face);
+        }
+        st.push(packet);
+        drop(st);
+        self.came.notify_one();
+        lost.map_or(Put::Waits, Put::Lost)
+    }
+
+    /// [`put`](Self::put) `packet`, and count what is lost for it. Whether packets are forwarded
+    /// still.
+    pub(crate) fn bring(
+        &self,
+        packet: InboundPacket,
+        states: &dashmap::DashMap<FaceId, FaceState>,
+    ) -> bool {
+        match self.put(packet) {
+            Put::Waits => true,
+            Put::Lost(face) => {
+                if let Some(state) = states.get(&face) {
+                    state.counters.in_drops.fetch_add(1, Ordering::Relaxed);
+                }
+                debug!(target: t::FWD_PIPELINE, %face, "as many packets wait as may: it lost one");
+                true
+            }
+            Put::Closed => false,
+        }
+    }
+
+    /// Wait for packets and take at most `max` into `batch`, by turns. Whether more wait; `None`:
+    /// nothing is forwarded any more.
+    pub(crate) async fn take(&self, batch: &mut Vec<InboundPacket>, max: usize) -> Option<bool> {
+        loop {
+            {
+                let mut st = self.st.lock().unwrap();
+                if st.closed {
+                    return None;
+                }
+                st.take(batch, max);
+                let more = st.len > 0;
+                drop(st);
+                if !batch.is_empty() {
+                    if more {
+                        // One call may stand for many packets: another worker takes these.
+                        self.came.notify_one();
+                    }
+                    return Some(more);
+                }
+            }
+            self.came.notified().await;
+        }
+    }
+
+    /// Nothing is forwarded any more.
+    pub(crate) fn close(&self) {
+        let mut st = self.st.lock().unwrap();
+        *st = Waiting {
+            closed: true,
+            ..Waiting::default()
+        };
+        drop(st);
+        self.came.notify_waiters();
+    }
+}
+
+impl Waiting {
+    fn push(&mut self, packet: InboundPacket) {
+        let face = packet.face_id;
+        let spare = &mut self.spare;
+        let queue = self
+            .of
+            .entry(face)
+            .or_insert_with(|| spare.pop().unwrap_or_default());
+        if queue.is_empty() {
+            self.turns.push_back(face);
+        }
+        queue.push_back(packet);
+        self.len += 1;
+    }
+
+    /// The face that has the most packets here; `me`, which brings another, if none has more than
+    /// it would.
+    fn has_most(&self, me: FaceId) -> FaceId {
+        let mine = self.of.get(&me).map_or(0, VecDeque::len) + 1;
+        // Over its part of all: somebody else may have more, but it is not `me` who lacks room.
+        if mine > self.len / self.of.len().max(1) + 1 {
+            return me;
+        }
+        (self.of.iter())
+            .map(|(face, queue)| (queue.len(), *face))
+            .filter(|(len, _)| *len > mine)
+            .max_by_key(|(len, _)| *len)
+            .map_or(me, |(_, face)| face)
+    }
+
+    /// The newest packet of `face`, which has more than one, is lost.
+    fn drop_newest(&mut self, face: FaceId) {
+        if let Some(queue) = self.of.get_mut(&face)
+            && queue.pop_back().is_some()
+        {
+            self.len -= 1;
+        }
+    }
+
+    fn take(&mut self, batch: &mut Vec<InboundPacket>, max: usize) {
+        while batch.len() < max
+            && let Some(face) = self.turns.pop_front()
+        {
+            let Some(queue) = self.of.get_mut(&face) else {
+                continue;
+            };
+            let room = max - batch.len();
+            // Who is alone gives way to nobody.
+            let turn = if self.turns.is_empty() {
+                room
+            } else {
+                TURN.min(room)
+            };
+            let n = turn.min(queue.len());
+            batch.extend(queue.drain(..n));
+            self.len -= n;
+            if queue.is_empty() {
+                if let Some(queue) = self.of.remove(&face)
+                    && self.spare.len() < SPARE
+                {
+                    self.spare.push(queue);
+                }
+            } else {
+                self.turns.push_back(face);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use ndn_discovery_core::InboundMeta;
+
+    use super::*;
+
+    fn packet(face: u64, n: u64) -> InboundPacket {
+        InboundPacket {
+            raw: Bytes::copy_from_slice(&n.to_be_bytes()),
+            face_id: FaceId(face),
+            arrival: n,
+            meta: InboundMeta::none(),
+        }
+    }
+
+    /// The face and number of what is taken, at most `max`.
+    async fn taken(inbox: &Inbox, max: usize) -> Vec<(u64, u64)> {
+        let mut batch = Vec::new();
+        inbox.take(&mut batch, max).await;
+        batch.iter().map(|p| (p.face_id.0, p.arrival)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_face_that_floods_loses_its_own_and_keeps_nobody_waiting() {
+        let inbox = Inbox::new(100);
+        for n in 0..100 {
+            assert_eq!(inbox.put(packet(1, n)), Put::Waits);
+        }
+        assert_eq!(inbox.put(packet(1, 100)), Put::Lost(FaceId(1)));
+        // Another's finds room at the flood's cost, and is taken after one turn of it.
+        assert_eq!(inbox.put(packet(2, 0)), Put::Lost(FaceId(1)));
+        assert_eq!(inbox.put(packet(2, 1)), Put::Lost(FaceId(1)));
+        let first = taken(&inbox, TURN + 2).await;
+        assert_eq!(first[TURN..], [(2, 0), (2, 1)]);
+        // What is left of the flood is its oldest, in order.
+        let rest: Vec<_> = (0..98).map(|n| (1, n)).collect();
+        assert_eq!([&first[..TURN], &taken(&inbox, 200).await].concat(), rest);
+    }
+
+    #[tokio::test]
+    async fn a_flood_over_many_faces_does_not_take_a_quiet_one_s_place() {
+        let inbox = Inbox::new(64);
+        for n in 0..32 {
+            for face in 1..=8 {
+                inbox.put(packet(face, n));
+            }
+        }
+        assert!(matches!(inbox.put(packet(9, 0)), Put::Lost(face) if face != FaceId(9)));
+        let all = taken(&inbox, 64).await;
+        assert_eq!(all.len(), 64);
+        assert!(all.contains(&(9, 0)));
+    }
+
+    #[tokio::test]
+    async fn closing_wakes_who_waits() {
+        let inbox = std::sync::Arc::new(Inbox::new(4));
+        let waits = tokio::spawn({
+            let inbox = inbox.clone();
+            async move { inbox.take(&mut Vec::new(), 4).await }
+        });
+        tokio::task::yield_now().await;
+        inbox.close();
+        assert_eq!(waits.await.unwrap(), None);
+        assert_eq!(inbox.put(packet(1, 0)), Put::Closed);
+    }
+}

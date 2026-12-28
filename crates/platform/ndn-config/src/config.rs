@@ -1539,9 +1539,11 @@ pub struct EngineConfig {
     /// Deprecated; use `[cs] capacity_mb`.
     #[serde(default = "default_cs_capacity_mb_engine")]
     pub cs_capacity_mb: usize,
+    /// The most packets that wait to be forwarded, of all faces; past it the
+    /// face with the most loses its newest.
     #[serde(default = "default_pipeline_channel_cap")]
     pub pipeline_channel_cap: usize,
-    /// 0 = auto-detect, 1 = single-threaded inline, N = parallel tasks.
+    /// 0 = auto-detect, otherwise so many tasks forward packets.
     #[serde(default)]
     pub pipeline_threads: usize,
     /// Data-plane runtime: `"shared"` (default) or `"partitioned"`. The

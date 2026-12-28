@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, trace};
 
@@ -14,7 +13,7 @@ use ndn_discovery_core::InboundMeta;
 use ndn_store::PitToken;
 use ndn_transport::{FaceId, FaceScope, FaceTrust};
 
-use super::{InboundPacket, PacketDispatcher};
+use super::{InboundPacket, Inbox, PacketDispatcher};
 
 /// How final a Nack reason is, least first: what is told when every upstream of an Interest has
 /// Nacked is the one that says "ask again" before the ones that say "nothing here" (NFD orders
@@ -40,87 +39,53 @@ struct FailoverAsk {
 }
 
 impl PacketDispatcher {
-    pub(super) const BATCH_SIZE: usize = 64;
-
-    pub(super) async fn run_pipeline(
-        self: &Arc<Self>,
-        mut rx: mpsc::Receiver<InboundPacket>,
-        cancel: CancellationToken,
-    ) {
-        let mut batch = Vec::with_capacity(Self::BATCH_SIZE);
+    /// Forward what waits in `inbox`, until `cancel`. Several of these may share one.
+    pub(super) async fn run_pipeline(&self, inbox: &Inbox, cancel: CancellationToken) {
+        // One of several takes one: packets it held would wait while another has nothing to do.
+        let most = if self.pipeline_threads > 1 { 1 } else { 64 };
+        let mut batch = Vec::with_capacity(most);
         loop {
-            let first = tokio::select! {
-                biased;                _ = cancel.cancelled() => break,
-                pkt = rx.recv() => match pkt {
-                    Some(p) => p,
-                    None    => break,
+            let more = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                more = inbox.take(&mut batch, most) => match more {
+                    Some(more) => more,
+                    None => break,
                 },
             };
-            batch.push(first);
-
-            while batch.len() < Self::BATCH_SIZE {
-                match rx.try_recv() {
-                    Ok(p) => batch.push(p),
-                    Err(_) => break,
-                }
-            }
-
-            // More waits: the faces' senders have their turn between two batches, or a burst would
-            // fill a face's queue before its sender ran once.
-            let more = batch.len() == Self::BATCH_SIZE;
-            let parallel = self.pipeline_threads > 1;
-            for pkt in batch.drain(..) {
+            for packet in batch.drain(..) {
                 let InboundPacket {
                     raw,
                     face_id,
                     arrival,
                     meta,
-                } = pkt;
-                match self
+                } = packet;
+                let raw = match self
                     .decode
                     .try_collect_fragment(face_id, meta.endpoint_id(), raw)
                 {
                     Ok(None) => {
                         trace!(target: t::FACE_LP, face=%face_id, "fragment collected, awaiting reassembly");
+                        continue;
                     }
-                    Ok(Some(reassembled)) => {
-                        let pkt = InboundPacket {
-                            raw: reassembled,
-                            face_id,
-                            arrival,
-                            meta,
-                        };
-                        if parallel {
-                            let d = Arc::clone(self);
-                            self.runtime.spawn(Box::pin(async move { d.process_packet(pkt).await }.instrument(
-                                tracing::info_span!(target: t::FWD_PIPELINE, "pipeline_dispatch"),
-                            )));
-                        } else {
-                            self.process_packet(pkt).await;
-                        }
-                    }
-                    Err(raw) => {
-                        let pkt = InboundPacket {
-                            raw,
-                            face_id,
-                            arrival,
-                            meta,
-                        };
-                        if parallel {
-                            let d = Arc::clone(self);
-                            self.runtime.spawn(Box::pin(async move { d.process_packet(pkt).await }.instrument(
-                                tracing::info_span!(target: t::FWD_PIPELINE, "pipeline_dispatch"),
-                            )));
-                        } else {
-                            self.process_packet(pkt).await;
-                        }
-                    }
-                }
+                    Ok(Some(whole)) => whole,
+                    Err(raw) => raw,
+                };
+                self.process_packet(InboundPacket {
+                    raw,
+                    face_id,
+                    arrival,
+                    meta,
+                })
+                .await;
             }
             if more {
+                // The faces' senders have their turn while packets wait here, or a burst would fill
+                // a face's queue before its sender ran once.
                 tokio::task::yield_now().await;
             }
         }
+        inbox.close();
     }
 
     async fn process_packet(&self, pkt: InboundPacket) {
