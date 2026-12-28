@@ -2,7 +2,7 @@
 //! encryption key. Everything they show is what a real one shows.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
@@ -19,7 +19,10 @@ use crate::wire::{binding, proof_name};
 /// Whose names prove their keys, and are written in the tests by these short ones.
 static PROVEN: LazyLock<BTreeMap<&str, Name>> = LazyLock::new(|| {
     let of = |p| (p, self_certifying_name(&proven_root(p).raw()));
-    (["alice", "bob", "carol", "dave", "mallory"].into_iter().map(of)).collect()
+    (["alice", "bob", "carol", "dave", "mallory"]
+        .into_iter()
+        .map(of))
+    .collect()
 });
 
 fn proven_root(person: &str) -> Key {
@@ -80,12 +83,25 @@ impl Key {
     }
 
     pub(crate) fn data(&self, name: Name, content: &[u8]) -> Bytes {
+        self.data_as(&self.name, name, content)
+    }
+
+    /// The same, naming the key as `locator`.
+    pub(crate) fn data_as(&self, locator: &Name, name: Name, content: &[u8]) -> Bytes {
         let signer = self.signer();
         DataBuilder::new(name, content).sign_sync(
             SignatureType::SignatureEd25519,
-            Some(&self.name),
+            Some(locator),
             |r| signer.sign_sync(r).unwrap(),
         )
+    }
+
+    /// Another's key made up by the holder of this one: the same name, this one's own secret.
+    pub(crate) fn posing_as(&self, other: &Key) -> Key {
+        Key {
+            name: other.name.clone(),
+            seed: self.seed,
+        }
     }
 
     /// Its certificate, version `v`, by `issuer`.
@@ -211,11 +227,6 @@ impl Person {
         ctx.set_schema(schema(&self.ns));
         let signed = ctx.sign_into_data(&self.root.signer()).unwrap();
         self.contexts.push(signed.raw().clone());
-    }
-
-    /// The newest context.
-    pub(crate) fn ctx(&self) -> Arc<SignedTrustContext> {
-        Arc::new(open(self.contexts.last().unwrap()))
     }
 
     pub(crate) fn device(&self, d: &str) -> &Key {

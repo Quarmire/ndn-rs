@@ -102,6 +102,73 @@ pub(crate) fn not_now(why: impl std::fmt::Display) -> Refused {
     refused(LATER, why.to_string())
 }
 
+/// `RetryLater` 164: `what`, a part of this device, didn't answer within `most`.
+pub(crate) fn slow(what: &str, most: std::time::Duration) -> Refused {
+    local_wait(format_args!(
+        "{what} didn't answer within {} seconds; try again, and if it stays so, restart it",
+        most.as_secs()
+    ))
+}
+
+/// `RetryLater` 164: this device's codes and joins were closed meanwhile.
+pub(crate) fn stopped() -> Refused {
+    local_wait("this device is closing its codes and joins; try again once it runs again")
+}
+
+/// `RetryLater` 164: this device waits for something of its own.
+pub(crate) fn local_wait(why: impl std::fmt::Display) -> Refused {
+    of(NextStep::RetryLater, 164, why.to_string())
+}
+
+/// `RetryLater` 162, as the owner sees it: their devices disagree about `person`.
+pub(crate) fn settle_it(person: &Name) -> Refused {
+    not_now(format_args!(
+        "your devices changed who is in this collection in different ways, and only one of the \
+         lists names {person}; look at both lists and settle it"
+    ))
+}
+
+/// What a joiner is told of a split.
+pub(crate) const SPLIT: &str =
+    "its owner's devices disagree on who is in it, and have yet to settle it";
+
+/// What `e` of the lists and policies says to a person: where its text is for a program, this
+/// crate's words. `own`: to the owner.
+pub(crate) fn words(e: &Refused, own: bool) -> String {
+    let split = match own {
+        true => {
+            "your devices changed who is in this collection in different ways; look at both \
+             lists and settle it"
+        }
+        false => SPLIT,
+    };
+    let of_retry = match (e.reason.next(), e.reason.n()) {
+        (NextStep::RetryLater, n) => n,
+        _ => return e.why.clone(),
+    };
+    let said = match of_retry {
+        65 => split,
+        66 => "its list of readers is out of date, and a new one is awaited",
+        67 => "something of its lists or keys is still to be fetched",
+        68 => "the newest changes of its owner's devices aren't checked yet",
+        70 => "it is on hold until its owner's devices restate what a revoked one had changed",
+        _ => return e.why.clone(),
+    };
+    said.to_string()
+}
+
+/// `FixLocal` 162: the forwarder doesn't take this device's name for asks.
+pub(crate) fn forwarder(why: impl std::fmt::Display) -> Refused {
+    of(
+        NextStep::FixLocal,
+        162,
+        format!(
+            "the forwarder doesn't take this device's name for asks ({why}); check the \
+                 connection to it"
+        ),
+    )
+}
+
 /// `RetryLater` 163: let in, and not usable here yet.
 pub(crate) fn not_usable(why: impl std::fmt::Display) -> Refused {
     of(
@@ -206,7 +273,7 @@ pub(crate) fn from_wire(device: &Name, r: Reason) -> Refused {
         NO_WRITING_DEVICE => {
             "this is a guest or node device; join from an admin or member device of yours".into()
         }
-        r => format!("{device} refused ({}/{})", r.next().class(), r.n()),
+        r => format!("{device} refused: {}", r.next().text()),
     };
     refused(r, why)
 }

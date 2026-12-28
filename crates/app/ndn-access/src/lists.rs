@@ -1153,6 +1153,21 @@ impl Access {
         self.readers_of(&self.heads(p).await?).await
     }
 
+    /// What [`Self::readers`] of `p` still lacks here: the Names to fetch before each list the
+    /// heads name can be read. Empty when no fetch is known to help.
+    pub async fn readers_want(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
+        let mut want = Vec::new();
+        for acl in Access::acls(&self.heads(p).await?).into_iter().flatten() {
+            let a = ListName::parse(&acl)?;
+            if let Ok(Got::Want(w)) = self.open_list(&a, |_| refusal::grant_missing("")).await {
+                want.extend(w);
+            }
+        }
+        want.sort();
+        want.dedup();
+        Ok(want)
+    }
+
     /// [`Self::readers`] over the lists `heads` name.
     async fn readers_of(&self, heads: &[(VersionName, PolicyBody)]) -> Result<Readers, Refused> {
         let mut sets: Vec<BTreeMap<Name, From>> = Vec::new();

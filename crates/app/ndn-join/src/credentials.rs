@@ -19,13 +19,15 @@ use ndn_security::{
 };
 
 use crate::wire::{CHAIN_MAX, binding, proof_name};
-use crate::{Adoption, Parts, refusal};
+use crate::{Adoption, Parts, refusal, rt};
 
 /// A key that signed something, by its name and its public key's digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SignedBy {
     pub(crate) key: Name,
     pub(crate) digest: [u8; 32],
+    /// The certificate it was found by; an anchor has none.
+    pub(crate) cert: Option<Name>,
 }
 
 impl SignedBy {
@@ -132,12 +134,15 @@ impl Opened {
         if matches!(safe.trust_path(), TrustPath::DigestSha256) {
             return None;
         }
+        // The key that verified it, and no other that was shown by the same name.
+        let (key, digest) = (safe.signer()?.clone(), safe.signer_key_digest()?);
         let locator = data.sig_info()?.key_locator_name()?;
-        let key = key_name_of(&locator);
-        let cert = (self.ctx.anchor_for(&key)).or_else(|| self.certs.get_valid(&key))?;
+        let cert = self.certs.get_valid(&locator);
+        let cert = cert.filter(|c| public_key_digest(&c.public_key) == digest);
         Some(SignedBy {
-            digest: public_key_digest(&cert.public_key),
             key,
+            digest,
+            cert: cert.map(|c| (*c.name).clone()),
         })
     }
 
@@ -160,9 +165,8 @@ impl Opened {
     }
 
     /// Whether `key` may sign its person's versions by `ctx`, this one or the one held.
-    pub(crate) fn may_sign(&self, ctx: &SignedTrustContext, key: &Name) -> bool {
-        let cert = self.certs.get_valid(key);
-        signs_versions(ctx, key, cert.as_ref().map(|c| &*c.name))
+    pub(crate) fn may_sign(&self, ctx: &SignedTrustContext, by: &SignedBy) -> bool {
+        signs_versions(ctx, &by.key, by.cert.as_ref())
     }
 
     /// Why `enc` is no certificate of the person's current encryption key by this context.
@@ -182,22 +186,26 @@ impl Opened {
         check_enc(held, &by, enc, now_ms).await
     }
 
-    /// The certificates on the way from `key` to this context's anchor: what a validator that
-    /// adopted the person takes of these.
-    pub(crate) fn chain(&self, key: &Name) -> Vec<Certificate> {
-        let mut out = Vec::new();
-        let mut at = key.clone();
-        while out.len() < CHAIN_MAX && self.ctx.anchor_for(&at).is_none() {
-            let Some(cert) = self.certs.get_valid(&at) else {
-                break;
+    /// Give `cache` the certificates from `by` up to this context's anchor, each checked by the
+    /// next, and no other that was shown. All are the person's own, and are kept as fetched
+    /// ones are: they replace none that is vouched for.
+    pub(crate) async fn keep_chain(&self, by: &SignedBy, cache: &CertCache) {
+        let mut at = by.clone();
+        for _ in 0..CHAIN_MAX {
+            let cert = at.cert.as_ref().and_then(|c| self.certs.get_valid(c));
+            let Some(cert) = cert.filter(|c| c.name.has_prefix(self.person())) else {
+                return;
             };
-            let Some(issuer) = cert.issuer.as_deref().map(key_name_of) else {
-                break;
+            let wire = cert.data_wire().and_then(|w| Data::decode(w).ok());
+            let Some(wire) = wire else {
+                return;
             };
-            out.push(cert);
+            let Some(issuer) = self.signer(&wire).await else {
+                return;
+            };
+            cache.insert_unverified(cert);
             at = issuer;
         }
-        out
     }
 
     /// Whether every anchor of this context is one of `held`'s, by its public key.
@@ -290,7 +298,9 @@ impl Shown {
             )));
         }
         let probe = DataBuilder::new(proof_name(&parts.device, &[0; 32]), &[]);
-        let probe = parts.signer.sign(probe).await?;
+        let probe = parts.signer.sign(probe);
+        let probe =
+            rt::within(rt::ANSWERS_WITHIN, "the keeper of this device's key", probe).await?;
         let probe = Data::decode(probe).map_err(refusal::setup)?;
         let me = (opened.signer(&probe).await)
             .filter(|by| by.device().as_ref() == Some(&parts.device))

@@ -475,6 +475,15 @@ async fn js3_on_hold_nothing_ends() {
         assert!(t.grants[0].key == key && t.grants[0].write);
         assert!(t.revoked.is_empty());
     });
+    // What the links carry is known by the records, or the end of the hold would never come.
+    let phone = phone.restart().await;
+    for (d, other) in [(&laptop, "/bob"), (&phone, "/alice")] {
+        assert!(
+            writers(&d.joins.surface(), &p).contains(&n(other)),
+            "{other}"
+        );
+        d.told(|t| assert!(t.carried.last().unwrap().contains(&n(other))));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -643,12 +652,12 @@ async fn js5_apart_and_both_hear_as_it_comes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn js5_apart_and_the_laptop_hears_first() {
+async fn js5_apart_and_the_one_with_the_lowest_head_hears_first() {
     two_apart(true, false, 1).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn js5_apart_and_the_tablet_hears_first() {
+async fn js5_apart_and_the_other_hears_first() {
     two_apart(false, true, 1).await;
 }
 
@@ -658,15 +667,21 @@ async fn js5_apart_and_both_merge_at_once() {
     two_apart(true, true, 3).await;
 }
 
-/// The laptop let Bob in while the tablet let Carol in. Those named here hear of the other's
-/// before anyone is online again. `merges` versions make it one.
-async fn two_apart(laptop_hears: bool, tablet_hears: bool, merges: usize) {
+/// The laptop let Bob in while the tablet let Carol in. The one whose head has the lowest name
+/// and the other, as said here, hear of the other's before anyone is online again. `merges`
+/// versions make it one.
+async fn two_apart(lowest_hears: bool, other_hears: bool, merges: usize) {
     let w = World::new().await;
     let (laptop, p) = w.alice().await;
     let tablet = follower(&w, "tablet", &laptop, &p).await;
     let base = pols(&laptop, &p);
     let by = [(&laptop, "bob", "phone"), (&tablet, "carol", "d")];
     let joined = apart(&w, &by, &p).await;
+    let is_lowest = laptop.heads(&p).await[0] < tablet.heads(&p).await[0];
+    let (laptop_hears, tablet_hears) = match is_lowest {
+        true => (lowest_hears, other_hears),
+        false => (other_hears, lowest_hears),
+    };
     // Beyond the two that let somebody in.
     let merged = |d: &Dev| pols(d, &p) - base - 2;
     let hear = async |d: &Dev, from: &Dev, hears: bool| {
@@ -740,7 +755,7 @@ async fn js5_a_deeper_split_stays() {
     assert_eq!([laptop.signed(&p), tablet.signed(&p)], signed);
     assert_eq!(laptop.heads(&p).await.len(), 2);
     let why = laptop.joins.codes()[0].waiting.clone().unwrap().why;
-    assert!(why.contains("merge them"), "{why}");
+    assert!(why.contains("look at both lists and settle it"), "{why}");
     // Tried at 5 s, 10, 20 … and then each five minutes.
     let tries = tablet.told(|t| t.refreshed);
     assert!((5..=14).contains(&tries), "{tries}");
@@ -774,6 +789,10 @@ async fn js5_three_devices_that_merged_different_heads() {
         all.iter().all(|d| waits(d) == [true])
     })
     .await;
+    for d in &all {
+        let why = d.joins.codes()[0].waiting.clone().unwrap().why;
+        assert!(why.contains("in different ways"), "{why}");
+    }
     secs(900).await;
     assert_eq!(all.map(|d| d.signed(&p)), signed);
     drop(joined);
@@ -795,6 +814,8 @@ async fn js5_nothing_is_merged_without_the_owner_s_context() {
     secs(120).await;
     assert_eq!(laptop.signed(&p), signed);
     assert_eq!(waits(&laptop), [true]);
+    let why = laptop.joins.codes()[0].waiting.clone().unwrap().why;
+    assert_eq!(why, "no fresh context");
     let tries = laptop.told(|t| t.refreshed);
     assert!((4..=6).contains(&tries), "{tries}");
     laptop.told(|t| t.no_refresh = false);
@@ -826,6 +847,52 @@ async fn js5_a_reader_dropped_on_purpose_stays_out() {
     assert_eq!(laptop.signed(&p), signed);
     assert!(laptop.readers(&p).await.is_empty());
     laptop.told(|t| assert_eq!(t.departures[0].version, version));
+}
+
+/// The tablet drops a reader the laptop let in, while the laptop changes the list too.
+#[tokio::test(start_paused = true)]
+async fn js5_a_reader_dropped_while_the_list_was_changed_elsewhere() {
+    for lets_in in [true, false] {
+        let w = World::new().await;
+        let (laptop, p) = w.alice().await;
+        let _carol = let_in(&w, &laptop, &p, "carol", "d", Role::Read).await;
+        let tablet = follower(&w, "tablet", &laptop, &p).await;
+        knows_all(&w, &laptop).await;
+        knows_all(&w, &tablet).await;
+        for d in [&laptop, &tablet] {
+            w.hub.online(&d.name(), false);
+        }
+        tablet.access.change_list(&p, Vec::new()).await.unwrap();
+        let _bob = match lets_in {
+            true => apart(&w, &[(&laptop, "bob", "phone")], &p).await,
+            false => {
+                let list = ["/carol", "/dave"].map(|x| reader(&n(x)));
+                laptop.access.change_list(&p, list.into()).await.unwrap();
+                Vec::new()
+            }
+        };
+        let signed = laptop.signed(&p);
+        for d in [&laptop, &tablet] {
+            w.hub.online(&d.name(), true);
+        }
+        if lets_in {
+            one_again(&[&laptop, &tablet], &p, &[n("/bob")]).await;
+            secs(600).await;
+            assert_eq!(laptop.readers(&p).await, [n("/bob")]);
+            assert_eq!(tablet.readers(&p).await, [n("/bob")]);
+        } else {
+            let waiting = || laptop.joins.codes()[0].waiting.clone();
+            until("it says so", Duration::from_secs(60), async || {
+                waiting().is_some()
+            })
+            .await;
+            let why = waiting().unwrap().why;
+            assert!(why.contains(&n("/carol").to_string()), "{why}");
+            secs(600).await;
+            assert_eq!(laptop.signed(&p), signed);
+            laptop.told(|t| assert!(t.revoked.is_empty() && t.departures.is_empty()));
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

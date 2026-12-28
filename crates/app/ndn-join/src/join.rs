@@ -14,17 +14,18 @@ use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Interest, Name};
 use ndn_pair_code::{Contact, ShortCode, intro_prefix};
 use ndn_policy::PolicyId;
-use ndn_refusal::Refused;
+use ndn_refusal::{NextStep, Refused};
 use ndn_security::anchor_fingerprint;
+use zeroize::Zeroize;
 
-use crate::credentials::{Opened, Shown, SignedBy, overlaps, unreached};
-use crate::invite::{ADOPT_WITHIN, LOOK};
+use crate::credentials::{Opened, Shown, SignedBy, unreached};
+use crate::invite::LOOK;
 use crate::keys::CodeKeys;
 use crate::records::JoinedRecord;
 use crate::refusal;
 use crate::rt::{self, Instant};
 use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, binding, decode_answer, proof_name};
-use crate::{Grant, HeldJoin, Host, Inner, Joined, JoinedEntry, Role};
+use crate::{Grant, HeldJoin, Inner, Joined, JoinedEntry, Role};
 
 /// The lifetime of one ask.
 const ASK_FOR: Duration = Duration::from_secs(4);
@@ -45,15 +46,40 @@ async fn pause_for(d: Duration, until: Instant) {
     rt::sleep(d.min(left(until))).await;
 }
 
-/// Ends what `Host::reach` began, however the join ends.
+/// Ends what `Host::reach` began, however the join ends, and with the last of several to one
+/// device.
 struct Reached<'a> {
-    host: &'a dyn Host,
+    inner: &'a Inner,
     inviter: &'a Name,
+}
+
+impl<'a> Reached<'a> {
+    fn new(inner: &'a Inner, inviter: &'a Name) -> Reached<'a> {
+        *inner.reaching.lock().entry(inviter.clone()).or_default() += 1;
+        Reached { inner, inviter }
+    }
 }
 
 impl Drop for Reached<'_> {
     fn drop(&mut self) {
-        self.host.release(self.inviter);
+        let mut reaching = self.inner.reaching.lock();
+        let left = reaching.get_mut(self.inviter).map(|n| {
+            *n -= 1;
+            *n
+        });
+        if left.is_some() {
+            reaching.remove(self.inviter);
+            self.inner.parts.host.release(self.inviter);
+        }
+    }
+}
+
+/// A code as read, whose secret is wiped once it is done with.
+struct Read(ShortCode);
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        self.0.secret.zeroize();
     }
 }
 
@@ -83,13 +109,16 @@ impl Missing {
 
 impl From<Refused> for Missing {
     fn from(e: Refused) -> Missing {
-        Missing::of(e.why, Vec::new())
+        tracing::debug!(why = %e, "a collection is not usable yet");
+        Missing::of(refusal::words(&e, false), Vec::new())
     }
 }
 
 impl Inner {
     pub(crate) async fn join(&self, text: &str) -> Result<Joined, Refused> {
         let code = ShortCode::parse(text, self.cfg.local_addresses).map_err(refusal::unread)?;
+        let code = Read(code);
+        let code = &code.0;
         if code.device.is_host_scoped() {
             return Err(refusal::unread(format_args!(
                 "the code names the device {}, and a name under /localhost or /localhop is no \
@@ -112,11 +141,11 @@ impl Inner {
             self.joined.lock().remove(&rec.collection);
         }
 
-        self.judge_code(&code)?;
+        self.judge_code(code)?;
         self.writing_device()?;
         let shown = Shown::new(&self.parts).await?;
         let enc = self.own_enc_certificate(&shown).await?;
-        let body = self.ask_body(&code, &keys, shown, enc).await?;
+        let body = self.ask_body(code, &keys, shown, enc).await?;
 
         let until = Instant::now() + self.cfg.reach;
         let (at, relay) = match &code.contact {
@@ -124,13 +153,10 @@ impl Inner {
             Some(Contact::Relay(r)) => (None, Some(r.clone())),
             None => (None, None),
         };
-        let _reached = Reached {
-            host: &*self.parts.host,
-            inviter: &code.device,
-        };
+        let _reached = Reached::new(self, &code.device);
         self.reach(&code.device, at, until).await?;
-        let let_in = self.ask(&code, &keys, &body, relay, until).await?;
-        let rec = self.take_in(&code, &keys, let_in).await?;
+        let let_in = self.ask(code, &keys, &body, relay, until).await?;
+        let rec = self.take_in(code, &keys, let_in).await?;
         self.until_usable(rec).await
     }
 
@@ -178,10 +204,12 @@ impl Inner {
         credentials.push(enc);
         let bound = binding(&code.device, &keys.token, &credentials, &shown.lineage);
         let proof = DataBuilder::new(proof_name(&self.parts.device, &bound), &[]);
+        let proof = self.parts.signer.sign(proof);
+        let keeper = "the keeper of this device's key";
         let body = AskBody {
             credentials,
             lineage: shown.lineage,
-            proof: self.parts.signer.sign(proof).await?,
+            proof: rt::within(rt::ANSWERS_WITHIN, keeper, proof).await?,
         };
         Ok(body.encode())
     }
@@ -297,9 +325,13 @@ impl Inner {
         let parts = &self.parts;
         let keyring = parts.validator.keyring();
         let person = a.who.person().clone();
-        let _turn = self.turn.lock().await;
-        if let Some(why) = overlaps(parts, &person, &a.who.fingerprint()) {
-            return Err(refusal::inviter_conflicts(format_args!("{person} {why}")));
+        let _turn = self.turn().await?;
+        let overlap = || {
+            let why = self.overlaps(&person, &a.who.fingerprint());
+            why.map(|why| refusal::inviter_conflicts(format_args!("{person} {why}")))
+        };
+        if let Some(e) = overlap() {
+            return Err(e);
         }
         let adoption = (a.who.adoption())
             .ok_or_else(|| refusal::not_the_inviter("its history isn't whole"))?;
@@ -308,9 +340,11 @@ impl Inner {
                 "{person} comes with a history that doesn't prove it ({why})"
             )));
         }
-        rt::timeout(ADOPT_WITHIN, parts.host.adopt(&adoption))
-            .await
-            .map_err(|_| refusal::not_taken_in(&person))??;
+        (self.adopt(&adoption).await).map_err(|_| refusal::not_taken_in(&person))??;
+        // Another may have been taken in by a call given up on before.
+        if let Some(e) = overlap() {
+            return Err(e);
+        }
         // By what is held now: a key revoked since, shown with an older context, fails here.
         let known = match keyring.held(&person) {
             Some(held) => {
@@ -325,9 +359,7 @@ impl Inner {
                 a.by.key
             )));
         }
-        for cert in a.who.chain(&a.by.key) {
-            parts.validator.cert_cache().insert(cert);
-        }
+        a.who.keep_chain(&a.by, parts.validator.cert_cache()).await;
         let version = ndn_object::VersionName::parse(a.version.clone())
             .map_err(|e| refusal::not_the_inviter(e.why))?;
         let rec = JoinedRecord {
@@ -343,18 +375,25 @@ impl Inner {
             rec: rec.clone(),
             waiting: Some(refusal::not_usable("nothing of it has come yet")),
         };
-        self.joined.lock().insert(rec.collection.clone(), held);
+        let before = self.joined.lock().insert(rec.collection.clone(), held);
+        // Joined by another device of theirs before, which has no part in it any more.
+        if let Some(old) = before.filter(|j| j.rec.inviter_key != rec.inviter_key) {
+            let host = &self.parts.host;
+            let _ = (host, old);
+        }
         Ok(rec)
     }
 
     /// Follow the collection of `rec`, and return once this person can use it as its role says.
     async fn until_usable(&self, rec: JoinedRecord) -> Result<Joined, Refused> {
         let p = &rec.collection;
+        let until = Instant::now() + self.cfg.ready;
         self.grant_inviter(&rec, rec.role == Role::Write);
         // The forwarder carries the owner before anything of theirs is asked for.
-        self.settle().await;
+        if rt::timeout(left(until), self.settle()).await.is_err() {
+            return Err(refusal::slow("this device's service", self.cfg.ready));
+        }
         let mut changes = self.parts.notices.changes();
-        let until = Instant::now() + self.cfg.ready;
         let mut want = vec![rec.version.clone()];
         let mut asked: Option<(Vec<Name>, Instant)> = None;
         loop {
@@ -363,7 +402,9 @@ impl Inner {
                 (asked.as_ref()).is_none_or(|(of, at)| *of != want || at.elapsed() >= WANT_AGAIN);
             let mut unfollowed = None;
             if again {
-                unfollowed = self.parts.host.follow(p, &want).await.err();
+                let most = left(until).min(rt::ANSWERS_WITHIN);
+                let follow = self.parts.host.follow(p, &want);
+                unfollowed = (rt::within(most, "this device's service", follow).await).err();
                 asked = Some((want.clone(), Instant::now()));
             }
             let Some(mut missing) = self.look_at(&rec).await else {
@@ -396,14 +437,15 @@ impl Inner {
     /// and with a list a value seals, or the list opens, here and now.
     async fn usable(&self, p: &PolicyId, role: Role) -> Result<(), Missing> {
         let (policy, access) = (&self.parts.policy, &self.parts.access);
-        let heads = policy.policy_heads(p).await?;
         if policy.on_hold(p).await? {
             return Err(Missing::of(
                 "it is on hold until its owner's devices restate what a revoked one had changed",
                 Vec::new(),
             ));
         }
-        if policy.removed(p).await?.contains(&self.person) {
+        let now = self.now_in(p).await?;
+        let now = now.as_ref();
+        if now.is_some_and(|n| n.removed.contains(&self.person)) {
             return Err(Missing::of(
                 format!("what is held of it still says {} was let go", self.person),
                 Vec::new(),
@@ -412,6 +454,13 @@ impl Inner {
         let version = || {
             let joined = self.joined.lock();
             let want = joined.get(p).map(|j| j.rec.version.clone());
+            if want.as_ref().is_some_and(|v| policy.is_of(p, v)) {
+                let why = format!(
+                    "what is held of it doesn't name {}; ask its owner whether you are still in",
+                    self.person
+                );
+                return Missing::of(why, Vec::new());
+            }
             Missing::of(
                 format!(
                     "the policy version that lets {} in hasn't come",
@@ -420,32 +469,42 @@ impl Inner {
                 want.into_iter().collect(),
             )
         };
+        let now = now.ok_or_else(version)?;
         if role == Role::Read {
-            let r = access.readers(p).await?;
-            let listed = r.agreed.iter().any(|x| x.person == self.person);
-            return if listed { Ok(()) } else { Err(version()) };
+            return match now.is_in(&self.person) {
+                Some(true) => Ok(()),
+                Some(false) => Err(version()),
+                None if now.doubtful.contains(&self.person) => {
+                    Err(Missing::of(refusal::SPLIT, Vec::new()))
+                }
+                None => match access.readers_want(p).await? {
+                    want if want.is_empty() => match access.readers(p).await {
+                        // It opened just now: the next look tells.
+                        Ok(_) => Err(version()),
+                        Err(e) if e.reason.next() == NextStep::RetryLater => Err(e.into()),
+                        // Its list is here, and nothing opens it.
+                        Err(e) => {
+                            tracing::debug!(why = %e, "a list doesn't open here");
+                            let why = format!(
+                                "the key packet that opens its list to {} hasn't come",
+                                self.person
+                            );
+                            Err(Missing::of(why, Vec::new()))
+                        }
+                    },
+                    _ => Err(version()),
+                },
+            };
         }
-        let mut listing = None;
-        for h in &heads {
-            if policy.body(h).await?.writers.contains(&self.person) {
-                listing = Some(h);
-                break;
-            }
-        }
-        let listing = listing.ok_or_else(version)?;
-        if heads.iter().all(|h| policy.acl_of(h).is_none()) {
+        let lists = |(_, b): &&(_, ndn_policy::PolicyBody)| b.writers.contains(&self.person);
+        let (listing, _) = now.heads.iter().find(lists).ok_or_else(version)?;
+        if now.heads.iter().all(|(_, b)| b.acl.is_none()) {
             return Ok(());
         }
         // Not a reserved root, which would write a record at every look.
         match access.seal(listing, ObjectRoot::random()?, &[]).await? {
             Sealed::Value(_) => Ok(()),
-            Sealed::Unproven { want } => {
-                let names: Vec<String> = want.iter().map(Name::to_string).collect();
-                Err(Missing::of(
-                    format!("still to be fetched: {}", names.join(", ")),
-                    want,
-                ))
-            }
+            Sealed::Unproven { want } => Err(to_fetch(want)),
         }
     }
 
@@ -468,6 +527,11 @@ impl Inner {
             })
             .collect()
     }
+}
+
+fn to_fetch(want: Vec<Name>) -> Missing {
+    let names: Vec<String> = want.iter().map(Name::to_string).collect();
+    Missing::of(format!("still to be fetched: {}", names.join(", ")), want)
 }
 
 fn joined(rec: &JoinedRecord) -> Joined {
@@ -507,6 +571,12 @@ async fn check(
         return Err(refusal::not_the_inviter(format_args!(
             "{} isn't the person of the code",
             who.person()
+        )));
+    }
+    if !who.may_sign(&who.ctx, &by) {
+        return Err(refusal::not_the_inviter(format_args!(
+            "{} is a guest or node device, which lets nobody in",
+            code.device
         )));
     }
     let admits = ndn_object::VersionName::parse(version.clone())

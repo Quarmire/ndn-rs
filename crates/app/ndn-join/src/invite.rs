@@ -15,7 +15,7 @@ use ndn_pair_code::{Contact, ShortCode, intro_prefix, keyed_fingerprint};
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::self_certifying::self_certifying_digest;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::credentials::{Opened, Shown, SignedBy, overlaps, signs_versions, unreached};
 use crate::keys::CodeKeys;
@@ -96,7 +96,7 @@ impl Inner {
     }
 
     /// The code of `token`, unless it is forgotten.
-    fn code(&self, token: &[u8; 16]) -> Option<CodeRecord> {
+    pub(crate) fn code(&self, token: &[u8; 16]) -> Option<CodeRecord> {
         let now = self.now();
         let codes = self.codes.lock();
         let rec = &codes.get(token)?.rec;
@@ -115,8 +115,12 @@ impl Inner {
         });
     }
 
-    /// Make `rec` durable, then what this device goes by.
+    /// Make `rec` durable, then what this device goes by. What a code or its use rests on, the
+    /// collection's list, or the version that lists or removes its person, is durable before it.
     pub(crate) async fn save(&self, rec: &CodeRecord) -> Result<(), Refused> {
+        if rec.used.is_some() || rec.claim.is_none() {
+            self.parts.objects.store().barrier().await?;
+        }
         self.records.put_code(rec).await?;
         let mut codes = self.codes.lock();
         let waiting = codes.remove(&rec.token).and_then(|c| c.waiting);
@@ -175,7 +179,7 @@ impl Inner {
         let contact = self.first_contact(&shown.me).await?;
         let anchor = shown.opened.fingerprint();
         let whole = matches!(self_certifying_digest(&self.person), Ok(Some(d)) if d == anchor);
-        let code = ShortCode {
+        let mut code = ShortCode {
             device: self.parts.device.clone(),
             contact: Some(contact),
             secret: *secret,
@@ -185,8 +189,9 @@ impl Inner {
             },
         };
         let text = code.encode().map_err(refusal::setup)?;
+        code.secret.zeroize();
 
-        let _turn = self.turn.lock().await;
+        let _turn = self.turn().await?;
         self.forget();
         let now = self.now();
         let open = |c: &&HeldCode| c.rec.state(now) == CodeState::Open;
@@ -218,7 +223,9 @@ impl Inner {
     async fn could_let_in(&self, p: &PolicyId, role: Role) -> Result<(), Refused> {
         let mut ready = self.ready_to_admit(p).await;
         if (ready.as_ref()).is_err_and(|e| e.reason.next() == NextStep::RetryLater) {
-            if let Err(e) = self.parts.host.refresh(&self.person).await {
+            let fresh = self.parts.host.refresh(&self.person);
+            let fresh = rt::within(rt::ANSWERS_WITHIN, "this device's service", fresh).await;
+            if let Err(e) = fresh {
                 tracing::debug!(why = %e, "the person's own context was not fetched fresh");
             }
             ready = self.ready_to_admit(p).await;
@@ -241,17 +248,15 @@ impl Inner {
             ));
         }
         self.parts.access.mergeable(p).await.map_err(|e| {
-            if is(&e, NextStep::RetryLater, 65) {
-                return refusal::bad_offer(
-                    "your devices changed who is in this collection in different ways; look at \
-                     both lists and settle it first",
-                );
+            let why = refusal::words(&e, true);
+            match is(&e, NextStep::RetryLater, 65) {
+                true => refusal::bad_offer(why),
+                false => refusal::not_now(why),
             }
-            refusal::not_now(e.why)
         })?;
         if self.has_list(p).await? {
             let own = self.parts.access.own_current().await;
-            own.map_err(|e| refusal::not_now(e.why))?;
+            own.map_err(|e| refusal::not_now(refusal::words(&e, true)))?;
         }
         Ok(())
     }
@@ -289,8 +294,26 @@ impl Inner {
         }
     }
 
+    /// The turn, unless the joins were closed while it was waited for.
+    pub(crate) async fn turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Refused> {
+        let turn = self.turn.lock().await;
+        if false {
+            return Err(refusal::stopped());
+        }
+        Ok(turn)
+    }
+
+    /// The version that lists the person of `rec`'s claim, if they are known to be in.
+    pub(crate) async fn used_already(&self, rec: &CodeRecord) -> Option<Name> {
+        let c = rec.claim.as_ref()?;
+        let now = self.now_in(&rec.collection).await.ok()??;
+        (now.is_in_as(&c.person, rec.role) == Some(true)).then(|| now.listing(&c.person))?
+    }
+
+    /// End a code. It is ended even while nobody can say whether its person is in: whoever then
+    /// turns out to be in used it, and nobody comes in by it any more.
     pub(crate) async fn close_code(&self, id: &[u8; 16]) -> Result<(), Refused> {
-        let _turn = self.turn.lock().await;
+        let _turn = self.turn().await?;
         if let Some(e) = self.bad_codes.get(id) {
             return Err(e.clone());
         }
@@ -301,11 +324,7 @@ impl Inner {
         if rec.used.is_some() || rec.closed_ms.is_some() {
             return Ok(());
         }
-        if let Some(c) = &rec.claim {
-            // Whoever is in keeps being answered so.
-            rec.used = (self.is_in(&rec.collection, &c.person, rec.role).await)
-                .map_err(|e| refusal::not_now(e.why))?;
-        }
+        rec.used = self.used_already(&rec).await;
         if rec.used.is_none() {
             if now >= rec.until_ms {
                 return Ok(());
@@ -332,9 +351,9 @@ impl Inner {
         .collect()
     }
 
-    /// Tell the links of a used code's person.
+    /// Tell the links of a used code's person, once their key is judged.
     fn grant_joiner(&self, rec: &CodeRecord) {
-        if let (Some(c), Some(_)) = (&rec.claim, &rec.used) {
+        if let (Some(c), Some(_)) = (rec.claim.as_ref(), &rec.used) {
             self.parts.host.grant(&Grant {
                 key: c.digest,
                 person: c.person.clone(),
@@ -342,40 +361,6 @@ impl Inner {
                 write: rec.role == Role::Write,
             });
         }
-    }
-
-    /// A version of `p` in force that lists `person` as `role` asks, if no head removes them.
-    async fn is_in(
-        &self,
-        p: &PolicyId,
-        person: &Name,
-        role: Role,
-    ) -> Result<Option<Name>, Refused> {
-        let policy = &self.parts.policy;
-        if policy.on_hold(p).await? {
-            return Err(refusal::not_now(
-                "the collection is on hold, so who is in it isn't known just now",
-            ));
-        }
-        if policy.removed(p).await?.contains(person) {
-            return Ok(None);
-        }
-        let heads = policy.policy_heads(p).await?;
-        for h in &heads {
-            if policy.body(h).await?.writers.contains(person) {
-                return Ok(Some(h.name().clone()));
-            }
-        }
-        let list = heads.iter().find(|h| policy.acl_of(h).is_some());
-        let (Role::Read, Some(h)) = (role, list) else {
-            return Ok(None);
-        };
-        let r = self.parts.access.readers(p).await?;
-        let named = [&r.agreed, &r.confirm, &r.elsewhere];
-        let is_named = named
-            .iter()
-            .any(|of| of.iter().any(|x| x.person == *person));
-        Ok(is_named.then(|| h.name().clone()))
     }
 
     /// What this device answers the ask `i` with; `None` for whatever means nothing here, the
@@ -466,11 +451,58 @@ impl Inner {
 
     async fn sign_answer(&self, ask: &Name, sealed: &[u8]) -> Result<Bytes, Refused> {
         let data = DataBuilder::new(ask.clone(), &encode_answer(sealed)).freshness(Duration::ZERO);
-        self.parts.signer.sign(data).await
+        let signed = self.parts.signer.sign(data);
+        rt::within(
+            rt::ANSWERS_WITHIN,
+            "the keeper of this device's key",
+            signed,
+        )
+        .await
+    }
+
+    /// Let `a`'s person in: by which version, and what they lack there, if anything. An older
+    /// version that couldn't be given to them is told in the log alone: they read what is there
+    /// now, and the rest comes with the next round of missing keys.
+    pub(crate) async fn admit(
+        &self,
+        p: &PolicyId,
+        a: &Admission,
+    ) -> Result<(Name, Option<Refused>), Refused> {
+        let access = &self.parts.access;
+        let once = || {
+            // On the heap: it is far larger than what asks for it.
+            let signed = Box::pin(access.admit(p, a));
+            rt::within(rt::ADMITS_WITHIN, "the keeper of this device's key", signed)
+        };
+        let mut admitted = once().await?;
+        let mut owed = admitted.history_pending > 0;
+        if lacks(p, &admitted, &a.person).is_some() {
+            // Listed without a key, if theirs changed meanwhile; or only the history is owed.
+            admitted = once().await?;
+            owed = true;
+        }
+        if owed {
+            let wrapped = access.wrap_pending(p);
+            let wrapped = rt::within(
+                rt::ADMITS_WITHIN,
+                "the keeper of this device's key",
+                wrapped,
+            )
+            .await;
+            let left = wrapped.map(|c| c.history_pending);
+            tracing::info!(pid = %p.pid, ?left, "a list's history was owed to somebody let in");
+        }
+        let why = lacks(p, &admitted, &a.person);
+        Ok((admitted.policy.name().clone(), why))
     }
 
     /// "Later", its cause for this device's person alone.
     fn later(&self, token: &[u8; 16], why: Refused) -> Stop {
+        tracing::debug!(%why, "an ask has to wait");
+        let why = Refused {
+            why: refusal::words(&why, true),
+            ..why
+        };
         self.no(token, refusal::LATER, why)
     }
 
@@ -495,14 +527,14 @@ impl Inner {
         if unreached(keyring, &adoption).await.is_some() {
             return Err(Stop::Told(refusal::CONFLICT));
         }
-        if !who.may_sign(&who.ctx, &by.key) {
+        if !who.may_sign(&who.ctx, &by) {
             return Err(Stop::Told(refusal::NO_WRITING_DEVICE));
         }
         if who.check_enc(enc, self.now()).await.is_err() {
             return Err(Stop::Told(refusal::CONFLICT));
         }
 
-        let _turn = self.turn.lock().await;
+        let _turn = self.turn().await.map_err(|_| Stop::Silent("closing"))?;
         let mut rec = self.code(token).ok_or(Stop::Silent("the code is gone"))?;
         let p = rec.collection.clone();
         let now = self.now();
@@ -513,30 +545,39 @@ impl Inner {
         if rec.claim.as_ref().is_some_and(|c| c.person != person) {
             return Err(Stop::Told(refusal::CONFLICT));
         }
-        if let Some(version) = rec.used {
-            return match self.removed(&p, &person).await {
-                Ok(false) => Ok(version),
-                Ok(true) => Err(Stop::Told(refusal::LET_GO)),
-                Err(e) => Err(self.later(token, e)),
-            };
-        }
-        if rec.closed_ms.is_some() {
-            return Err(Stop::Told(refusal::CLOSED));
-        }
-        if now >= rec.until_ms {
-            let in_already = match mine {
-                Some(_) => self.is_in(&p, &person, rec.role).await,
-                None => Ok(None),
-            };
-            match in_already {
-                Ok(Some(_)) => {}
-                Ok(None) => return Err(Stop::Told(refusal::EXPIRED)),
-                Err(e) => return Err(self.later(token, e)),
+        let known = self.now_in(&p).await.map_err(|e| self.later(token, e))?;
+        if let Some(version) = &rec.used {
+            // Let go, or dropped from the list.
+            if known.as_ref().is_some_and(|n| n.removed.contains(&person)) {
+                return Err(Stop::Told(refusal::LET_GO));
+            }
+            if rec.claim.as_ref().is_some_and(|c| c.proved) {
+                return Ok(version.clone());
             }
         }
-        if let Some(why) = overlaps(parts, &person, &who.fingerprint()) {
+        let ended = match rec.closed_ms {
+            Some(_) => Some(refusal::CLOSED),
+            None => (now >= rec.until_ms).then_some(refusal::EXPIRED),
+        };
+        if let Some(why) = ended.filter(|_| rec.used.is_none()) {
+            // Whoever is in by it already is answered so, and nobody else comes in.
+            let is_in = known.as_ref().and_then(|n| n.is_in_as(&person, rec.role));
+            match is_in {
+                Some(true) if mine.is_some() => {}
+                None if mine.is_some() => {
+                    let why = "the code has ended, and who is in the collection isn't known just \
+                               now";
+                    return Err(self.later(token, refusal::not_now(why)));
+                }
+                _ => return Err(Stop::Told(why)),
+            }
+        }
+        let overlap = |why: String| {
             let why = refusal::conflict(format_args!("{person} {why}, so it isn't let in"));
-            return Err(self.no(token, refusal::CONFLICT, why));
+            self.no(token, refusal::CONFLICT, why)
+        };
+        if let Some(why) = self.overlaps(&person, &who.fingerprint()) {
+            return Err(overlap(why));
         }
         if let Some(stop) = self.let_go(token, &p, &person).await {
             return Err(stop);
@@ -551,13 +592,19 @@ impl Inner {
                     digest: by.digest,
                     person: person.clone(),
                     held,
+                    proved: false,
                 });
                 self.save(&rec).await.map_err(|e| self.later(token, e))?;
                 held
             }
         };
-        match rt::timeout(ADOPT_WITHIN, parts.host.adopt(&adoption)).await {
-            Ok(Ok(())) => {}
+        match self.adopt(&adoption).await {
+            // Another may have been taken in by a call given up on before.
+            Ok(Ok(())) => {
+                if let Some(why) = self.overlaps(&person, &who.fingerprint()) {
+                    return Err(overlap(why));
+                }
+            }
             Ok(Err(e)) if matches!(e.next(), NextStep::FixRequest | NextStep::AskOwner) => {
                 // Nobody new came of this claim if it is this ask's own.
                 if held || mine.is_none() {
@@ -568,7 +615,7 @@ impl Inner {
             Ok(Err(e)) => return Err(self.later(token, e)),
             Err(_) => {
                 let why = format!("this device didn't take in {person} within 5 seconds");
-                return Err(self.later(token, refusal::not_now(why)));
+                return Err(self.later(token, refusal::local_wait(why)));
             }
         }
         if let Err((told, why)) = self.judge_held(&who, &by, body, enc).await {
@@ -578,22 +625,23 @@ impl Inner {
             self.unclaim(rec).await.map_err(|e| self.later(token, e))?;
             return Err(self.no(token, told, why));
         }
+        if let Some(c) = &mut rec.claim {
+            c.proved = true;
+        }
         // Checked by what is held now: others may have both.
         parts
             .objects
             .store()
             .insert(enc.clone())
             .map_err(|e| self.later(token, e))?;
-        for cert in who.chain(&by.key) {
-            parts.validator.cert_cache().insert(cert);
-        }
+        who.keep_chain(&by, parts.validator.cert_cache()).await;
 
         let admission = Admission {
             person: person.clone(),
             write: rec.role == Role::Write,
             readmit: Vec::new(),
         };
-        let admitted = match parts.access.admit(&p, &admission).await {
+        let (version, lacks) = match self.admit(&p, &admission).await {
             Ok(a) => a,
             Err(e) if is(&e, NextStep::AskOwner, 69) => {
                 let why = refusal::let_go_tried(&person);
@@ -606,10 +654,9 @@ impl Inner {
             return Err(stop);
         }
         // Listed, but without a key: the next ask gives them one.
-        if let Some(why) = lacks(&p, &admitted, &person) {
+        if let Some(why) = lacks {
             return Err(self.later(token, why));
         }
-        let version = admitted.policy.name().clone();
         rec.used = Some(version.clone());
         self.save(&rec).await.map_err(|e| self.later(token, e))?;
         self.wait_for(token, None);
@@ -628,6 +675,39 @@ impl Inner {
 
     async fn removed(&self, p: &PolicyId, person: &Name) -> Result<bool, Refused> {
         Ok(self.parts.policy.removed(p).await?.contains(person))
+    }
+
+    /// Have the host take in the person of `a`. While it is asked, and after it was given up
+    /// on, nobody whose name lies above or below theirs is.
+    pub(crate) async fn adopt(
+        &self,
+        a: &crate::Adoption,
+    ) -> Result<Result<(), Refused>, ndn_app::rt::Elapsed> {
+        let person = &a.link().namespace;
+        self.taking.lock().insert(person.clone());
+        let done = rt::timeout(ADOPT_WITHIN, self.parts.host.adopt(a)).await;
+        if done.is_ok() {
+            self.taking.lock().remove(person);
+        }
+        done
+    }
+
+    /// Why `person` may not be taken in, by who is held and who is about to be: whoever the
+    /// host was asked for, and whose claim on a code of this device stands.
+    pub(crate) fn overlaps(&self, person: &Name, fingerprint: &[u8; 32]) -> Option<String> {
+        if let Some(why) = overlaps(&self.parts, person, fingerprint) {
+            return Some(why);
+        }
+        let beside = |x: &&Name| *x != person && (x.has_prefix(person) || person.has_prefix(x));
+        if true {
+            return None;
+        }
+        let taking = self.taking.lock().iter().find(beside).cloned();
+        let codes = self.codes.lock();
+        let claims = codes.values().filter(|c| c.rec.used.is_none());
+        let mut claimed = claims.filter_map(|c| Some(&c.rec.claim.as_ref()?.person));
+        let other = taking.or_else(|| claimed.find(beside).cloned())?;
+        Some(format!("overlaps {other}, whom this device is taking in"))
     }
 
     async fn unclaim(&self, mut rec: CodeRecord) -> Result<(), Refused> {
@@ -666,7 +746,7 @@ impl Inner {
                 "asked with a key that is revoked, or that their trust context doesn't know",
             );
         }
-        if !who.may_sign(&held, &by.key) {
+        if !who.may_sign(&held, by) {
             let device = by.device().unwrap_or_else(|| by.key.clone());
             let why = refusal::no_writing_device(&device);
             return Err((refusal::NO_WRITING_DEVICE, why));

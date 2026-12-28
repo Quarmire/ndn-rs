@@ -9,6 +9,7 @@ mod credentials;
 mod invite;
 mod join;
 mod keys;
+mod members;
 mod records;
 mod refusal;
 mod rt;
@@ -38,6 +39,7 @@ use ndn_sync::DataStore;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroize;
 
 use crate::records::{CodeRecord, JoinedRecord, Records};
 use crate::settle::Settled;
@@ -131,7 +133,8 @@ pub trait Host: Send + Sync {
     /// This device's person, to show; `None` while the device is not enrolled.
     fn anchor(&self) -> Option<Anchor>;
     /// Take in the person, with no network and with the mark of an offline adoption. Given up
-    /// on after 5 s. A refusal of `FixRequest` or `AskOwner` is the other side's to mend.
+    /// on after 5 s: a call that is dropped MUST take in nobody, then or later. A refusal of
+    /// `FixRequest` or `AskOwner` is the other side's to mend.
     fn adopt<'a>(&'a self, a: &'a Adoption) -> BoxFuture<'a, Result<(), Refused>>;
     /// Fetch `person`'s trust context fresh, and the certificate of the encryption key it lists
     /// if that isn't held; then tell `Policy::refreshed` and `Access::refreshed`.
@@ -218,6 +221,12 @@ pub struct Code {
     pub until_ms: u64,
 }
 
+impl Drop for Code {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
 /// Never the text, which lets whoever has it in.
 impl std::fmt::Debug for Code {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -297,6 +306,10 @@ struct Inner {
     /// One ask, one closing, one adoption at a time: what one of them read is still so when it
     /// writes, and no two persons are taken in without knowing of each other.
     turn: tokio::sync::Mutex<()>,
+    /// Whom the host was asked to take in, and hasn't answered of.
+    taking: Mutex<BTreeSet<Name>>,
+    /// How many joins under way reach each inviting device.
+    reaching: Mutex<BTreeMap<Name, usize>>,
     settled: Mutex<Settled>,
     /// One look at everything at a time.
     settling: tokio::sync::Mutex<()>,
@@ -348,6 +361,8 @@ impl Joins {
             bad_codes: loaded.bad_codes.into_iter().collect(),
             joined: Mutex::new(loaded.joined.into_iter().map(joined).collect()),
             turn: tokio::sync::Mutex::default(),
+            taking: Mutex::default(),
+            reaching: Mutex::default(),
             settled: Mutex::default(),
             settling: tokio::sync::Mutex::default(),
             busy: tokio::sync::RwLock::default(),
@@ -362,9 +377,6 @@ impl Joins {
         let wake = Arc::clone(&inner.wake);
         let keyring = inner.parts.validator.keyring();
         keyring.on_adoption(move |_| wake.notify_one());
-        // What this device stored just before it stopped may not be indexed yet: without it an
-        // ask would be answered with one more admission.
-        inner.parts.policy.refresh().await?;
         for rec in &recs {
             inner.look_at(rec).await;
         }
@@ -390,11 +402,7 @@ impl Joins {
                 }
             })
             .await
-            .map_err(|e| {
-                refusal::setup(format_args!(
-                    "the forwarder doesn't take its name for asks ({e}); check the connection to it"
-                ))
-            })?;
+            .map_err(refusal::forwarder)?;
         rt::spawn(settle::run(Arc::downgrade(&inner), changes));
         Ok(Arc::new(Joins {
             inner,

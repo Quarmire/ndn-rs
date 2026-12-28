@@ -443,8 +443,7 @@ impl Surface {
         folder: &Name,
         version: &Name,
     ) -> Result<(), Refused> {
-        let gone = || refusal::not_now("the joins of this device are closed");
-        let i = self.inner.upgrade().ok_or_else(gone)?;
+        let i = self.inner.upgrade().ok_or_else(refusal::stopped)?;
         let v = VersionName::parse(bare(version)).ok();
         let p = v
             .as_ref()
@@ -463,10 +462,13 @@ impl Surface {
         }
         let mut changes = i.parts.notices.changes();
         let until = Instant::now() + i.cfg.ready;
-        i.parts.host.follow(&p, &[v.name().clone()]).await?;
+        let want = [v.name().clone()];
+        let follow = i.parts.host.follow(&p, &want);
+        rt::within(rt::ANSWERS_WITHIN, "this device's service", follow).await?;
         while !i.parts.policy.is_of(&p, v.name()) {
             if Instant::now() >= until {
-                return Err(refusal::not_now(format_args!("{version} hasn't come yet")));
+                let why = format_args!("{version} hasn't come yet");
+                return Err(refusal::local_wait(why));
             }
             tokio::select! {
                 Ok(()) = changes.changed() => {}

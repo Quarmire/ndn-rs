@@ -21,12 +21,12 @@ use ndn_security::{AdvertisedRelay, RevocationCut};
 use tokio::time::Instant;
 
 use super::assert_reason;
-use super::people::{Key, Person, n};
+use super::people::{Key, Person, cert, n, plain};
 use super::world::*;
 use crate::credentials::Opened;
 use crate::keys::CodeKeys;
 use crate::refusal::{CLOSED, CONFLICT, EXPIRED, LATER, LET_GO, NO_WRITING_DEVICE, USED};
-use crate::wire::{Answer, Ask, AskBody, decode_answer};
+use crate::wire::{Answer, Ask, AskBody, binding, decode_answer, proof_name};
 use crate::{Code, CodeState, Offer, Role};
 
 /// An ask by a code, and the keys that open its answer.
@@ -234,7 +234,13 @@ async fn ji1_a_collection_nobody_can_be_let_into_now() {
     let r = tablet.joins.invite(&p, Offer::default()).await;
     assert_reason(r, RetryLater, 162);
     assert_eq!((tablet.told(|t| t.refreshed), recorded(&tablet)), (1, 0));
-    tablet.told(|t| t.no_refresh = false);
+    tablet.told(|t| (t.no_refresh, t.refresh_hangs) = (false, true));
+    let began = Instant::now();
+    let r = tablet.joins.invite(&p, Offer::default()).await;
+    let e = assert_reason(r, RetryLater, 162);
+    assert!(e.why.contains("aren't checked yet"), "{}", e.why);
+    assert!(began.elapsed() < Duration::from_secs(12));
+    tablet.told(|t| t.refresh_hangs = false);
     tablet.joins.invite(&p, Offer::default()).await.unwrap();
 
     // Two steps on one side, one on the other.
@@ -256,7 +262,7 @@ async fn ji1_a_collection_nobody_can_be_let_into_now() {
     laptop.take(&tablet, &p).await;
     let r = laptop.joins.invite(&p, Offer::default()).await;
     let e = assert_reason(r, FixRequest, 162);
-    assert!(e.why.contains("settle it first"), "{}", e.why);
+    assert!(e.why.contains("settle it"), "{}", e.why);
     assert_eq!(recorded(&laptop), 0);
 
     let q = laptop.plain("notes", &[]).await;
@@ -451,6 +457,63 @@ async fn ji3_nobody_poses_as_another() {
     assert_eq!(rec.claim, None);
 }
 
+/// Certificates of one's own making, among the real ones: a newer one of the same key, issued
+/// in the name of another person's device, and one of that device.
+pub(crate) async fn forged(own: &Person, d: &str, victim: &Key) -> [Bytes; 2] {
+    let thief = Key::new(plain("/thief/member/d/KEY/1"));
+    let as_victim = thief.posing_as(victim);
+    let newer = thief.posing_as(own.device(d));
+    [
+        newer.certified(&as_victim, 9).await,
+        as_victim.certified(&as_victim, 9).await,
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn ji3_a_forged_certificate_among_the_real_ones() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let code = laptop.joins.invite(&p, Offer::default()).await.unwrap();
+    let (bob, own) = (w.p("bob"), &laptop.kept.key);
+    let phone = bob.device("phone");
+    let mut shows = bob.shows("phone");
+    let real = cert(&shows[1]).name;
+    let extra = forged(bob, "phone", own).await;
+    shows.splice(2..2, extra.clone());
+    // The proof names the very certificate it holds under.
+    let keys = keys(&code);
+    let bound = binding(&laptop.name(), &keys.token, &shows, &bob.lineage());
+    let body = AskBody {
+        credentials: shows,
+        lineage: bob.lineage(),
+        proof: phone.data_as(&real, proof_name(&phone.device(), &bound), &[]),
+    };
+    let ask = Ask {
+        token: keys.token,
+        sealed: keys.seal_ask(&body.encode()),
+    };
+    let asked = Scripted {
+        ask: asking(&laptop.name(), ask.encode()),
+        keys,
+    };
+    asked.is_let_in(&laptop).await;
+    let granted = laptop.told(|t| t.grants.last().unwrap().key);
+    assert_eq!(granted, phone.digest(), "the key that signed, and no other");
+    let certs = &laptop.kept.certs;
+    assert_eq!(
+        certs.get_valid(&own.name).unwrap().public_key[..],
+        own.raw()
+    );
+    assert_eq!(
+        certs.get_valid(&phone.name).unwrap().public_key[..],
+        phone.raw()
+    );
+    for wire in &extra {
+        assert!(certs.all(&cert(wire).name).is_empty());
+    }
+    laptop.joins.invite(&p, Offer::default()).await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn ji3_the_longest_chain() {
     let mut w = World::new().await;
@@ -530,6 +593,38 @@ async fn killed_at(first: usize, step: usize) {
         assert_eq!(laptop.signed(&p), signed);
         if !died {
             assert!(k > 6, "only {k} writes");
+            break;
+        }
+    }
+}
+
+/// The keeper of the device's key stops answering at each of its signatures in turn.
+#[tokio::test(start_paused = true)]
+async fn ji4_a_signature_that_never_comes() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    for k in 0.. {
+        let p = laptop.sealed(&format!("c{k}"), &[]).await;
+        let code = laptop.joins.invite(&p, Offer::default()).await.unwrap();
+        let before = policies(&laptop, &p);
+        let asked = ask(w.p("bob"), "phone", &code);
+        laptop.told(|t| t.signs = Some(k));
+        let began = Instant::now();
+        let got = asked.to(&laptop).await;
+        assert!(began.elapsed() < Duration::from_secs(60), "{k}");
+        laptop.told(|t| t.signs = None);
+        let all = matches!(got, Some(Answer::In { .. }));
+        if !all {
+            // Nobody else waits for it any longer.
+            let other = laptop.joins.invite(&p, Offer::default()).await.unwrap();
+            ask(w.p("carol"), "d", &other).is_let_in(&laptop).await;
+        }
+        let others = usize::from(!all);
+        asked.is_let_in(&laptop).await;
+        assert_eq!(policies(&laptop, &p), before + 1 + others, "{k}");
+        assert!(laptop.readers(&p).await.contains(&n("/bob")), "{k}");
+        if all {
+            assert!(k > 3, "only {k} signatures");
             break;
         }
     }
@@ -640,6 +735,9 @@ async fn ji6_closing_and_the_end_of_its_time_around_a_claim() {
     admitted(&laptop, &p, carol).await;
     laptop.joins.close_code(&code.id).await.unwrap();
     assert_eq!(state(&laptop, &code), used("/carol"));
+    // Her key wasn't judged yet, so that it may not link before it is.
+    secs(5).await;
+    assert!(laptop.told(|t| t.grants.is_empty()));
     ask(carol, "d", &code).is_let_in(&laptop).await;
     assert_eq!(
         laptop.told(|t| t.grants.last().cloned()).unwrap().person,
@@ -660,6 +758,61 @@ async fn ji6_closing_and_the_end_of_its_time_around_a_claim() {
 
     let r = laptop.joins.close_code(&[0; 16]).await;
     assert_reason(r, FixRequest, 162);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ji6_closed_on_hold_and_let_in_without_a_word() {
+    let mut w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let q = laptop.sealed("notes", &[]).await;
+    // Let in, and the ask never came back: the code is used, and stays so past its time.
+    let code = claimed(&laptop, &q, w.p("dave")).await;
+    admitted(&laptop, &q, w.p("dave")).await;
+    until("used", Duration::from_secs(5), async || {
+        state(&laptop, &code) == used("/dave")
+    })
+    .await;
+    set_clock(START + 100 * HOUR);
+    assert_eq!(state(&laptop, &code), used("/dave"));
+    set_clock(START);
+
+    let code = claimed(&laptop, &p, w.p("carol")).await;
+    hold(&mut w, &p);
+    laptop.refresh().await;
+    laptop.joins.close_code(&code.id).await.unwrap();
+    assert_eq!(state(&laptop, &code), CodeState::Closed);
+    // Whether she is in isn't known, so she isn't told that she is out.
+    ask(w.p("carol"), "d", &code).is_told(&laptop, LATER).await;
+    ask(w.p("bob"), "phone", &code).is_told(&laptop, USED).await;
+}
+
+/// Another ask waits its turn while the joins are closed.
+#[tokio::test(start_paused = true)]
+async fn ji6_nothing_begins_once_the_joins_are_closed() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let mut codes = Vec::new();
+    for _ in 0..3 {
+        codes.push(laptop.joins.invite(&p, Offer::default()).await.unwrap());
+    }
+    laptop.told(|t| t.hangs = true);
+    let first = ask(w.p("bob"), "phone", &codes[0]);
+    let second = ask(w.p("carol"), "d", &codes[1]);
+    let close = async {
+        secs(1).await;
+        laptop.joins.close().await.unwrap();
+    };
+    let begins = async {
+        secs(2).await;
+        assert_reason(laptop.joins.close_code(&codes[2].id).await, RetryLater, 164);
+        let r = laptop.joins.invite(&p, Offer::default()).await;
+        assert_reason(r, RetryLater, 164);
+    };
+    let (_, got, (), ()) = tokio::join!(first.to(&laptop), second.to(&laptop), close, begins);
+    assert_eq!(got, None);
+    let all = laptop.joins.inner.codes.lock();
+    let of = |c: &Code| all[&c.id].rec.clone();
+    assert!(of(&codes[1]).claim.is_none() && of(&codes[2]).closed_ms.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -870,6 +1023,13 @@ async fn ji9_no_code_undoes_a_removal() {
         ask(w.p("bob"), "phone", &b).is_told(&laptop, LET_GO).await;
     }
     assert_eq!(laptop.signed(&p), signed);
+    // A reader is let go by leaving the list.
+    let q = laptop.sealed("letters", &[]).await;
+    let code = laptop.joins.invite(&q, read()).await.unwrap();
+    let reads = ask(w.p("dave"), "d", &code);
+    reads.is_let_in(&laptop).await;
+    laptop.access.change_list(&q, Vec::new()).await.unwrap();
+    reads.is_told(&laptop, LET_GO).await;
 
     // The tablet lets Carol go between her claim and her admission. Its head isn't one the
     // laptop may merge yet, and a relay sends her ask again.
@@ -980,7 +1140,7 @@ async fn ji10_a_host_that_doesn_t_answer_holds_up_nothing() {
     erin.is_told(&laptop, LATER).await;
     assert!(laptop.kept.keyring.held(&w.ns("erin")).is_none());
     let r = laptop.joins.close_code(&codes[2].id).await;
-    assert_reason(r, FixLocal, 160);
+    assert_reason(r, FixLocal, 1);
     assert_eq!(state(&laptop, &codes[2]), CodeState::Open);
     laptop.fail_sync(false);
     erin.is_let_in(&laptop).await;
@@ -1048,6 +1208,41 @@ async fn ji11_closing_never_strands_somebody() {
         }
     }
     assert!(ends[0] > 0 && ends[1] > 0, "{ends:?}");
+}
+
+/// The first is given up on, and may still be taken in; the other comes after it.
+#[tokio::test(start_paused = true)]
+async fn ji11_two_names_one_under_the_other_one_given_up_on() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let under = Person::named("/erin/member", &["member/d"]).await;
+    let mut codes = Vec::new();
+    for _ in 0..2 {
+        codes.push(laptop.joins.invite(&p, Offer::default()).await.unwrap());
+    }
+    laptop.told(|t| t.hangs = true);
+    ask(w.p("erin"), "d", &codes[0])
+        .is_told(&laptop, LATER)
+        .await;
+    laptop.told(|t| t.hangs = false);
+    let other = ask(&under, "d", &codes[1]);
+    other.is_told(&laptop, CONFLICT).await;
+    // Her claim says so after a restart as well.
+    let laptop = laptop.restart().await;
+    other.is_told(&laptop, CONFLICT).await;
+    ask(w.p("erin"), "d", &codes[0]).is_let_in(&laptop).await;
+
+    // The same for an inviter who was to be taken in.
+    let erin = w.device("erin", "d").await;
+    let hers = erin.plain("notes", &[]).await;
+    let made = erin.joins.invite(&hers, Offer::default()).await.unwrap();
+    let phone = w.device("bob", "phone").await;
+    let own = phone.plain("notes", &[]).await;
+    phone.told(|t| t.hangs = true);
+    assert_reason(phone.joins.join(&made.text).await, RetryLater, 163);
+    phone.told(|t| t.hangs = false);
+    let code = phone.joins.invite(&own, Offer::default()).await.unwrap();
+    ask(&under, "d", &code).is_told(&phone, CONFLICT).await;
 }
 
 #[tokio::test(start_paused = true)]

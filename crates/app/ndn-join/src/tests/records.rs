@@ -76,6 +76,7 @@ async fn jr1_a_damaged_record_is_named_and_the_others_work() {
         digest: [9; 32],
         person: n("/bob"),
         held: true,
+        proved: false,
     };
     let mut codes = vec![
         code(1),
@@ -91,6 +92,7 @@ async fn jr1_a_damaged_record_is_named_and_the_others_work() {
         CodeRecord {
             claim: Some(Claim {
                 held: false,
+                proved: true,
                 ..claim
             }),
             used: Some(n("/alice/32=pol/v")),

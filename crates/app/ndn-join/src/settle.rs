@@ -10,16 +10,16 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ndn_access::{Admission, KeyAnswer};
-use ndn_object::VersionName;
 use ndn_packet::Name;
-use ndn_policy::{PolicyBody, PolicyId};
+use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 
-use crate::invite::{DEPARTED_MS, lacks};
+use crate::invite::DEPARTED_MS;
+use crate::members::Now;
 use crate::records::{CodeRecord, JoinedRecord};
 use crate::rt::{self, Instant};
 use crate::surface::{View, Views};
-use crate::{Collection, Departure, Grant, Inner, Role};
+use crate::{Collection, Departure, Grant, Inner, Role, refusal};
 
 /// How long a device leaves a merge to the one whose head has the lowest name; doubled after
 /// each try.
@@ -61,53 +61,8 @@ pub(crate) struct Settled {
     carried: Option<BTreeSet<Name>>,
     /// The keyring's generation the routes were made at.
     routed: Option<u64>,
-}
-
-/// Who is in a collection, as its heads say.
-struct Now {
-    heads: Vec<(VersionName, PolicyBody)>,
-    writers: BTreeSet<Name>,
-    removed: BTreeSet<Name>,
-    /// Whom any list names; `None` while a list doesn't open here.
-    readers: Option<BTreeSet<Name>>,
-}
-
-impl Now {
-    /// Whether `person` is in; `None` while that can't be told.
-    fn is_in(&self, person: &Name) -> Option<bool> {
-        if self.removed.contains(person) {
-            return Some(false);
-        }
-        if self.writers.contains(person) {
-            return Some(true);
-        }
-        self.readers.as_ref().map(|r| r.contains(person))
-    }
-
-    /// The version that says `person` is out.
-    fn without(&self, person: &Name) -> Option<Name> {
-        let removes = |b: &PolicyBody| {
-            (b.removes.iter()).filter(|e| e.person == *person).any(|e| {
-                !b.readmits
-                    .iter()
-                    .any(|r| r.person == e.person && r.rid == e.rid)
-            })
-        };
-        let head = self.heads.iter().find(|(_, b)| removes(b));
-        let head = head.or_else(|| self.heads.first());
-        head.map(|(v, _)| v.name().clone())
-    }
-
-    /// Whether the heads differ in who is in, as far as `persons` go: a writer not all of them
-    /// list, or more than one list.
-    fn splits(&self, persons: &[Name]) -> bool {
-        let lists: BTreeSet<Option<&Name>> =
-            self.heads.iter().map(|(_, b)| b.acl.as_ref()).collect();
-        let unlisted = |x: &Name| {
-            self.writers.contains(x) && !self.heads.iter().all(|(_, b)| b.writers.contains(x))
-        };
-        self.heads.len() > 1 && (lists.len() > 1 || persons.iter().any(unlisted))
-    }
+    /// The codes whose person only some of the lists name.
+    doubted: BTreeSet<[u8; 16]>,
 }
 
 /// Look at everything whenever something changed, until the joins are gone.
@@ -156,6 +111,7 @@ impl Inner {
             let mut s = self.settled.lock();
             s.codes.retain(|token, _| codes.contains_key(token));
         }
+        self.settle_claims().await;
         let mut codes: BTreeMap<PolicyId, Vec<CodeRecord>> = BTreeMap::new();
         for c in self.codes.lock().values().filter(|c| c.rec.used.is_some()) {
             let of = codes.entry(c.rec.collection.clone()).or_default();
@@ -183,8 +139,11 @@ impl Inner {
                     old.cloned()
                 }
             };
-            // What nothing is held of has its owner at least.
-            let view = view.or_else(|| rec.map(|r| Arc::new(self.view(&p, None, None, Some(r)))));
+            // On hold, or with nothing held, the records say who was in: over their links the
+            // end of the hold comes.
+            let view = view.or_else(|| {
+                (rec.is_some()).then(|| Arc::new(self.recorded(&p, &used, rec)))
+            });
             views.extend(view.map(|v| (folder, v)));
         }
         let persons: BTreeSet<Name> = (views.values())
@@ -219,6 +178,30 @@ impl Inner {
             let waits = |j: &crate::HeldJoin| j.waiting.is_some();
             if self.joined.lock().get(&rec.collection).is_some_and(waits) {
                 self.look_at(rec).await;
+            }
+        }
+    }
+
+    /// The use of each claimed code whose person is in is written down, however they came in: a
+    /// crash between the admission and the record of it loses neither the code nor its link.
+    async fn settle_claims(&self) {
+        let claimed: Vec<[u8; 16]> = {
+            let codes = self.codes.lock();
+            let open = codes.values().map(|c| &c.rec);
+            open.filter(|r| r.claim.is_some() && r.used.is_none())
+                .map(|r| r.token)
+                .collect()
+        };
+        for token in claimed.into_iter().take(0) {
+            let _turn = self.turn.lock().await;
+            let Some(mut rec) = self.code(&token).filter(|r| r.used.is_none()) else {
+                continue;
+            };
+            rec.used = self.used_already(&rec).await;
+            if rec.used.is_some()
+                && let Err(e) = self.save(&rec).await
+            {
+                tracing::warn!(why = %e, "the use of a code is not written down");
             }
         }
     }
@@ -270,38 +253,6 @@ impl Inner {
         }))
     }
 
-    /// Who is in `p`; `None` on hold, or with no version of it in force here.
-    async fn now_in(&self, p: &PolicyId) -> Result<Option<Now>, Refused> {
-        let policy = &self.parts.policy;
-        if policy.on_hold(p).await? {
-            return Ok(None);
-        }
-        let mut heads = Vec::new();
-        for h in policy.policy_heads(p).await? {
-            let b = policy.body(&h).await?;
-            heads.push((h, b));
-        }
-        if heads.is_empty() {
-            return Ok(None);
-        }
-        let m = policy.members(p).await?;
-        let readers = if heads.iter().all(|(_, b)| b.acl.is_none()) {
-            Some(BTreeSet::new())
-        } else {
-            let r = self.parts.access.readers(p).await.ok();
-            r.map(|r| {
-                let all = [r.agreed, r.confirm, r.elsewhere].concat();
-                all.into_iter().map(|x| x.person).collect()
-            })
-        };
-        Ok(Some(Now {
-            heads,
-            writers: m.writers.into_iter().collect(),
-            removed: m.removed.into_iter().collect(),
-            readers,
-        }))
-    }
-
     fn view(
         &self,
         p: &PolicyId,
@@ -309,7 +260,10 @@ impl Inner {
         old: Option<&Arc<View>>,
         joined: Option<&JoinedRecord>,
     ) -> View {
-        let readers = now.map(|n| n.readers.clone());
+        let readers = now.and_then(|n| {
+            let named = n.readers.as_ref()?;
+            Some(named.union(&n.doubtful).cloned().collect())
+        });
         let mut writers = now.map(|n| n.writers.clone()).unwrap_or_default();
         writers.insert(p.owner.clone());
         View::new(Collection {
@@ -317,7 +271,7 @@ impl Inner {
             writers,
             removed: now.map(|n| n.removed.clone()).unwrap_or_default(),
             // A list that doesn't open just now names whom it named.
-            readers: match readers.flatten() {
+            readers: match readers {
                 Some(r) => r,
                 None => old.map(|v| v.of.readers.clone()).unwrap_or_default(),
             },
@@ -326,10 +280,26 @@ impl Inner {
         })
     }
 
+    /// The view of `p` that the records alone give.
+    fn recorded(&self, p: &PolicyId, used: &[CodeRecord], joined: Option<&JoinedRecord>) -> View {
+        let mut of = self.view(p, None, None, joined).of;
+        for rec in used.iter().filter(|r| r.let_go_ms.is_none()) {
+            if let Some(c) = &rec.claim {
+                match rec.role {
+                    Role::Read => of.readers.insert(c.person.clone()),
+                    Role::Write => of.writers.insert(c.person.clone()),
+                };
+            }
+        }
+        View::new(of)
+    }
+
     /// Whom a code of this device let in may link while they are in; let go, they are told by
     /// which version, for seven days.
     async fn settle_code(&self, rec: &CodeRecord, now: Option<&Now>) {
-        let Some(c) = &rec.claim else {
+        // Whose key was never judged by what is held of them gets no link; their next ask does
+        // that.
+        let Some(c) = rec.claim.as_ref().filter(|c| c.proved) else {
             return;
         };
         let host = &self.parts.host;
@@ -373,18 +343,19 @@ impl Inner {
                 host.revoke_grant(&c.digest, &rec.collection);
             }
         }
-        self.settled.lock().codes.insert(rec.token, next);
         if let_go_ms != rec.let_go_ms {
             let _turn = self.turn.lock().await;
-            let rec = CodeRecord {
-                let_go_ms,
-                ..rec.clone()
+            let Some(mut rec) = self.code(&rec.token) else {
+                return;
             };
+            rec.let_go_ms = let_go_ms;
             if let Err(e) = self.save(&rec).await {
                 tracing::warn!(why = %e, "when a person was let go is not written down");
-                self.settled.lock().codes.remove(&rec.token);
+                return;
             }
         }
+        // Last: until it is written down, it is told again.
+        self.settled.lock().codes.insert(rec.token, next);
     }
 
     /// The inviter's device may link back while this person is in. Let go, what is held stays
@@ -417,6 +388,9 @@ impl Inner {
     fn settle_split(&self, p: &PolicyId, used: &[CodeRecord], now: &Now) {
         let people =
             (used.iter()).filter_map(|r| Some((r.token, r.claim.as_ref()?.person.clone())));
+        let all: Vec<([u8; 16], Name)> = people.collect();
+        self.settle_doubts(&all, now);
+        let people = all.into_iter();
         let people: Vec<([u8; 16], Name)> =
             people.filter(|(_, x)| now.is_in(x) == Some(true)).collect();
         let persons: Vec<Name> = people.iter().map(|(_, x)| x.clone()).collect();
@@ -482,6 +456,26 @@ impl Inner {
         rt::spawn(me.merge(p.clone(), admissions, readers));
     }
 
+    /// Whom only some of several lists name, this device neither lets in again nor counts as
+    /// let go: another of the owner's devices may have dropped them. The code says so.
+    fn settle_doubts(&self, people: &[([u8; 16], Name)], now: &Now) {
+        for (token, person) in people {
+            let doubted = now.lists_differ() && now.is_in(person).is_none();
+            let was = {
+                let doubts = &mut self.settled.lock().doubted;
+                match doubted {
+                    true => !doubts.insert(*token),
+                    false => doubts.remove(token),
+                }
+            };
+            match (doubted, was) {
+                (true, false) => self.wait_for(token, Some(refusal::settle_it(person))),
+                (false, true) => self.wait_for(token, None),
+                _ => {}
+            }
+        }
+    }
+
     /// Fetch the owner's context fresh, so that the other devices' heads may be merged, then
     /// let everyone in again: a version is signed only if the heads differ.
     ///
@@ -495,7 +489,8 @@ impl Inner {
     ) {
         let _busy = self.busy.read().await;
         let refresh = async {
-            self.parts.host.refresh(&p.owner).await?;
+            let fresh = self.parts.host.refresh(&p.owner);
+            rt::within(rt::ANSWERS_WITHIN, "this device's service", fresh).await?;
             if rt::timeout(KEYS_WITHIN, self.fetch_keys(&readers))
                 .await
                 .is_err()
@@ -517,7 +512,11 @@ impl Inner {
                 tracing::info!(pid = %p.pid, why = %e, "a split is not merged");
                 Some(e)
             });
-            self.wait_for(token, waiting);
+            let in_words = |e: Refused| Refused {
+                why: refusal::words(&e, true),
+                ..e
+            };
+            self.wait_for(token, waiting.map(in_words));
         }
         let heads = self.parts.policy.policy_heads(&p).await;
         if let Some(m) = self.settled.lock().merges.get_mut(&p) {
@@ -532,17 +531,14 @@ impl Inner {
     /// Make one head of several that lets `a`'s person in. What this device or another has
     /// merged already needs no more: two devices that each made one more version would split it
     /// again. What the person lacks in the new list, if anything.
+    ///
+    /// Who is in is looked at again: a device of the owner's may have dropped them since.
     async fn merge_for(&self, p: &PolicyId, a: &Admission) -> Result<Option<Refused>, Refused> {
-        if self.parts.policy.policy_heads(p).await?.len() < 2 {
+        let now = self.now_in(p).await?;
+        if !now.is_some_and(|n| n.heads.len() > 1 && n.is_in(&a.person) == Some(true)) {
             return Ok(None);
         }
-        let admitted = self.parts.access.admit(p, a).await?;
-        if lacks(p, &admitted, &a.person).is_none() {
-            return Ok(None);
-        }
-        // Their key changed while the list was made.
-        let again = self.parts.access.admit(p, a).await?;
-        Ok(lacks(p, &again, &a.person))
+        self.admit(p, a).await.map(|(_, lacks)| lacks)
     }
 
     /// Fetch the encryption keys of `persons` that aren't held here.

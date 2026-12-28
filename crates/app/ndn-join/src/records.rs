@@ -27,6 +27,9 @@ pub(crate) struct Claim {
     pub(crate) person: Name,
     /// The person was held here before the claim, so dropping it leaves nobody new behind.
     pub(crate) held: bool,
+    /// The key was judged by what is held of the person here, which no older context they show
+    /// can get around. Only then may it link.
+    pub(crate) proved: bool,
 }
 
 /// A code this device made.
@@ -205,7 +208,7 @@ fn encode_code(rec: &CodeRecord) -> Bytes {
             w.write_raw(&c.key.encode_to_tlv());
             w.write_raw(&c.person.encode_to_tlv());
             w.write_raw(&c.digest);
-            w.write_raw(&[c.held as u8]);
+            w.write_raw(&[c.held as u8, c.proved as u8]);
         });
     }
     for (t, v) in [
@@ -289,17 +292,22 @@ fn millis(v: Bytes) -> Option<u64> {
     array(&v).map(u64::from_be_bytes)
 }
 
+fn flag(r: &mut TlvReader) -> Option<bool> {
+    match r.read_bytes(1).ok()?[..] {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
+    }
+}
+
 fn claim_of(v: Bytes) -> Option<Claim> {
     whole(v, |r| {
         Some(Claim {
             key: name(r)?,
             person: name(r)?,
             digest: array(&r.read_bytes(32).ok()?)?,
-            held: match r.read_bytes(1).ok()?[..] {
-                [0] => false,
-                [1] => true,
-                _ => return None,
-            },
+            held: flag(r)?,
+            proved: flag(r)?,
         })
     })
 }

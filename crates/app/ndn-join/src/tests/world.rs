@@ -64,6 +64,8 @@ pub(crate) const HOUR: u64 = 3_600_000;
 #[derive(Default)]
 pub(crate) struct Disk {
     st: Mutex<(BTreeMap<Name, Bytes>, u64)>,
+    /// What each write since the last sync replaced: a kill undoes them.
+    unsynced: Mutex<Vec<(Name, Option<Bytes>)>>,
 }
 
 /// How many more writes, to whichever of its disks, a process makes before it dies, and how
@@ -88,6 +90,12 @@ impl Disk {
     fn mount(self: &Arc<Disk>, life: &Arc<Life>, slow: bool) -> Arc<dyn DataStore> {
         let mut st = self.st.lock();
         st.1 += 1;
+        for (name, was) in self.unsynced.lock().drain(..).rev() {
+            match was {
+                Some(v) => st.0.insert(name, v),
+                None => st.0.remove(&name),
+            };
+        }
         Arc::new(Mounted {
             disk: Arc::clone(self),
             life: Arc::clone(life),
@@ -117,11 +125,13 @@ impl Mounted {
             *l -= 1;
         }
         self.life.writes.fetch_add(1, Ordering::SeqCst);
+        let mut unsynced = self.disk.unsynced.lock();
         for op in ops {
-            match op {
-                StoreOp::Insert(n, v) => st.0.insert(n, v),
-                StoreOp::Remove(n) => st.0.remove(&n),
+            let (n, was) = match op {
+                StoreOp::Insert(n, v) => (n.clone(), st.0.insert(n, v)),
+                StoreOp::Remove(n) => (n.clone(), st.0.remove(&n)),
             };
+            unsynced.push((n, was));
         }
     }
 }
@@ -149,6 +159,10 @@ impl DataStore for Mounted {
     fn sync(&self) -> std::io::Result<()> {
         if *self.life.fail_sync.lock() {
             return Err(std::io::Error::other("the disk is gone"));
+        }
+        let st = self.disk.st.lock();
+        if st.1 == self.run && *self.life.left.lock() != Some(0) {
+            self.disk.unsynced.lock().clear();
         }
         Ok(())
     }
@@ -427,6 +441,10 @@ pub(crate) struct Told {
     pub(crate) link_key: Option<[u8; 32]>,
     /// Stop once before `adopt` answers, and at every signature.
     pub(crate) yields: bool,
+    /// How many more signatures are made; the next then wait until this is cleared.
+    pub(crate) signs: Option<u32>,
+    /// `refresh` never answers.
+    pub(crate) refresh_hangs: bool,
 }
 
 /// A signer that waits, as a real one does.
@@ -437,8 +455,16 @@ struct Yielding {
 
 impl Yielding {
     async fn wait(&self) {
-        let on = self.told.lock().yields;
-        if on {
+        let (yields, hangs) = {
+            let mut t = self.told.lock();
+            let hangs = t.signs == Some(0);
+            t.signs = t.signs.map(|n| n.saturating_sub(1));
+            (t.yields, hangs)
+        };
+        while hangs && self.told.lock().signs.is_some() {
+            sleep(Duration::from_secs(1)).await;
+        }
+        if yields {
             tokio::task::yield_now().await;
         }
     }
@@ -587,11 +613,14 @@ impl Host for TestHost {
 
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
-            let fails = {
+            let (fails, hangs) = {
                 let mut t = self.told.lock();
                 t.refreshed += 1;
-                t.no_refresh
+                (t.no_refresh, t.refresh_hangs)
             };
+            if hangs {
+                std::future::pending::<()>().await;
+            }
             sleep(Duration::from_millis(20)).await;
             let of = self.hub.context(person).filter(|_| !fails);
             let of = of.ok_or_else(|| unwilling("no fresh context"))?;
