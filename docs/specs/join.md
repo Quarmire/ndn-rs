@@ -219,7 +219,10 @@ The names under the peer's own device are the link layer's to add.
   `/<O>/32=acl/<lid>`, `/<O>/32=key/<lid>`, `/<O>/32=sync`, and `/<X>` of each other writer and, for
   a joiner who writes, each other reader. To each other device of the owner's: `/<W>` of every
   other writer of any collection of theirs. `X` and `W` only if they are held here or named by their
-  own key, and lie neither above nor below this device's person or one held.
+  own key, and lie neither above nor below this device's person or one held. Once a head removes
+  this person, the inviter's link keeps only the paths to `O`'s names.
+- **Transit.** `Host::carry` names, of all persons of all collections here, those named by their own
+  key: a name like `/` in a policy would cover everybody's. It is empty once the joins are closed.
 - **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
   24 h ago, and carries only `/<D>/32=intro/<digest>`. A used code counts until its time is over,
   and 24 h more.

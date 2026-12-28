@@ -13,6 +13,7 @@ use ndn_access::{Admission, KeyAnswer};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
+use ndn_security::self_certifying::self_certifying_digest;
 
 use crate::invite::DEPARTED_MS;
 use crate::members::Now;
@@ -146,9 +147,12 @@ impl Inner {
             });
             views.extend(view.map(|v| (folder, v)));
         }
+        // Only one person's own names: a policy may list `/`, which covers everybody's.
+        let one = |x: &&Name| matches!(self_certifying_digest(x), Ok(Some(_)));
         let persons: BTreeSet<Name> = (views.values())
             .flat_map(|v| v.persons())
             .filter(|x| **x != self.person)
+            .filter(one)
             .cloned()
             .collect();
         let moved = {

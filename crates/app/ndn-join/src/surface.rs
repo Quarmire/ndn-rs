@@ -495,7 +495,10 @@ impl Inner {
             if *owner == self.person {
                 own.append(&mut persons);
             } else if let Some((_, inviter)) = c.inviter {
-                if c.write {
+                if c.removed.contains(&self.person) {
+                    // Whoever let this person go learns nothing of what they ask others for.
+                    persons.clear();
+                } else if c.write {
                     persons.append(&mut others(&c.readers, owner));
                 }
                 let of_owner = [owner.clone(), v.acl.clone(), v.key.clone()];

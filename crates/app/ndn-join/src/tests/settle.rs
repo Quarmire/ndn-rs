@@ -486,6 +486,43 @@ async fn js3_on_hold_nothing_ends() {
     }
 }
 
+/// An owner lists names that cover everybody's.
+#[tokio::test(start_paused = true)]
+async fn js4_only_one_person_s_names_are_carried() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let mut all = [n("/"), n("/user"), n("/erin"), n("/carol")];
+    all.sort();
+    let p = laptop.plain("notes", &all).await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let only = BTreeSet::from([n("/alice"), n("/carol")]);
+    until("carried", Duration::from_secs(5), async || {
+        phone.told(|t| t.carried.last() == Some(&only))
+    })
+    .await;
+    phone.joins.close().await.unwrap();
+    assert_eq!(phone.told(|t| t.carried.pop()), Some(BTreeSet::new()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn js4_once_let_go_no_way_leads_to_the_others() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let p = laptop.plain("notes", &[n("/carol")]).await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let s = phone.joins.surface();
+    until("a way to Carol", Duration::from_secs(5), async || {
+        s.routes().joined[0].persons == [n("/carol")]
+    })
+    .await;
+    laptop.let_go(&p, &n("/bob")).await;
+    until("no way to Carol", Duration::from_secs(30), async || {
+        s.routes().joined[0].persons.is_empty()
+    })
+    .await;
+    assert!(s.routes().joined[0].owned.contains(&n("/alice")));
+}
+
 #[tokio::test(start_paused = true)]
 async fn js4_granted_while_in_and_told_when_let_go() {
     set_clock(START);

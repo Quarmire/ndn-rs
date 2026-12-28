@@ -147,7 +147,8 @@ pub trait Host: Send + Sync {
         want: &'a [Name],
     ) -> BoxFuture<'a, Result<(), Refused>>;
     /// Everyone in any collection here, each time the whole set: those the forwarder does not
-    /// hold it carries in transit.
+    /// hold it carries in transit. Each is named by their own key, so that nobody else's names
+    /// come with it; empty once the joins are closed.
     fn carry(&self, persons: &BTreeSet<Name>);
     /// The link key's digest and the addresses to reach this device at, best first; `None`
     /// without a link layer.
@@ -461,6 +462,7 @@ impl Joins {
         self.inner.stop.cancel();
         let _settled = self.inner.busy.write().await;
         let _turn = self.inner.turn.lock().await;
+        self.inner.parts.host.carry(&BTreeSet::new());
         Ok(())
     }
 }
