@@ -539,8 +539,9 @@ impl Access {
             return Ok(Admitted::at(self.change(p, body, &[]).await?));
         }
         let mut readers = self.kept_readers(p, &base).await?;
-        let removed = self.policy.removed(p).await?;
-        readers.retain(|r| r.person == a.person || !removed.contains(&r.person));
+        // Whom one head removes and another has back stays: the new version lifts it for both.
+        let heads = self.heads(p).await?;
+        readers.retain(|r| !left_removed(&heads, &body, &r.person));
         if !readers.iter().any(|r| r.person == a.person) {
             readers.push(Reader {
                 person: a.person.clone(),
@@ -898,10 +899,7 @@ impl Access {
         let (_, mut body) = self.policy.merge_base(p).await?;
         body.acl = Some(a.name().clone());
         edit(&mut body)?;
-        let gone = readers.iter().map(|r| &r.person).find(|x| {
-            (heads.iter().map(|(_, b)| b).chain([&body]))
-                .any(|b| standing(b, x).any(|e| !body.lifts(e)))
-        });
+        let gone = (readers.iter().map(|r| &r.person)).find(|x| left_removed(&heads, &body, x));
         if let Some(x) = gone {
             return Err(refusal::let_go_meanwhile(x, &p.pid));
         }
@@ -1387,6 +1385,13 @@ impl Access {
 /// The removals of `person` that `b` carries and does not lift.
 fn standing<'a>(b: &'a PolicyBody, person: &'a Name) -> impl Iterator<Item = &'a Removal> {
     (b.removes.iter()).filter(move |e| e.person == *person && !b.lifts(e))
+}
+
+/// Whether a version of `body` over `heads` leaves `person` removed, by an entry of its own or of
+/// a head that it doesn't lift.
+fn left_removed(heads: &[(VersionName, PolicyBody)], body: &PolicyBody, person: &Name) -> bool {
+    (heads.iter().map(|(_, b)| b).chain([body]))
+        .any(|b| standing(b, person).any(|e| !body.lifts(e)))
 }
 
 /// L5's intersection, the additions (`added`) not in it, to confirm, and everybody else.

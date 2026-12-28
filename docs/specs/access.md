@@ -195,10 +195,10 @@ that is gone would be keys for somebody not let in.
      others. The lists they were
      made from must be held and open here (`RetryLater` 67). Then the readers are L5's `agreed` and
      `confirm`: whom either side added stays, whom either dropped stays out. The person is added
-     with `A_FROM` = current, whom any head removes is taken out, and the person's current key
-     must resolve (`RetryLater` 67). Then as `change_list`: the list version, its packets, the
-     policy version, the history. A reader some head's list doesn't name counts as newly added
-     (L4), so each side's additions get what was sealed on the other.
+     with `A_FROM` = current; whom any head removes and the merged body doesn't lift is taken
+     out; and the person's current key must resolve (`RetryLater` 67). Then as `change_list`: the
+     list version, its packets, the policy version, the history. A reader some head's list doesn't
+     name counts as newly added (L4), so each side's additions get what was sealed on the other.
 
   `Admitted { policy, pending, history_pending }`: `pending` names whom the new list leaves
   without a packet and why, as `Changed.pending`, readers there were before included; show it, or

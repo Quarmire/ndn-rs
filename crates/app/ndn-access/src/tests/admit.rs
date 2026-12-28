@@ -380,6 +380,46 @@ async fn ja3_one_step_apart_both_stay_and_who_was_dropped_stays_out() {
     );
 }
 
+/// One side has Bob back while the other, where he is still let go, lets Dave in. The merge that
+/// lets in somebody else keeps him; one more removal on the other side doesn't.
+#[tokio::test]
+async fn ja3_who_one_side_has_back_stays() {
+    let w = World::new().await;
+    let (alice, bob, dave) = (w.ns("alice"), w.ns("bob"), w.ns("dave"));
+    for removed_again in [false, true] {
+        let (laptop, tablet, p, _) = two_devices(&w, &["bob", "carol"]).await;
+        let access = &laptop.access;
+        access.let_go(&p, &bob, nothing_of(&p), &[]).await.unwrap();
+        tablet.take(&laptop, &alice).await;
+        let head = laptop.head(&p).await;
+        let rid = laptop.policy.body(&head).await.unwrap().removes[0].rid;
+        let back = Admission {
+            readmit: vec![rid],
+            ..writer(&bob)
+        };
+        access.admit(&p, &back).await.unwrap();
+        if removed_again {
+            tablet.access.admit(&p, &back).await.unwrap();
+            let none = nothing_of(&p);
+            tablet.access.let_go(&p, &bob, none, &[]).await.unwrap();
+        } else {
+            tablet.access.admit(&p, &writer(&dave)).await.unwrap();
+        }
+        laptop.take(&tablet, &alice).await;
+        let merged = access.admit(&p, &writer(&dave)).await;
+        if removed_again {
+            // Two steps apart: a person's to settle, and he isn't let in by it.
+            assert_reason(merged, RetryLater, 65);
+            continue;
+        }
+        merged.unwrap();
+        let (a, of) = the_list(&laptop, &p).await;
+        assert_eq!(of, w.all(&["bob", "carol", "dave"]));
+        assert_eq!(packets(&laptop, &a).len(), 4);
+        assert_eq!(writers(&laptop, &p).await, w.all(&["bob", "dave"]));
+    }
+}
+
 /// The common list names nobody, and what lies below it does: whom one side added again and
 /// whom the other dropped look alike, so a person settles it.
 #[tokio::test]
