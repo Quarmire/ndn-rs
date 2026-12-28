@@ -1,8 +1,10 @@
 //! Unit tests (`docs/specs/join.md`, Tests).
 
+mod invite;
 mod people;
 mod records;
 mod wire;
+mod world;
 
 use ndn_refusal::{NextStep, Reason, Refused};
 

@@ -9,7 +9,7 @@ use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Name, SignatureType};
 use ndn_security::self_certifying::self_certifying_name;
 use ndn_security::{
-    AdvertisedRelay, Certificate, Ed25519Signer, KeyRole, RecipientKey, SchemaRule,
+    AdvertisedRelay, Certificate, Ed25519Signer, KeyRole, RecipientKey, RevocationCut, SchemaRule,
     SignedTrustContext, Signer as _, TrustSchema, encode_cert_data, public_key_digest, wrap_x25519,
 };
 use sha2::{Digest, Sha256};
@@ -85,6 +85,7 @@ pub(crate) struct Person {
     pub(crate) enc: Vec<(Name, [u8; 32], Bytes)>,
     pub(crate) revoked: Vec<Name>,
     pub(crate) relays: Vec<AdvertisedRelay>,
+    pub(crate) cuts: Vec<RevocationCut>,
     /// Every version of the context, signed, oldest first.
     pub(crate) contexts: Vec<Bytes>,
 }
@@ -106,6 +107,14 @@ impl Person {
         Self::rooted(ns, root, devices).await
     }
 
+    /// One who made up another's name, with a root key of their own.
+    pub(crate) async fn posing(name: &str, devices: &[&str]) -> Person {
+        let ns = n(name);
+        let mut root = Key::new(ns.clone().append("KEY").append("0"));
+        root.seed[0] ^= 1;
+        Self::rooted(ns, root, devices).await
+    }
+
     async fn rooted(ns: Name, root: Key, devices: &[&str]) -> Person {
         let anchor = cert(&root.certified(&root, 1).await);
         let mut p = Person {
@@ -117,6 +126,7 @@ impl Person {
             enc: Vec::new(),
             revoked: Vec::new(),
             relays: Vec::new(),
+            cuts: Vec::new(),
             contexts: Vec::new(),
         };
         for d in devices {
@@ -159,6 +169,9 @@ impl Person {
             .with_key_role(KeyRole::PERSON_ENCRYPTION, enc.clone());
         for r in &self.revoked {
             ctx = ctx.with_revocation(r.clone());
+        }
+        for c in &self.cuts {
+            ctx = ctx.with_revocation_cut(c.clone());
         }
         if let Some(k) = self.devices.values().next() {
             ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, k.name.clone());

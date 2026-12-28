@@ -6,12 +6,14 @@
 //! lost at the cost of a new code, never of a wrong member.
 
 mod credentials;
+mod invite;
 mod keys;
 mod records;
 mod refusal;
+mod rt;
 pub mod wire;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,13 +22,16 @@ use bytes::Bytes;
 use ndn_access::{Access, PersonKeys};
 use ndn_notice::Notices;
 use ndn_object::Objects;
-use ndn_packet::{Data, Name};
-use ndn_pair_code::LinkHint;
+use ndn_packet::{Data, NackReason, Name};
+use ndn_pair_code::{LinkHint, intro_prefix};
 use ndn_policy::{Policy, PolicyId};
 use ndn_refusal::Refused;
 use ndn_security::Validator;
 use ndn_signer::{BoxFuture, PacketSigner};
 use ndn_sync::DataStore;
+use parking_lot::Mutex;
+
+use crate::records::{CodeRecord, Records};
 
 /// What this crate works on, all of one device.
 pub struct Parts {
@@ -149,6 +154,205 @@ pub trait Host: Send + Sync {
     fn revoke_grant(&self, key: &[u8; 32], p: &PolicyId);
     /// Comes just before the `revoke_grant` of the same key.
     fn departure(&self, d: &Departure);
+}
+
+/// How long the parts of an invitation and a join may take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// How long [`Joins::invite`] looks for an address when this device has none.
+    pub address_within: Duration,
+    /// How long a join asks an inviter that doesn't answer.
+    pub reach: Duration,
+    /// How long a join waits until the collection is usable.
+    pub ready: Duration,
+    /// Whether a code may name loopback and link-local addresses: for tests, and two devices on
+    /// one machine.
+    pub local_addresses: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            address_within: Duration::from_secs(5),
+            reach: Duration::from_secs(30),
+            ready: Duration::from_secs(60),
+            local_addresses: false,
+        }
+    }
+}
+
+/// What a code is to offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub role: Role,
+    /// From a minute to seven days.
+    pub valid_for: Duration,
+}
+
+/// To write, for a day.
+impl Default for Offer {
+    fn default() -> Self {
+        Offer {
+            role: Role::Write,
+            valid_for: Duration::from_secs(24 * 3_600),
+        }
+    }
+}
+
+/// A code just made. Its text is shown once and kept nowhere.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Code {
+    pub text: String,
+    pub id: [u8; 16],
+    pub until_ms: u64,
+}
+
+/// Never the text, which lets whoever has it in.
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Code")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeState {
+    Open,
+    Used { person: Name },
+    Expired,
+    Closed,
+}
+
+/// A code of this device, as [`Joins::codes`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeEntry {
+    pub id: [u8; 16],
+    pub collection: PolicyId,
+    pub role: Role,
+    pub until_ms: u64,
+    pub state: CodeState,
+    /// Why the last ask got no yes: a hold, a split a person must settle, or somebody let go
+    /// who tried it.
+    pub waiting: Option<Refused>,
+}
+
+/// A code and what it waits for.
+struct HeldCode {
+    rec: CodeRecord,
+    waiting: Option<Refused>,
+}
+
+/// The codes this device made and the collections it was let into.
+pub struct Joins {
+    inner: Arc<Inner>,
+    /// Ends the answering of asks.
+    serving: Mutex<Option<ndn_app::ServeGuard>>,
+}
+
+struct Inner {
+    parts: Parts,
+    cfg: Config,
+    /// This device's person.
+    person: Name,
+    records: Records,
+    codes: Mutex<BTreeMap<[u8; 16], HeldCode>>,
+    /// The codes whose records are damaged, and what to say of them.
+    bad_codes: HashMap<[u8; 16], Refused>,
+    /// One ask, one closing, one adoption at a time: what one of them read is still so when it
+    /// writes, and no two persons are taken in without knowing of each other.
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for Joins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Joins")
+            .field("device", &self.inner.parts.device)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Joins {
+    /// Take up the codes and joins of `parts.records`, and answer asks under
+    /// `/<device>/32=intro`. A damaged record costs its own code or join and no other.
+    pub async fn open(parts: Parts, cfg: Config) -> Result<Arc<Self>, Refused> {
+        let records = Records(Arc::clone(&parts.records));
+        let loaded = records.load();
+        for (_, e) in &loaded.bad_codes {
+            tracing::warn!(why = %e, "a code answers nobody");
+        }
+        for e in &loaded.bad {
+            tracing::warn!(why = %e, "a record is left out");
+        }
+        let held = |rec: CodeRecord| (rec.token, HeldCode { rec, waiting: None });
+        let inner = Arc::new(Inner {
+            person: parts.objects.writer().clone(),
+            parts,
+            cfg,
+            records,
+            codes: Mutex::new(loaded.codes.into_iter().map(held).collect()),
+            bad_codes: loaded.bad_codes.into_iter().collect(),
+            turn: tokio::sync::Mutex::default(),
+        });
+        inner.forget();
+        // What this device stored just before it stopped may not be indexed yet: without it an
+        // ask would be answered with one more admission.
+        inner.parts.policy.refresh().await?;
+        let weak = Arc::downgrade(&inner);
+        let prefix = intro_prefix(&inner.parts.device);
+        let serving = (inner.parts.app)
+            .serve(prefix, move |ask, reply| {
+                let inner = weak.upgrade();
+                async move {
+                    let Some(inner) = inner else {
+                        return;
+                    };
+                    let _ = match inner.answer(&ask).await {
+                        Some(wire) => reply.respond_bytes(wire).await,
+                        None => reply.nack(NackReason::NoRoute).await,
+                    };
+                }
+            })
+            .await
+            .map_err(|e| {
+                refusal::setup(format_args!(
+                    "the forwarder doesn't take its name for asks ({e}); check the connection to it"
+                ))
+            })?;
+        Ok(Arc::new(Joins {
+            inner,
+            serving: Mutex::new(Some(serving)),
+        }))
+    }
+
+    /// A code that lets one person into `p`, which is this device's person's own. The code's
+    /// record is durable before this returns.
+    ///
+    /// Refused, with nothing recorded: another person's collection (`AskOwner` 160), a guest or
+    /// node device (`UseOtherDevice` 160), what `offer` or the collection can't be
+    /// (`FixRequest` 162), a collection nobody can be let into just now (`RetryLater` 162), a
+    /// device that can't show who it is (`FixLocal` 161) or has no address (`RetryLater` 160).
+    pub async fn invite(&self, p: &PolicyId, offer: Offer) -> Result<Code, Refused> {
+        self.inner.invite(p, offer).await
+    }
+
+    /// End the code `id`. If somebody is in by it already it counts as used. Closing it again
+    /// changes nothing.
+    pub async fn close_code(&self, id: &[u8; 16]) -> Result<(), Refused> {
+        self.inner.close_code(id).await
+    }
+
+    /// The codes of this device whose holders are still told of them.
+    pub fn codes(&self) -> Vec<CodeEntry> {
+        self.inner.codes()
+    }
+
+    /// Stop answering, once what is under way has ended.
+    pub async fn close(&self) -> Result<(), Refused> {
+        self.serving.lock().take();
+        let _turn = self.inner.turn.lock().await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
