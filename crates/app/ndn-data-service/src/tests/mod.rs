@@ -1,6 +1,7 @@
 //! The cases of `docs/specs/data-service.md`.
 
 mod duties;
+mod values;
 mod world;
 
 use std::sync::Arc;
@@ -50,6 +51,7 @@ async fn so1_one_service_for_one_store_and_one_device() {
     let open = |at: &tempfile::TempDir| {
         let cfg = Config {
             dir: at.path().join("data"),
+            keep_free: None,
         };
         Service::open(cfg, Arc::clone(kept.agent()) as Arc<dyn Agent>)
     };

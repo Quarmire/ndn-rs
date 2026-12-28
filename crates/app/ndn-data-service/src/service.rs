@@ -36,6 +36,7 @@ use crate::host::{Hosted, Hosting};
 use crate::refusal;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
+use crate::values::Disk;
 
 /// How long one ask of the network is awaited.
 pub(crate) const ASK_FOR: Duration = Duration::from_secs(4);
@@ -51,6 +52,9 @@ const PRIVATE: &[u8] = b"private";
 pub struct Config {
     /// The person's own directory for this, made when it isn't there.
     pub dir: PathBuf,
+    /// How many octets of the disk stay free of what nobody asked for; `None`: the larger of
+    /// 2 GiB and a twentieth of the disk. What is written or read here is not held to it.
+    pub keep_free: Option<u64>,
 }
 
 /// Why a service no longer runs.
@@ -71,20 +75,11 @@ pub struct Collection {
 }
 
 /// What a test sets otherwise than a program.
-pub(crate) struct Timing {
+pub(crate) struct Surroundings {
     pub(crate) clock: fn() -> u64,
     pub(crate) svs: SvsConfig,
     pub(crate) joins: ndn_join::Config,
-}
-
-impl Default for Timing {
-    fn default() -> Self {
-        Timing {
-            clock: SuspectMarks::wall_clock_ms,
-            svs: SvsConfig::default(),
-            joins: ndn_join::Config::default(),
-        }
-    }
+    pub(crate) disk: Disk,
 }
 
 /// Keeps the collections of one person on this device.
@@ -116,7 +111,8 @@ pub(crate) struct Parts {
     pub(crate) rounds: watch::Sender<u64>,
     pub(crate) splits: Splits,
     feed: Arc<Feed>,
-    alerts: Alerts,
+    pub(crate) alerts: Alerts,
+    pub(crate) disk: Disk,
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// What the agent carries, held while that and the followed collections change.
@@ -191,7 +187,21 @@ impl Service {
     /// here, or as this device's anywhere.
     pub async fn open(cfg: Config, agent: Arc<dyn Agent>) -> Result<Service, Refused> {
         let ds = store::open(&cfg.dir)?;
-        Self::over(ds, agent, Timing::default()).await
+        let dir = cfg.dir;
+        let measure = move || {
+            let disk = fs4::statvfs(&dir)?;
+            Ok((disk.available_space(), disk.total_space()))
+        };
+        let of = Surroundings {
+            clock: SuspectMarks::wall_clock_ms,
+            svs: SvsConfig::default(),
+            joins: ndn_join::Config::default(),
+            disk: Disk {
+                measure: Box::new(measure),
+                keep_free: cfg.keep_free,
+            },
+        };
+        Self::over(ds, agent, of).await
     }
 
     /// [`open`](Self::open) over a store that is open. Each step comes before the next because
@@ -199,10 +209,10 @@ impl Service {
     pub(crate) async fn over(
         ds: Arc<dyn DataStore>,
         agent: Arc<dyn Agent>,
-        timing: Timing,
+        of: Surroundings,
     ) -> Result<Service, Refused> {
         let me = agent.me();
-        let clock = timing.clock;
+        let clock = of.clock;
         let serving = agent.serve().await?;
         let stop = CancellationToken::new();
         let guard = stop.clone().drop_guard();
@@ -298,7 +308,7 @@ impl Service {
             Arc::clone(&persons) as Arc<dyn Contexts>,
             me.device.clone(),
             ndn_notice::Config {
-                svs: timing.svs,
+                svs: of.svs,
                 hold: false,
             },
         )
@@ -313,6 +323,7 @@ impl Service {
         );
         let parts = Arc::new(Parts {
             alerts: Alerts::new(me.clone()),
+            disk: of.disk,
             me,
             agent,
             ds,
@@ -342,7 +353,7 @@ impl Service {
             tasks: TaskTracker::new(),
         });
         // From here on something runs, which a refusal must end in order.
-        match parts.begin(contexts, serving.events, timing.joins).await {
+        match parts.begin(contexts, serving.events, of.joins).await {
             Ok(()) => Ok(Service {
                 parts,
                 _stop: guard,
@@ -508,6 +519,7 @@ impl Parts {
         let (surface, changes) = (joins.surface(), self.feed.changes());
         let _ = self.joins.set(joins);
         self.run(Self::tell_links(me.clone(), surface, changes));
+        self.run(Self::fetch_values(me.clone(), self.feed.changes()));
         self.run(Arc::clone(&self.feed).run());
         self.run(Self::watch_changes(me.clone(), self.feed.ticks()));
         self.run(Self::watch_contexts(me.clone(), contexts));

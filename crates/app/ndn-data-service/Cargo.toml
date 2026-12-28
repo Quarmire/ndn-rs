@@ -26,6 +26,8 @@ ndn-app       = { workspace = true }
 ndn-packet    = { workspace = true, features = ["std"] }
 ndn-sync      = { workspace = true, features = ["store-fjall"] }
 bytes         = { workspace = true, features = ["std"] }
+fs4           = "1.1"
+futures       = { workspace = true }
 getrandom     = { workspace = true }
 parking_lot   = { workspace = true }
 tokio         = { workspace = true, features = ["sync", "macros", "time", "rt"] }

@@ -16,13 +16,15 @@ use tokio::sync::Semaphore;
 
 use crate::ledger::{LocalLedger, key_digest};
 use crate::net::{Net, REPLY_MAX};
-use crate::pieces::{Assembler, Piece, PieceError, Pieces, join, split};
+use crate::pieces::{
+    Assembler, Piece, PieceError, Pieces, Shape, join, piece_name, pieces_base, split,
+};
 use crate::refusal;
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
     Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
-    VALUE_MAX, VERSION_NAME_MAX, VersionName, check_path, decode_object, encode_object, keyword_of,
-    object_prefix, read_version, sha256, version_digest, version_name,
+    VALUE_MAX, VERSION_NAME_MAX, VersionName, check_path, decode_object, encode_object, envelope,
+    keyword_of, object_prefix, read_version, sha256, version_digest, version_name,
 };
 
 /// The most drafts in one `put_many`.
@@ -923,6 +925,30 @@ impl Objects {
             Some(acl) => Value::Sealed { acl, ct: payload },
             None => Value::Plain(payload),
         })
+    }
+
+    /// How many octets the value of the held version `v` has, if it is in pieces and one of
+    /// them isn't here; `None` for one that is whole, isn't held, or was forgotten. Which
+    /// pieces there are is looked up, and none is read.
+    pub fn lacks(&self, v: &VersionName) -> Result<Option<u64>, Refused> {
+        let store = &self.inner.store;
+        let VersionCopy::Found(wire) = self.version_copy(v)? else {
+            return Ok(None);
+        };
+        let Some((size, payload)) = envelope(&wire)?.blob else {
+            return Ok(None);
+        };
+        let full = v.name().clone().append_implicit_digest(sha256(&wire));
+        if store.forgotten(&full)?.is_some() {
+            return Ok(None);
+        }
+        let base = pieces_base(&v.object_prefix(), &payload);
+        for kind in Shape::of(size.min(VALUE_MAX)).kinds() {
+            if store.copies(&piece_name(&base, kind))?.is_empty() {
+                return Ok(Some(size));
+            }
+        }
+        Ok(None)
     }
 
     /// The payload joined from the store and its SHA-256, computed as it was joined.

@@ -2,10 +2,10 @@
 
 Status: normative; being built at refounding stage 7. What this text has is built: opening, the
 trust contexts of co-writers, one feed of changes, the alerts, following, joining, the duties of
-an owner's device and ending. Writing and reading, and what a revocation asks of the owner's
-devices, come with it. Crate `crates/app/ndn-data-service`,
-over `ndn-object`, `ndn-policy`, `ndn-access`, `ndn-notice`, `ndn-join` and `ndn-channel`; never on
-`ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
+an owner's device, fetching values and ending. Writing and
+reading, and what a revocation asks of the owner's devices, come with it. Crate
+`crates/app/ndn-data-service`, over `ndn-object`, `ndn-policy`, `ndn-access`, `ndn-notice`,
+`ndn-join` and `ndn-channel`; never on `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
 
 One program for each person and device keeps the person's shared collections: it alone has the
 store and signs versions in the name of the device. The keys, the forwarder and the links are the
@@ -25,6 +25,7 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `seen/<seq>` | a first-verified record: the key's Name TLV, then the record in the same octets; `seq` 8 octets |
 | `context/<person>/<version>` | a trust context of a person the agent doesn't keep: the signed packet; the person as a Name TLV in one component, the version 8 octets |
 | `instance` | 16 random octets, drawn once and synced before they are used: `Access`'s claims (signer.md) |
+| `heeded/<collection>/<person>` | §7: when that person's revocations count again, and the next wait, 8 octets each, in ms |
 
 Integers are big-endian. None of it leaves the device.
 
@@ -91,6 +92,7 @@ in words, each thing once in a run:
 | `Restored` | an own version at or above the next number (`RolledBack`), or two of one number of this device | this device was put back from a backup |
 | `Copied` | two of one number of another device of the person's | somebody signs as that device, or it was put back; remove it |
 | `Odd` | the same of anybody else's, a broken chain, a policy resting on a removed device | tell its owner |
+| `DiskLow` | the disk has less free than it should (§7a) | make room; told no more once there is |
 
 ## 6. Following
 
@@ -134,15 +136,34 @@ The service is the host of `Joins` (join.md §4):
   minutes if it is still to be done. Before it signs, it fetches the own context anew.
 - **One person** other than the owner makes the owner sign at most once an hour in one
   collection; each time after that the wait doubles, to a day. It begins anew after a quiet time
-  as long as the next wait. When it ends is kept in the store
-  (`/localhost/ndn-data/heeded/<collection>/<person>`: the time and the next wait, in ms), so a
-  restart doesn't shorten it; a clock that was set back makes it no longer than the next wait.
-  Until the list is made nobody seals (`RetryLater` 66). A try that
-  fails is made again after 5 s, doubling to 10 minutes.
+  as long as the next wait. When it ends is kept in the store (`heeded`), so a restart doesn't
+  shorten it; a clock that was set back makes it no longer than the next wait. Until the list is
+  made nobody seals (`RetryLater` 66). A try that fails is made again after 5 s, doubling to 10
+  minutes.
 - **H9 A split.** Current lists that don't name the same people, those let go left out, are for a
   person to settle: `splits()` names the collections, `split(p)` who is in everywhere and who only
   somewhere, `settle(p, people)` makes the one list. Said twice it changes nothing. `FixRequest`
   195 for somebody no list names, `RetryLater` 198 when it is settled otherwise.
+
+## 7a. Values nobody asked for yet
+
+A version of up to 1 KiB carries its value. A longer value is in pieces (object.md), and the
+notices fetch only those of policies and lists.
+
+- **H11** Of every object in every collection kept here, own or joined, the service fetches the
+  value of each version that **stands** and isn't here whole, if it has at most **4 MiB**: so it
+  can be read offline, and there is a second copy when a device is lost. A longer one comes when
+  somebody reads it (`Core::value`).
+- Two at once, the one that came last first; one replaced before its turn is dropped. A fetch that
+  fails is made again after 5 s, doubling to 600 s, and within 5 s after anything of that
+  collection came: somebody is there. What is missing is looked for in the store at the start and
+  at each change, so a restart loses nothing and no new notice is needed.
+- A sealed value is stored as it comes; nothing is opened for this. A value a person forgot here
+  isn't fetched again.
+- **The disk.** While less would be free than `Config::keep_free`, or the larger of 2 GiB and a
+  twentieth of the disk, or while that can't be told, none is fetched, and the alert `DiskLow` is
+  given once until there is room; it is looked at again every 60 s. What is written here and what
+  somebody reads isn't held to it.
 
 ## 8. Ending
 
@@ -190,3 +211,4 @@ The service is the host of `Joins` (join.md §4):
 | `sd7`, `sd8` | the limit, H6 |
 | `a_code_lets_somebody_in_and_the_links_hear_of_it` | joining, and commands that get lost |
 | `a_departure_is_told_again_when_the_links_lost_it` | join.md SL3a |
+| `va1`–`va5` | H11: offline, too long, a full disk, a restart, sealed |

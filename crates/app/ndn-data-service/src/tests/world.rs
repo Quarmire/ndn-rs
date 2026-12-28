@@ -37,7 +37,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::service::Timing;
+use crate::service::Surroundings;
+use crate::values::Disk as Room;
 use crate::{Agent, Event, Me, Service, Serving};
 
 thread_local! {
@@ -173,6 +174,8 @@ pub(crate) struct World {
 pub(crate) struct Kept {
     person: Name,
     disk: Arc<Disk>,
+    /// How many octets go on its disk.
+    space: Arc<AtomicU64>,
     agent: Arc<TestAgent>,
 }
 
@@ -558,6 +561,7 @@ impl World {
         Kept {
             person: person.ns.clone(),
             disk: Arc::default(),
+            space: Arc::new(AtomicU64::new(100 << 30)),
             agent: Arc::new(agent),
         }
     }
@@ -581,7 +585,19 @@ fn svs() -> SvsConfig {
     }
 }
 
+fn used(disk: &Disk) -> u64 {
+    let all = disk.under(&Name::root());
+    all.iter().map(|(_, wire)| wire.len() as u64).sum()
+}
+
 impl Kept {
+    /// So many octets go on the disk until it has less free than is kept free of what nobody
+    /// asked for: a twentieth of 100 GiB, which is more than 2.
+    pub(crate) fn leaves(&self, octets: u64) {
+        let space = used(&self.disk) + (5 << 30) + octets;
+        self.space.store(space, Ordering::SeqCst);
+    }
+
     pub(crate) fn agent(&self) -> &Arc<TestAgent> {
         &self.agent
     }
@@ -593,13 +609,22 @@ impl Kept {
     pub(crate) async fn open_as(&self, life: &Arc<Life>) -> Result<Dev, Refused> {
         let ds: Arc<dyn DataStore> = self.disk.mount(life, false);
         let agent = Arc::clone(&self.agent) as Arc<dyn Agent>;
-        let timing = Timing {
+        let (space, disk) = (Arc::clone(&self.space), Arc::clone(&self.disk));
+        let measure = move || {
+            let free = space.load(Ordering::SeqCst).saturating_sub(used(&disk));
+            Ok((free, 100 << 30))
+        };
+        let of = Surroundings {
             clock,
             svs: svs(),
             joins: ndn_join::Config::default(),
+            disk: Room {
+                measure: Box::new(measure),
+                keep_free: None,
+            },
         };
         Ok(Dev {
-            service: Service::over(ds, agent, timing).await?,
+            service: Service::over(ds, agent, of).await?,
             kept: self.clone(),
             life: Arc::clone(life),
         })
@@ -724,24 +749,60 @@ impl Dev {
         parents: &[VersionName],
         value: &str,
     ) -> Result<VersionName, Refused> {
-        let me = self.service.parts();
-        let heads = me.policy.policy_heads(p).await?;
-        let head = heads
-            .first()
-            .cloned()
-            .ok_or_else(|| no(9, "no policy in force"))?;
-        let ledger = me.objects.ledger();
-        let pid = head.pid();
-        let claim = ledger.claim(me.objects.key_digest(), &pid, [1; 16]);
-        let draft = Draft {
+        let head = self.in_force(p).await?;
+        self.draft(Draft {
             oid: Some(oid(p, path)),
             kind: KIND_DATA_MIN,
             parents: parents.to_vec(),
-            claim: claim.await?,
+            claim: self.claim(&head).await?,
             policy: Some(head),
             value: Value::Plain(Bytes::copy_from_slice(value.as_bytes())),
             path: None,
+        })
+        .await
+    }
+
+    /// A new object at `path` for the readers of `p` alone.
+    pub(crate) async fn seal(&self, p: &PolicyId, path: &str, value: &str) -> VersionName {
+        let me = self.service.parts();
+        let head = self.in_force(p).await.unwrap();
+        let root = me.objects.reserve_sealed_root().unwrap();
+        let sealed = me.access.seal(&head, root, value.as_bytes()).await;
+        let ndn_access::Sealed::Value(value) = sealed.unwrap() else {
+            panic!("it waits for something");
         };
+        let path: Name = path.parse().unwrap();
+        let path = me.access.seal_path(&value, root, &path).await.unwrap();
+        let draft = Draft {
+            oid: Some(Oid {
+                root,
+                readable: Vec::new(),
+            }),
+            kind: KIND_DATA_MIN,
+            parents: Vec::new(),
+            claim: self.claim(&head).await.unwrap(),
+            policy: Some(head),
+            value,
+            path: Some(path),
+        };
+        self.draft(draft).await.unwrap()
+    }
+
+    async fn in_force(&self, p: &PolicyId) -> Result<VersionName, Refused> {
+        let heads = self.service.parts().policy.policy_heads(p).await?;
+        let head = heads.first().cloned();
+        head.ok_or_else(|| no(9, "no policy in force"))
+    }
+
+    async fn claim(&self, head: &VersionName) -> Result<ndn_signer::Claim, Refused> {
+        let me = self.service.parts();
+        let ledger = me.objects.ledger();
+        let pid = head.pid();
+        ledger.claim(me.objects.key_digest(), &pid, [1; 16]).await
+    }
+
+    async fn draft(&self, draft: Draft) -> Result<VersionName, Refused> {
+        let me = self.service.parts();
         let v = me.objects.put(draft).await?;
         me.objects.store().barrier().await?;
         Ok(v)

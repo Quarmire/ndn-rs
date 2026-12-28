@@ -23,6 +23,9 @@ pub enum What {
     Copied { device: Name },
     /// Somebody else's device signed what no honest device signs.
     Odd,
+    /// The disk has little room, and nothing long is fetched before somebody reads it. It is
+    /// told no more once there is room.
+    DiskLow,
 }
 
 /// Something a person should hear of.
@@ -107,6 +110,27 @@ impl Alerts {
         self.odd(format_args!(
             "the device {signer} signed two things that exclude each other ({found})"
         ));
+    }
+
+    /// `free`: how many octets are; `None` when that can't be told.
+    pub(crate) fn disk_low(&self, free: Option<u64>) {
+        let left = match free {
+            Some(free) => format!("has only {} MiB left", free >> 20),
+            None => "does not say how much room is left".into(),
+        };
+        let why = format!(
+            "the disk {left}: longer contents of your collections come to this device only when \
+             you open them, and can't be opened here offline; make room on the disk"
+        );
+        let what = What::DiskLow;
+        self.told(Alert { what, why });
+    }
+
+    /// [`disk_low`](Self::disk_low) is over.
+    pub(crate) fn disk_has_room(&self) {
+        let mut st = self.st.lock();
+        st.known.remove(&What::DiskLow);
+        st.told.retain(|a| a.what != What::DiskLow);
     }
 
     fn odd(&self, found: impl std::fmt::Display) {

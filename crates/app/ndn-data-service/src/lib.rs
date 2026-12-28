@@ -15,6 +15,7 @@ mod store;
 mod suspects;
 #[cfg(test)]
 mod tests;
+mod values;
 
 pub use agent::{Agent, Event, Me, Serving};
 pub use alerts::{Alert, What};
