@@ -48,6 +48,7 @@ web-time   = { workspace = true }
 [dev-dependencies]
 async-trait    = { workspace = true }
 ndn-face-local = { workspace = true }
+ndn-sync       = { workspace = true, features = ["test-kit"] }
 ndn-transport  = { workspace = true }
 tempfile       = "3.20"
 tokio          = { workspace = true, features = ["rt", "macros", "time", "test-util"] }

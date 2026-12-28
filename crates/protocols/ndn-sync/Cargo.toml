@@ -23,6 +23,8 @@ persistent-store = ["dep:ndn-storage"]
 store-fjall = ["persistent-store", "ndn-storage/fjall"]
 store-redb = ["persistent-store", "ndn-storage/redb"]
 store-sqlite = ["persistent-store", "ndn-storage/sqlite"]
+# A disk that loses unsynced writes and a process that dies at any write, for other crates' tests.
+test-kit = []
 
 # Protocol logic is target-agnostic; only the driver loops' spawn/timer differ
 # (see src/rt.rs). The crate builds for wasm32 so SVS/PSync run in the browser.

@@ -84,6 +84,11 @@ pub mod pubsub;
 #[cfg_attr(docsrs, doc(cfg(feature = "persistent-store")))]
 pub mod store;
 
+/// For tests: a disk that loses what was not synced. Feature `test-kit`.
+#[cfg(feature = "test-kit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-kit")))]
+pub mod test_kit;
+
 pub mod psync;
 
 pub mod psync_sync;

@@ -6,7 +6,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -35,7 +34,8 @@ use ndn_security::{
     SuspectMarks, SuspectStore, Validator, anchor_fingerprint,
 };
 use ndn_signer::{BoxFuture, Claim, LocalSigner, PacketSigner, StreamLedger};
-use ndn_sync::{DataStore, StoreOp, SvsConfig};
+use ndn_sync::SvsConfig;
+use ndn_sync::test_kit::{Disk, Life};
 use ndn_transport::{FaceId, Transport};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -59,117 +59,6 @@ pub(crate) fn set_clock(ms: u64) {
 
 pub(crate) const START: u64 = 1_000_000;
 pub(crate) const HOUR: u64 = 3_600_000;
-
-/// A disk: what was written to it by the process that may write now.
-#[derive(Default)]
-pub(crate) struct Disk {
-    st: Mutex<(BTreeMap<Name, Bytes>, u64)>,
-    /// What each write since the last sync replaced: a kill undoes them.
-    unsynced: Mutex<Vec<(Name, Option<Bytes>)>>,
-}
-
-/// How many more writes, to whichever of its disks, a process makes before it dies, and how
-/// many it made.
-#[derive(Default)]
-pub(crate) struct Life {
-    left: Mutex<Option<u64>>,
-    pub(crate) writes: AtomicU64,
-    fail_sync: Mutex<bool>,
-}
-
-struct Mounted {
-    disk: Arc<Disk>,
-    life: Arc<Life>,
-    run: u64,
-    /// Its syncs take a while, on another thread.
-    slow: bool,
-}
-
-impl Disk {
-    /// As a new process sees it: writes of earlier ones no longer reach it.
-    fn mount(self: &Arc<Disk>, life: &Arc<Life>, slow: bool) -> Arc<dyn DataStore> {
-        let mut st = self.st.lock();
-        st.1 += 1;
-        for (name, was) in self.unsynced.lock().drain(..).rev() {
-            match was {
-                Some(v) => st.0.insert(name, v),
-                None => st.0.remove(&name),
-            };
-        }
-        Arc::new(Mounted {
-            disk: Arc::clone(self),
-            life: Arc::clone(life),
-            run: st.1,
-            slow,
-        })
-    }
-
-    pub(crate) fn under(&self, prefix: &Name) -> Vec<(Name, Bytes)> {
-        let st = self.st.lock();
-        (st.0.range(prefix.clone()..))
-            .take_while(|(n, _)| n.has_prefix(prefix))
-            .map(|(n, v)| (n.clone(), v.clone()))
-            .collect()
-    }
-}
-
-impl Mounted {
-    /// One batch, whole or not at all.
-    fn write(&self, ops: Vec<StoreOp>) {
-        let mut st = self.disk.st.lock();
-        let mut left = self.life.left.lock();
-        if st.1 != self.run || *left == Some(0) {
-            return;
-        }
-        if let Some(l) = &mut *left {
-            *l -= 1;
-        }
-        self.life.writes.fetch_add(1, Ordering::SeqCst);
-        let mut unsynced = self.disk.unsynced.lock();
-        for op in ops {
-            let (n, was) = match op {
-                StoreOp::Insert(n, v) => (n.clone(), st.0.insert(n, v)),
-                StoreOp::Remove(n) => (n.clone(), st.0.remove(&n)),
-            };
-            unsynced.push((n, was));
-        }
-    }
-}
-
-impl DataStore for Mounted {
-    fn insert(&self, name: Name, wire: Bytes) {
-        self.write(vec![StoreOp::Insert(name, wire)]);
-    }
-    fn apply(&self, ops: Vec<StoreOp>) {
-        self.write(ops);
-    }
-    fn get(&self, name: &Name) -> Option<Bytes> {
-        self.disk.st.lock().0.get(name).cloned()
-    }
-    fn scan_under(&self, prefix: &Name, limit: usize) -> Vec<(Name, Bytes)> {
-        let mut v = self.disk.under(prefix);
-        if limit > 0 {
-            v.truncate(limit);
-        }
-        v
-    }
-    fn remove(&self, name: &Name) {
-        self.write(vec![StoreOp::Remove(name.clone())]);
-    }
-    fn sync(&self) -> std::io::Result<()> {
-        if *self.life.fail_sync.lock() {
-            return Err(std::io::Error::other("the disk is gone"));
-        }
-        let st = self.disk.st.lock();
-        if st.1 == self.run && *self.life.left.lock() != Some(0) {
-            self.disk.unsynced.lock().clear();
-        }
-        Ok(())
-    }
-    fn sync_is_immediate(&self) -> bool {
-        !self.slow
-    }
-}
 
 /// What a device asked for, and when.
 #[derive(Clone, Debug)]
@@ -1032,15 +921,15 @@ impl Dev {
 
     /// The process dies after `n` more writes.
     pub(crate) fn die_after(&self, n: u64) {
-        *self.life.left.lock() = Some(n);
+        self.life.die_after(n);
     }
 
     pub(crate) fn died(&self) -> bool {
-        *self.life.left.lock() == Some(0)
+        self.life.is_dead()
     }
 
     pub(crate) fn fail_sync(&self, on: bool) {
-        *self.life.fail_sync.lock() = on;
+        self.life.fail_sync(on);
     }
 
     /// Killed, and started again.
@@ -1051,7 +940,7 @@ impl Dev {
 
     pub(crate) async fn restart_with(self, kept: Kept, cfg: Config) -> Dev {
         let (hub, run) = (Arc::clone(&self.hub), self.run + 1);
-        *self.life.left.lock() = Some(0);
+        self.life.die_after(0);
         self.notices.close().await.unwrap();
         drop(self);
         Dev::open(&hub, kept, run, cfg).await.unwrap()
