@@ -533,7 +533,11 @@ impl Inner {
     /// again. What the person lacks in the new list, if anything.
     ///
     /// Who is in is looked at again: a device of the owner's may have dropped them since.
-    async fn merge_for(&self, p: &PolicyId, a: &Admission) -> Result<Option<Refused>, Refused> {
+    pub(crate) async fn merge_for(
+        &self,
+        p: &PolicyId,
+        a: &Admission,
+    ) -> Result<Option<Refused>, Refused> {
         let now = self.now_in(p).await?;
         if !now.is_some_and(|n| n.heads.len() > 1 && n.is_in(&a.person) == Some(true)) {
             return Ok(None);

@@ -84,7 +84,7 @@ impl Drop for Read {
 }
 
 /// An answer that lets this person in, checked against the code.
-struct LetIn {
+pub(crate) struct LetIn {
     role: Role,
     version: Name,
     who: Opened,
@@ -554,7 +554,7 @@ fn read(keys: &CodeKeys, name: &Name, data: Data) -> Option<(Data, Result<Answer
 }
 
 /// Whether what lets this person in comes from a device of the person `code` names.
-async fn check(
+pub(crate) async fn check(
     code: &ShortCode,
     who: Option<Opened>,
     role: Role,

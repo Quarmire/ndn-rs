@@ -19,6 +19,8 @@ use super::assert_reason;
 use super::invite::beside;
 use super::people::{Key, Person, n};
 use super::world::*;
+use crate::credentials::Opened;
+use crate::join::check;
 use crate::keys::CodeKeys;
 use crate::wire::{Answer, decode_answer, encode_answer};
 use crate::{Code, CodeState, Offer, Role};
@@ -223,6 +225,34 @@ fn pose(w: &World, made: &Code, by: &Key, make: impl Fn(Answer) -> Answer + Send
         let sealed = keys.seal_answer(&make(hers).encode(), name);
         Some(by.data(name.clone(), &encode_answer(&sealed)))
     });
+}
+
+/// A guest's or node's device proves whose it is, and still lets nobody in.
+#[tokio::test]
+async fn jj2_a_guest_device_lets_nobody_in() {
+    let bob = Person::named("/bob", &["member/phone", "guest/tv"]).await;
+    let said = async |d: &str| {
+        let key = bob.device(d);
+        let who = Opened::open(&showing(&bob, d), &bob.lineage()).await;
+        let code = ShortCode {
+            device: key.device(),
+            contact: None,
+            secret: [7; 16],
+            fingerprint: who.as_ref().unwrap().fingerprint().to_vec(),
+        };
+        let policy = n("/bob/32=pol").append([1; 16]);
+        let version = policy.append_component(ndn_packet::NameComponent::new(
+            162,
+            Bytes::from_static(&[5; 32]),
+        ));
+        let answer = key.data(ndn_pair_code::intro_prefix(&key.device()).append("x"), &[]);
+        let answer = Data::decode(answer).unwrap();
+        let checked = check(&code, who, Role::Write, version, answer).await;
+        checked.map(|_| ())
+    };
+    let e = assert_reason(said("tv").await, AskInviter, 163);
+    assert!(e.why.contains("guest or node device"), "{}", e.why);
+    said("phone").await.unwrap();
 }
 
 fn showing(p: &Person, d: &str) -> Vec<Bytes> {

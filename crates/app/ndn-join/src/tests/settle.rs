@@ -895,6 +895,35 @@ async fn js5_a_reader_dropped_while_the_list_was_changed_elsewhere() {
     }
 }
 
+/// A merge was begun for Carol while she was in; meanwhile the tablet's head came, whose list
+/// dropped her.
+#[tokio::test(start_paused = true)]
+async fn js5_a_merge_under_way_lets_in_nobody_dropped_since() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let _carol = let_in(&w, &laptop, &p, "carol", "d", Role::Read).await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    knows_all(&w, &laptop).await;
+    knows_all(&w, &tablet).await;
+    for d in [&laptop, &tablet] {
+        w.hub.online(&d.name(), false);
+    }
+    tablet.access.change_list(&p, Vec::new()).await.unwrap();
+    let list = ["/carol", "/dave"].map(|x| reader(&n(x)));
+    laptop.access.change_list(&p, list.into()).await.unwrap();
+    laptop.take(&tablet, &p).await;
+    assert_eq!(laptop.heads(&p).await.len(), 2);
+    let signed = laptop.signed(&p);
+    let begun = Admission {
+        person: n("/carol"),
+        write: false,
+        readmit: Vec::new(),
+    };
+    let done = laptop.joins.inner.merge_for(&p, &begun).await;
+    assert_eq!(done, Ok(None));
+    assert_eq!(laptop.signed(&p), signed);
+}
+
 #[tokio::test(start_paused = true)]
 async fn js6_who_may_say_that_one_is_let_go() {
     let w = World::new().await;
