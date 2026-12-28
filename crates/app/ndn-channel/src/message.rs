@@ -51,6 +51,11 @@ const RESERVED: u8 = 0x66;
 /// (channel.md §12.6).
 pub(crate) const SHARE_FRAME_MAX: usize = 9_000;
 
+const _: () = assert!(
+    SHARE_FRAME_MAX >= super::tx::FRAME_CAP,
+    "a datagram's messages share its buffer"
+);
+
 /// Why a message, or the plaintext around it, is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum MessageError {

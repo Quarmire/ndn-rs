@@ -1,0 +1,707 @@
+//! What the tests share: a hub over a table-backed core and a connection that records, with no task
+//! of its own (a test runs a pass when it wants one), and a sender made by hand that can say
+//! anything whoever holds its keys could.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::{FutureExt, StreamExt};
+use ndn_app::{AppError, Connection};
+use ndn_packet::Name;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_policy::{PolicyId, Signer};
+use ndn_refusal::Refused;
+use ndn_signer::{BoxFuture, PacketSigner};
+use ndn_transport::{FaceId, SideClass, SideKind, SideRefused};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+use crate::aead::{Aead, FrameCipher};
+use crate::api::{Got, Message, Mode, Notice, Select};
+use crate::bar::IngressBar;
+use crate::carrier_kit::{Link, LinkConfig};
+use crate::channels::{Asker, Opening};
+use crate::checkpoint::{self, CheckpointKey};
+use crate::control::Control;
+use crate::core::table::Table;
+use crate::core::{Core, Parties};
+use crate::frame::{Header, seal};
+use crate::items::{Items, Sink};
+use crate::key::ChannelKey;
+use crate::limits::{MESSAGE_DEFAULT, STREAM_FRAME_DEFAULT};
+use crate::message::{MessageWriter, OutMessage};
+use crate::ring::frame_hash;
+use crate::rt::Instant;
+use crate::rx::Delivery;
+use crate::sessions::{Answered, RecvSession};
+use crate::task::Hub;
+use crate::tx::TxChannel;
+use crate::wire::{Bind, ChannelMode, SessionRecord, carrier};
+
+pub(crate) fn policy_of(pid: &str) -> PolicyId {
+    PolicyId {
+        owner: "/alice".parse().unwrap(),
+        pid: pid.parse().unwrap(),
+    }
+}
+
+/// The collection of the tests.
+pub(crate) fn policy() -> PolicyId {
+    policy_of("/notes")
+}
+
+/// The key of `person`'s device `device`.
+pub(crate) fn signer(person: &str, device: &str) -> Signer {
+    let device = format!("{person}/{device}");
+    Signer {
+        key: format!("{device}/KEY/1").parse().unwrap(),
+        key_digest: [0; 32],
+        device: device.parse().unwrap(),
+        person: person.parse().unwrap(),
+    }
+}
+
+thread_local! {
+    static BASE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Where the clock of the tests begins (ms since 1970).
+pub(crate) const EPOCH_MS: u64 = 1_700_000_000_000;
+
+/// The time in ms, which goes with tokio's.
+pub(crate) fn clock() -> u64 {
+    let base = BASE.get().expect("a world began the clock");
+    EPOCH_MS + Instant::now().saturating_duration_since(base).as_millis() as u64
+}
+
+/// Sleep until every other task has had its turn, `ms` later by tokio's (paused) clock.
+pub(crate) async fn after(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// A connection that keeps what is sent on it.
+pub(crate) struct FakeConn {
+    pub(crate) frame_max: AtomicUsize,
+    pub(crate) stream: AtomicBool,
+    pub(crate) sent: Mutex<Vec<(Bytes, SideClass)>>,
+    pub(crate) barred: Mutex<Vec<u64>>,
+    /// What a datagram is refused with while it is set.
+    pub(crate) refuse: Mutex<Option<SideRefused>>,
+    pub(crate) sink_limit: Mutex<Option<usize>>,
+    incoming: Mutex<VecDeque<(Bytes, FaceId)>>,
+    came: Notify,
+    pub(crate) room: Notify,
+}
+
+impl Default for FakeConn {
+    fn default() -> Self {
+        FakeConn {
+            frame_max: AtomicUsize::new(STREAM_FRAME_DEFAULT),
+            stream: AtomicBool::new(true),
+            sent: Mutex::default(),
+            barred: Mutex::default(),
+            refuse: Mutex::default(),
+            sink_limit: Mutex::default(),
+            incoming: Mutex::default(),
+            came: Notify::new(),
+            room: Notify::new(),
+        }
+    }
+}
+
+impl FakeConn {
+    /// The forwarder routed `frame` here, over its face `ingress`.
+    pub(crate) fn route(&self, frame: Bytes, ingress: u64) {
+        self.incoming.lock().push_back((frame, FaceId(ingress)));
+        self.came.notify_one();
+    }
+
+    /// What was sent since the last call.
+    pub(crate) fn take(&self) -> Vec<(Bytes, SideClass)> {
+        std::mem::take(&mut *self.sent.lock())
+    }
+}
+
+#[async_trait::async_trait]
+impl Connection for FakeConn {
+    async fn send(&self, _wire: Bytes) -> Result<(), AppError> {
+        panic!("no packet is sent in these tests")
+    }
+    async fn recv(&self) -> Option<Bytes> {
+        std::future::pending().await
+    }
+    async fn register_prefix(&self, _prefix: &Name) -> Result<(), AppError> {
+        panic!("no prefix is registered in these tests")
+    }
+    fn side_frame_max(&self) -> usize {
+        self.frame_max.load(Ordering::SeqCst)
+    }
+    fn side_carries_here(&self, class: SideClass) -> bool {
+        class == SideClass::Datagram || self.stream.load(Ordering::SeqCst)
+    }
+    fn side_sink_limit(&self, _channel: u64) -> Option<usize> {
+        *self.sink_limit.lock()
+    }
+    async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), AppError> {
+        self.sent.lock().push((frame, class));
+        Ok(())
+    }
+    fn try_send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        if let Some(why) = self.refuse.lock().clone() {
+            return Err(why);
+        }
+        self.sent.lock().push((frame, class));
+        Ok(())
+    }
+    async fn side_ready(&self) {
+        self.room.notified().await;
+    }
+    async fn recv_side(&self) -> Option<(Bytes, FaceId)> {
+        loop {
+            let came = self.came.notified();
+            if let Some(next) = self.incoming.lock().pop_front() {
+                return Some(next);
+            }
+            came.await;
+        }
+    }
+    async fn side_quarantine(&self, face: FaceId) -> Result<Duration, AppError> {
+        self.barred.lock().push(face.0);
+        Ok(Duration::from_secs(60))
+    }
+}
+
+/// A signer nobody may call here: it is asked once for an ask or an answer, never for a message.
+pub(crate) struct NeverSigns(pub(crate) Name);
+
+impl PacketSigner for NeverSigns {
+    fn key(&self) -> &Name {
+        &self.0
+    }
+    fn sign<'a>(&'a self, _data: DataBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        panic!("a packet was signed")
+    }
+    fn sign_many<'a>(
+        &'a self,
+        _data: Vec<DataBuilder>,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
+        panic!("packets were signed")
+    }
+    fn sign_interest<'a>(&'a self, _i: InterestBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        panic!("an interest was signed")
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Bars(Arc<Mutex<Vec<u64>>>);
+
+impl Bars {
+    pub(crate) fn list(&self) -> Vec<u64> {
+        self.0.lock().clone()
+    }
+}
+
+impl IngressBar for Bars {
+    fn bar(&self, ingress: u64) {
+        self.0.lock().push(ingress);
+    }
+}
+
+/// One process: its hub, what it asks, and what it sent.
+pub(crate) struct World {
+    pub(crate) core: Arc<Table>,
+    pub(crate) conn: Arc<FakeConn>,
+    pub(crate) bars: Bars,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) me: Signer,
+}
+
+/// Every test key stands this long (ms since 1970).
+pub(crate) const FOREVER: u64 = u64::MAX;
+
+impl World {
+    /// The process of `me`, which knows what `core` says.
+    pub(crate) fn of(core: &Arc<Table>, me: &Signer) -> World {
+        core.i_am(me);
+        let (conn, bars) = (Arc::new(FakeConn::default()), Bars::default());
+        let hub = Hub::over(
+            core.clone(),
+            Arc::new(NeverSigns(me.key.clone())),
+            conn.clone(),
+            me.device.clone(),
+            clock,
+            Box::new(bars.clone()),
+        );
+        World {
+            core: Arc::clone(core),
+            conn,
+            bars,
+            hub,
+            me: me.clone(),
+        }
+    }
+
+    /// A core in which `writers` may write and `readers` read, each with the devices the tests
+    /// use standing for ever.
+    pub(crate) fn core(writers: &[&Signer], readers: &[&Signer]) -> Arc<Table> {
+        BASE.set(Some(Instant::now()));
+        let core = Arc::new(Table::default());
+        for s in writers.iter().chain(readers) {
+            core.key(s, Some(FOREVER));
+        }
+        core.set(&policy(), Some(parties(writers, readers)));
+        core
+    }
+
+    /// Everything that is emitted in the collection.
+    pub(crate) fn listen(&self) -> Items {
+        self.listen_to(Select::Prefix(Name::root()))
+    }
+
+    pub(crate) fn listen_to(&self, what: Select) -> Items {
+        let sink = Arc::new(Sink::new(policy(), what));
+        self.hub.rx.add_sink(Arc::clone(&sink));
+        Items::new(Arc::clone(&self.hub), sink)
+    }
+
+    /// One pass of the task, now.
+    pub(crate) async fn pass(&self) -> Option<Instant> {
+        self.hub.pass(Instant::now()).await
+    }
+}
+
+pub(crate) fn parties(writers: &[&Signer], readers: &[&Signer]) -> Parties {
+    let persons = |of: &[&Signer]| of.iter().map(|s| s.person.clone()).collect();
+    Parties {
+        writers: persons(writers),
+        readers: persons(readers),
+    }
+}
+
+/// What `items` has now, in words: `/path=payload@seq`, `lagged 3`, `retracted 5-7`, `ended 132`,
+/// `over`.
+pub(crate) fn told(items: &mut Items) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(next) = items.next().now_or_never() {
+        out.push(match next {
+            Some(Ok(Got::Live(m))) => format!(
+                "{}={}@{}",
+                m.path,
+                String::from_utf8_lossy(&m.bytes[..m.bytes.len().min(16)]),
+                m.seq
+            ),
+            Some(Err(Notice::Lagged { missed })) => format!("lagged {missed}"),
+            Some(Err(Notice::Retracted { from, to, .. })) => format!("retracted {from}-{to}"),
+            Some(Err(Notice::SenderEnded { why, .. })) => format!("ended {}", why.reason.n()),
+            None => {
+                out.push("over".into());
+                break;
+            }
+        });
+    }
+    out
+}
+
+/// The octets of the name `/<c>` for a one-letter `c`.
+pub(crate) fn letter(c: u8) -> Bytes {
+    Bytes::copy_from_slice(&[0x08, 0x01, c])
+}
+
+/// A bare message under `id`.
+pub(crate) fn bare(id: u64, payload: &[u8]) -> OutMessage<'_> {
+    OutMessage::new(id, payload)
+}
+
+/// A message that names itself.
+pub(crate) fn named<'a>(id: u64, name: &'a [u8], payload: &'a [u8]) -> OutMessage<'a> {
+    OutMessage {
+        name: Some(name),
+        ..OutMessage::new(id, payload)
+    }
+}
+
+/// A sender's channel in the hands of whoever has its keys: what it, and anybody it gave the key,
+/// can put in a frame.
+pub(crate) struct Forge {
+    pub(crate) id: u64,
+    pub(crate) mode: ChannelMode,
+    pub(crate) key: ChannelKey,
+    pub(crate) epoch: u32,
+    pub(crate) ckpt: CheckpointKey,
+    pub(crate) aead: Aead,
+    pub(crate) who: Signer,
+    pub(crate) inst: &'static str,
+    /// The names a session says are bound.
+    pub(crate) table: Vec<Bind>,
+    /// What a real sender's answer said: its checkpoint key and its terms.
+    says: Option<([u8; 32], crate::tx::Terms)>,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0x1000);
+
+impl Forge {
+    pub(crate) fn new(mode: ChannelMode, who: &Signer) -> Forge {
+        Forge {
+            id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+            mode,
+            key: ChannelKey::random(),
+            epoch: 0,
+            ckpt: CheckpointKey::random(),
+            aead: Aead::Aes256Gcm,
+            who: who.clone(),
+            inst: "i1",
+            table: Vec::new(),
+            says: None,
+        }
+    }
+
+    /// The channel changes its key.
+    pub(crate) fn rekey(&mut self) {
+        self.key = ChannelKey::random();
+        self.epoch += 1;
+    }
+
+    pub(crate) fn cipher(&self) -> FrameCipher {
+        FrameCipher::new(&self.key.frame_key(self.id, self.epoch), self.aead)
+    }
+
+    pub(crate) fn data(&self, class: SideClass, seq0: u64, messages: &[OutMessage<'_>]) -> Bytes {
+        let mut w = MessageWriter::new(
+            class,
+            self.id,
+            self.epoch as u8,
+            seq0,
+            STREAM_FRAME_DEFAULT,
+            256,
+            MESSAGE_DEFAULT,
+        )
+        .unwrap();
+        for m in messages {
+            w.push(m).unwrap();
+        }
+        w.seal(&self.cipher()).unwrap()
+    }
+
+    /// `plain` as the plaintext of a frame of `kind`.
+    pub(crate) fn sealed(
+        &self,
+        kind: SideKind,
+        class: SideClass,
+        seq0: u64,
+        plain: &[u8],
+    ) -> Bytes {
+        let count = u8::from(kind == SideKind::Data);
+        let header = Header::new(class, kind, self.id, self.epoch as u8, seq0, count).unwrap();
+        seal(&self.cipher(), &header, plain).unwrap()
+    }
+
+    pub(crate) fn control(&self, seq0: u64, control: Control) -> Bytes {
+        self.sealed(
+            SideKind::Control,
+            SideClass::Stream,
+            seq0,
+            &control.encode().unwrap(),
+        )
+    }
+
+    pub(crate) fn bind(&self, seq0: u64, id: u64, name: &[u8]) -> Bytes {
+        let name = Bytes::copy_from_slice(name);
+        self.control(seq0, Control::Bind { id, name })
+    }
+
+    /// The checkpoint at `seq` for `[lo, hi)` that lists `frames`, signed by the channel's key.
+    pub(crate) fn checkpoint(&self, seq: u64, lo: u64, hi: u64, frames: &[&Bytes]) -> Bytes {
+        self.checkpoint_by(&self.ckpt, seq, lo, hi, frames)
+    }
+
+    /// [`Self::checkpoint`] signed by `key`.
+    pub(crate) fn checkpoint_by(
+        &self,
+        key: &CheckpointKey,
+        seq: u64,
+        lo: u64,
+        hi: u64,
+        frames: &[&Bytes],
+    ) -> Bytes {
+        let entries: Vec<_> = frames
+            .iter()
+            .map(|f| (Header::decode(f).unwrap().seq0, frame_hash(f)))
+            .collect();
+        let record = checkpoint::sign(key, self.id, self.epoch, lo, hi, &entries).unwrap();
+        self.sealed(SideKind::Checkpoint, SideClass::Stream, seq, &record)
+    }
+
+    pub(crate) fn sender(&self) -> Name {
+        format!("{}/32=chan/{}", self.who.device, self.inst)
+            .parse()
+            .unwrap()
+    }
+
+    /// What a session of the channel says: its next sequence is `seq` and it lives for `lifetime`
+    /// seconds.
+    pub(crate) fn record(&self, seq: u64, lifetime: u64) -> SessionRecord {
+        let mut record = SessionRecord {
+            id: self.id,
+            sender: self.sender(),
+            policy: "/alice/32=pol/notes".parse().unwrap(),
+            mode: self.mode,
+            key_epoch: self.epoch,
+            key_id: self.key.id(),
+            wrap: Bytes::new(),
+            aead: self.aead,
+            ckpt_key: self.ckpt.public(),
+            carriers: vec![carrier::DATAGRAM, carrier::STREAM],
+            table: self.table.clone(),
+            ckpt_ms: 20,
+            window: None,
+            lifetime,
+            frame_max: 9_000,
+            seq,
+            certs: Vec::new(),
+        };
+        if let Some((key, terms)) = &self.says {
+            record.ckpt_key = *key;
+            record.ckpt_ms = terms.ckpt_ms;
+            record.frame_max = terms.frame_max;
+            record.seq = terms.seq;
+        }
+        record
+    }
+
+    /// That record as `world` judged it now.
+    pub(crate) fn answer(&self, world: &World, record: SessionRecord) -> Answered {
+        let epoch = world.core.epoch_of(&policy());
+        Answered {
+            record,
+            policy: policy(),
+            key: ChannelKey::from_bytes(*self.key.expose()),
+            signer: self.who.clone(),
+            until: Instant::now() + Duration::from_secs(1 << 24),
+            judged: epoch(),
+            epoch,
+        }
+    }
+
+    /// `world` takes an answer of the channel, now.
+    pub(crate) async fn join(&self, world: &World, seq: u64) -> Result<Arc<RecvSession>, Refused> {
+        let answer = self.answer(world, self.record(seq, 3_600));
+        world.hub.install(answer, true, Instant::now()).await
+    }
+}
+
+/// A listener of one channel made by hand: Bob hears Alice's laptop.
+pub(crate) struct Fx {
+    pub(crate) world: World,
+    pub(crate) ch: Forge,
+    pub(crate) items: Items,
+    pub(crate) session: Arc<RecvSession>,
+}
+
+impl Fx {
+    /// The session says the channel's next sequence is 1.
+    pub(crate) async fn new(mode: ChannelMode) -> Fx {
+        let (alice, bob) = (signer("/alice", "laptop"), signer("/bob", "phone"));
+        let world = World::of(&World::core(&[&alice, &bob], &[]), &bob);
+        let ch = Forge::new(mode, &alice);
+        let items = world.listen();
+        let session = ch.join(&world, 1).await.unwrap();
+        let _ = world.conn.take();
+        Fx {
+            world,
+            ch,
+            items,
+            session,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> &crate::rx::RxStats {
+        &self.world.hub.stats.rx
+    }
+
+    /// A frame came over face 7, now.
+    pub(crate) async fn deliver(&self, frame: &Bytes) -> Delivery {
+        self.deliver_from(frame, 7).await
+    }
+
+    pub(crate) async fn deliver_from(&self, frame: &Bytes, ingress: u64) -> Delivery {
+        // A frame arrives in a buffer of its own.
+        let frame = Bytes::copy_from_slice(frame);
+        self.world.hub.deliver(frame, ingress, Instant::now()).await
+    }
+
+    /// Frames that must all be taken, in order.
+    pub(crate) async fn take(&self, frames: &[&Bytes]) {
+        for frame in frames {
+            let done = self.deliver(frame).await;
+            assert!(
+                matches!(
+                    done,
+                    Delivery::Delivered { .. } | Delivery::Control | Delivery::Checkpoint
+                ),
+                "{done:?}"
+            );
+        }
+    }
+
+    pub(crate) fn told(&mut self) -> Vec<String> {
+        told(&mut self.items)
+    }
+
+    pub(crate) fn rx(&self) -> Arc<crate::rx::ChannelRx> {
+        self.world.hub.rx.channel(self.ch.id).expect("it received")
+    }
+}
+
+/// Alice's laptop, which sends in one mode over a link, and whoever listens at its other end.
+pub(crate) struct Sending {
+    pub(crate) world: World,
+    pub(crate) link: Arc<Link>,
+    pub(crate) tx: Arc<TxChannel>,
+    pub(crate) mode: ChannelMode,
+}
+
+/// Alice's laptop.
+pub(crate) fn alice() -> Signer {
+    signer("/alice", "laptop")
+}
+
+impl Sending {
+    pub(crate) async fn new(mode: ChannelMode, cfg: LinkConfig) -> Sending {
+        let me = alice();
+        let world = World::of(&World::core(&[&me], &[&signer("/bob", "phone")]), &me);
+        let link = Link::new(LinkConfig {
+            datagram_capacity: 100_000,
+            ..cfg
+        });
+        world.hub.tx.carrier.set(link.clone());
+        let (_, tx) = world.hub.sender(&policy(), mode).await.unwrap();
+        Sending {
+            world,
+            link,
+            tx,
+            mode,
+        }
+    }
+
+    /// `who` asks, `anew` or not, for what came after `since`, and is given the key: what the
+    /// session says, and the key.
+    pub(crate) fn admit(&self, who: &Signer, anew: bool, since: Option<u64>) -> Forge {
+        let now = Instant::now();
+        let hub = &self.world.hub;
+        let epoch = self.world.core.epoch_of(&policy());
+        let far = now + Duration::from_secs(1 << 24);
+        let asker = Asker {
+            signer: who,
+            until: far,
+            wanted: Duration::from_secs(3_600),
+            new: anew,
+        };
+        let opening = Opening {
+            task: Arc::clone(&hub.wake),
+            judged: epoch(),
+            epoch,
+            until: far,
+        };
+        let given = hub
+            .channels
+            .admit(&policy(), self.mode, &asker, opening, now)
+            .unwrap();
+        let terms = self
+            .tx
+            .welcome(given.fresh, given.claim, since, now)
+            .expect("the welcome is not limited");
+        Forge {
+            id: given.send.id,
+            mode: self.mode,
+            key: given.key,
+            epoch: given.send.key_epoch,
+            ckpt: CheckpointKey::random(),
+            aead: self.tx.aead(),
+            who: self.world.me.clone(),
+            inst: "i1",
+            table: terms.table.clone(),
+            says: Some((given.send.ckpt.public(), terms)),
+        }
+    }
+
+    /// A listener that asked now: its process, what it reads, and what it holds of the channel.
+    pub(crate) async fn listener(&self, who: &Signer) -> (World, Items, Forge) {
+        let bob = World::of(&World::core(&[&self.world.me], &[who]), who);
+        let items = bob.listen();
+        let held = self.admit(who, false, None);
+        held.join(&bob, 0).await.unwrap();
+        (bob, items, held)
+    }
+
+    /// The link carries to `to` whatever is on it, for as long as the returned guard is held.
+    pub(crate) fn carry(&self, to: &World) -> Carry {
+        let (link, hub) = (Arc::clone(&self.link), Arc::clone(&to.hub));
+        Carry(tokio::spawn(async move {
+            loop {
+                let next = link.pop_datagram().or_else(|| link.pop_stream());
+                match next {
+                    Some(frame) => {
+                        hub.deliver(frame, 7, Instant::now()).await;
+                    }
+                    None => after(1).await,
+                }
+            }
+        }))
+    }
+
+    pub(crate) fn tx_stats(&self) -> &crate::tx::TxStats {
+        &self.world.hub.tx.stats
+    }
+
+    /// Emit, which must not be refused.
+    pub(crate) async fn emit(&self, path: &Name, bytes: &Bytes, mode: Mode) {
+        self.tx
+            .emit(path, bytes, mode, Instant::now())
+            .await
+            .expect("the emission is taken");
+    }
+
+    /// Emit in `Latest`, which never waits.
+    pub(crate) fn put(&self, path: &Name, bytes: &Bytes) {
+        let emission = self.tx.emit(path, bytes, Mode::Latest, Instant::now());
+        let taken = emission.now_or_never().expect("Latest never waits");
+        taken.expect("the emission is taken");
+    }
+
+    /// Until the sender has written everything.
+    pub(crate) async fn written(&self) {
+        for _ in 0..100_000 {
+            if self.tx.is_idle() {
+                return;
+            }
+            after(1).await;
+        }
+        panic!("the sender did not finish: {}", self.tx.lane_report());
+    }
+}
+
+/// See [`Sending::carry`].
+pub(crate) struct Carry(tokio::task::JoinHandle<()>);
+
+impl Drop for Carry {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Whether `frame` is a checkpoint.
+pub(crate) fn is_checkpoint(frame: &Bytes) -> bool {
+    Header::decode(frame).is_ok_and(|h| h.kind == SideKind::Checkpoint)
+}
+
+/// The next message, which must be one.
+pub(crate) async fn next_message(items: &mut Items) -> Message {
+    match items.next().await {
+        Some(Ok(Got::Live(m))) => m,
+        other => panic!("a message was due: {other:?}"),
+    }
+}

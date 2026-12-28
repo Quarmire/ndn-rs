@@ -114,11 +114,6 @@ impl<T> Fifo<T> {
         self.bytes -= w.weight;
         Some(w.entry)
     }
-
-    /// The oldest entry, without taking it.
-    pub(crate) fn front(&self) -> Option<&Entry<T>> {
-        self.queue.front().map(|w| &w.entry)
-    }
 }
 
 #[cfg(test)]

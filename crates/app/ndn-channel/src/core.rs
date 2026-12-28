@@ -37,6 +37,10 @@ pub trait Core: Send + Sync {
     /// not decided.
     fn parties<'a>(&'a self, p: &'a PolicyId) -> BoxFuture<'a, Result<(Parties, u64), Refused>>;
 
+    /// This device's own key, as the others know it: whose device it is decides whether it may
+    /// send.
+    fn me(&self) -> Result<Signer, Refused>;
+
     /// The key may act now, and until when (ms).
     fn stands(&self, s: &Signer) -> Result<u64, Refused>;
 
@@ -76,6 +80,7 @@ pub(crate) mod table {
         rows: Mutex<HashMap<PolicyId, Row>>,
         keys: Mutex<HashMap<Name, u64>>,
         signed: Mutex<HashMap<Bytes, Signer>>,
+        me: Mutex<Option<Signer>>,
         /// The keyring's and the marks' part of every policy's epoch.
         shared: Arc<AtomicU64>,
         ticks: watch::Sender<u64>,
@@ -87,6 +92,7 @@ pub(crate) mod table {
                 rows: Mutex::default(),
                 keys: Mutex::default(),
                 signed: Mutex::default(),
+                me: Mutex::default(),
                 shared: Arc::default(),
                 ticks: watch::Sender::new(0),
             }
@@ -115,6 +121,16 @@ pub(crate) mod table {
                 None => keys.remove(&s.key),
             };
             self.shared.fetch_add(1, Ordering::AcqRel);
+        }
+
+        /// The certificate of `s` ran out: nothing moves for it.
+        pub(crate) fn ran_out(&self, s: &Signer) {
+            self.keys.lock().remove(&s.key);
+        }
+
+        /// This device signs as `s`.
+        pub(crate) fn i_am(&self, s: &Signer) {
+            *self.me.lock() = Some(s.clone());
         }
 
         /// `wire` was signed by `s`.
@@ -151,6 +167,11 @@ pub(crate) mod table {
                     ))),
                 }
             })
+        }
+
+        fn me(&self) -> Result<Signer, Refused> {
+            let me = self.me.lock().clone();
+            me.ok_or_else(|| refusal::unknown_device("this device has no certificate"))
         }
 
         fn stands(&self, s: &Signer) -> Result<u64, Refused> {

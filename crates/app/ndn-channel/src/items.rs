@@ -1,0 +1,541 @@
+//! `Items`, what `get` returns: the stream of what the channels of a collection deliver to this
+//! process, and the sink the receiver pushes messages into.
+//!
+//! A [`Sink`] is one `Items`' queues. A `Latest` channel's messages go to a coalescing queue (the
+//! newest per channel and path, at most 4,096 pairs); a `Reliable` or `Window` channel's go to a
+//! FIFO of at most `queue_bytes` (1 MiB). A full FIFO stalls the stream (the receiver waits
+//! before it takes the next stream frame: back pressure to the sender).
+
+use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+use futures::Stream;
+use futures::future::select;
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::Refused;
+use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
+
+use super::api::{Got, Message, Notice, Select};
+use super::fifo::{Entry, Fifo, QUEUE_BYTES};
+use super::latest::{Coalescing, LATEST_BYTES, PAIRS_MAX, Pair};
+use super::local::ReaderWaker;
+use super::task::Hub;
+use super::wire::ChannelMode;
+
+/// A message on its way to the sinks: the key of its pair, the octets it is
+/// charged for (what it pins, [`super::message::Message::pinned`]) and the item. The item is
+/// taken out by the last sink (moved once, where a drained `Out` would move twice); `None` only
+/// after that.
+#[derive(Clone, Debug)]
+pub(crate) struct Out {
+    pub(crate) pair: Pair,
+    pub(crate) weight: usize,
+    pub(crate) got: Option<Message>,
+}
+
+/// The queues of one `Items`.
+pub(crate) struct SinkState {
+    latest: Coalescing<Message>,
+    fifo: Fifo<Message>,
+    /// Sessions that ended, told after what is queued.
+    ends: VecDeque<Notice>,
+    /// Notices that say something about items already given (a retraction), told after what is
+    /// queued and before a session's end.
+    notices: VecDeque<Notice>,
+    closed: bool,
+}
+
+impl SinkState {
+    /// Nothing queued, open.
+    fn empty() -> SinkState {
+        SinkState {
+            latest: Coalescing::new(PAIRS_MAX, LATEST_BYTES),
+            fifo: Fifo::new(QUEUE_BYTES),
+            ends: VecDeque::new(),
+            notices: VecDeque::new(),
+            closed: false,
+        }
+    }
+
+    #[inline(always)]
+    fn take_notice_first(&mut self) -> Option<Result<Message, Notice>> {
+        let missed = self.latest.take_missed();
+        if missed > 0 {
+            return Some(Err(Notice::Lagged { missed }));
+        }
+        match self.fifo.pop() {
+            Some(Entry::Item(got)) => return Some(Ok(got)),
+            Some(Entry::Lagged(missed)) => return Some(Err(Notice::Lagged { missed })),
+            None => {}
+        }
+        if let Some((_, _, got)) = self.latest.take() {
+            return Some(Ok(got));
+        }
+        if let Some(notice) = self.notices.pop_front() {
+            return Some(Err(notice));
+        }
+        self.ends.pop_front().map(Err)
+    }
+
+    /// Queue one message of `mode` that this sink keeps: the one place the receiver's frames and
+    /// the local feed put a message into the queues, whatever the reader's room (the
+    /// room is the caller's to have asked first).
+    #[inline(always)]
+    fn offer(&mut self, mode: ChannelMode, pair: Pair, weight: usize, got: Message) {
+        match mode {
+            ChannelMode::Latest => {
+                self.latest.offer(pair, got.seq, weight, got);
+            }
+            ChannelMode::Reliable | ChannelMode::Window => self.fifo.push(got, weight),
+        }
+    }
+}
+
+/// Whether a message of `payload` octets stays within the FIFO's bound when `charged` octets are
+/// queued, or nothing is ([`Fifo::fits`], on a number that was read without the lock).
+const fn room_for(charged: usize, payload: usize) -> bool {
+    charged == 0 || charged.saturating_add(Fifo::<Message>::weight(payload)) <= QUEUE_BYTES
+}
+
+/// A sink's state under its lock. Where the lock is let go it records, for the emitters that ask
+/// whether this reader has room, what the FIFO holds ([`Sink::blocking`]), so that a question
+/// that finds room needs no lock.
+struct StateGuard<'a> {
+    st: MutexGuard<'a, SinkState>,
+    sink: &'a Sink,
+}
+
+impl Deref for StateGuard<'_> {
+    type Target = SinkState;
+
+    #[inline(always)]
+    fn deref(&self) -> &SinkState {
+        &self.st
+    }
+}
+
+impl DerefMut for StateGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut SinkState {
+        &mut self.st
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // Written before the lock is let go (this runs before the field drops), so the value is
+        // what the state held at the last release, never an intermediate one.
+        let charged = if self.st.closed {
+            0
+        } else {
+            self.st.fifo.bytes()
+        };
+        self.sink.blocking.store(charged, Ordering::Release);
+    }
+}
+
+/// One `Items`' side of the receiver.
+pub(crate) struct Sink {
+    pub(crate) policy: PolicyId,
+    select: Select,
+    state: Mutex<SinkState>,
+    /// The octets the FIFO held when its lock was last let go;
+    /// `0` once closed (a closed reader never makes an emitter wait). Read with no
+    /// lock by [`Self::blocks_path`], so an emission that finds room takes none.
+    blocking: AtomicUsize,
+    waker: Arc<ReaderWaker>,
+    /// Woken when the FIFO has room again, or the sink is closed.
+    room: Notify,
+    /// How many emitters wait on `room` ([`Self::wait_room_for`]): a pop wakes them only then.
+    waiting: AtomicUsize,
+}
+
+impl Sink {
+    pub(crate) fn new(policy: PolicyId, select: Select) -> Sink {
+        Sink {
+            policy,
+            select,
+            state: Mutex::new(SinkState::empty()),
+            blocking: AtomicUsize::new(0),
+            waker: Arc::new(ReaderWaker::new()),
+            room: Notify::new(),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether this sink takes the channels of `policy`.
+    pub(crate) fn takes(&self, policy: &PolicyId) -> bool {
+        self.policy == *policy
+    }
+
+    /// Push `outs` of a channel of `mode` that this sink's path filter keeps. `last` says no other
+    /// sink follows, so the messages are moved instead of cloned. Wakes the consumer once.
+    pub(crate) fn deliver(&self, mode: ChannelMode, outs: &mut [Out], last: bool) {
+        if self.push(mode, outs, last) {
+            self.waker.wake();
+        }
+    }
+
+    /// [`Self::deliver`] for the process's own emissions (the local feed): one message, already
+    /// known to be wanted by this sink's filter, moved into the queue under the sink's one lock.
+    /// The consumer is woken by [`ReaderWaker`]'s rule, not once per call, so a reader that keeps
+    /// up with an emitter is not woken for every few messages.
+    pub(crate) fn deliver_local(&self, mode: ChannelMode, pair: Pair, weight: usize, got: Message) {
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            st.offer(mode, pair, weight, got);
+        }
+        self.waker.wake_coalesced();
+    }
+
+    /// The sink's state, locked.
+    #[inline(always)]
+    fn lock(&self) -> StateGuard<'_> {
+        StateGuard {
+            st: self.state.lock(),
+            sink: self,
+        }
+    }
+
+    /// Queue what this sink's filter keeps of `outs`; whether anything was queued.
+    #[inline(always)]
+    fn push(&self, mode: ChannelMode, outs: &mut [Out], last: bool) -> bool {
+        let mut pushed = false;
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return false;
+            }
+            for out in outs.iter_mut() {
+                let wanted = out
+                    .got
+                    .as_ref()
+                    .is_some_and(|got| self.select.matches(&got.path));
+                if !wanted {
+                    continue;
+                }
+                let got = if last {
+                    out.got.take()
+                } else {
+                    out.got.clone()
+                };
+                if let Some(got) = got {
+                    pushed = true;
+                    st.offer(mode, out.pair, out.weight, got);
+                }
+            }
+        }
+        pushed
+    }
+
+    /// `missed` sequences of a channel of `mode` never came, or carried what could not be given:
+    /// `Lagged` in its place for `Reliable` and `Window`, and the
+    /// queue's own count for `Latest`.
+    pub(crate) fn lost(&self, mode: ChannelMode, missed: u64) {
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            match mode {
+                ChannelMode::Latest => st.latest.lose(missed),
+                ChannelMode::Reliable | ChannelMode::Window => st.fifo.lagged(missed),
+            }
+        }
+        self.waker.wake();
+    }
+
+    /// The session of channel `channel` ended because of `why`: told after what is queued.
+    pub(crate) fn end(&self, channel: u64, device: &Name, why: Refused) {
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            st.latest.forget_idle(channel);
+            st.ends.push_back(Notice::SenderEnded {
+                device: device.clone(),
+                why,
+            });
+        }
+        self.waker.wake();
+    }
+
+    /// The sequences `from` to `to` of `device`'s channel were given and are not proven: told
+    /// after what is queued, so a consumer that read the items
+    /// reads the retraction next. `lagged`: as many sequences are told as missed after it.
+    pub(crate) fn retract(&self, device: &Name, channel: u64, from: u64, to: u64, lagged: bool) {
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            st.latest.take_back(channel, from, to);
+            st.notices.push_back(Notice::Retracted {
+                device: device.clone(),
+                channel,
+                from,
+                to,
+            });
+            if lagged {
+                st.notices.push_back(Notice::Lagged {
+                    missed: (to - from).saturating_add(1),
+                });
+            }
+        }
+        self.waker.wake();
+    }
+
+    /// Stop taking messages: the stream ends when what is queued has been read.
+    pub(crate) fn close(&self) {
+        self.lock().closed = true;
+        self.waker.wake();
+        self.room.notify_waiters();
+    }
+
+    /// The reader is gone: stop taking messages **and let go of what is queued** (its octets are
+    /// freed now, not when the last holder of the `Sink` lets go: the senders' local feed names
+    /// the sink until its channel emits or ends).
+    pub(crate) fn cancel(&self) {
+        let queued = std::mem::replace(
+            &mut *self.lock(),
+            SinkState {
+                closed: true,
+                ..SinkState::empty()
+            },
+        );
+        drop(queued);
+        self.waker.wake();
+        self.room.notify_waiters();
+    }
+
+    /// Whether this sink's path filter keeps `path`.
+    pub(crate) fn wants(&self, path: &Name) -> bool {
+        self.select.matches(path)
+    }
+
+    /// Everything queued, taken in order (tests of what the feed hands a sink).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> Vec<Result<Message, Notice>> {
+        let mut st = self.lock();
+        std::iter::from_fn(|| st.take_notice_first()).collect()
+    }
+
+    /// The octets the FIFO is charged for (tests of the bound).
+    #[cfg(test)]
+    pub(crate) fn charged(&self) -> usize {
+        self.lock().fifo.bytes()
+    }
+
+    /// Whether a `Reliable` or `Window` message cannot be taken now without
+    /// passing the bound: the receiver does not take the next stream frame while this holds.
+    pub(crate) fn blocks(&self) -> bool {
+        let st = self.lock();
+        !st.closed && st.fifo.is_full()
+    }
+
+    /// Whether a message of `payload` octets cannot be queued now without passing the bound
+    /// ([`Fifo::fits`]: it fits, or the queue is empty and takes it alone): the emission of this
+    /// process waits (the local feed). Unlike [`Self::blocks`] it
+    /// is about the message in hand, so a message far over what is left of the bound waits for
+    /// the room it needs and never rides on a queue that is merely not full.
+    fn blocks_for(&self, payload: usize) -> bool {
+        let st = self.lock();
+        !st.closed && !st.fifo.fits(payload)
+    }
+
+    /// Whether this sink takes `path` and [`Self::blocks_for`] a message of `payload` octets:
+    /// the emission of a `Reliable` or `Window` message at `path` by this process waits for it.
+    /// A sink with room answers from [`Self::blocking`] with no lock (the usual case: one atomic
+    /// load); only a sink that looks full takes the lock to be sure, so a reader that just made
+    /// room is never waited for, and the answer for a blocked reader is the exact one.
+    pub(crate) fn blocks_path(&self, path: &Name, payload: usize) -> bool {
+        self.select.matches(path)
+            && !room_for(self.blocking.load(Ordering::Acquire), payload)
+            && self.blocks_for(payload)
+    }
+
+    /// Wait until the FIFO has room (or the sink is closed). Returns at once when it has.
+    pub(crate) async fn wait_room(&self) {
+        self.wait_while(|| self.blocks()).await;
+    }
+
+    /// Wait until a message of `payload` octets can be queued (or the sink is closed), or until
+    /// `other` is told. The reader
+    /// is woken first, whatever the local feed deferred: an emitter that waits for it is the case
+    /// where its latency is the emitter's.
+    pub(crate) async fn wait_room_for(&self, payload: usize, other: OwnedNotified) {
+        self.waker.wake();
+        select(
+            pin!(self.wait_while(|| self.blocks_for(payload))),
+            pin!(other),
+        )
+        .await;
+    }
+
+    async fn wait_while(&self, blocked: impl Fn() -> bool) {
+        // Counted for as long as the wait lives, cancelled or not.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiting);
+        loop {
+            let mut notified = pin!(self.room.notified());
+            notified.as_mut().enable();
+            if !blocked() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Whether the queue shrank from `was` octets to what it holds in `st` while an emitter
+    /// waits for room: the waiter looks again (what it needs is its own to say).
+    fn freed(&self, was: usize, st: &SinkState) -> bool {
+        st.fifo.bytes() < was && self.waiting.load(Ordering::SeqCst) > 0
+    }
+
+    /// The next item or notice the sink holds, and whether the sink is closed.
+    #[inline(always)]
+    fn take(&self) -> (Option<Result<Message, Notice>>, bool) {
+        let mut st = self.lock();
+        let was = st.fifo.bytes();
+        let next = st.take_notice_first();
+        let closed = st.closed;
+        let freed = self.freed(was, &st);
+        drop(st);
+        if freed {
+            self.room.notify_waiters();
+        }
+        (next, closed)
+    }
+}
+
+/// What `get` returns: every message the channels of the collection deliver to this process whose
+/// path matches, and notices.
+///
+/// * **Order.** Within one channel: `Reliable` and `Window` in sequence order,
+///   with a [`Notice::Lagged`] where messages are missing; `Latest`: the newest message per
+///   path, never an older after a newer. Across channels: arrival order.
+/// * **A gap is never silent** in `Reliable` and `Window`: a frame that does not continue the
+///   last one is a `Lagged { missed }` in its place in the stream (`missed` counts sequences,
+///   and a control record takes one like a message does). `Latest` expects gaps and tells none;
+///   its `Lagged` says only that this consumer was too slow for the bound of 4,096 paths.
+/// * **A full queue** of a `Reliable` or `Window` channel stalls the stream, and with it whatever
+///   else the same link carries: read what you asked for.
+/// * **What a message is worth.** It is given as soon as it opens, when it is known to come from
+///   somebody who holds the channel's key. A checkpoint of the sender follows a moment later (20
+///   ms, the way, and one verification) and proves it, or it is taken back:
+///   [`Notice::Retracted`] names its sequences.
+/// * **Dropping it** cancels it: nothing more is queued for it, and a stalled stream is freed.
+///
+/// The stream ends when the `Channels` it is of closes.
+pub struct Items {
+    sink: Arc<Sink>,
+    hub: Arc<Hub>,
+}
+
+impl Items {
+    pub(crate) fn new(hub: Arc<Hub>, sink: Arc<Sink>) -> Items {
+        Items { sink, hub }
+    }
+
+    fn poll_live(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Notice>>> {
+        self.hub.rx.sweep_held_if_any(&self.hub.stats.rx);
+        // What is ready is taken without registering the waker: only a poll that finds nothing
+        // registers it, and then looks again, so a message queued between the two is not missed.
+        match self.sink.take() {
+            (Some(item), _) => return Poll::Ready(Some(item)),
+            (None, true) => return Poll::Ready(None),
+            (None, false) => {}
+        }
+        self.sink.waker.register(cx.waker());
+        match self.sink.take() {
+            (Some(item), _) => Poll::Ready(Some(item)),
+            (None, true) => Poll::Ready(None),
+            (None, false) => Poll::Pending,
+        }
+    }
+}
+
+impl Stream for Items {
+    type Item = Result<Got, Notice>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.poll_live(cx)
+            .map(|next| next.map(|item| item.map(Got::Live)))
+    }
+}
+
+impl Drop for Items {
+    fn drop(&mut self) {
+        self.sink.cancel();
+        self.hub.let_go(&self.sink);
+    }
+}
+
+impl std::fmt::Debug for Items {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Items")
+            .field("policy", &self.sink.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The room test an emitter makes on the number it read with no lock is the FIFO's own
+    /// ([`Fifo::fits`]), for every fill and message size around the bound.
+    #[test]
+    fn room_for_is_what_the_fifo_says() {
+        let sizes = [
+            0,
+            1,
+            63,
+            64,
+            65,
+            1000,
+            QUEUE_BYTES / 2,
+            QUEUE_BYTES - 65,
+            QUEUE_BYTES - 64,
+            QUEUE_BYTES - 63,
+            QUEUE_BYTES,
+            QUEUE_BYTES * 2,
+            usize::MAX - 63,
+            usize::MAX,
+        ];
+        for queued in std::iter::once(None).chain(sizes.iter().map(Some)) {
+            let mut fifo = Fifo::<()>::new(QUEUE_BYTES);
+            if let Some(&payload) = queued
+                && payload < QUEUE_BYTES * 2
+            {
+                fifo.push((), payload);
+            }
+            for &payload in &sizes {
+                assert_eq!(
+                    room_for(fifo.bytes(), payload),
+                    fifo.fits(payload),
+                    "{} queued, {payload} octets",
+                    fifo.bytes()
+                );
+            }
+        }
+    }
+}

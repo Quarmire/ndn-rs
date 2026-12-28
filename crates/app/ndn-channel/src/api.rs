@@ -1,0 +1,245 @@
+//! What a program calls: open the channels of a device, send in a collection, listen in it.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_app::Connection;
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::Refused;
+use ndn_signer::PacketSigner;
+
+use super::core::Core;
+use super::items::{Items, Sink};
+use super::refusal;
+use super::task::Hub;
+use super::tx::{Attempt, Refused as NotTaken, SenderCache};
+use super::wire::ChannelMode;
+use crate::rt::Instant;
+
+/// How the messages of an emission reach the listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// The newest message of each path; one that was not sent yet is replaced. Never waits for
+    /// room.
+    Latest,
+    /// Every message, in order. Waits while the queue is full.
+    Reliable,
+    /// As `Reliable`, and a listener that joins is given the last ones first: at most this many
+    /// (1 to 4,096), 1 MiB and 10 s.
+    Window(u32),
+}
+
+impl Mode {
+    pub(crate) fn channel(self) -> ChannelMode {
+        match self {
+            Mode::Latest => ChannelMode::Latest,
+            Mode::Reliable => ChannelMode::Reliable,
+            Mode::Window(_) => ChannelMode::Window,
+        }
+    }
+}
+
+/// What a listener wants of a collection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Select {
+    /// This path exactly.
+    Path(Name),
+    /// This path and everything below it (the empty name: everything).
+    Prefix(Name),
+}
+
+impl Select {
+    /// Whether what is at `path` is wanted.
+    pub fn matches(&self, path: &Name) -> bool {
+        match self {
+            Select::Path(want) => path == want,
+            Select::Prefix(prefix) => path.has_prefix(prefix),
+        }
+    }
+}
+
+/// What a stream gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Got {
+    /// A message somebody emitted.
+    Live(Message),
+}
+
+/// A message somebody emitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    /// Where in the collection it belongs.
+    pub path: Name,
+    /// What it says.
+    pub bytes: Bytes,
+    /// The person whose device sent it.
+    pub by: Name,
+    /// The device that sent it.
+    pub device: Name,
+    /// With `seq`, the message's identity: the same on every device.
+    pub channel: u64,
+    /// See `channel`.
+    pub seq: u64,
+}
+
+/// What a stream says about what it gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Notice {
+    /// This many messages were not given.
+    Lagged {
+        /// How many.
+        missed: u64,
+    },
+    /// The messages of these sequences were given and are **not proven** to be the device's: they
+    /// are not to be shown as its. (Its own last messages are taken back too when it stops before it
+    /// could prove them.)
+    Retracted {
+        /// The device they were said to be from.
+        device: Name,
+        /// The channel they came in.
+        channel: u64,
+        /// The first of them.
+        from: u64,
+        /// The last of them.
+        to: u64,
+    },
+    /// Nothing more comes of this channel of the device.
+    SenderEnded {
+        /// The device.
+        device: Name,
+        /// Why, and what to do.
+        why: Refused,
+    },
+}
+
+/// The live channels of one process of a device.
+pub struct Channels {
+    pub(crate) hub: Arc<Hub>,
+}
+
+impl Channels {
+    /// The channels of `device` over `conn`: one per process and device. `core` says who may take
+    /// part, `signer` signs what is asked and answered, `clock` is the time in milliseconds since
+    /// 1970.
+    ///
+    /// # Errors
+    ///
+    /// `FixLocal` 128 when `conn` carries no channel frames, or no ordered stream of them.
+    pub async fn open(
+        core: Arc<dyn Core>,
+        signer: Arc<dyn PacketSigner>,
+        conn: Arc<dyn Connection>,
+        device: Name,
+        clock: fn() -> u64,
+    ) -> Result<Arc<Channels>, Refused> {
+        let hub = Hub::open(core, signer, conn, device, clock)?;
+        Ok(Arc::new(Channels { hub }))
+    }
+
+    /// The live data of the collection `p`. Cheap; it keeps the senders it used, so keep it while
+    /// sending.
+    pub fn at(self: &Arc<Self>, p: &PolicyId) -> Live {
+        Live {
+            hub: Arc::clone(&self.hub),
+            policy: p.clone(),
+            senders: Arc::default(),
+        }
+    }
+
+    /// End every channel: each tells its listeners, after what was emitted before. Waits for that at
+    /// most 500 ms. Nothing is sent or heard after it.
+    pub async fn close(&self) {
+        self.hub.close().await;
+    }
+}
+
+/// The live data of one collection.
+#[derive(Clone)]
+pub struct Live {
+    hub: Arc<Hub>,
+    policy: PolicyId,
+    senders: Arc<SenderCache>,
+}
+
+impl Live {
+    /// Send `bytes` as the message of `path` to everyone who listens now. Returns when it is
+    /// queued; nobody listening is no error. Nothing is kept.
+    ///
+    /// **Your own streams are given it too,** and a `Reliable` or `Window` emission waits
+    /// for each of them that has no room for it. A task that holds a stream and awaits `emit`
+    /// waits for itself: read the stream in another task.
+    ///
+    /// # Errors
+    ///
+    /// Each says why and what to do: `AskOwner` 128 (this device may not write here), `RetryLater`
+    /// 128 (nobody's right is known now), `RetryLater` 129 (as much waits as may), `FixRequest` 128
+    /// (too large: the message or its path), `FixLocal` 128 (the channels are closed).
+    pub async fn emit(&self, path: &Name, bytes: Bytes, mode: Mode) -> Result<(), Refused> {
+        let mut bytes = bytes;
+        if let Some(done) = self.emit_kept(path, &mut bytes, mode) {
+            return done;
+        }
+        let now = Instant::now();
+        loop {
+            let (kept_at, sender) = self.hub.sender(&self.policy, mode.channel()).await?;
+            self.senders.keep(kept_at, mode.channel(), &sender);
+            match sender.emit_taking(path, &mut bytes, mode, now).await {
+                Ok(()) => return Ok(()),
+                Err(NotTaken::Error(e)) => return Err(e),
+                // The channel ended (this device was judged, its sequence): the next is made if it
+                // may be.
+                Err(NotTaken::Gone) => {}
+            }
+        }
+    }
+
+    /// The emission on the sender this handle keeps, with no reference counted on it and nothing
+    /// awaited. `None`: there is no such
+    /// sender, the message must wait, or the channel ended; the general path decides.
+    fn emit_kept(&self, path: &Name, bytes: &mut Bytes, mode: Mode) -> Option<Result<(), Refused>> {
+        let tried = self
+            .senders
+            .with(&self.hub.tx, mode.channel(), |held| {
+                // The stamp of the emission (`TxChannel::stamp`): the coarse clock where every use
+                // of it is liveness or cost, the precise one for the rest.
+                let stamp = held.stamp(bytes.len());
+                match held.attempt(path, bytes, mode, stamp) {
+                    Ok(Attempt::Done { kick, carrier }) => {
+                        // The writer runs after the cache is released: it calls the carrier.
+                        let runner = kick.any().then(|| Arc::clone(held));
+                        Some(Ok((runner, kick, carrier, stamp.now)))
+                    }
+                    Ok(Attempt::Wait(_) | Attempt::WaitLocal(..)) | Err(NotTaken::Gone) => None,
+                    Err(NotTaken::Error(e)) => Some(Err(e)),
+                }
+            })
+            .flatten()?;
+        let (runner, kick, carrier, now) = match tried {
+            Ok(done) => done,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(runner) = runner {
+            runner.run(kick, carrier.as_ref(), now);
+        }
+        Some(Ok(()))
+    }
+
+    /// Everything under `what` that is emitted from now on, by this process and by every other
+    /// sender of the collection. It is registered before this returns, so nothing after the call
+    /// is lost.
+    ///
+    /// # Errors
+    ///
+    /// `FixLocal` 128 when the channels are closed.
+    pub async fn get(&self, what: Select) -> Result<Items, Refused> {
+        if self.hub.is_closed() {
+            return Err(refusal::closed());
+        }
+        let sink = Arc::new(Sink::new(self.policy.clone(), what));
+        self.hub.rx.add_sink(Arc::clone(&sink));
+        Ok(Items::new(Arc::clone(&self.hub), sink))
+    }
+}

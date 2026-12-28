@@ -418,9 +418,22 @@ impl Run {
         }
     }
 
-    /// Forget the run (the lane was reset or ended): the octets go back to the budget.
-    pub(crate) fn clear(&mut self) {
-        *self = Run::Idle;
+    /// When a run that makes no progress is dropped.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        match self {
+            Run::Idle => None,
+            Run::Assembling(a) => Some(a.at + ASSEMBLY_IDLE_MAX),
+            Run::Skipping { at, .. } => Some(*at + ASSEMBLY_IDLE_MAX),
+        }
+    }
+
+    /// Forget the run (what it was read by is not to be trusted): the octets go back to the
+    /// budget. Returns the sequences it had received.
+    pub(crate) fn clear(&mut self) -> u64 {
+        match std::mem::take(self) {
+            Run::Assembling(a) => u64::from(a.fragments),
+            Run::Idle | Run::Skipping { .. } => 0,
+        }
     }
 }
 

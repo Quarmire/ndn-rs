@@ -39,11 +39,13 @@ impl ChannelKey {
     }
 
     /// The key whose octets are `bytes` (a session's unwrapped key).
+    #[cfg_attr(not(test), expect(dead_code, reason = "a session's key is unwrapped"))]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(Zeroizing::new(bytes))
     }
 
     /// The key's 32 octets, for wrapping to a receiver.
+    #[cfg_attr(not(test), expect(dead_code, reason = "a session's key is wrapped"))]
     pub fn expose(&self) -> &[u8; 32] {
         &self.0
     }

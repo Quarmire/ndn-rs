@@ -248,14 +248,27 @@ impl<T> Coalescing<T> {
             .retain(|pair, slot| pair.local || pair.channel != channel || slot.item.is_some());
     }
 
+    /// The messages of a session's sequences `from` to `to` are not its sender's: those still
+    /// queued go, and none of them stands in the way of a message with a lower sequence.
+    pub(crate) fn take_back(&mut self, channel: u64, from: u64, to: u64) {
+        let mut freed = 0;
+        self.slots.retain(|pair, slot| {
+            let keep = pair.local || pair.channel != channel || !(from..=to).contains(&slot.seq);
+            if !keep && let Some(queued) = &slot.item {
+                freed += queued.weight;
+            }
+            keep
+        });
+        self.bytes -= freed;
+        if freed > 0 {
+            let slots = &self.slots;
+            self.order.retain(|pair| slots.contains_key(pair));
+        }
+    }
+
     /// The messages evicted for want of room since the last call.
     pub(crate) fn take_missed(&mut self) -> u64 {
         std::mem::take(&mut self.missed)
-    }
-
-    /// The messages evicted since the last [`Self::take_missed`], without taking them.
-    pub(crate) fn pending_missed(&self) -> u64 {
-        self.missed
     }
 
     /// `n` messages never reached the queue (a large message that could not be gathered,

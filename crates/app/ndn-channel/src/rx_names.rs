@@ -186,7 +186,24 @@ impl<T> Names<T> {
         dropped
     }
 
+    /// When the oldest message held has been held for [`HOLD`].
+    pub(crate) fn due(&self) -> Option<Instant> {
+        self.held.front().map(|w| w.at + HOLD)
+    }
+
+    /// No id names anything now and nothing is held; returns how many messages were. An id bound
+    /// again is another binding than any before.
+    pub(crate) fn clear(&mut self) -> usize {
+        for slot in &mut self.slots {
+            slot.binding = None;
+        }
+        let held = self.held.len();
+        self.held.clear();
+        held
+    }
+
     /// Messages held now.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.len()
     }

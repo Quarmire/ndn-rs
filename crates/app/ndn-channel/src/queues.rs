@@ -385,29 +385,6 @@ impl Fifo {
         self.data_bytes
     }
 
-    /// What the data that a full queue may drop weighs: all but a frame being written, and
-    /// all but the rest of a message that has begun to be written (a message is dropped whole or
-    /// kept whole, channel.md §19.4).
-    pub(crate) fn evictable_bytes(&self) -> usize {
-        let mut run = None;
-        let mut sum = 0;
-        for item in self.items.iter().skip(self.inflight) {
-            let Item::Data(p) = item else { continue };
-            match &p.frag {
-                None => sum += weight(p.payload.len()),
-                Some(f) => {
-                    if f.offset == 0 {
-                        run = Some(f.first_seq);
-                    }
-                    if run == Some(f.first_seq) {
-                        sum += weight(p.payload.len());
-                    }
-                }
-            }
-        }
-        sum
-    }
-
     /// Whether any queued item is a fragment.
     pub(crate) fn has_fragments(&self) -> bool {
         self.frags > 0

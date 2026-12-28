@@ -1,0 +1,615 @@
+//! What a process keeps of its channels, and the one task that runs them: the sender's table, the
+//! receiver's sessions, the counters.
+//!
+//! **The task alone judges what is open.** It waits for the core to say that something moved, for a
+//! sender or a listener that found so by comparing the epoch, and for the nearest of the times kept
+//! (a right that ends, a lease, a `Keep`, an idle channel's checkpoint, the wait for a checkpoint).
+//! While nobody's right in a collection in use is known it also looks every [`UNDECIDED_EVERY`]: the
+//! list of readers can become readable without anything of the policy moving. It waits for nothing
+//! else.
+
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::future::{Future, pending};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use futures::future::{join_all, select};
+use ndn_app::Connection;
+use ndn_packet::Name;
+use ndn_policy::{PolicyId, Signer};
+use ndn_refusal::Refused;
+use ndn_signer::PacketSigner;
+use ndn_transport::{FramePool, SideClass};
+use parking_lot::Mutex;
+use tokio::sync::{Notify, watch};
+
+use super::bar::IngressBar;
+use super::channels::{CHANNELS_PER_SENDER, Channels, NotAdmitted, Opening, SendKey};
+use super::checkpoint::CHECKPOINT_DEFAULT;
+use super::core::{Core, Parties};
+use super::limits::FRAME_POOL_BYTES;
+use super::local::{Author, Local};
+use super::refusal;
+use super::route::{ConnectionBar, ConnectionCarrier, Routes};
+use super::rx::{AskAgain, Receivers, RxHost, RxStats};
+use super::sessions::{Answered, EndReason, RecvSession, RecvSessions};
+use super::tx::{KeySource, Tx, TxChannel};
+use super::wire::ChannelMode;
+use crate::rt::{self, Instant, Tasks};
+
+/// How often a collection in use is judged again while nobody's right in it is known.
+pub(crate) const UNDECIDED_EVERY: Duration = Duration::from_secs(2);
+
+/// How long closing waits for the channels' `END` frames to be written.
+const END_WAIT: Duration = Duration::from_millis(500);
+
+/// The longest a right is taken to stand without being asked about again.
+const STANDS_MAX: Duration = Duration::from_secs(24 * 3600);
+
+/// A counter.
+#[derive(Default)]
+pub(crate) struct Counter(AtomicU64);
+
+impl Counter {
+    pub(crate) fn bump(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What was counted.
+#[derive(Default)]
+pub(crate) struct Stats {
+    /// Channels that changed their key.
+    pub(crate) rekeys: Counter,
+    /// Passes of the task.
+    pub(crate) passes: Counter,
+    /// What the receiver counted: why each frame was dropped, and what each cost.
+    pub(crate) rx: RxStats,
+}
+
+/// What a process keeps of its channels.
+pub(crate) struct Hub {
+    core: Arc<dyn Core>,
+    #[expect(dead_code, reason = "the setup signs asks and answers with it")]
+    signer: Arc<dyn PacketSigner>,
+    pub(crate) conn: Arc<dyn Connection>,
+    device: Name,
+    clock: fn() -> u64,
+    /// This process's channels as a sender.
+    pub(crate) channels: Channels,
+    /// The sessions this device holds as a receiver.
+    pub(crate) sessions: RecvSessions,
+    /// The sender's frame layer: its channels' writers and the carrier.
+    pub(crate) tx: Tx,
+    /// The receiver: the channels this process takes frames of, and the `Items` it pushes to.
+    pub(crate) rx: Receivers,
+    pub(crate) stats: Stats,
+    /// The pool of large buffers frames are built and opened in: a sender's stream
+    /// frame, a receiver's copy to open in. Bounded by [`FRAME_POOL_BYTES`] and emptied by the
+    /// task when idle.
+    pub(crate) pool: FramePool,
+    /// The routes in the forwarder.
+    pub(crate) route: Arc<Routes>,
+    /// What bars a face from channel frames when a frame it carried was forged.
+    bar: Box<dyn IngressBar>,
+    tasks: Arc<Tasks>,
+    /// Wakes the task.
+    pub(crate) wake: Arc<Notify>,
+    /// When the receiver wants to be looked at, since the task last looked.
+    look: Mutex<Option<Instant>>,
+    /// The senders to ask again, by channel.
+    asks: Mutex<HashMap<u64, AskAgain>>,
+    closed: AtomicBool,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.tasks.stop();
+    }
+}
+
+/// The least of the instants there are.
+fn first(instants: impl IntoIterator<Item = Option<Instant>>) -> Option<Instant> {
+    instants.into_iter().flatten().min()
+}
+
+impl Hub {
+    /// The channels of `device` over `conn`, their task and the one that reads the frames.
+    pub(crate) fn open(
+        core: Arc<dyn Core>,
+        signer: Arc<dyn PacketSigner>,
+        conn: Arc<dyn Connection>,
+        device: Name,
+        clock: fn() -> u64,
+    ) -> Result<Arc<Hub>, Refused> {
+        if conn.side_frame_max() == 0 {
+            return Err(refusal::no_channel_frames("channel frames"));
+        }
+        if !conn.side_carries_here(SideClass::Stream) {
+            return Err(refusal::no_channel_frames("ordered stream"));
+        }
+        // A connection to a daemon says it reads side frames before it asks or answers anything.
+        conn.open_side();
+        let bar = Box::new(ConnectionBar {
+            conn: Arc::clone(&conn),
+        });
+        let hub = Hub::over(core, signer, conn, device, clock, bar);
+        let carrier = ConnectionCarrier::new(Arc::clone(&hub.conn), Arc::clone(&hub.route));
+        hub.tx.carrier.set(Arc::new(carrier));
+        let (frames, me) = (Arc::clone(&hub.conn), Arc::downgrade(&hub));
+        hub.tasks.spawn(async move {
+            while let Some((frame, ingress)) = frames.recv_side().await {
+                let Some(hub) = me.upgrade() else { return };
+                hub.side_frame(frame, ingress).await;
+            }
+        });
+        let moved = hub.core.moved();
+        hub.tasks
+            .spawn(Hub::run(Arc::downgrade(&hub), Arc::clone(&hub.wake), moved));
+        Ok(hub)
+    }
+
+    /// The parts, with nothing running: [`Self::open`] starts the tasks.
+    pub(crate) fn over(
+        core: Arc<dyn Core>,
+        signer: Arc<dyn PacketSigner>,
+        conn: Arc<dyn Connection>,
+        device: Name,
+        clock: fn() -> u64,
+        bar: Box<dyn IngressBar>,
+    ) -> Arc<Hub> {
+        Arc::new(Hub {
+            core,
+            signer,
+            conn,
+            device,
+            clock,
+            channels: Channels::default(),
+            sessions: RecvSessions::default(),
+            tx: Tx::default(),
+            rx: Receivers::default(),
+            stats: Stats::default(),
+            pool: FramePool::new(FRAME_POOL_BYTES),
+            route: Arc::default(),
+            bar,
+            tasks: Tasks::new(),
+            wake: Arc::default(),
+            look: Mutex::new(None),
+            asks: Mutex::default(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// `until` (ms since 1970) as an instant from `now` on.
+    fn instant_of(&self, until: u64, now: Instant) -> Instant {
+        now + Duration::from_millis(until.saturating_sub((self.clock)())).min(STANDS_MAX)
+    }
+
+    /// Until when `signer`'s key may act, if it may now.
+    fn stands(&self, signer: &Signer, now: Instant) -> Result<Instant, Refused> {
+        self.core
+            .stands(signer)
+            .map(|until| self.instant_of(until, now))
+    }
+
+    /// Who this device is and until when it may send in a collection of `parties`.
+    fn may_send(&self, parties: &Parties, now: Instant) -> Result<(Signer, Instant), Refused> {
+        let me = self
+            .core
+            .me()
+            .map_err(|refused| refusal::may_not_write(refused.why))?;
+        let until = self
+            .stands(&me, now)
+            .map_err(|refused| refusal::may_not_write(refused.why))?;
+        if !parties.writers.contains(&me.person) {
+            return Err(refusal::may_not_write(format_args!(
+                "{} is no writer of the collection",
+                me.person
+            )));
+        }
+        Ok((me, until))
+    }
+
+    /// Until when `signer` may listen in a collection of `parties`, if it may.
+    fn may_listen(&self, parties: &Parties, signer: &Signer, now: Instant) -> Option<Instant> {
+        let named =
+            parties.writers.contains(&signer.person) || parties.readers.contains(&signer.person);
+        named.then(|| self.stands(signer, now).ok()).flatten()
+    }
+
+    /// The sender of `(policy, mode)`, made if there is none and this device may send, and the
+    /// [`Tx::epoch`] it was looked up at.
+    pub(crate) async fn sender(
+        self: &Arc<Self>,
+        policy: &PolicyId,
+        mode: ChannelMode,
+    ) -> Result<(u64, Arc<TxChannel>), Refused> {
+        // Read before the sender is looked up: a replacement that races leaves the entry stale.
+        let at = self.tx.epoch();
+        if let Some(held) = self.tx.get(policy, mode)
+            && !held.live().closed.load(Ordering::Acquire)
+        {
+            return Ok((at, held));
+        }
+        if self.is_closed() {
+            return Err(refusal::closed());
+        }
+        let (parties, judged) = self.core.parties(policy).await?;
+        let now = Instant::now();
+        let (me, until) = self.may_send(&parties, now)?;
+        let opening = Opening {
+            epoch: self.core.epoch_of(policy),
+            task: Arc::clone(&self.wake),
+            judged,
+            until,
+        };
+        let key = self
+            .channels
+            .open(policy, mode, opening, now)
+            .map_err(|cap| match cap {
+                NotAdmitted::Closed => refusal::closed(),
+                _ => refusal::too_large(
+                    "number of collections and modes this process sends in",
+                    CHANNELS_PER_SENDER + 1,
+                    CHANNELS_PER_SENDER,
+                ),
+            })?;
+        // The task keeps its times.
+        self.wake.notify_one();
+        Ok((at, self.tx_for(policy, mode, &key, me)))
+    }
+
+    /// The sender of the channel `key` names, made if there is none yet.
+    fn tx_for(
+        self: &Arc<Self>,
+        policy: &PolicyId,
+        mode: ChannelMode,
+        key: &SendKey,
+        me: Signer,
+    ) -> Arc<TxChannel> {
+        self.tx.get_or_make(policy, mode, key.id, || {
+            let keys = HubKeys {
+                hub: Arc::downgrade(self),
+                policy: policy.clone(),
+                mode,
+                local: Local::new(
+                    self.rx.sink_set(),
+                    policy.clone(),
+                    mode,
+                    Author {
+                        by: me.person,
+                        device: self.device.clone(),
+                    },
+                ),
+            };
+            TxChannel::new(
+                mode,
+                key,
+                CHECKPOINT_DEFAULT,
+                Arc::new(keys),
+                Arc::clone(&self.tasks),
+                Arc::clone(&self.tx.carrier),
+                Arc::clone(&self.tx.stats),
+                self.pool.clone(),
+                Arc::clone(&self.tx.big),
+            )
+        })
+    }
+
+    /// Hold what `answer`, which was judged, gives: a session installed or renewed at `now`, with
+    /// the frames that waited for it. `new`: it was asked for as a new one.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the ask installs its answer"))]
+    pub(crate) async fn install(
+        self: &Arc<Self>,
+        answer: Answered,
+        new: bool,
+        now: Instant,
+    ) -> Result<Arc<RecvSession>, Refused> {
+        let id = answer.record.id;
+        let held = self.sessions.get(id).filter(|s| {
+            s.sender() == &answer.record.sender
+                && s.policy() == &answer.policy
+                && s.mode() == answer.record.mode
+        });
+        // Begun first: a frame that finds the session queues behind those held for it.
+        let replay = self.rx.begin_replay(id);
+        let session = match held {
+            Some(session) => {
+                session.renewed(answer, now)?;
+                if let Some(channel) = self.rx.channel(id) {
+                    channel.renewed();
+                }
+                session
+            }
+            None => {
+                let device = answer.signer.device.clone();
+                let session = Arc::new(RecvSession::new(answer, now)?);
+                let leave = self
+                    .sessions
+                    .insert(Arc::clone(&session), &device)
+                    .map_err(|held| {
+                        refusal::senseless(format_args!(
+                            "it names the channel {id:016x}, which {} holds",
+                            held.sender
+                        ))
+                    })?;
+                for old in leave {
+                    let why = refusal::sender_closed(&old.signer().device);
+                    self.rx_node().end_session(&old, &EndReason::Told(why));
+                }
+                session
+            }
+        };
+        self.route_installed(&session, new, now);
+        self.replay_held(id, replay).await;
+        Ok(session)
+    }
+
+    /// The senders to ask again, taken.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the ask makes them"))]
+    pub(crate) fn take_asks(&self) -> Vec<AskAgain> {
+        self.asks
+            .lock()
+            .drain()
+            .map(|(_, ask)| ask)
+            .filter(|ask| ask.session.ended().is_none())
+            .collect()
+    }
+
+    // ---- judging -----------------------------------------------------------------------------
+
+    /// Judge every channel and session that waits for it. Returns when to do it again for a
+    /// collection in which nobody's right is known.
+    pub(crate) async fn judge_due(self: &Arc<Self>, now: Instant) -> Option<Instant> {
+        let mut due: BTreeSet<PolicyId> = self.channels.to_judge(now).into_iter().collect();
+        for session in self.sessions.all() {
+            if session.is_undecided() || !session.is_current() || session.until() <= now {
+                due.insert(session.policy().clone());
+            }
+        }
+        let mut undecided = false;
+        for policy in due {
+            let epoch = self.core.epoch_of(&policy);
+            let before = epoch();
+            match self.core.parties(&policy).await {
+                Ok((parties, at)) => self.decide(&policy, &parties, at, now),
+                Err(why) => {
+                    undecided = true;
+                    self.channels.undecided(&policy, before, &why);
+                    for session in self.sessions_of(&policy) {
+                        session.pause(before);
+                    }
+                }
+            }
+            // Every emission that waits looks again, and what is queued goes on if it may.
+            for tx in self.tx.of(&policy) {
+                tx.resume();
+            }
+        }
+        undecided.then(|| now + UNDECIDED_EVERY)
+    }
+
+    fn sessions_of(&self, policy: &PolicyId) -> Vec<Arc<RecvSession>> {
+        let mut all = self.sessions.all();
+        all.retain(|s| s.policy() == policy);
+        all
+    }
+
+    /// `parties` take part in `policy`, which is true for its epoch `at`: a channel somebody who may
+    /// no longer listen holds the key of changes it, this device's channels end if it may no longer
+    /// send, and so does the session of a sender that may not.
+    fn decide(self: &Arc<Self>, policy: &PolicyId, parties: &Parties, at: u64, now: Instant) {
+        match self.may_send(parties, now) {
+            Ok((_, until)) => {
+                let changed = self.channels.judged(policy, at, until, now, |signer| {
+                    self.may_listen(parties, signer, now)
+                });
+                self.stats.rekeys.add(changed.len() as u64);
+            }
+            Err(_) => {
+                for (mode, ended) in self.channels.close_policy(policy) {
+                    if let Some(tx) = self.tx.get(policy, mode) {
+                        // What waits was not sent while this device could: it is not sent now.
+                        tx.end(&ended.key(), true);
+                    }
+                }
+            }
+        }
+        for session in self.sessions_of(policy) {
+            let signer = session.signer();
+            let judged = if parties.writers.contains(&signer.person) {
+                self.stands(&signer, now)
+            } else {
+                Err(refusal::sender_lost(format_args!(
+                    "{} is no writer of the collection any more",
+                    signer.person
+                )))
+            };
+            match judged {
+                Ok(until) => {
+                    session.stands_until(until);
+                    session.decided(at);
+                }
+                Err(why) => {
+                    let why = refusal::sender_lost(why.why);
+                    self.rx_node().end_session(&session, &EndReason::Told(why));
+                }
+            }
+        }
+    }
+
+    // ---- the task ----------------------------------------------------------------------------
+
+    /// One pass of the task at `now`. Returns when the next is due; none when nothing is kept.
+    pub(crate) async fn pass(self: &Arc<Self>, now: Instant) -> Option<Instant> {
+        self.stats.passes.bump();
+        *self.look.lock() = None;
+        let again = self.judge_due(now).await;
+        let expired = self.channels.expire(now);
+        // A sender of a channel that ended (closed, expired, at its limit) is let go; then an idle
+        // channel says it is alive: an empty checkpoint every 5 s, nothing else.
+        self.tx.sweep_closed();
+        let senders = self.tx.all();
+        let idle = first(senders.iter().map(|tx| tx.idle_checkpoint(now)));
+        let mut sessions = None;
+        for session in self.sessions.all() {
+            let lapses = session.lapses_at();
+            if lapses <= now {
+                let why = refusal::lapsed(&session.signer().device);
+                self.rx_node().end_session(&session, &EndReason::Told(why));
+            } else {
+                sessions = first([sessions, Some(lapses), Some(session.until())]);
+            }
+        }
+        let routes = self.route_tick(now);
+        let waits = self.rx.look(&self.rx_node(), now);
+        self.pool.sweep();
+        first([again, expired.next, idle, sessions, routes, waits])
+    }
+
+    /// The task: a pass, then the wait for what comes first, until the channels are gone.
+    async fn run(hub: Weak<Hub>, wake: Arc<Notify>, mut moved: watch::Receiver<u64>) {
+        let mut listening = true;
+        loop {
+            let next = {
+                let Some(hub) = hub.upgrade() else { return };
+                let next = hub.pass(Instant::now()).await;
+                first([next, *hub.look.lock()])
+            };
+            let ticked = pin!(async {
+                // A core that is gone tells nothing more.
+                if !listening || moved.changed().await.is_err() {
+                    listening = false;
+                    pending::<()>().await;
+                }
+            });
+            let woken = pin!(wake.notified());
+            sleep_until(next, select(woken, ticked)).await;
+        }
+    }
+
+    /// End every channel and session: see [`super::api::Channels::close`].
+    pub(crate) async fn close(self: &Arc<Self>) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ending = async {
+            // What waits is sent only if it still may be.
+            self.judge_due(Instant::now()).await;
+            let mut told = Vec::new();
+            for (policy, mode, ended) in self.channels.close_all() {
+                if let Some(tx) = self.tx.get(&policy, mode) {
+                    let judged = matches!(tx.live().standing(), super::channels::Standing::Judged);
+                    tx.end(&ended.key(), !judged);
+                    told.push(tx);
+                }
+            }
+            join_all(told.iter().map(|tx| tx.flushed())).await;
+        };
+        let _ = rt::timeout(END_WAIT, ending).await;
+        // Whatever the wait came to, no channel is left and none is made again.
+        drop(self.channels.close_all());
+        for session in self.sessions.all() {
+            self.rx_node().end_session(&session, &EndReason::Left);
+        }
+        self.route_tick(Instant::now());
+        self.rx.close_all();
+        self.tasks.stop();
+        self.tasks.ended().await;
+    }
+}
+
+/// Wait for `woken`, at most until `at`.
+async fn sleep_until(at: Option<Instant>, woken: impl Future) {
+    match at {
+        Some(at) => {
+            let left = at.saturating_duration_since(Instant::now());
+            let _ = rt::timeout(left, woken).await;
+        }
+        None => {
+            woken.await;
+        }
+    }
+}
+
+impl RxHost for Hub {
+    fn bar(&self, ingress: u64) {
+        self.bar.bar(ingress);
+    }
+
+    fn ask_again(&self, ask: AskAgain) {
+        tracing::debug!(sender = %ask.session.sender(), "the sender is asked again: {}", ask.why);
+        let mut asks = self.asks.lock();
+        match asks.get_mut(&ask.session.id()) {
+            // One ask for all that is wanted.
+            Some(owed) => {
+                owed.anew |= ask.anew;
+                owed.since = first_seq(owed.since, ask.since);
+            }
+            None => {
+                asks.insert(ask.session.id(), ask);
+            }
+        }
+        drop(asks);
+        self.wake.notify_one();
+    }
+
+    fn judge(&self) {
+        self.wake.notify_one();
+    }
+
+    fn look_by(&self, at: Instant) {
+        let mut look = self.look.lock();
+        *look = first([*look, Some(at)]);
+        drop(look);
+        self.wake.notify_one();
+    }
+}
+
+fn first_seq(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    [a, b].into_iter().flatten().min()
+}
+
+/// Where a channel's key comes from: the process's table.
+struct HubKeys {
+    hub: Weak<Hub>,
+    policy: PolicyId,
+    mode: ChannelMode,
+    /// This channel's message to the process's own readers ([`super::local`]).
+    local: Local,
+}
+
+impl KeySource for HubKeys {
+    fn current(&self) -> Option<SendKey> {
+        self.hub
+            .upgrade()?
+            .channels
+            .current(&self.policy, self.mode)
+    }
+
+    fn exhausted(&self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.channels.close(&self.policy, self.mode);
+        }
+    }
+
+    fn local(&self) -> &Local {
+        &self.local
+    }
+}

@@ -51,6 +51,9 @@ use super::varint;
 /// The domain label of a checkpoint's signature.
 pub(crate) const LABEL: &[u8] = b"ndn-channel/checkpoint/1";
 
+/// How often a channel is checkpointed while it sends.
+pub(crate) const CHECKPOINT_DEFAULT: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Octets of the signature.
 pub(crate) const SIG_LEN: usize = 64;
 

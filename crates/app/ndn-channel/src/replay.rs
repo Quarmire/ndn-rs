@@ -65,6 +65,7 @@ impl ReplayWindow {
     }
 
     /// The highest `seq0` marked, if any.
+    #[cfg(test)]
     pub(crate) fn highest(&self) -> Option<u64> {
         self.highest
     }
