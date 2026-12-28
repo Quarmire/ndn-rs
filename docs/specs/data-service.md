@@ -109,6 +109,10 @@ in words, each thing once in a run:
   inviter is. Held already at a start, it waits with that reason, one's own last. If the agent
   carries them together for a reason that asking again doesn't mend, each is asked for alone, so
   that one bad name keeps no other from being followed.
+- At most 16,384 persons are carried. A collection whose people would be too many beside the
+  others', another person's before one's own, waits with `FixLocal` 193, also when it was followed
+  before and grew: none of its people is carried then, and all of the others' are. What the agent
+  refused to carry it is told again after each change and in each round.
 
 ### 6a. Joining
 
@@ -304,7 +308,7 @@ and let every other record pass.
 | `FixRequest` 200 | a name that is no collection's |
 | `FixRequest` 201 | a write asked for again with another value |
 | `FixRequest` 202 | a root used for a collection for others |
-| `FixLocal` 193 | this device follows 256 collections, or their names are too long together; leave one, or use another device |
+| `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
 
@@ -323,6 +327,7 @@ and let every other record pass.
 | `so7` | §5 |
 | `the_agents_marks_are_in_force_here` | O4 |
 | `a_collection_the_agent_does_not_carry_is_not_joined` | H1, the limit |
+| `a_collection_with_too_many_people_waits_alone` | the persons' limit |
 | `sd1` | H2: a cache and the agent are behind the network, or nobody answers |
 | `sd2` | H4: too late, never, the answer lost |
 | `sd3`, `sd9` | H7, H8's readers without a key |

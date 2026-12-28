@@ -237,6 +237,8 @@ pub(crate) struct Kept {
     space: Arc<AtomicU64>,
     /// How many octets may be on their way to one program.
     pub(crate) room: u64,
+    /// How many persons its agent carries.
+    pub(crate) crowd: usize,
     /// Its disk takes a while to sync.
     pub(crate) slow: bool,
     /// Programs end by themselves here, and the power never goes.
@@ -681,6 +683,7 @@ impl World {
             disk: Arc::default(),
             space: Arc::new(AtomicU64::new(100 << 30)),
             room: crate::service::ROOM,
+            crowd: crate::service::CROWD,
             slow: false,
             after_kill: false,
             agent: Arc::new(agent),
@@ -747,6 +750,7 @@ impl Kept {
                 keep_free: None,
             },
             room: self.room,
+            crowd: self.crowd,
         };
         Ok(Dev {
             service: Service::over(ds, agent, of).await?,

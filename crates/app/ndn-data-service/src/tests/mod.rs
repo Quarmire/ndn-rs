@@ -6,6 +6,7 @@ mod values;
 mod world;
 mod write;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -345,6 +346,56 @@ async fn the_agents_marks_are_in_force_here() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(since(), Some(then), "told {says}");
     }
+}
+
+/// The agent carries so many people and no more: the collection that would bring one too many
+/// waits, and says so, and the people of the others are carried.
+#[tokio::test(start_paused = true)]
+async fn a_collection_with_too_many_people_waits_alone() {
+    let w = World::new().await;
+    let mut kept = w.kept("alice", "admin/laptop", &["alice"]).await;
+    kept.crowd = 2;
+    let dev = kept.open().await.unwrap();
+    let agent = Arc::clone(dev.kept.agent());
+    let carried = || {
+        agent
+            .carried
+            .lock()
+            .1
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<Name>>()
+    };
+    let [bob, carol, dora] = ["bob", "carol", "dora"].map(|who| w.ns(who));
+    let first = dev.create("0", std::slice::from_ref(&bob)).await.unwrap();
+    let second = dev.create("1", std::slice::from_ref(&bob)).await.unwrap();
+    let e = dev
+        .create("2", &[bob.clone(), carol.clone(), dora.clone()])
+        .await;
+    assert!(is(&e.unwrap_err(), NextStep::FixLocal, 193));
+    // The third one is held, and waits from the next round on.
+    dev.let_write(&first, &carol).await.unwrap();
+    let both: BTreeSet<Name> = [bob.clone(), carol.clone()].into();
+    until(10, async || carried() == both).await;
+    dev.let_write(&first, &dora).await.unwrap();
+    let waits = || {
+        let all = dev.service.collections().into_iter();
+        let waiting = all.filter(|c| c.waiting.is_some());
+        waiting.map(|c| c.id).collect::<Vec<_>>()
+    };
+    until(10, async || waits() == [first.clone()]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let now = carried();
+    assert!(now.len() <= 2 && now.contains(&bob), "{now:?}");
+
+    // What the agent didn't take when it changed it is told again.
+    *agent.no_carry.lock() = Some(refused("not now"));
+    dev.let_write(&second, &dora).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    *agent.no_carry.lock() = None;
+    let both: BTreeSet<Name> = [bob, dora].into();
+    assert_ne!(carried(), both);
+    until(700, async || carried() == both).await;
 }
 
 /// Nothing is joined that the agent does not carry, and why is said. As many are followed as the

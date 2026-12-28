@@ -86,7 +86,12 @@ pub(crate) struct Surroundings {
     pub(crate) disk: Disk,
     /// How many octets the values on their way to one program may have together.
     pub(crate) room: u64,
+    /// How many persons the agent carries at most.
+    pub(crate) crowd: usize,
 }
+
+/// As many as the agent takes.
+pub(crate) const CROWD: usize = 16_384;
 
 /// What a program of the person's may have on the way: two of the longest values.
 pub(crate) const ROOM: u64 = 128 << 20;
@@ -130,6 +135,7 @@ pub(crate) struct Parts {
     pub(crate) syncs: Syncs,
     /// Held while a collection is made.
     pub(crate) making: tokio::sync::Mutex<()>,
+    crowd: usize,
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// What the agent carries, held while that and the followed collections change.
@@ -218,6 +224,7 @@ impl Service {
                 keep_free: cfg.keep_free,
             },
             room: ROOM,
+            crowd: CROWD,
         };
         Self::over(ds, agent, of).await
     }
@@ -347,6 +354,7 @@ impl Service {
             making: tokio::sync::Mutex::default(),
             alerts: Alerts::new(me.clone()),
             disk: of.disk,
+            crowd: of.crowd,
             budgets: Budgets::new(of.room),
             renewals: AtomicU64::new(0),
             me,
@@ -736,24 +744,39 @@ impl Parts {
     /// all, another person's before one's own.
     pub(crate) async fn follow_all(&self, mut all: Vec<PolicyId>) {
         all.sort_by_key(|p| p.owner != self.me.person);
-        let refused = {
+        let mut over = BTreeMap::new();
+        let done = {
             let mut carried = self.carried.lock().await;
-            let (mut groups, mut persons) = carried.clone();
+            let mut groups = carried.0.clone();
+            let mut more = Vec::new();
             for p in &all {
                 let group = group_of(p);
-                if room(&groups, &group).is_ok() {
-                    groups.insert(group);
-                    persons.extend(self.people(p).await);
+                match room(&groups, &group) {
+                    Ok(()) => {
+                        groups.insert(group);
+                        more.push(p.clone());
+                    }
+                    Err(e) => {
+                        over.insert(p.clone(), e);
+                    }
                 }
             }
-            let done = self.carry(&mut carried, groups, persons).await;
-            done.err()
-                .filter(|e| e.reason.next() == NextStep::RetryLater)
+            let (persons, crowded) = self.gather(&more).await;
+            for (p, e) in crowded.into_iter().filter(|(p, _)| more.contains(p)) {
+                let group = group_of(&p);
+                if !carried.0.contains(&group) {
+                    groups.remove(&group);
+                }
+                over.insert(p, e);
+            }
+            self.carry(&mut carried, groups, persons).await
         };
         for p in all {
-            let done = match &refused {
-                Some(e) => Err(e.clone()),
-                None => self.follow(&p).await,
+            let done = match (over.remove(&p), &done) {
+                (Some(e), _) => Err(e),
+                (None, Ok(())) => self.join_carried(&p).await,
+                (None, Err(e)) if e.reason.next() == NextStep::RetryLater => Err(e.clone()),
+                (None, Err(_)) => self.follow(&p).await,
             };
             if let Err(e) = done {
                 tracing::warn!(collection = %p.prefix(), why = %e.why, "nothing of it comes or goes");
@@ -791,16 +814,49 @@ impl Parts {
             return Err(refusal::ended());
         }
         let mut carried = self.carried.lock().await;
-        let (mut groups, mut persons) = carried.clone();
+        let mut groups = carried.0.clone();
         let group = group_of(p);
         room(&groups, &group)?;
-        if groups.insert(group) {
-            persons.extend(self.people(p).await);
+        let (persons, mut crowded) = self.gather(std::slice::from_ref(p)).await;
+        if let Some(e) = crowded.remove(p) {
+            return Err(e);
+        }
+        if groups.insert(group) || persons != carried.1 {
             self.carry(&mut carried, groups, persons).await?;
         }
+        self.join_carried(p).await
+    }
+
+    /// Follow `p`, whose group and people the agent carries.
+    async fn join_carried(&self, p: &PolicyId) -> Result<(), Refused> {
         self.notices.join(p).await?;
         self.followed.lock().insert(p.clone(), None);
         Ok(())
+    }
+
+    /// Everybody in the followed collections and in `more`, and those that come by a code, as
+    /// many as the agent carries; and the collections whose people are too many beside the
+    /// others', another person's before one's own: of those nobody.
+    async fn gather(&self, more: &[PolicyId]) -> (BTreeSet<Name>, BTreeMap<PolicyId, Refused>) {
+        let (mut persons, mut crowded) = (BTreeSet::new(), BTreeMap::new());
+        let mut all = self.followed();
+        all.sort_by_key(|p| p.owner != self.me.person);
+        all.extend(more.iter().cloned());
+        for p in all {
+            let people = self.people(&p).await;
+            let new = people.difference(&persons).count();
+            if new > 0 && persons.len() + new > self.crowd {
+                crowded.insert(p, refusal::too_crowded(self.crowd));
+            } else {
+                persons.extend(people);
+            }
+        }
+        for x in self.hosted.persons.lock().iter() {
+            if persons.len() < self.crowd && *x != self.me.person {
+                persons.insert(x.clone());
+            }
+        }
+        (persons, crowded)
     }
 
     async fn carry(
@@ -836,13 +892,14 @@ impl Parts {
         all
     }
 
-    /// Have the agent carry whoever is in the followed collections now, or is about to be.
-    async fn carry_people(&self) {
+    /// Have the agent carry whoever is in the followed collections now, or is about to be. A
+    /// collection whose people are too many beside the others' waits, one's own last.
+    pub(crate) async fn carry_people(&self) {
         let mut carried = self.carried.lock().await;
-        let mut persons = self.hosted.persons.lock().clone();
-        persons.remove(&self.me.person);
-        for p in &self.followed() {
-            persons.extend(self.people(p).await);
+        let (persons, crowded) = self.gather(&[]).await;
+        for (p, e) in crowded {
+            tracing::warn!(collection = %p.prefix(), why = %e.why, "its people are not carried");
+            self.followed.lock().insert(p, Some(e));
         }
         if persons == carried.1 {
             return;

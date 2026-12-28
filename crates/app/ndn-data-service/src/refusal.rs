@@ -43,6 +43,15 @@ pub(crate) fn too_long() -> Refused {
     of(NextStep::FixLocal, 193, why.into())
 }
 
+/// `FixLocal` 193: too many people in all the collections.
+pub(crate) fn too_crowded(most: usize) -> Refused {
+    let why = format!(
+        "with this collection more than {most} people would be in the collections this device \
+         keeps up to date; leave one of them first, or use another device for this one"
+    );
+    of(NextStep::FixLocal, 193, why)
+}
+
 /// `FixLocal` 194: the store fails.
 pub(crate) fn store_failed(what: impl Display, e: impl Display) -> Refused {
     let why = format!(

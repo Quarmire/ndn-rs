@@ -146,6 +146,8 @@ impl Parts {
 
     async fn round(&self) {
         self.follow_waiting().await;
+        // The agent may have refused it when they changed.
+        self.carry_people().await;
         let mut whom = vec![self.me.person.clone()];
         whom.extend(self.access.refresh_targets().await.unwrap_or_default());
         let own = self.own();
