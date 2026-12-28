@@ -189,20 +189,21 @@ impl LocalCore {
         wire.map(|wire| envelope(&wire)).transpose()
     }
 
-    /// Whether `v` removes its object: its value is empty.
-    async fn removes(&self, v: &VersionName) -> Result<bool, Refused> {
-        let Some(envelope) = self.envelope(v)? else {
-            return Ok(false);
-        };
+    /// Whether `v`, whose envelope this is, removes its object: its value is empty.
+    async fn removes(&self, v: &VersionName, envelope: &Envelope) -> Result<bool, Refused> {
         if envelope.acl.is_none() || envelope.blob.is_some() {
-            return Ok(envelope.inline.is_some_and(|value| value.is_empty()));
+            return Ok(envelope
+                .inline
+                .as_ref()
+                .is_some_and(|value| value.is_empty()));
         }
         let value = self.objects.value(v, None).await?;
         Ok(matches!(value, Value::Sealed { ct, .. } if ct.len() == SEALED_NOTHING))
     }
 
-    /// What stands of the objects `oids` of `p`, read as one. `signers`: who signed which version.
-    async fn standing(
+    /// What stands of the objects `oids` of `p`, read as one. `signers`: who signed which version, as
+    /// it was read before.
+    pub(crate) async fn standing(
         &self,
         p: &PolicyId,
         oids: &[Name],
@@ -212,17 +213,22 @@ impl LocalCore {
         let Some(version) = heads.winner else {
             return Ok(None);
         };
-        // One that came since is told of as a change.
-        Ok(signers.get(version.name()).map(|signer| Standing {
-            by: signer.person.clone(),
-            device: signer.device.clone(),
+        let of = |signer: &Signer| (signer.person.clone(), signer.device.clone());
+        let known = signers.get(version.name()).map(of).or_else(|| {
+            // It came since.
+            let now = self.policy.versions(p, Some(&version.pid()));
+            now.iter().find(|(v, _)| *v == version).map(|(_, s)| of(s))
+        });
+        Ok(known.map(|(by, device)| Standing {
+            by,
+            device,
             version,
             heads: heads.all,
             omitted: heads.omitted,
         }))
     }
 
-    fn signers<'a>(
+    pub(crate) fn signers<'a>(
         &self,
         p: &PolicyId,
         of: impl IntoIterator<Item = Option<&'a Name>>,
@@ -255,7 +261,7 @@ impl LocalCore {
             }
         };
         let mut found = Found::default();
-        let mut sealed: Vec<(Name, Standing)> = Vec::new();
+        let mut sealed: Vec<(Name, Standing, Envelope)> = Vec::new();
         for oid in oids {
             let one = std::slice::from_ref(&oid);
             let Some(stands) = self.standing(p, one, &signers).await? else {
@@ -269,21 +275,23 @@ impl LocalCore {
                 continue;
             }
             if envelope.acl.is_some() {
-                sealed.push((oid, stands));
+                sealed.push((oid, stands, envelope));
             } else if oid.len() > p.pid.len() && oid.has_prefix(&p.pid) {
                 // A plain object lies where its name says, below the policy's.
                 let below = &oid.components()[p.pid.len()..];
                 let path = Name::from_components(below.iter().cloned());
-                found.objects.push(self.object(oid, path, stands).await?);
+                let object = self.object(oid, path, stands, &envelope).await?;
+                found.objects.push(object);
             }
         }
-        let winners: Vec<VersionName> = sealed.iter().map(|(_, s)| s.version.clone()).collect();
+        let winners: Vec<VersionName> = sealed.iter().map(|(_, s, _)| s.version.clone()).collect();
         let places = self.access.open_path(&winners).await;
-        for ((oid, stands), place) in sealed.into_iter().zip(places) {
+        for ((oid, stands, envelope), place) in sealed.into_iter().zip(places) {
             match place {
                 // What a member wrote there is a path like any other, or nowhere.
                 Ok(Placed::At(path)) if is_path(&path) => {
-                    found.objects.push(self.object(oid, path, stands).await?);
+                    let object = self.object(oid, path, stands, &envelope).await?;
+                    found.objects.push(object);
                 }
                 Ok(Placed::At(_) | Placed::Nowhere) => {}
                 Ok(Placed::Unproven { want }) => {
@@ -300,18 +308,28 @@ impl LocalCore {
         Ok((!self.policy.on_hold(p).await?).then_some(found))
     }
 
-    async fn object(&self, oid: Name, path: Name, stands: Standing) -> Result<Object, Refused> {
-        let mut removed = true;
-        for head in &stands.heads {
-            if !self.removes(head).await? {
-                removed = false;
+    /// The object `oid`, whose winning head's envelope is `winner`.
+    async fn object(
+        &self,
+        oid: Name,
+        path: Name,
+        stands: Standing,
+        winner: &Envelope,
+    ) -> Result<Object, Refused> {
+        let mut removed = self.removes(&stands.version, winner).await?;
+        for head in stands.heads.iter().filter(|v| **v != stands.version) {
+            if !removed {
                 break;
             }
+            removed = match self.envelope(head)? {
+                Some(envelope) => self.removes(head, &envelope).await?,
+                None => false,
+            };
         }
         Ok(Object {
             oid,
             path,
-            stands,
+            stands: Arc::new(stands),
             removed,
         })
     }
@@ -324,11 +342,10 @@ impl LocalCore {
         })
     }
 
-    /// The certificate of `key` that lasts longest, whose signature was checked if there is one.
+    /// The certificate of `key` that lasts longest, of those vouched for.
     fn certificate(&self, key: &Name) -> Option<Certificate> {
-        let cache = self.validator.cert_cache();
-        let last = |of: Vec<Certificate>| of.into_iter().max_by_key(|c| c.valid_until);
-        last(cache.vouched(key)).or_else(|| last(cache.all(key)))
+        let held = self.validator.cert_cache().vouched(key);
+        held.into_iter().max_by_key(|c| c.valid_until)
     }
 }
 
@@ -371,10 +388,14 @@ impl Core for LocalCore {
         carried: &'a [Bytes],
     ) -> CoreFuture<'a, Result<Signer, Refused>> {
         Box::pin(async move {
-            for wire in carried {
+            // From the top: one below is genuine only while those above it are held. Whoever asks
+            // may carry anything, and what is not genuine is kept nowhere: it would stand before a
+            // true one of the same key.
+            for wire in carried.iter().rev() {
                 let read = Data::decode(wire.clone()).ok();
-                // It counts once a chain to an anchor vouches for it.
-                if let Some(cert) = read.and_then(|data| Certificate::decode(&data).ok()) {
+                if let Some(cert) = read.and_then(|data| Certificate::decode(&data).ok())
+                    && self.validator.is_genuine(&cert)
+                {
                     self.validator.cert_cache().insert_unverified(cert);
                 }
             }

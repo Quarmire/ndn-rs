@@ -97,6 +97,18 @@ impl Key {
     }
 }
 
+/// A certificate of `key` that looks newer than its own and names an issuer nobody holds.
+pub(crate) async fn forged(key: &Key) -> Certificate {
+    let device = &key.0.components()[..key.0.len() - 2];
+    let device = Name::from_components(device[..device.len() - 1].iter().cloned());
+    let issuer = Key(device.append("nobody").append("KEY").append("1"));
+    let name = key.0.clone().append("NA").append_version(9);
+    let (raw, by) = ([7; 32], issuer.signer());
+    let until = u64::MAX;
+    let wire = ndn_security::encode_cert_data(&name, &raw, &by, 1_000, until).await;
+    Certificate::decode(&Data::decode(wire.unwrap()).unwrap()).unwrap()
+}
+
 const PERSONS: [&str; 4] = ["alice", "bob", "carol", "dave"];
 
 /// The keys by device: `/<p>/<role>/<d>`, the first of a person its root device. Carol's watch is

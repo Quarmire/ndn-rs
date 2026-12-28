@@ -14,7 +14,7 @@ use ndn_transport::SideKind;
 use crate::api::{Channels, Mode, Select};
 use crate::carrier_kit::{Link, LinkConfig};
 use crate::core::{Core, Object};
-use crate::data_kit::{Dev, Key, People, readers};
+use crate::data_kit::{Dev, Key, People, forged, readers};
 use crate::frame::{Header, open};
 use crate::items::Items;
 use crate::kit::*;
@@ -411,6 +411,24 @@ async fn where_an_object_lies() {
     assert_eq!(bob.core.value(&p, &gone, false).await.unwrap(), "");
 }
 
+/// A version is admitted while what stands of its object is read: it stands, and the object is not
+/// said to be gone.
+#[tokio::test(start_paused = true)]
+async fn a_version_that_comes_while_its_object_is_read_stands() {
+    let people = People::new().await;
+    let laptop = people.device(LAPTOP, &[]).await;
+    let bob = people.device(BOB, &[]).await;
+    let p = laptop.create("notes", &[]).await;
+    let first = laptop.put(&p, "/a", &[], b"1").await;
+    bob.take_but(&laptop, |_| false).await;
+    let one = [first.pid()];
+    let signers = bob.core.signers(&p, [Some(&one[0])]);
+    let second = laptop.put(&p, "/a", &[&first], b"2").await;
+    bob.take_but(&laptop, |_| false).await;
+    let stands = bob.core.standing(&p, &one, &signers).await.unwrap();
+    assert_eq!(stands.expect("it is gone").version, second);
+}
+
 /// Two devices write a new path at once, and two write over one object with different paths: every
 /// device shows the same at the same place, whatever came first.
 #[tokio::test(start_paused = true)]
@@ -514,6 +532,37 @@ async fn anybody_reads_what_is_kept_without_a_list() {
     assert_eq!(told(&mut items), ["/a holds for all"]);
     let refused = channels.at(&p).get(Select::Path(n("/a"))).await;
     assert_eq!(reason(refused), (NextStep::AskOwner, 129));
+}
+
+/// An ask names a listener's key and carries a certificate of it that somebody made up. It is kept
+/// nowhere, and the listener's own ask is believed afterwards; nor is one like it ever carried by
+/// the device it was said to certify.
+#[tokio::test(start_paused = true)]
+async fn a_forged_certificate_keeps_nobody_out() {
+    let people = People::new().await;
+    let carols = people.device(CAROL, &[]).await;
+    let laptop = people.device(LAPTOP, &[people.key(CAROL)]).await;
+    let key = &people.key(CAROL).0;
+    let false_one = forged(people.key(CAROL)).await.data_wire().unwrap();
+    let ask = async |dev: &Dev| {
+        let ask = InterestBuilder::new(n("/alice/admin/laptop/32=chan/x"))
+            .app_parameters(b"ask".to_vec())
+            .signature_time(clock());
+        dev.signer.sign_interest(ask).await.unwrap()
+    };
+    let hers = ask(&carols).await;
+    let held = || laptop.validator.cert_cache().all(key).len();
+    let refused = laptop.core.authenticate(&hers, &[false_one]).await;
+    assert_eq!(reason(refused), (NextStep::RetryLater, 130));
+    assert_eq!(held(), 0, "a stranger's certificate is kept");
+    let signer = laptop.core.authenticate(&hers, &carols.core.chain()).await;
+    assert_eq!(signer, Ok(people.key(CAROL).who()));
+
+    let hub = people.key("/carol/member/hub");
+    let watch = people.device("/carol/member/watch", &[hub]).await;
+    let false_one = forged(hub).await;
+    assert!(watch.validator.cert_cache().insert_unverified(false_one));
+    assert_eq!(watch.core.chain().len(), 1);
 }
 
 /// A device carries its certificate and those above it, and who lacks them believes it by them.

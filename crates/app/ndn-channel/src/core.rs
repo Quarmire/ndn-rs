@@ -43,7 +43,7 @@ pub struct Object {
     /// Where in the collection it lies, as its winning head says.
     pub path: Name,
     /// What stands of it.
-    pub stands: Standing,
+    pub stands: Arc<Standing>,
     /// Each of its heads removes it.
     pub removed: bool,
 }
@@ -205,6 +205,12 @@ pub(crate) mod table {
         /// The values opened without a fetch, and the fetches begun, by path.
         pub(crate) opened: Mutex<Vec<String>>,
         pub(crate) fetched: Mutex<Vec<String>>,
+        /// A fetch of this person's values takes 4 s.
+        pub(crate) slow: Mutex<Option<Name>>,
+        /// While set, a value is read when it lets one.
+        pub(crate) opens: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// While set, the question what stands where several objects lie comes to nothing.
+        pub(crate) fails: std::sync::atomic::AtomicBool,
         /// The most fetches at once, and how many there are.
         pub(crate) at_once: Mutex<(usize, usize)>,
         changed: Mutex<Option<Vec<(PolicyId, Name)>>>,
@@ -226,6 +232,9 @@ pub(crate) mod table {
                 values: Mutex::default(),
                 opened: Mutex::default(),
                 fetched: Mutex::default(),
+                slow: Mutex::default(),
+                opens: Mutex::default(),
+                fails: std::sync::atomic::AtomicBool::new(false),
                 at_once: Mutex::default(),
                 changed: Mutex::new(None),
             }
@@ -294,13 +303,13 @@ pub(crate) mod table {
                 Object {
                     oid: name.clone(),
                     path: path.parse().unwrap(),
-                    stands: Standing {
+                    stands: Arc::new(Standing {
                         version: all[0].clone(),
                         by: Name::from_components(device.components()[..1].iter().cloned()),
                         device,
                         heads: all.clone(),
                         omitted: 0,
-                    },
+                    }),
                     removed: heads.iter().all(|(_, _, value)| value.is_empty()),
                 }
             });
@@ -332,7 +341,12 @@ pub(crate) mod table {
 
         /// The value of this version of `path` is not here: `fails` fetches come to nothing.
         pub(crate) fn away(&self, p: &PolicyId, path: &str, nth: u8, fails: u32) {
-            let v = version(p, path, "/alice/laptop", nth);
+            self.away_of(p, path, "/alice/laptop", nth, fails);
+        }
+
+        /// The same of a version `device` wrote.
+        pub(crate) fn away_of(&self, p: &PolicyId, path: &str, device: &str, nth: u8, fails: u32) {
+            let v = version(p, path, device, nth);
             let mut values = self.values.lock();
             let held = values.entry(v.name().clone()).or_insert_with(|| Held {
                 bytes: Bytes::copy_from_slice(format!("v{nth}").as_bytes()),
@@ -494,13 +508,16 @@ pub(crate) mod table {
             oids: &'a [Name],
         ) -> CoreFuture<'a, Result<Option<Standing>, Refused>> {
             Box::pin(async move {
+                if self.fails.load(Ordering::Acquire) {
+                    return Err(refusal::undecided("the store is busy"));
+                }
                 let rows = self.rows.lock();
                 let Some(row) = rows.get(p).filter(|r| !r.hold) else {
                     return Ok(None);
                 };
                 let mut of: Vec<&Standing> = (oids.iter())
                     .filter_map(|oid| row.objects.get(oid))
-                    .map(|o| &o.stands)
+                    .map(|o| &*o.stands)
                     .collect();
                 of.sort_by_key(|s| std::cmp::Reverse(s.version.digest()));
                 Ok(of.first().map(|first| Standing {
@@ -525,9 +542,15 @@ pub(crate) mod table {
                         at_once.1 += 1;
                         at_once.0 = at_once.0.max(at_once.1);
                     }
-                    crate::rt::sleep(std::time::Duration::from_millis(10)).await;
+                    let slow = self.slow.lock().as_ref() == Some(&v.writer());
+                    let takes = if slow { 4_000 } else { 10 };
+                    crate::rt::sleep(std::time::Duration::from_millis(takes)).await;
                     self.at_once.lock().1 -= 1;
                 } else {
+                    let opens = self.opens.lock().clone();
+                    if let Some(opens) = opens {
+                        opens.acquire().await.unwrap().forget();
+                    }
                     self.opened.lock().push(path);
                 }
                 let mut values = self.values.lock();

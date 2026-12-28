@@ -256,6 +256,17 @@ impl Live {
         Some(Ok(()))
     }
 
+    /// The value of `version`, one a stream named among the `heads` of a path; it is fetched if it is
+    /// not here.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get`](Self::get) for who may not read here; `RetryLater` when nobody gave it.
+    pub async fn value(&self, version: &VersionName) -> Result<Bytes, Refused> {
+        self.hub.core.may_read(&self.policy).await?;
+        self.hub.core.value(&self.policy, version, true).await
+    }
+
     /// What stands under `what`, then every change of it and everything that is emitted there from
     /// now on, by this process and by every other sender of the collection. It is registered before
     /// this returns, so nothing after the call is lost.

@@ -7,27 +7,31 @@
 //!
 //! Locks are taken in this order: the table of shelves, a shelf's state, a stream's state.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_policy::{Changed, PolicyId};
 use ndn_refusal::{NextStep, Refused};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 use super::api::{Kept, Select};
 use super::core::{Core, Epoch, Object, Standing};
 use super::local::ReaderWaker;
-use super::rt::{self, Tasks};
+use super::rt::{self, Instant, Tasks};
 
-/// The most values of one collection fetched at once.
+/// The most values of one collection fetched at once, and the most of them one person wrote: what she
+/// wrote and nobody has does not take the places of what others did.
 const FETCHES: usize = 8;
+const FETCHES_OF_ONE: usize = 4;
 
 /// How long after a fetch that came to nothing the next is made: twice as long each time, up to the
 /// second.
@@ -109,7 +113,6 @@ impl Shelves {
 }
 
 /// The objects a shelf is still to read.
-#[derive(Clone)]
 pub(crate) enum Owed {
     All,
     These(BTreeSet<Name>),
@@ -143,7 +146,8 @@ impl Owed {
 /// A path at which objects lie.
 #[derive(Default)]
 struct Place {
-    oids: BTreeSet<Name>,
+    /// Each once; usually one.
+    oids: Vec<Name>,
     /// `None` until it is known which of several objects stands.
     stands: Option<Arc<Standing>>,
 }
@@ -155,13 +159,85 @@ struct ShelfState {
     /// The objects of which the path could not be read, though they stand: what is missing moves the
     /// epoch when it comes.
     later: BTreeSet<Name>,
+    /// The paths of several objects of which it is not known which stands.
+    unranked: BTreeSet<Name>,
     /// The epoch at which this person's right to read was last known.
     looked: Option<u64>,
     objects: HashMap<Name, Object>,
     at: BTreeMap<Name, Place>,
     readers: Vec<Arc<Reader>>,
-    /// The versions whose value is being fetched.
+    /// The versions whose value is to be fetched, and those the fetching task was not told of yet.
     fetching: HashSet<Name>,
+    fetch: Vec<Want>,
+    /// The fetching task runs: it does while there is any.
+    fetches: bool,
+}
+
+/// A value that is not here.
+struct Want {
+    path: Name,
+    version: VersionName,
+    /// How long after the next failure it is fetched again, unless something moves before.
+    pause: Duration,
+    /// When it is fetched; `None`: now.
+    at: Option<Instant>,
+}
+
+/// The values one person wrote that are to be fetched.
+struct Writer {
+    person: Name,
+    running: usize,
+    waits: VecDeque<Want>,
+}
+
+/// What is to be fetched, by who wrote it: each has a turn.
+#[derive(Default)]
+struct Fetches(VecDeque<Writer>);
+
+impl Fetches {
+    fn add(&mut self, want: Want) {
+        let person = want.version.writer();
+        match self.0.iter_mut().find(|w| w.person == person) {
+            Some(writer) => writer.waits.push_back(want),
+            None => self.0.push_back(Writer {
+                person,
+                running: 0,
+                waits: VecDeque::from([want]),
+            }),
+        }
+    }
+
+    /// The next to be fetched at `now`; [`Self::done`] gives its place back.
+    fn take(&mut self, now: Instant) -> Option<Want> {
+        for _ in 0..self.0.len() {
+            let mut writer = self.0.pop_front()?;
+            let due = |want: &Want| want.at.is_none_or(|at| at <= now);
+            let next = (writer.running < FETCHES_OF_ONE)
+                .then(|| writer.waits.iter().position(due))
+                .flatten()
+                .and_then(|at| writer.waits.remove(at));
+            writer.running += usize::from(next.is_some());
+            self.0.push_back(writer);
+            if next.is_some() {
+                return next;
+            }
+        }
+        None
+    }
+
+    fn done(&mut self, of: &VersionName) {
+        let person = of.writer();
+        if let Some(at) = self.0.iter().position(|w| w.person == person) {
+            self.0[at].running -= 1;
+            if self.0[at].running == 0 && self.0[at].waits.is_empty() {
+                self.0.remove(at);
+            }
+        }
+    }
+
+    fn all(&mut self) -> impl Iterator<Item = &mut Want> {
+        self.0.iter_mut().flat_map(|w| &mut w.waits)
+    }
 }
 
 /// What is kept in one collection.
@@ -172,7 +248,8 @@ pub(crate) struct Shelf {
     /// Held while the table is brought up to date: one after the other.
     turn: tokio::sync::Mutex<()>,
     st: Mutex<ShelfState>,
-    fetches: Semaphore,
+    /// Told when something is to be fetched.
+    wanting: Notify,
 }
 
 impl Shelf {
@@ -186,13 +263,16 @@ impl Shelf {
                 open: false,
                 owed: Owed::All,
                 later: BTreeSet::new(),
+                unranked: BTreeSet::new(),
                 looked: None,
                 objects: HashMap::new(),
                 at: BTreeMap::new(),
                 readers: Vec::new(),
                 fetching: HashSet::new(),
+                fetch: Vec::new(),
+                fetches: false,
             }),
-            fetches: Semaphore::new(FETCHES),
+            wanting: Notify::new(),
         }
     }
 
@@ -216,7 +296,7 @@ impl Shelf {
             if moved {
                 let later = std::mem::take(&mut st.later);
                 st.owed.join(Owed::These(later));
-            } else if st.owed.is_none() {
+            } else if st.owed.is_none() && st.unranked.is_empty() {
                 return false;
             }
             moved
@@ -237,18 +317,21 @@ impl Shelf {
         }
         // Nothing owed still asks whether the collection is on hold.
         let owed = std::mem::take(&mut self.st.lock().owed);
-        let of: Option<Vec<Name>> = match &owed {
+        let of: Option<Vec<Name>> = match owed {
             Owed::All => None,
-            Owed::These(these) => Some(these.iter().cloned().collect()),
+            Owed::These(these) => Some(these.into_iter().collect()),
         };
         match self.core.objects(&self.policy, of.as_deref()).await {
             Ok(Some(found)) => {
-                let paths = self.place(of, found.objects, found.later);
-                self.settle(paths).await;
+                let mut paths = self.place(of, found.objects, found.later);
+                paths.append(&mut self.st.lock().unranked);
+                again |= self.settle(paths).await;
                 let mut st = self.st.lock();
-                st.open = true;
-                for reader in &st.readers {
-                    reader.begin(&st.at);
+                // One that came while it was open began at once.
+                if !std::mem::replace(&mut st.open, true) {
+                    for reader in &st.readers {
+                        reader.begin(&st.at);
+                    }
                 }
                 again
             }
@@ -261,7 +344,10 @@ impl Shelf {
             }
             Err(why) => {
                 tracing::debug!(policy = %self.policy.pid, "what is kept cannot be read: {}", why.why);
-                self.st.lock().owed.join(owed);
+                self.st.lock().owed.join(match of {
+                    None => Owed::All,
+                    Some(these) => Owed::These(these.into_iter().collect()),
+                });
                 true
             }
         }
@@ -297,7 +383,9 @@ impl Shelf {
                 _ => {}
             }
             let place = st.at.entry(object.path.clone()).or_default();
-            place.oids.insert(object.oid.clone());
+            if !place.oids.contains(&object.oid) {
+                place.oids.push(object.oid.clone());
+            }
             paths.insert(object.path.clone());
             st.objects.insert(object.oid.clone(), object);
         }
@@ -310,29 +398,33 @@ impl Shelf {
         paths
     }
 
-    /// Find what stands at each of `paths` and tell the streams where it is something else.
-    async fn settle(&self, paths: BTreeSet<Name>) {
+    /// Find what stands at each of `paths` and tell the streams where it is something else. Whether
+    /// some of it is not known yet.
+    async fn settle(&self, paths: BTreeSet<Name>) -> bool {
+        let mut again = false;
         for path in paths {
-            let of: Vec<Object> = {
+            let of: Vec<(Name, Arc<Standing>)> = {
                 let st = self.st.lock();
                 let oids = st.at.get(&path).into_iter().flat_map(|place| &place.oids);
                 let all: Vec<&Object> = oids.filter_map(|oid| st.objects.get(oid)).collect();
                 // A removed object counts only where every one is.
                 let removed = all.iter().all(|o| o.removed);
                 let count = |o: &&&Object| removed || !o.removed;
-                all.iter().filter(count).map(|o| (*o).clone()).collect()
+                (all.iter().filter(count))
+                    .map(|o| (o.oid.clone(), Arc::clone(&o.stands)))
+                    .collect()
             };
             let stands = match of.as_slice() {
                 [] => None,
-                [one] => Some(one.stands.clone()),
-                several => {
-                    let oids: Vec<Name> = several.iter().map(|o| o.oid.clone()).collect();
+                [(_, one)] => Some(Arc::clone(one)),
+                _ => {
+                    let oids: Vec<Name> = of.into_iter().map(|(oid, _)| oid).collect();
                     match self.core.together(&self.policy, &oids).await {
-                        Ok(Some(stands)) => Some(stands),
-                        // They moved meanwhile: the change that says so is on its way.
+                        Ok(Some(stands)) => Some(Arc::new(stands)),
+                        // They moved meanwhile, or could not be read.
                         Ok(None) | Err(_) => {
-                            let mut st = self.st.lock();
-                            oids.into_iter().for_each(|oid| st.owed.add(oid));
+                            self.st.lock().unranked.insert(path);
+                            again = true;
                             continue;
                         }
                     }
@@ -344,12 +436,13 @@ impl Shelf {
                 if (place.stands.as_deref()).is_some_and(|old| old.heads == stands.heads) {
                     continue;
                 }
-                place.stands = Some(Arc::new(stands));
+                place.stands = Some(stands);
             }
             for reader in &st.readers {
                 reader.changed(&path);
             }
         }
+        again
     }
 
     /// What the stream `reader` is to be told next.
@@ -364,7 +457,7 @@ impl Shelf {
         {
             let stands = st.at.get(&path).and_then(|place| place.stands.as_ref());
             match (stands, r.told.get(&path)) {
-                (Some(stands), Some(told)) if stands.heads == *told => {}
+                (Some(stands), Some(told)) if stands.heads == told.heads => {}
                 (Some(stands), _) => return Next::Read(path, Arc::clone(stands)),
                 (None, Some(_)) => {
                     r.told.remove(&path);
@@ -383,16 +476,20 @@ impl Shelf {
         &self,
         reader: &Reader,
         path: Name,
-        stands: &Standing,
+        stands: &Arc<Standing>,
         value: Bytes,
     ) -> Option<Kept> {
         let st = self.st.lock();
         let mut r = reader.st.lock();
         if !st.open {
             r.changed.insert(path);
+            if matches!(r.first, First::Until(_)) {
+                // What was told of the first values is no longer in `changed`.
+                r.after = None;
+            }
             return None;
         }
-        r.told.insert(path.clone(), stands.heads.clone());
+        r.told.insert(path.clone(), Arc::clone(stands));
         Some(Kept {
             path,
             value: Some(value),
@@ -418,60 +515,115 @@ impl Shelf {
         let Some(stands) = st.at.get(path).and_then(|place| place.stands.as_ref()) else {
             return false;
         };
-        stands.version == *v
-            && (st.readers.iter())
-                .any(|r| r.what.matches(path) && r.st.lock().told.get(path) != Some(&stands.heads))
+        let untold =
+            |r: &Reader| (r.st.lock().told.get(path)).is_none_or(|told| told.heads != stands.heads);
+        stands.version == *v && (st.readers.iter()).any(|r| r.what.matches(path) && untold(r))
     }
 
-    /// The value of `v`, which stands at `path`, is not here: fetch it, again and again for as long as
-    /// somebody is to be told of it, and then tell them.
-    pub(crate) fn fetch(self: &Arc<Self>, tasks: &Arc<Tasks>, path: Name, v: VersionName) {
-        if !self.st.lock().fetching.insert(v.name().clone()) {
-            return;
-        }
-        let shelf = Arc::clone(self);
-        tasks.spawn(async move {
-            let (mut moved, mut pause) = (shelf.core.moved(), FETCH_AGAIN);
-            let mut never = false;
-            while shelf.wanted(&path, &v) {
-                let got = {
-                    let Ok(_place) = shelf.fetches.acquire().await else {
-                        return;
-                    };
-                    if !shelf.wanted(&path, &v) {
-                        break;
-                    }
-                    moved.borrow_and_update();
-                    shelf.core.value(&shelf.policy, &v, true).await
-                };
-                match got {
-                    Err(why) if why.reason.next() == NextStep::RetryLater => {
-                        // A core that is gone tells nothing more: only the time counts then.
-                        let ticked = async {
-                            if moved.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        };
-                        let _ = rt::timeout(pause, ticked).await;
-                        pause = (pause * 2).min(FETCH_AGAIN_MAX);
-                    }
-                    Err(why) => {
-                        unreadable(&path, &v, &why);
-                        never = true;
-                        break;
-                    }
-                    Ok(_) => break,
-                }
-            }
-            let mut st = shelf.st.lock();
-            st.fetching.remove(v.name());
-            if never {
+    /// The value of `version`, which stands at `path`, is not here: fetch it, again and again for as
+    /// long as somebody is to be told of it, and then tell them. One task fetches all of a shelf's.
+    pub(crate) fn fetch(self: &Arc<Self>, tasks: &Arc<Tasks>, path: Name, version: VersionName) {
+        {
+            let mut st = self.st.lock();
+            if !st.fetching.insert(version.name().clone()) {
                 return;
             }
-            for reader in &st.readers {
-                reader.changed(&path);
+            st.fetch.push(Want {
+                path,
+                version,
+                pause: FETCH_AGAIN,
+                at: None,
+            });
+            if std::mem::replace(&mut st.fetches, true) {
+                self.wanting.notify_one();
+                return;
             }
-        });
+        }
+        tasks.spawn(Arc::clone(self).fetches());
+    }
+
+    async fn fetches(self: Arc<Self>) {
+        let mut moved = self.core.moved();
+        let (mut waits, mut running) = (Fetches::default(), FuturesUnordered::new());
+        // How often something moved: what failed while it did is fetched again at once.
+        let mut moves = 0u64;
+        // A core that is gone tells nothing more: only the time counts then.
+        let mut gone = false;
+        loop {
+            let now = Instant::now();
+            for want in std::mem::take(&mut self.st.lock().fetch) {
+                waits.add(want);
+            }
+            while running.len() < FETCHES
+                && let Some(want) = waits.take(now)
+            {
+                if self.wanted(&want.path, &want.version) {
+                    let (shelf, began) = (&self, moves);
+                    running.push(async move {
+                        let value = shelf.core.value(&shelf.policy, &want.version, true);
+                        let got = value.await.map(drop);
+                        (want, got, began)
+                    });
+                } else {
+                    waits.done(&want.version);
+                    self.fetched(&want, true);
+                }
+            }
+            // One that is due already waits for a place.
+            let next = waits
+                .all()
+                .filter_map(|want| want.at)
+                .filter(|at| *at > now)
+                .min();
+            {
+                let mut st = self.st.lock();
+                if st.fetching.is_empty() {
+                    st.fetches = false;
+                    return;
+                }
+            }
+            let time = async {
+                match next {
+                    Some(at) => rt::sleep(at.saturating_duration_since(now)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                Some((mut want, got, began)) = running.next() => {
+                    waits.done(&want.version);
+                    match got {
+                        Err(why) if why.reason.next() == NextStep::RetryLater => {
+                            want.at = (began == moves).then(|| Instant::now() + want.pause);
+                            want.pause = (want.pause * 2).min(FETCH_AGAIN_MAX);
+                            waits.add(want);
+                        }
+                        Err(why) => {
+                            unreadable(&want.path, &want.version, &why);
+                            self.fetched(&want, false);
+                        }
+                        Ok(()) => self.fetched(&want, true),
+                    }
+                }
+                came = moved.changed(), if !gone => {
+                    gone = came.is_err();
+                    if !gone {
+                        moves += 1;
+                        waits.all().for_each(|want| want.at = None);
+                    }
+                }
+                () = self.wanting.notified() => {}
+                () = time => {}
+            }
+        }
+    }
+
+    /// Nothing more is done for `want`; `tell`: who reads its path looks again.
+    fn fetched(&self, want: &Want, tell: bool) {
+        let mut st = self.st.lock();
+        st.fetching.remove(want.version.name());
+        for reader in st.readers.iter().filter(|_| tell) {
+            reader.changed(&want.path);
+        }
     }
 }
 
@@ -482,7 +634,7 @@ pub(crate) fn unreadable(path: &Name, v: &VersionName, why: &Refused) {
 
 fn take_from(at: &mut BTreeMap<Name, Place>, path: &Name, oid: &Name) {
     if let Some(place) = at.get_mut(path) {
-        place.oids.remove(oid);
+        place.oids.retain(|held| held != oid);
         if place.oids.is_empty() {
             at.remove(path);
         }
@@ -515,8 +667,8 @@ struct ReaderState {
     /// The path looked at last: the turn goes round.
     after: Option<Name>,
     first: First,
-    /// The heads told of each path at which something stands.
-    told: HashMap<Name, Vec<VersionName>>,
+    /// What was told of each path at which something stands.
+    told: HashMap<Name, Arc<Standing>>,
     ended: Option<Refused>,
 }
 
@@ -574,6 +726,12 @@ impl Reader {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        let st = self.st.lock();
+        (st.changed.len(), st.told.len())
+    }
+
     pub(crate) fn is_due(&self) -> bool {
         self.due.load(Ordering::Acquire)
     }
@@ -586,7 +744,19 @@ impl Reader {
     fn begin(&self, at: &BTreeMap<Name, Place>) {
         let mut st = self.st.lock();
         if matches!(st.first, First::Waits) {
-            st.changed = (at.keys().filter(|path| self.what.matches(path)).cloned()).collect();
+            st.changed = match &self.what {
+                Select::Path(path) => at
+                    .get_key_value(path)
+                    .map(|(k, _)| k.clone())
+                    .into_iter()
+                    .collect(),
+                // What begins with the same components is one run in the order of names.
+                Select::Prefix(prefix) => (at.range(prefix.clone()..))
+                    .map(|(path, _)| path)
+                    .take_while(|path| path.has_prefix(prefix))
+                    .cloned()
+                    .collect(),
+            };
             // With nothing there it is over at the first look.
             st.first = First::Until(st.changed.last().cloned().unwrap_or_else(Name::root));
         }

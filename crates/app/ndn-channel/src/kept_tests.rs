@@ -172,7 +172,9 @@ async fn a_path_is_told_once_as_it_is_now() {
     }
     solo.put("/a", 252, "last");
     after(10).await;
+    assert_eq!(items.kept_sizes(), (1, 0), "one path waits");
     assert_eq!(told(&mut items), ["/a holds last"]);
+    assert_eq!(items.kept_sizes(), (0, 1));
     // The same again, and a look at everything, tell nothing.
     solo.put("/a", 252, "last");
     after(10).await;
@@ -378,6 +380,121 @@ async fn a_fetch_that_fails_is_made_again() {
     let ended = core.fetched.lock().len();
     after(600_000).await;
     assert_eq!(core.fetched.lock().len(), ended);
+}
+
+/// Somebody's values that take long, or never come, hold up nobody else's.
+#[tokio::test(start_paused = true)]
+async fn one_writers_values_do_not_hold_up_anothers() {
+    let solo = Solo::new().await;
+    let core = &solo.peer.core;
+    *core.slow.lock() = Some(n("/mallory"));
+    for i in 0..100 {
+        let path = format!("/m/{i}");
+        core.away_of(&policy(), &path, "/mallory/x", 1, 1_000);
+        solo.stand(&path, &path, &[("/mallory/x", 1, "v")]);
+    }
+    let mut items = solo.all().await;
+    assert!(told(&mut items).is_empty());
+    after(1_000).await;
+    for i in 0..20 {
+        core.away(&policy(), &format!("/a/{i}"), 1, 0);
+        solo.put(&format!("/a/{i}"), 1, "v");
+    }
+    after(10).await;
+    assert!(told(&mut items).is_empty());
+    after(200).await;
+    assert_eq!(told(&mut items).len(), 20);
+    assert!(core.at_once.lock().0 <= 8);
+}
+
+/// A hold begins while the first of the values is read: when it ends they are given from there on,
+/// in order, and before what is emitted.
+#[tokio::test(start_paused = true)]
+async fn a_hold_in_the_middle_of_the_first_values_keeps_their_order() {
+    let solo = Solo::new().await;
+    let core = &solo.peer.core;
+    for path in ["/a", "/b", "/c"] {
+        solo.put(path, 1, "v");
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    *core.opens.lock() = Some(Arc::clone(&gate));
+    let mut items = solo.all().await;
+    assert_eq!(told(&mut items), ["/a holds v"], "/b is being read");
+    core.hold(&policy(), true);
+    after(10).await;
+    gate.add_permits(100);
+    assert!(told(&mut items).is_empty());
+    solo.emit("/m", "live", Mode::Reliable).await;
+    core.hold(&policy(), false);
+    after(10).await;
+    let got = told(&mut items);
+    assert_eq!(got[..2], ["/b holds v", "/c holds v"], "{got:?}");
+    assert_eq!(got.len(), 3);
+}
+
+/// Counts how often a reader is woken.
+#[derive(Default)]
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A change wakes who reads its path and nobody else.
+#[tokio::test(start_paused = true)]
+async fn a_change_elsewhere_wakes_nobody() {
+    let solo = Solo::new().await;
+    solo.put("/x", 1, "x");
+    let mut items = solo.get(Select::Path(n("/x"))).await;
+    assert_eq!(told(&mut items), ["/x holds x"]);
+    let wakes = Arc::new(Wakes::default());
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(items.poll_next_unpin(&mut cx).is_pending());
+    for i in 0..10 {
+        solo.put("/y", i, "y");
+        after(10).await;
+    }
+    let woken = || wakes.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(woken(), 0);
+    solo.put("/x", 2, "x");
+    after(10).await;
+    assert_eq!(woken(), 1);
+}
+
+/// What stands where two objects lie could not be read: it is asked again soon though nothing moves.
+#[tokio::test(start_paused = true)]
+async fn what_could_not_be_ranked_is_asked_again() {
+    let solo = Solo::new().await;
+    solo.stand("/x", "/a", &[("/alice/laptop", 5, "x")]);
+    let mut items = solo.all().await;
+    assert_eq!(told(&mut items), ["/a holds x"]);
+    let fails = &solo.peer.core.fails;
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    solo.stand("/y", "/a", &[("/alice/laptop", 9, "y")]);
+    after(100).await;
+    assert!(told(&mut items).is_empty());
+    fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    after(2_500).await;
+    assert_eq!(told(&mut items), ["/a holds y"]);
+}
+
+/// Any version a stream named can be read, not only the one it showed.
+#[tokio::test(start_paused = true)]
+async fn the_value_of_another_head_can_be_read() {
+    let solo = Solo::new().await;
+    let core = &solo.peer.core;
+    let heads = [("/bob/phone", 7, "his"), ("/alice/laptop", 3, "mine")];
+    solo.stand("/a", "/a", &heads);
+    let mut items = solo.all().await;
+    let shown = kept(&mut items).await;
+    let other = solo.peer.live.value(&shown.heads[1]).await.unwrap();
+    assert_eq!(other, "mine");
+    core.bar(&policy(), Some(not_a_reader()));
+    let refused = solo.peer.live.value(&shown.heads[1]).await;
+    assert_eq!(refused.unwrap_err(), not_a_reader());
 }
 
 /// A value nobody has whole for ever is not asked for again until something else stands there.
