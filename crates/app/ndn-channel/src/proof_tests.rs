@@ -20,7 +20,7 @@ use crate::ring::frame_hash;
 use crate::rt::Instant;
 use crate::rx::{Delivery, Dropped};
 use crate::sessions::EndReason;
-use crate::verify::{UNCOVERED_FRAMES, UNCOVERED_OCTETS};
+use crate::verify::{UNCOVERED_FRAMES, UNCOVERED_OCTETS, UNVERIFIED_MAX};
 use crate::wire::{Bind, ChannelMode};
 
 const D: SideClass = SideClass::Datagram;
@@ -33,6 +33,15 @@ const MODES: [ChannelMode; 3] = [
     ChannelMode::Reliable,
     ChannelMode::Window,
 ];
+
+/// While the forwarder waits for a slow program the sender's proofs wait too: it gives that program
+/// up, and the next checkpoint leaves, before the other listeners give the sender up.
+#[test]
+fn a_slow_program_is_given_up_before_its_sender_is() {
+    use ndn_engine::side::{LOCAL_HOLD_MAX, room_backoff};
+    let silent = LOCAL_HOLD_MAX + room_backoff(u32::MAX) + checkpoint::CHECKPOINT_DEFAULT;
+    assert!(silent * 5 / 4 < UNVERIFIED_MAX, "{silent:?}");
+}
 
 /// The lane a mode's messages take.
 fn lane(mode: ChannelMode) -> SideClass {

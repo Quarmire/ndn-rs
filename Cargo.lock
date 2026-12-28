@@ -1622,6 +1622,7 @@ dependencies = [
  "hkdf 0.13.0",
  "ndn-access",
  "ndn-app",
+ "ndn-engine",
  "ndn-notice",
  "ndn-object",
  "ndn-packet",

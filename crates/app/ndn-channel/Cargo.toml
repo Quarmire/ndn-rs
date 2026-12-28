@@ -73,6 +73,8 @@ chacha20poly1305  = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# How long its forwarder waits for a slow program (`proof_tests`).
+ndn-engine  = { workspace = true }
 # A real data core for `LocalCore`'s cases: its stores, and each person's key file.
 ndn-sync    = { workspace = true }
 tempfile    = "3.20"
