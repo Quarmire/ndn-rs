@@ -15,13 +15,13 @@ use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 use crate::ledger::{LocalLedger, key_digest};
-use crate::net::Net;
+use crate::net::{Net, REPLY_MAX};
 use crate::pieces::{Assembler, Piece, PieceError, Pieces, join, split};
 use crate::refusal;
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
     Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
-    VALUE_MAX, VERSION_NAME_MAX, VersionName, decode_object, encode_object, keyword_of,
+    VALUE_MAX, VERSION_NAME_MAX, VersionName, check_path, decode_object, encode_object, keyword_of,
     object_prefix, read_version, sha256, version_digest, version_name,
 };
 
@@ -66,6 +66,9 @@ pub struct Draft {
     /// The claim on this draft's stream: this key's digest, the policy's `pid`, a lane.
     pub claim: Claim,
     pub value: Value,
+    /// A sealed version's path, sealed (`O_PATH`); `None` for a plain one, whose name is its
+    /// path.
+    pub path: Option<Bytes>,
 }
 
 /// What `admit` came to.
@@ -384,6 +387,14 @@ impl Objects {
             _ => {}
         }
         let sealed = matches!(d.value, Value::Sealed { .. });
+        if let Some(path) = &d.path {
+            if !sealed {
+                return Err(refusal::malformed(
+                    "a draft that is not sealed gives a sealed path; its path is its name",
+                ));
+            }
+            check_path(path)?;
+        }
         let mut new_root = None;
         let oid = if sealed {
             self.sealed_oid(&d)?
@@ -453,7 +464,11 @@ impl Objects {
             parents: d.parents.iter().map(|p| p.name().clone()).collect(),
             policy: d.policy.map(|p| p.name().clone()),
             value: match acl {
-                Some(acl) => Carried::Sealed { acl, body },
+                Some(acl) => Carried::Sealed {
+                    acl,
+                    body,
+                    path: d.path,
+                },
                 None => Carried::Plain(body),
             },
             pieces,
@@ -620,6 +635,13 @@ impl Objects {
                 let b = builders.pop().unwrap_or_else(|| unreachable!());
                 vec![self.inner.signer.sign(b).await?]
             };
+            // Only a path is held to one packet: it is what a version can do without.
+            let sealed_at = |r: &Ready| matches!(&r.value, Carried::Sealed { path: Some(_), .. });
+            if let Some((_, w)) =
+                (ready.iter().zip(&signed)).find(|(r, w)| sealed_at(r) && w.len() > REPLY_MAX)
+            {
+                return Err(refusal::path_too_long(w.len(), REPLY_MAX));
+            }
             // Pieces first: content-addressed, so a kill before the versions leaves a
             // recorded version's value whole (L7).
             let pieces: Vec<Piece> = ready
@@ -813,11 +835,13 @@ impl Objects {
             Carried::Sealed {
                 acl,
                 body: Body::Inline(ct),
+                ..
             } => return Ok(Value::Sealed { acl, ct }),
             Carried::Plain(Body::Blob(b)) => (b, None),
             Carried::Sealed {
                 acl,
                 body: Body::Blob(b),
+                ..
             } => (b, Some(acl)),
         };
         let envelope = v.name().clone().append_implicit_digest(sha256(&wire));

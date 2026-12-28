@@ -361,6 +361,7 @@ async fn ar2_a_list_recorded_after_its_packet_is_readmitted() {
                 policy: Some(pv.clone()),
                 claim,
                 value: ndn_object::Value::Plain(bytes::Bytes::from_static(b"no packet")),
+                path: None,
             })
             .await
             .unwrap();

@@ -71,6 +71,18 @@ pub(crate) fn name_too_long(is: usize, max: usize) -> Refused {
     )
 }
 
+/// `FixRequest` 5: a version that its path makes longer than one packet.
+pub(crate) fn path_too_long(is: usize, max: usize) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        5,
+        format!(
+            "with its path the version has {is} octets, over the {max} of one packet; name fewer \
+             parents, or a shorter path"
+        ),
+    )
+}
+
 /// `FixRequest` 5: malformed `OBJECT`, version Name or piece.
 pub(crate) fn malformed(why: impl std::fmt::Display) -> Refused {
     refused(

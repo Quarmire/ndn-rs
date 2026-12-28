@@ -157,6 +157,7 @@ async fn pw1_round_trip_inline_and_in_pieces_and_every_bound() {
                 policy: None,
                 claim,
                 value: Value::Plain(wire.clone()),
+                path: None,
             })
             .await
             .unwrap();
@@ -597,6 +598,7 @@ async fn pw2_owner_writer_and_entry_rules() {
             policy: None,
             claim: claim.clone(),
             value: Value::Plain(base.encode()),
+            path: None,
         })
         .await
         .unwrap();

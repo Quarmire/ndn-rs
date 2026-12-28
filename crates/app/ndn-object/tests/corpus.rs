@@ -132,6 +132,7 @@ async fn c1_frozen_envelopes() {
             policy: None,
             claim: lane0,
             value: Value::Plain(Bytes::from_static(b"corpus policy")),
+            path: None,
         })
         .await
         .unwrap();
@@ -144,6 +145,7 @@ async fn c1_frozen_envelopes() {
             policy: Some(pol.clone()),
             claim: lane1,
             value: Value::Plain(Bytes::from(blob)),
+            path: None,
         })
         .await
         .unwrap();

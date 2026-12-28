@@ -357,6 +357,13 @@ impl CertCache {
         )
     }
 
+    /// Every certificate vouched for under `name` (see [`get`](Self::get)), valid now or not, in
+    /// no particular order: a lookup in what is held, never a fetch. For a caller that follows
+    /// a key's issuers by a clock of its own.
+    pub fn vouched(&self, name: &Name) -> Vec<Certificate> {
+        self.all_by_kind(name).0
+    }
+
     /// The certificates `name` resolves to, each with whether it is vouched
     /// for.
     fn matching(&self, name: &Name) -> impl Iterator<Item = (Certificate, bool)> + '_ {

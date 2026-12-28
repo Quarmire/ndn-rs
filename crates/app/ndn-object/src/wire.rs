@@ -29,6 +29,8 @@ pub const O_INLINE: u64 = 0x0871;
 pub const O_BLOB: u64 = 0x0873;
 /// `O_SEALED`: the ACL version `Name` TLV, then one `O_INLINE` or `O_BLOB` of ciphertext.
 pub const O_SEALED: u64 = 0x0875;
+/// `O_PATH`: a sealed version's path, sealed under the same list version, after `O_SEALED`.
+pub const O_PATH: u64 = 0x0876;
 /// `O_BATCH`: registered for the agent face's `put_many` (stage 7); never encoded here.
 pub const O_BATCH: u64 = 0x0877;
 
@@ -274,11 +276,16 @@ pub(crate) enum Body {
     Blob(Blob),
 }
 
-/// What a version carries: a plain value, or a sealed one with its ACL version.
+/// What a version carries: a plain value, or a sealed one with its ACL version and, sealed under
+/// the same one, its path (`O_PATH`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Carried {
     Plain(Body),
-    Sealed { acl: Name, body: Body },
+    Sealed {
+        acl: Name,
+        body: Body,
+        path: Option<Bytes>,
+    },
 }
 
 impl Carried {
@@ -354,13 +361,29 @@ pub(crate) fn encode_object(o: &Object) -> Bytes {
         }
         match &o.value {
             Carried::Plain(b) => write_body(w, b),
-            Carried::Sealed { acl, body } => w.write_nested(O_SEALED, |w| {
-                w.write_tlv(tlv_type::NAME, &name_value(acl));
-                write_body(w, body);
-            }),
+            Carried::Sealed { acl, body, path } => {
+                w.write_nested(O_SEALED, |w| {
+                    w.write_tlv(tlv_type::NAME, &name_value(acl));
+                    write_body(w, body);
+                });
+                if let Some(p) = path {
+                    w.write_tlv(O_PATH, p);
+                }
+            }
         }
     });
     w.finish()
+}
+
+/// A sealed path is nonce (12) ‖ tag (16) ‖ 32 to 288 octets in steps of 32.
+pub(crate) fn check_path(path: &[u8]) -> Result<(), Refused> {
+    let n = path.len();
+    if (60..=316).contains(&n) && (n - 28).is_multiple_of(32) {
+        return Ok(());
+    }
+    Err(refusal::malformed(format_args!(
+        "O_PATH has {n} octets, which no sealed path has"
+    )))
 }
 
 /// The TLV-VALUE of a Name TLV.
@@ -442,11 +465,14 @@ fn read_sealed(v: Bytes) -> Result<Carried, Refused> {
             "O_SEALED holds more than its ACL and one value",
         ));
     }
-    Ok(Carried::Sealed { acl, body })
+    // Its path, if any, stands after it.
+    let path = None;
+    Ok(Carried::Sealed { acl, body, path })
 }
 
 /// Decode a version's Content: exactly one `OBJECT`, fields in order, unknown even fields
-/// skipped, unknown odd ones `Upgrade` 1, anything else malformed (`FixRequest` 5).
+/// skipped, unknown odd ones `Upgrade` 1, anything else malformed (`FixRequest` 5). `O_PATH`
+/// stands only after `O_SEALED`.
 pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
     let mut outer = TlvReader::new(content.clone());
     let (t, v) = outer.read_tlv().map_err(tlv_err)?;
@@ -456,8 +482,9 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
     let mut r = TlvReader::new(v);
     let (mut kind, mut policy, mut wseq, mut wprev, mut value) = (None, None, None, None, None);
     let mut parents = Vec::new();
-    // Stages in field order: KIND 0, PARENT 1, POLICY 2, WSEQ 3, WPREV 4, the value 5.
+    // Stages in field order: KIND 0, PARENT 1, POLICY 2, WSEQ 3, WPREV 4, the value 5, PATH 6.
     let mut stage = 0u8;
+    let mut path = None;
     while !r.is_empty() {
         let (t, v) = r.read_tlv().map_err(tlv_err)?;
         let at = match t {
@@ -467,6 +494,7 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
             O_WSEQ => 3,
             O_WPREV => 4,
             O_INLINE | O_BLOB | O_SEALED => 5,
+            O_PATH => 6,
             t if t % 2 == 0 => continue,
             t => return Err(unknown(t, "OBJECT")),
         };
@@ -521,6 +549,12 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
                     return Err(twice());
                 }
             }
+            O_PATH => {
+                check_path(&v)?;
+                if path.replace(v).is_some() {
+                    return Err(twice());
+                }
+            }
             _ => {
                 if value.replace(Carried::Plain(read_body(t, v)?)).is_some() {
                     return Err(twice());
@@ -532,7 +566,16 @@ pub(crate) fn decode_object(content: &Bytes) -> Result<Object, Refused> {
     let kind = kind.ok_or_else(|| missing("O_KIND"))?;
     keyword_of(kind)?;
     let (signer, lane, seq) = wseq.ok_or_else(|| missing("O_WSEQ"))?;
-    let value = value.ok_or_else(|| missing("value"))?;
+    let mut value = value.ok_or_else(|| missing("value"))?;
+    match &mut value {
+        Carried::Sealed { path: at, .. } => *at = path,
+        Carried::Plain(_) if path.is_some() => {
+            return Err(refusal::malformed(
+                "a version that is not sealed carries an O_PATH; its path is its name",
+            ));
+        }
+        Carried::Plain(_) => {}
+    }
     match (&policy, kind) {
         (None, k) if k != KIND_POL => {
             return Err(missing("O_POLICY (only a pol version names none)"));
@@ -628,6 +671,8 @@ pub struct Envelope {
     /// The payload's size and SHA-256 when the value is in pieces (`O_BLOB`, plain or
     /// sealed); `None` for an inline value.
     pub blob: Option<(u64, [u8; 32])>,
+    /// `O_PATH` of a sealed version: its path, sealed; opened by who opens the value.
+    pub path: Option<Bytes>,
 }
 
 /// The Data, Name and `OBJECT` of a version copy: admissible, decoded, its `VersionDigest`
@@ -654,10 +699,10 @@ pub fn envelope(wire: &Bytes) -> Result<Envelope, Refused> {
         Body::Blob(b) => Some((b.size, b.payload)),
         Body::Inline(_) => None,
     };
-    let (inline, acl) = match o.value {
-        Carried::Plain(Body::Inline(b)) => (Some(b), None),
-        Carried::Plain(Body::Blob(_)) => (None, None),
-        Carried::Sealed { acl, .. } => (None, Some(acl)),
+    let (inline, acl, path) = match o.value {
+        Carried::Plain(Body::Inline(b)) => (Some(b), None, None),
+        Carried::Plain(Body::Blob(_)) => (None, None, None),
+        Carried::Sealed { acl, path, .. } => (None, Some(acl), path),
     };
     Ok(Envelope {
         name,
@@ -671,5 +716,6 @@ pub fn envelope(wire: &Bytes) -> Result<Envelope, Refused> {
         inline,
         acl,
         blob,
+        path,
     })
 }

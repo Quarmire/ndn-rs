@@ -19,7 +19,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
 ## 2. Wire
 
 A version Data's Content is exactly one `OBJECT` TLV. Its fields appear in the order below.
-Odd numbers are critical; the even numbers 0x0866–0x0876 are reserved for additive fields.
+Odd numbers are critical; the even numbers 0x0866–0x0874 are reserved for additive fields.
 
 | Type | Name | Value |
 |---|---|---|
@@ -33,19 +33,23 @@ Odd numbers are critical; the even numbers 0x0866–0x0876 are reserved for addi
 | 0x0871 | `O_INLINE` | the value, 0–1,024 octets |
 | 0x0873 | `O_BLOB` | exactly 72 octets: size u64 BE ‖ payload SHA-256 (32) ‖ implicit digest of the manifest root piece (32); 1,025 ≤ size ≤ 64 MiB |
 | 0x0875 | `O_SEALED` | a `Name` TLV (type 7, the ACL version), then exactly one `O_INLINE` or `O_BLOB` holding the ciphertext; nothing else |
+| 0x0876 | `O_PATH` | 0 or 1, after `O_SEALED` and only there; 60 to 316 octets, 28 more than a multiple of 32: the object's path, sealed ([access.md](access.md) §7). Even, so a program that doesn't know it skips it and keeps the envelope as it came |
 | 0x0877 | `O_BATCH` | registered for the agent face's `put_many` (stage 7); never encoded here |
 
 Decoding rules:
 
-1. Exactly one of `O_INLINE`, `O_BLOB`, `O_SEALED`, and it is the last known field.
+1. Exactly one of `O_INLINE`, `O_BLOB`, `O_SEALED`, and it is the last known field but for
+   `O_PATH`, which follows `O_SEALED`. A plain version's path is its name, so with it an
+   `O_PATH` is malformed.
 2. An unknown **even** type MAY appear anywhere among the top-level fields of `OBJECT` (not
    inside `O_SEALED`). The decoder skips it, and the Data is stored and served verbatim.
 3. An unknown **odd** type, or a reserved kind, is `Upgrade` 1.
 4. A field out of order, a field repeated beyond its count, a required field missing,
    trailing bytes, or a Content that is not exactly one `OBJECT` is `FixRequest` 5. So is an
    `O_INLINE` over 1,024 octets, more than 8 parents, a seq of 0, an `O_WSEQ` of another
-   length than 42 (stage 2's 10-octet form included), an `O_POLICY` on a `pol` version, or a
-   parent of another keyword, oid or (for `pol`) writer.
+   length than 42 (stage 2's 10-octet form included), an `O_POLICY` on a `pol` version, an
+   `O_PATH` anywhere else or of another length, or a parent of another keyword, oid or (for
+   `pol`) writer.
 5. The writer computes the `VersionDigest` over the Content as it encoded it. A reader
    recomputes it; a mismatch is `BadDigest` (`FixRequest` 3), and the version is not stored.
 
@@ -266,7 +270,8 @@ pub struct VersionName;  // parse(Name) -> Result<Self, Refused>, name(), writer
                          // root(), readable(), object_prefix(), pid(), digest(); Oid::pid()
 pub enum Value { Plain(Bytes), Sealed { acl: Name, ct: Bytes } }
 pub struct Draft { pub oid: Option<Oid>, pub kind: u64, pub parents: Vec<VersionName>,
-                   pub policy: Option<VersionName>, pub claim: Claim, pub value: Value }
+                   pub policy: Option<VersionName>, pub claim: Claim, pub value: Value,
+                   pub path: Option<Bytes> }    // O_PATH, already sealed; None for a plain one
 pub enum Admitted { New(VersionName), Same(VersionName), Equivocation(VersionName) }
 pub enum Alert { RolledBack { stream: StreamKey, reserved: u64, seen: u64 },
                  Equivocation { name: Name, first: [u8; 32], other: [u8; 32] } }
@@ -303,6 +308,8 @@ impl Objects {
 - A plain continuation names its parents and the same `oid`. A parent of another keyword or
   oid (or, for `pol`, another writer), or parents without an `oid`, are `FixRequest` 5.
 - A `pol` draft names its `oid` (its stream is its own `pid`) and no `policy`.
+- `path` with a plain value, or of a length no sealed path has, is `FixRequest` 5 before anything
+  is signed; so is a version that with its path would be over 8,800 octets.
 - `claim` is a live claim (`LocalLedger`, `StreamLedger::claim`) on the draft's stream: this
   key's digest, the `pid` of its `O_POLICY` (its own for `pol`), a lane. Any other stream is
   `FixRequest` 32, before the signer is called (L1).

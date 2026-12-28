@@ -400,6 +400,32 @@ with `oid` = `ObjectRoot` ‖ readable components.
   nothing moved) and assembles `Heads` in O(heads). `take_changed` (§2a) names the oids to read
   again. The valid set
   is memory only; a read after restart rebuilds it from the judged versions.
+- **H6 `heads_at(p, oids)`**: the heads of several objects ranked together as if they were one
+  (H2–H4 over all of them; each oid once, in any order), for whoever finds them at one path. This
+  layer reads no value, so it can't tell a removed object: its caller leaves those out.
+
+## 7a. Standing and authority
+
+- **`stands(signer) -> until`**: whether a key may act now, whatever the policy, and until when: the
+  first millisecond at which it no longer may (`u64::MAX`: no end is known). It needs all of:
+  the key isn't marked on this device; no source revokes it; its person's context makes it an
+  admin or member device's (`Trust::may_announce`); a certificate of that very public key, vouched
+  for, is valid now; and so is one of each issuer up to an anchor of the context, none of them
+  revoked. Of several chains the one that lasts longest counts. An issuer whose certificate isn't
+  held may be a revoked one: so it refuses once the context revokes anything, and else counts as
+  without an end. Refused: revoked, marked, an issuer revoked, a certificate ended `AskOwner` 38; no
+  writing device `AskOwner` 34; a certificate missing `RetryLater` 37, naming it. For what a key
+  signed and is kept, §2 and the cuts decide, not this.
+- **`authority(p)`** is a counter that only rises, readable without a lock. It has moved when `admit`
+  of a `pol`, `acl` or `key` version of `p` returns, before anybody judged it, and after every
+  judgement that changed which of these three kinds are in force or valid, or the hold. It
+  never moves for a data version, nor for another policy's. So whoever keeps an answer about `p`
+  (who may write, who may read) compares one number to know whether it may be another one; an answer
+  read between two equal numbers is of one state. Revocations and marks have counters of their own
+  (`Keyring::generation`, `SuspectMarks::epoch`). The generation by which verdicts are cached (A5) is
+  another number: a list or a packet admitted judges no version again.
+- **`changes()`** ticks whenever any policy's authority moved and whenever an object changed as
+  `take_changed` tells it, whether anybody takes it or not. Several may share one tick.
 
 ## 8. API
 
@@ -423,12 +449,17 @@ impl Policy {
     pub fn known(&self, v: &VersionName) -> bool;                                  // held, tombstoned or a verified Name
     pub async fn fetched(&self, name: &Name);                                      // a certificate or context came
     pub fn take_changed(&self) -> Changed;                                         // All | These(Vec<(PolicyId, Name)>)
+    pub fn authority(&self, p) -> Arc<AtomicU64>;                                  // §7a
+    pub fn changes(&self) -> watch::Receiver<u64>;                                 // §7a
+    pub fn queued_on(&self);                                                       // one tick more, of who fills a queue from take_changed
+    pub fn stands(&self, s: &Signer) -> Result<u64, Refused>;                      // §7a
     pub fn fetching(&self) -> Fetching;                                            // A2: before a fresh fetch of O's context …
     pub fn refreshed(&self, owner: &Name, began: &Fetching, version: u64) -> bool; // … and once it answered
     pub fn dismiss(&self, version: &Name);
     pub async fn body(&self, v: &VersionName) -> Result<PolicyBody, Refused>;
     pub async fn policy_heads(&self, p) -> Result<Vec<VersionName>, Refused>;
     pub async fn heads(&self, p, oid: &Name) -> Result<Heads, Refused>;
+    pub async fn heads_at(&self, p, oids: &[Name]) -> Result<Heads, Refused>;      // H6
     pub async fn members(&self, p) -> Result<Members, Refused>;
     pub async fn removed(&self, p) -> Result<BTreeSet<Name>, Refused>;  // members' `removed`, also during a hold
     pub fn signers(&self, p) -> Vec<Signer>;  // of its held versions, each key once
@@ -458,7 +489,8 @@ Name, clock)`). A device is `O`'s **root device** iff its own key Name has
 `KeyRole::ROOT_DEVICE` in `O`'s held trust context (`Trust::root_device(O)`; being an anchor
 does not count, and no certificate cache is read). `Trust::may_announce(signer)` = the context
 of its person lets the key sign that person's data versions: an admin or member device, never a
-guest or a node. `Trust::marked(digest)` reads the durable
+guest or a node. `Trust::certified_until(signer)` is `stands`' look at the certificates.
+`Trust::marked(digest)` reads the durable
 suspect mark's own digests (`SuspectMarks::suspected_digest`), so a restart keeps it. Records
 (`records`, local, never served) live under
 `/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone), `vset` (the
@@ -500,18 +532,18 @@ cache and what versions wait for are in memory.
 | all lanes live (ledger) | `RetryLater` 34 |
 | 16 live claims for this instance (ledger) | `RetryLater` 35 |
 | 4 open reservations (ledger) | `RetryLater` 36 |
-| a packet's signer not provable yet (`authenticate_packet`; names what to fetch) | `RetryLater` 37 |
+| a packet's signer, or that a key stands, not provable yet (`authenticate_packet`, `stands`; names what to fetch) | `RetryLater` 37 |
 | `change` while versions of the policy are or may come in force and none may be merged (A2) | `RetryLater` 38 |
 | `removal_cut` while the policy is on hold: no version of the person is decided, and the cut would keep none (C4) | `RetryLater` 39 |
 | claim lapsed (ledger) | `FixLocal` 32 |
 | stream exhausted (ledger) | `FixLocal` 33 |
 | revocation source unreadable | `FixLocal` 34 |
 | key not of `W`'s context | `AskOwner` 33 |
-| schema refuses the key for the Name | `AskOwner` 34 |
+| schema refuses the key for the Name, or lets it write nothing of its person's (`stands`) | `AskOwner` 34 |
 | named policy version not in force | `AskOwner` 35 |
 | oid outside the policy's scope | `AskOwner` 36 |
 | not a writer | `AskOwner` 37 |
-| key revoked, position outside its cut | `AskOwner` 38 |
+| key revoked, position outside its cut; a key that doesn't stand | `AskOwner` 38 |
 | writer removed, position outside the cut | `AskOwner` 39 |
 | sealed under a list the policy does not name (`OldList`, J1) | `AskOwner` 40 |
 | sealed under a policy with no list (J1) | `AskOwner` 41 |
@@ -558,6 +590,6 @@ Unit tests in `src/tests/` (wire pw1–pw2, judge pj1–pj8, authority pa1–pa8
 sticky removal ps1–ps4, cuts pk1–pk5, sources rv1–rv6, heads ph1–ph7 with proptest under fixed
 seeds; stage 4's pw3, pj9, pj10, pa58, pa59 in `sealed.rs`; stage 5's pa62–pa65 in
 `revoked.rs`, pc1–pc5 and pc7 in `changes.rs`, pc6 and pc8 in `lapse.rs`, pc9 (what waits, wakes
-and is kept at the edges of both) in `review.rs`) and the frozen corpus c1
-(`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2, ndf_6/ndf_7 halves) is stage 3
+and is kept at the edges of both) in `review.rs`; stage 6's pc10–pc12 in `standing.rs`) and the
+frozen corpus c1 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2, ndf_6/ndf_7 halves) is stage 3
 commit 7.

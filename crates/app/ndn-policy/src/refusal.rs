@@ -249,6 +249,79 @@ pub(crate) fn schema_refused(name: &Name, why: impl std::fmt::Display) -> Refuse
     )
 }
 
+/// `AskOwner` 34: a key whose person's trust context lets it write nothing of that person's.
+pub(crate) fn no_writing_device(key: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        34,
+        format!(
+            "{key} is no admin or member device of its person here; ask its person to enrol the \
+             device as one, or for the current trust context"
+        ),
+    )
+}
+
+/// `AskOwner` 38: a key its person revoked.
+pub(crate) fn key_revoked(key: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        38,
+        format!(
+            "{key} is revoked by its person's trust context; ask its person to enrol the device \
+             with a new key"
+        ),
+    )
+}
+
+/// `AskOwner` 38: a key this device marks as suspected.
+pub(crate) fn key_suspected(key: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        38,
+        format!(
+            "{key} is marked as suspected on this device; ask its person whether it is safe, then \
+             unmark it, or wait for the device's new key"
+        ),
+    )
+}
+
+/// `AskOwner` 38: a key certified under one its person revoked.
+pub(crate) fn issuer_revoked(key: &Name, issuer: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        38,
+        format!(
+            "{key} is certified under {issuer}, which its person's trust context revokes; ask its \
+             person to certify the device again"
+        ),
+    )
+}
+
+/// `AskOwner` 38: a key with no certificate valid now, its own or an issuer's.
+pub(crate) fn certificate_ended(key: &Name, cert: &Name) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        38,
+        format!(
+            "the certificate {cert}, on which {key} rests, is not valid now; ask its person to \
+             renew it, and fetch the new one"
+        ),
+    )
+}
+
+/// `RetryLater` 37: `missing`'s certificate is not held, so nobody can tell whether `key` may
+/// act.
+pub(crate) fn chain_unproven(key: &Name, missing: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        37,
+        format!(
+            "no certificate of {missing} is held here, so it can't be told whether {key} may act; \
+             fetch it and ask again"
+        ),
+    )
+}
+
 /// `AskOwner` 35: the named policy version is not in force.
 pub(crate) fn not_in_force(name: &Name, pv: &Name) -> Refused {
     refused(

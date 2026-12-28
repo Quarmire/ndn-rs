@@ -3,10 +3,13 @@
 //! fetch for them (C3).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use ndn_object::{KIND_POL, VersionName};
+use ndn_object::{KIND_ACL, KIND_KEY, KIND_POL, VersionName};
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::{NextStep, Refused};
+use tokio::sync::watch;
 
 use crate::judge::Verdict;
 use crate::policy::{Body, Policy, State, Ver};
@@ -78,8 +81,27 @@ pub fn is_final(e: &Refused) -> bool {
     }
 }
 
+/// Something moved that who waits on [`Policy::changes`] looks at.
+pub(crate) fn tick(st: &State) {
+    st.ticks.send_modify(|n| *n = n.wrapping_add(1));
+}
+
+/// Who may write or read under `p` may be another answer from here on. Called under the lock
+/// that changed it.
+pub(crate) fn moved(st: &mut State, p: &PolicyId) {
+    match st.authority.get(p) {
+        Some(a) => a.fetch_add(1, Ordering::SeqCst),
+        None => {
+            st.authority.insert(p.clone(), Arc::new(AtomicU64::new(1)));
+            0
+        }
+    };
+    tick(st);
+}
+
 /// A version of (`p`, `oid`) became valid or stopped being valid.
 pub(crate) fn changed(st: &mut State, p: &PolicyId, oid: Name) {
+    tick(st);
     let q = &mut st.changed;
     if q.all {
         return;
@@ -105,6 +127,9 @@ pub(crate) fn counts(st: &mut State, v: &Ver, valid: bool) {
         st.valid.remove(name)
     };
     if moved && let Some(p) = v.policy_id() {
+        if matches!(v.kind, KIND_ACL | KIND_KEY) {
+            self::moved(st, &p);
+        }
         changed(st, &p, v.v.pid());
     }
 }
@@ -194,6 +219,28 @@ pub(crate) fn gone(st: &mut State, v: &Ver) {
 }
 
 impl Policy {
+    /// The authority of `p`: it only rises, and has moved before `admit` of a `pol`, `acl` or
+    /// `key` version of `p` returns, and after every judgement that changed which of these are
+    /// in force or valid, or the hold. Never for a data version. An answer about `p` read
+    /// between two equal numbers is one state's, as far as the versions go; a key's revocation
+    /// and mark have counters of their own (`Keyring::generation`, `SuspectMarks::epoch`).
+    pub fn authority(&self, p: &PolicyId) -> Arc<AtomicU64> {
+        Arc::clone(self.st().authority.entry(p.clone()).or_default())
+    }
+
+    /// Ticks when the [`authority`](Self::authority) of any policy moved, and when an object
+    /// changed ([`take_changed`](Self::take_changed)), whether anybody takes it or not. Several
+    /// may share one tick.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.st().ticks.subscribe()
+    }
+
+    /// Tick [`changes`](Self::changes) once more: whoever empties `take_changed` into a queue
+    /// of its own has put something there.
+    pub fn queued_on(&self) {
+        tick(&self.st());
+    }
+
     /// The objects of which a version, of any kind, became valid or stopped being valid since
     /// the last call; call it after [`refresh`](Policy::refresh), then read their heads. At
     /// most 4,096, past which, and at the first call after `open`, it answers

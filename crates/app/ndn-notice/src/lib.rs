@@ -30,7 +30,7 @@ use ndn_sync::{
     DataStore, MultiSvs, ObservedState, ProducerVouch, SvsConfig, SyncHandle, spawn_multi_svs,
 };
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::follow::Claim;
@@ -692,6 +692,14 @@ impl Notices {
         Changed::These(std::mem::take(&mut c.order))
     }
 
+    /// [`Policy::changes`], ticking once more when a change is in
+    /// [`take_changed`](Self::take_changed)'s queue: for every `pol`, `acl` or `key` version
+    /// admitted, every object changed and every hold that begins or ends, whether anybody
+    /// empties the queue or not.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.inner.policy.changes()
+    }
+
     /// This device's certificate was renewed: it is kept for others to have from here.
     pub async fn renewed(&self) -> Result<(), Refused> {
         self.inner.keep_own_certificates()?;
@@ -975,7 +983,11 @@ impl Inner {
             }
             self.requeue(p).await;
         }
+        let nothing = matches!(&changed, Changed::These(v) if v.is_empty());
         self.st.lock().changed.add(changed);
+        if !nothing {
+            self.policy.queued_on();
+        }
     }
 }
 

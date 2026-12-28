@@ -351,6 +351,7 @@ async fn lc5_case(cut: u64, lose: bool) -> u64 {
         policy: Some(p.clone()),
         claim: c.clone(),
         value: Value::Plain(Bytes::from(id.into_bytes())),
+        path: None,
     };
     let start = cs.ops();
     cs.arm(cut);

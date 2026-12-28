@@ -3,9 +3,10 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use ndn_object::VersionName;
 use ndn_packet::encode::InterestBuilder;
-use ndn_packet::{Data, Interest, Name};
+use ndn_packet::{Data, Interest, Name, NameComponent};
 use ndn_policy::{PolicyBody, PolicyId, Removal};
 use ndn_refusal::NextStep;
 
@@ -668,4 +669,96 @@ async fn np7_no_ask_brings_out_a_notice_before_it_is_announced() {
     let Changed::All = o.notices.take_changed() else {
         panic!("the first call after open tells everything")
     };
+}
+
+/// `rx` ticks within a minute.
+async fn ticks(rx: &mut tokio::sync::watch::Receiver<u64>, what: &str) {
+    let r = tokio::time::timeout(std::time::Duration::from_secs(60), rx.changed()).await;
+    r.unwrap_or_else(|_| panic!("{what}: no tick")).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn nw3_every_change_ticks_whoever_empties_the_queue() {
+    let w = World::new().await;
+    let o = w.device(&w.pp.laptop).await;
+    let (p, pv) = o.create("photos", &[&w.pp.bob]).await;
+    o.notices.announced(&p).await.unwrap();
+    let quiet = async |rx: &mut tokio::sync::watch::Receiver<u64>| {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        rx.mark_unchanged();
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(!rx.has_changed().unwrap(), "nothing happens");
+    };
+    // Nobody has looked yet: everything may have changed, and each change ticks all the same.
+    let mut rx = o.notices.changes();
+    quiet(&mut rx).await;
+    let v = o.put(&pv, "a", b"a").await;
+    ticks(&mut rx, "a data version").await;
+    quiet(&mut rx).await;
+    // A list, a key packet, a policy version, a hold: by the policy, whoever looks.
+    let lid = ndn_object::ObjectRoot([7; 16]);
+    let packet = [
+        NameComponent::generic(Bytes::from_static(&[1; 32])),
+        NameComponent::generic(Bytes::from_static(&[2; 16])),
+    ];
+    for (kind, readable) in [
+        (ndn_object::KIND_ACL, Vec::new()),
+        (ndn_object::KIND_KEY, packet.to_vec()),
+    ] {
+        let draft = ndn_object::Draft {
+            oid: Some(ndn_object::Oid {
+                root: lid,
+                readable,
+            }),
+            kind,
+            parents: Vec::new(),
+            policy: Some(pv.clone()),
+            claim: o.claim(&pv.pid()).await,
+            value: ndn_object::Value::Plain(Bytes::from_static(b"x")),
+            path: None,
+        };
+        let wire = {
+            let v = o.objects.put(draft).await.unwrap();
+            o.objects.store().fetch(v.name()).unwrap().unwrap()
+        };
+        o.policy.admit(wire).await.unwrap();
+        ticks(&mut rx, "a list or a packet").await;
+        quiet(&mut rx).await;
+    }
+    o.change(&p, body(&[&w.pp.bob, &w.pp.carol])).await;
+    ticks(&mut rx, "a policy version").await;
+    quiet(&mut rx).await;
+    let c = pv.name().components();
+    let absent = Name::from_components(c[..c.len() - 1].iter().cloned())
+        .append_component(NameComponent::new(162, Bytes::from_static(&[9; 32])))
+        .append_implicit_digest([9; 32]);
+    o.adopt(w.pp.revoking("o", 2, &w.pp.phone, &[absent]));
+    ticks(&mut rx, "a hold").await;
+    assert!(o.policy.on_hold(&p).await.unwrap());
+
+    // After a tick the change is in the notices' own queue: who only waits for ticks finds it.
+    let o = w.device(&w.pp.phone).await;
+    let (_, pv) = o.create("notes", &[]).await;
+    let mut rx = o.notices.changes();
+    let v2 = o.put(&pv, "b", b"b").await;
+    let mut found = false;
+    while !found {
+        ticks(&mut rx, "the change is queued").await;
+        rx.borrow_and_update();
+        found = match o.notices.take_changed() {
+            Changed::All => o.valid(&v2).await && !rx.has_changed().unwrap(),
+            Changed::These(x) => x.iter().any(|(_, oid)| *oid == v2.pid()),
+        };
+    }
+    let v3 = o.put(&pv, "c", b"c").await;
+    loop {
+        ticks(&mut rx, "the next one is queued").await;
+        rx.borrow_and_update();
+        if let Changed::These(x) = o.notices.take_changed()
+            && x.iter().any(|(_, oid)| *oid == v3.pid())
+        {
+            break;
+        }
+    }
+    let _ = v;
 }

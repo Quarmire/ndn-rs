@@ -448,6 +448,7 @@ async fn ao2_a_k_signed_list_version_still_gives_t_pub() {
             policy: Some(pv2.clone()),
             claim,
             value: Value::Plain(acl.encode()),
+            path: None,
         }])
         .await
         .unwrap()

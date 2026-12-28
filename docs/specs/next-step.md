@@ -141,11 +141,11 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-policy` | `RetryLater` 33 | a proof's fetch budget is spent (in `Unproven.why`) |
 | `ndn-policy` | `FixLocal` 34 | a revocation source cannot read |
 | `ndn-policy` | `AskOwner` 33 | the key is not of the writer's trust context |
-| `ndn-policy` | `AskOwner` 34 | the schema refuses the key for the Name |
+| `ndn-policy` | `AskOwner` 34 | the schema refuses the key for the Name, or lets it write nothing of its person's |
 | `ndn-policy` | `AskOwner` 35 | the named policy version is not in force |
 | `ndn-policy` | `AskOwner` 36 | the oid is outside the policy's scope |
 | `ndn-policy` | `AskOwner` 37 | not a writer of the policy |
-| `ndn-policy` | `AskOwner` 38 | the key is revoked and the position is outside its cut |
+| `ndn-policy` | `AskOwner` 38 | the key is revoked and the position is outside its cut; asked whether a key stands: revoked, marked here, its issuer revoked, or its certificate ended |
 | `ndn-policy` | `AskOwner` 39 | the writer is removed and the position is outside the cut |
 | `ndn-policy` | `FixRequest` 48 | a sealed version's `ACL_REF` is not a list version of the policy's owner (J1) |
 | `ndn-policy` | `FixRequest` 49 | a merge of heads naming different lists without a list version superseding them (P1) |

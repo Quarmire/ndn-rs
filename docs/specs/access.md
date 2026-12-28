@@ -113,7 +113,9 @@ none while one of these calls runs.
   earlier version this device cannot open is named in `pending` with `UseOtherDevice` 1.
 - **L5 `readers(p)`**: the intersection of the reader lists of every `P_ACL` the heads name
   (`Readers.agreed`; a concurrent removal is never undone) and the additions only some carry
-  (`Readers.confirm`, never counted as readers).
+  (`Readers.confirm`, never counted as readers). `agreed(p)` is the first part as names, memoised as
+  HP1 says and empty while a list doesn't open here; whom `Policy::removed` names is its caller's
+  to leave out.
 - **L6 `serve_prefixes()`**: `/<O>/32=key/<lid>` and `/<O>/32=acl/<lid>` of each list of each
   policy this person owns or writes under; none for one it only reads, since a device that
   answers for a list shows that its person reads it.
@@ -206,6 +208,16 @@ unwraps exactly its own packet (one unwrap per call).
   revocation arriving during the call forgot the last one); an AEAD failure is `FixRequest`
   67 `seal-tampered`.
 - **V3** an `OpenedKey` and a `t` live for one call and are zeroized; no CK cache.
+- **V4 A sealed object's path** (`O_PATH`, [object.md](object.md)): its name says nothing, so where
+  it lies is in the envelope, sealed under the same list version as the value: nonce (12) ‖ tag
+  (16) ‖ ciphertext of the path's Name TLV filled up with zeros to a multiple of 32, at most 288
+  octets. The AAD is the value's followed by one octet `0x01`, so a path and a value never open as
+  each other. Outside, only the length shows, in steps of 32.
+  `seal_path(value, root, path)` makes it for the value `seal` gave; every sealed version has one, a
+  removal too, for the reader finds a path by its newest version alone. An empty path, or one too
+  long, is `FixRequest` 66. `open_path(versions)` opens many, each list version once: `At` the
+  path, `Nowhere` (a plain version, or one sealed without), or `Unproven` as `open_value`. One
+  that was moved or damaged is `FixRequest` 67, and the others stand.
 
 ## 8. Hold proofs and retention (HP1–HP6)
 

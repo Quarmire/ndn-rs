@@ -64,6 +64,7 @@ async fn put(
             policy: Some(pv.clone()),
             claim,
             value,
+            path: None,
         })
         .await
         .unwrap();
@@ -111,6 +112,7 @@ async fn sealed(pen: &Pen, pv: &VersionName, acl: &Name) -> (VersionName, Bytes)
                 acl: acl.clone(),
                 ct: Bytes::from_static(b"ciphertext"),
             },
+            path: None,
         })
         .await
         .unwrap();

@@ -203,6 +203,9 @@ impl Trust for Counted {
     fn may_announce(&self, signer: &crate::Signer) -> bool {
         self.inner.may_announce(signer)
     }
+    fn certified_until(&self, signer: &crate::Signer) -> Result<u64, ndn_refusal::Refused> {
+        self.inner.certified_until(signer)
+    }
 }
 
 impl TestSigner {
@@ -724,6 +727,7 @@ impl Pen {
                 policy: None,
                 claim,
                 value: Value::Plain(body.encode()),
+                path: None,
             })
             .await
             .unwrap();
@@ -751,6 +755,7 @@ impl Pen {
                 policy: Some(pv.clone()),
                 claim,
                 value: Value::Plain(Bytes::copy_from_slice(value)),
+                path: None,
             })
             .await
             .unwrap();

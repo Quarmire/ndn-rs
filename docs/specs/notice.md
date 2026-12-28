@@ -137,7 +137,12 @@ whether the policy is on hold. Before a removal the host looks at `owed` ([acces
 `let_go`): what is still asked for, of all writers together. It is a hint, not a proof: 0 says
 nothing of versions no notice held here names, and a certificate nobody gives keeps it above 0.
 A device whose key was copied is revoked and enrolled again under a new device name: the thief may
-have numbered its notices past any the device could still make. `take_changed()` replaces `Policy::take_changed`, which these notices empty.
+have numbered its notices past any the device could still make. `take_changed()` replaces
+`Policy::take_changed`, which these notices empty; it has one caller, as it empties its own queue.
+`changes()` is the policy's `changes` ([policy.md](policy.md) §7a), ticking once more when a change
+is in `take_changed`'s queue: for every `pol`, `acl` or `key` version admitted, every object changed
+and every hold that begins or ends, whether anybody empties the queue or not. Any number may wait
+on it, and several changes may share one tick.
 `take_alerts()`: at most 64 forks. After its certificate was renewed the host calls `renewed()`.
 
 `records` keeps when each device was last heard and how far own versions were announced: neither
@@ -159,5 +164,5 @@ is evidence, and losing them costs asks, never a version.
 
 `src/tests/wire.rs`: nw1 (round trip, bounds, order, unknown fields, the notice's Name), nw2 (who
 may list what; group ids). `tests/corpus.rs`: c1, one frozen notice and the `gid` of a fixed
-policy, made without this crate. `src/tests/publish.rs`: np1–np7; `follow.rs`: nf1–nf10;
-`limits.rs`: nb1–nb3, nb5, over a simulated network in paused time.
+policy, made without this crate. `src/tests/publish.rs`: np1–np7, nw3 (`changes`); `follow.rs`:
+nf1–nf10; `limits.rs`: nb1–nb3, nb5, over a simulated network in paused time.

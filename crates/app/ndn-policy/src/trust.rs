@@ -7,9 +7,10 @@ use bytes::Bytes;
 use ndn_object::{KIND_DATA_MIN, VERSION_DIGEST, envelope};
 use ndn_packet::{Data, Interest, Name, NameComponent, SignatureType};
 use ndn_refusal::Refused;
+use ndn_security::cert_name::key_name_of;
 use ndn_security::{
-    Candidate, Ed25519Verifier, InterestValidationOutcome, KeyRole, RecordBound, TrustError,
-    ValidationResult, Validator, VerifyOutcome,
+    Candidate, Certificate, Ed25519Verifier, InterestValidationOutcome, KeyRole, RecordBound,
+    SignedTrustContext, TrustError, ValidationResult, Validator, VerifyOutcome,
 };
 use ndn_signer::BoxFuture;
 use parking_lot::Mutex;
@@ -112,6 +113,12 @@ pub trait Trust: Send + Sync {
     /// Whether the context held for the signer's person lets the key sign that person's data
     /// versions (`/<person>/32=obj/…`): an admin or member device, never a guest or a node.
     fn may_announce(&self, signer: &Signer) -> bool;
+    /// Whether the certificates vouched for of the key, and of its issuers up to an anchor of
+    /// its person's context, are valid now and none of them revoked: until when (the first ms
+    /// at which one has ended). Without an issuer's certificate that can't be told, and
+    /// refuses as soon as the context revokes anything. The key's own revocation and role are
+    /// not looked at.
+    fn certified_until(&self, signer: &Signer) -> Result<u64, Refused>;
 }
 
 /// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
@@ -264,6 +271,86 @@ impl ValidatorTrust {
 impl std::fmt::Debug for ValidatorTrust {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ValidatorTrust").finish_non_exhaustive()
+    }
+}
+
+/// The most certificates a chain has, the key's own included.
+const CHAIN_HOPS: usize = 8;
+
+/// What kept the chains above a key from showing that it may act.
+#[derive(Default)]
+struct Broken {
+    missing: Option<Name>,
+    ended: Option<Name>,
+    revoked: Option<Name>,
+}
+
+/// The first whole ms at which a certificate valid until `until` (ns) no longer is.
+fn end_of(until: u64) -> u64 {
+    if until == u64::MAX {
+        return u64::MAX;
+    }
+    until / 1_000_000 + 1
+}
+
+impl ValidatorTrust {
+    /// When the longest lasting chain that begins with one of `certs`, of one key, ends.
+    fn chain_ends(
+        &self,
+        ctx: &SignedTrustContext,
+        mut certs: Vec<Certificate>,
+        hops: usize,
+        broken: &mut Broken,
+    ) -> Option<u64> {
+        let now = self.now_ms().saturating_mul(1_000_000);
+        certs.sort_by_key(|c| std::cmp::Reverse(c.valid_until));
+        let mut best = None;
+        for c in certs {
+            let end = end_of(c.valid_until);
+            if best.is_some_and(|b| b >= end) {
+                break;
+            }
+            if !c.is_valid_at(now) {
+                broken.ended.get_or_insert_with(|| (*c.name).clone());
+                continue;
+            }
+            let issuer = c.issuer.as_deref();
+            if let Some(r) = [Some(&*c.name), issuer]
+                .into_iter()
+                .flatten()
+                .find(|n| ctx.is_revoked(n))
+            {
+                broken.revoked.get_or_insert_with(|| r.clone());
+                continue;
+            }
+            let above = match issuer {
+                Some(i) if ctx.is_anchor(i) => Some(u64::MAX),
+                Some(i) if hops > 1 && key_name_of(i) != c.key_name() => {
+                    let of = self.validator.cert_cache().vouched(i);
+                    if of.is_empty() {
+                        None
+                    } else {
+                        match self.chain_ends(ctx, of, hops - 1, broken) {
+                            None => continue,
+                            until => until,
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let above = match above {
+                Some(until) => until,
+                // Nothing to find while nothing is revoked.
+                None if ctx.revocations().is_empty() => u64::MAX,
+                None => {
+                    let what = issuer.unwrap_or(&c.name);
+                    broken.missing.get_or_insert_with(|| what.clone());
+                    continue;
+                }
+            };
+            best = best.max(Some(end.min(above)));
+        }
+        best
     }
 }
 
@@ -551,5 +638,30 @@ impl Trust for ValidatorTrust {
             .append_component(NameComponent::new(VERSION_DIGEST, vec![0; 32].into()));
         let cert = self.validator.cert_cache().get_vouched(&signer.key);
         ctx.authorizes_hop(&version, &signer.key, cert.as_ref().map(|c| &*c.name))
+    }
+
+    fn certified_until(&self, signer: &Signer) -> Result<u64, Refused> {
+        let key = &signer.key;
+        let Some(ctx) = self.validator.keyring().held_for(key) else {
+            return Err(refusal::foreign_key(key, "no held context certifies it"));
+        };
+        if ctx.is_anchor(key) {
+            return Ok(u64::MAX);
+        }
+        // Of this very public key: another may be certified under the same key Name.
+        let mut own = self.validator.cert_cache().vouched(key);
+        own.retain(|c| <[u8; 32]>::from(Sha256::digest(&c.public_key)) == signer.key_digest);
+        let mut broken = Broken::default();
+        if own.is_empty() {
+            broken.missing = Some(key.clone());
+        }
+        if let Some(until) = self.chain_ends(&ctx, own, CHAIN_HOPS, &mut broken) {
+            return Ok(until);
+        }
+        Err(match (broken.missing, broken.ended, broken.revoked) {
+            (Some(n), _, _) => refusal::chain_unproven(key, &n),
+            (_, Some(n), _) => refusal::certificate_ended(key, &n),
+            (_, _, n) => refusal::issuer_revoked(key, n.as_ref().unwrap_or(key)),
+        })
     }
 }

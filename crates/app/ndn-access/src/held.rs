@@ -305,11 +305,12 @@ impl Access {
         Ok(out)
     }
 
-    /// The readers L5 agrees on for `p`, memoised per the in-force heads' Names: reused
+    /// The readers L5 agrees on for `p` (those a removal names not left out,
+    /// `Policy::removed`), memoised per the in-force heads' Names: reused
     /// while the heads are the same and every list they name still authenticates as its
     /// owner's (U3, judged now), else the lists are opened again. Empty when a list does not
-    /// open here (fail closed; never memoised).
-    async fn agreed(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
+    /// open here (fail closed; never memoised): [`Access::readers`] says why.
+    pub async fn agreed(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
         let heads = self.heads(p).await?;
         let names: Vec<Name> = heads.iter().map(|(h, _)| h.name().clone()).collect();
         let memo = self

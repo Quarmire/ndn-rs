@@ -11,7 +11,7 @@ use ndn_signer::KeyOpener;
 use super::assert_reason;
 use super::world::*;
 use crate::keys::context_want;
-use crate::{Opened, Sealed};
+use crate::{Opened, Placed, Sealed};
 
 /// The sealed value of `v` held on `d`.
 async fn sealed_of(d: &Dev, v: &VersionName) -> (ndn_packet::Name, Bytes) {
@@ -19,6 +19,219 @@ async fn sealed_of(d: &Dev, v: &VersionName) -> (ndn_packet::Name, Bytes) {
         Value::Sealed { acl, ct } => (acl, ct),
         other => panic!("{other:?}"),
     }
+}
+
+impl Dev {
+    /// Seal `plain` at `path` for `root` and put it.
+    async fn put_at(
+        &self,
+        pv: &VersionName,
+        parent: Option<&VersionName>,
+        path: &ndn_packet::Name,
+        plain: &[u8],
+    ) -> VersionName {
+        let root = match parent {
+            Some(v) => v.root(),
+            None => self.objects.reserve_sealed_root().unwrap(),
+        };
+        let Sealed::Value(value) = self.access.seal(pv, root, plain).await.unwrap() else {
+            panic!("not sealed");
+        };
+        let path = self.access.seal_path(&value, root, path).await.unwrap();
+        let parents = parent.into_iter().cloned().collect();
+        self.put_with(pv, root, parents, value, Some(path)).await
+    }
+
+    async fn put_with(
+        &self,
+        pv: &VersionName,
+        root: ndn_object::ObjectRoot,
+        parents: Vec<VersionName>,
+        value: Value,
+        path: Option<Bytes>,
+    ) -> VersionName {
+        let claim = self.claim(&pv.pid()).await;
+        let draft = ndn_object::Draft {
+            oid: Some(sealed_oid(root)),
+            kind: ndn_object::KIND_DATA_MIN,
+            parents,
+            policy: Some(pv.clone()),
+            claim,
+            value,
+            path,
+        };
+        self.objects.put(draft).await.unwrap()
+    }
+
+    async fn at(&self, v: &VersionName) -> Result<Placed, ndn_refusal::Refused> {
+        let of = std::slice::from_ref(v);
+        self.access.open_path(of).await.remove(0)
+    }
+}
+
+/// ac15: a path is sealed beside its value under one key, and neither opens as the other, nor
+/// at another object or by another writer.
+#[tokio::test]
+async fn ac15_a_sealed_path() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let bob = w.device("bob", "laptop").await;
+    let carol = w.device("carol", "d").await;
+    let writers = [w.ns("bob"), w.ns("carol")];
+    let (p, _) = laptop.create("photos", &writers).await;
+    let both = readers(&writers);
+    laptop.access.create_list(&p, both).await.unwrap();
+    for d in [&bob, &carol] {
+        d.take(&laptop, &w.ns("alice")).await;
+    }
+    let pv = laptop.head(&p).await;
+    let x = bob.put_at(&pv, None, &n("/notes/today"), b"hello").await;
+    // A removal says where it lies too.
+    let gone = bob.put_at(&pv, Some(&x), &n("/notes/today"), b"").await;
+    let plain = bob.put_sealed(&pv, b"made without a path").await;
+    carol.take(&bob, &w.ns("bob")).await;
+    let placed = Placed::At(n("/notes/today"));
+    assert_eq!(carol.at(&x).await.unwrap(), placed);
+    assert_eq!(carol.at(&gone).await.unwrap(), placed);
+    assert_eq!(carol.at(&plain).await.unwrap(), Placed::Nowhere);
+    assert_eq!(
+        carol.access.open_value(&gone).await.unwrap(),
+        Opened::Value(Bytes::new())
+    );
+
+    // Outside only the length shows, in steps of 32.
+    let root = bob.objects.reserve_sealed_root().unwrap();
+    let Sealed::Value(value) = bob.access.seal(&pv, root, b"v").await.unwrap() else {
+        panic!("not sealed");
+    };
+    let long = |octets: usize| n(&format!("/{}", "a".repeat(octets)));
+    let mut last = 0;
+    for (octets, len) in [
+        (1, 60),
+        (28, 60),
+        (29, 92),
+        (250, 284),
+        (251, 316),
+        (280, 316),
+    ] {
+        let s = bob.access.seal_path(&value, root, &long(octets)).await;
+        assert_eq!(s.unwrap().len(), len, "{octets}");
+        last = octets;
+    }
+    for path in [long(last + 1), ndn_packet::Name::root()] {
+        let s = bob.access.seal_path(&value, root, &path).await;
+        assert_reason(s, FixRequest, 66);
+    }
+
+    // A path as a value and a value as a path, moved to another object, by another writer.
+    let path = bob.access.seal_path(&value, root, &n("/a")).await.unwrap();
+    let Value::Sealed { acl, ct } = value.clone() else {
+        panic!("sealed");
+    };
+    let as_value = Value::Sealed {
+        acl: acl.clone(),
+        ct: path.clone(),
+    };
+    let swapped = bob
+        .put_with(&pv, root, Vec::new(), as_value, Some(path.clone()))
+        .await;
+    let filled = {
+        let r = bob.objects.reserve_sealed_root().unwrap();
+        // The value has a path's length and shape, so only the AAD tells them apart.
+        let mut plain = n("/a").encode_to_tlv().to_vec();
+        plain.resize(32, 0);
+        let Sealed::Value(v) = bob.access.seal(&pv, r, &plain).await.unwrap() else {
+            panic!("not sealed");
+        };
+        let Value::Sealed { ct, .. } = v.clone() else {
+            panic!("sealed");
+        };
+        bob.put_with(&pv, r, Vec::new(), v, Some(ct)).await
+    };
+    let r = bob.objects.reserve_sealed_root().unwrap();
+    let moved = bob
+        .put_with(&pv, r, Vec::new(), value.clone(), Some(path.clone()))
+        .await;
+    let r = carol.objects.reserve_sealed_root().unwrap();
+    let copied = carol.put_with(&pv, r, Vec::new(), value, Some(path)).await;
+    carol.take(&bob, &w.ns("bob")).await;
+    assert_reason(carol.access.open_value(&swapped).await, FixRequest, 67);
+    assert_eq!(carol.at(&swapped).await.unwrap(), Placed::At(n("/a")));
+    assert_reason(carol.at(&filled).await, FixRequest, 67);
+    assert_reason(carol.at(&moved).await, FixRequest, 67);
+    assert_reason(carol.at(&copied).await, FixRequest, 67);
+    let _ = ct;
+
+    // Many versions of one list, one unwrap.
+    let slot: std::sync::Mutex<Option<Arc<Counting>>> = std::sync::Mutex::new(None);
+    let wrap = |o: Arc<crate::LocalOpener>| -> Arc<dyn KeyOpener> {
+        let c = Arc::new(Counting {
+            inner: o,
+            unwraps: AtomicU64::new(0),
+        });
+        *slot.lock().unwrap() = Some(Arc::clone(&c));
+        c
+    };
+    let spec = w.device("bob", "phone").await.spec.clone();
+    let counted = Dev::build_with(spec, Some(&wrap)).await;
+    let counter = slot.lock().unwrap().clone().unwrap();
+    counted.take(&laptop, &w.ns("alice")).await;
+    counted.take(&bob, &w.ns("bob")).await;
+    let before = counter.count();
+    let of = [x.clone(), moved.clone(), gone.clone(), plain.clone()];
+    let got = counted.access.open_path(&of).await;
+    assert_eq!(counter.count(), before + 1);
+    assert_eq!(got[0], Ok(placed.clone()));
+    assert!(got[1].is_err(), "one bad path is its own");
+    assert_eq!(got[2..], [Ok(placed), Ok(Placed::Nowhere)]);
+
+    // Who is no reader is told what to fetch.
+    let mallory = w.device("mallory", "d").await;
+    mallory.take(&laptop, &w.ns("alice")).await;
+    mallory.take(&bob, &w.ns("bob")).await;
+    assert!(matches!(
+        mallory.at(&x).await.unwrap(),
+        Placed::Unproven { want } if !want.is_empty()
+    ));
+}
+
+/// ac16: the readers every current list names, as each list change leaves them.
+#[tokio::test]
+async fn ac16_agreed_follows_a_change_of_list() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let bob = w.device("bob", "laptop").await;
+    let mallory = w.device("mallory", "d").await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    let of = |xs: &[&str]| xs.iter().map(|x| w.ns(x)).collect::<Vec<_>>();
+    let agreed = async |d: &Dev| {
+        for from in [&laptop, &tablet] {
+            if from.spec.key.name != d.spec.key.name {
+                d.take(from, &w.ns("alice")).await;
+            }
+        }
+        let mut all = d.access.agreed(&p).await.unwrap();
+        all.sort_by_key(ToString::to_string);
+        all
+    };
+    assert_eq!(agreed(&bob).await, of(&[]), "a plain collection has none");
+    let two = readers(&of(&["bob", "carol"]));
+    laptop.access.create_list(&p, two).await.unwrap();
+    assert_eq!(agreed(&bob).await, of(&["bob", "carol"]));
+    assert_eq!(agreed(&mallory).await, of(&[]), "it opens no list");
+    agreed(&tablet).await;
+    let more = readers(&of(&["bob", "carol", "dave"]));
+    tablet.access.change_list(&p, more).await.unwrap();
+    assert_eq!(agreed(&bob).await, of(&["bob", "carol", "dave"]));
+    // The laptop drops Carol meanwhile: neither she nor Dave is named by both.
+    let one = readers(&of(&["bob"]));
+    laptop.access.change_list(&p, one).await.unwrap();
+    assert_eq!(agreed(&bob).await, of(&["bob"]));
+    agreed(&laptop).await;
+    let one = readers(&of(&["bob", "dave"]));
+    laptop.access.change_list(&p, one).await.unwrap();
+    assert_eq!(agreed(&bob).await, of(&["bob", "dave"]));
 }
 
 #[tokio::test]

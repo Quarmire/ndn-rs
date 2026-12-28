@@ -160,6 +160,7 @@ impl Access {
                     policy: Some(pv),
                     claim,
                     value: Value::Plain(inline),
+                    path: None,
                 });
             }
         }

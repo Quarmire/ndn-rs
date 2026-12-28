@@ -300,6 +300,7 @@ pub(crate) async fn pol_draft(o: &Objects, oid: &str) -> Draft {
         policy: None,
         claim: claim_on(o, &readable(oid).pid()).await,
         value: Value::Plain(Bytes::from_static(b"policy")),
+        path: None,
     }
 }
 
@@ -317,5 +318,6 @@ pub(crate) async fn data_draft(
         policy: Some(policy.clone()),
         claim: claim_on(o, &policy.pid()).await,
         value: Value::Plain(Bytes::from(value)),
+        path: None,
     }
 }

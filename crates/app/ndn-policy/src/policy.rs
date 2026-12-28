@@ -570,6 +570,10 @@ pub(crate) struct State {
     pub heads: HashMap<(PolicyId, Name), crate::heads::HeadSet>,
     /// `take_changed`'s queue (C1).
     pub changed: changes::Queue,
+    /// Per policy, what [`Policy::authority`] gives out.
+    pub authority: HashMap<PolicyId, Arc<std::sync::atomic::AtomicU64>>,
+    /// Told of each move of an authority and of each change.
+    pub ticks: tokio::sync::watch::Sender<u64>,
     /// Per policy, and per signing key, the held versions that are not `pol` ones, and those
     /// stored and not indexed (C2).
     pub members: HashMap<PolicyId, BTreeSet<Name>>,
@@ -1554,6 +1558,9 @@ impl Policy {
                 .dirty
                 .push(name.clone());
         }
+        if a4_kind(env.kind) {
+            changes::moved(&mut st, &p);
+        }
         // A new held envelope ends what awaited it.
         st.pins.retain(|n| *n != name);
         changes::arrived(&mut st, &name);
@@ -1638,6 +1645,7 @@ impl Policy {
                     .dirty
                     .push(name.clone());
             }
+            changes::moved(&mut st, p);
             st.pins.retain(|x| *x != name);
             changes::arrived(&mut st, &name);
             if !is_pol {
@@ -1768,9 +1776,11 @@ impl Policy {
             if kind == KIND_POL
                 && let Ok(v) = VersionName::parse(x)
             {
-                let a = st.auth.entry(PolicyId::of(&v)).or_default();
+                let q = PolicyId::of(&v);
+                let a = st.auth.entry(q.clone()).or_default();
                 a.epoch += 1;
                 a.hold_stale = true;
+                changes::moved(st, &q);
             }
         }
         st.pins.retain(|x| x != name);
@@ -1782,6 +1792,7 @@ impl Policy {
             a.epoch += 1;
             a.hold_stale = true;
         }
+        changes::moved(st, p);
         self.put_record(ops);
     }
 
@@ -2428,6 +2439,7 @@ impl Policy {
         if changed {
             a.epoch += 1;
             a.heads = None;
+            changes::moved(&mut st, p);
         }
         st.auth.insert(p.clone(), a);
         drop(st);
@@ -2749,11 +2761,36 @@ impl Policy {
         .is_some_and(|v| v.copies.iter().any(|(i, _)| i[..] == last.value[..]))
     }
 
+    /// Why the key of `s` may write nothing of its person's: a source revokes it, or its
+    /// person's trust context makes it no admin or member device.
+    fn barred(&self, s: &Signer) -> Option<Refused> {
+        match self.key_state(s, &s.person) {
+            Some(e) if e.reason.next() == ndn_refusal::NextStep::FixLocal => Some(e),
+            Some(_) => Some(refusal::key_revoked(&s.key)),
+            None => (!self.inner.trust.may_announce(s)).then(|| refusal::no_writing_device(&s.key)),
+        }
+    }
+
+    /// Whether the key of `s` may act now, and until when (the first ms at which it no longer
+    /// may; `u64::MAX`: no end is known): it is not marked here nor revoked, is an admin or
+    /// member device's, and its certificates, up to an anchor, are valid now and none of their
+    /// issuers revoked. A certificate missing on the way refuses it once its person revoked
+    /// anything. It says nothing of any policy, and fetches nothing.
+    pub fn stands(&self, s: &Signer) -> Result<u64, Refused> {
+        if self.inner.trust.marked(&s.key_digest) {
+            return Err(refusal::key_suspected(&s.key));
+        }
+        match self.barred(s) {
+            Some(e) => Err(e),
+            None => self.inner.trust.certified_until(s),
+        }
+    }
+
     /// Whether the device of `s` may announce in the group of `p` (`docs/specs/notice.md`, Who
     /// may announce): no source revokes its key, its person's trust context lets it write that
     /// person's versions, and the person is `O` or a writer of `p` now.
     pub async fn may_announce(&self, p: &PolicyId, s: &Signer) -> Result<MayAnnounce, Refused> {
-        if self.revoked_any(s, &s.person) || !self.inner.trust.may_announce(s) {
+        if self.barred(s).is_some() {
             return Ok(MayAnnounce::No);
         }
         if s.person == p.owner {
@@ -3082,6 +3119,7 @@ impl Policy {
                 policy: None,
                 claim: claim.clone(),
                 value: Value::Plain(b.encode()),
+                path: None,
             })
             .await?;
         self.index_stored(v.name(), own_ratify).await?;

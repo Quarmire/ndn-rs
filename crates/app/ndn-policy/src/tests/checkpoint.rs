@@ -1277,6 +1277,7 @@ async fn pa43_open_replays_own_versions_through_admission() {
             policy: Some(pv.clone()),
             claim: claim.clone(),
             value: ndn_object::Value::Plain(Bytes::from(vec![i])),
+            path: None,
         };
         d.objects.put(draft(0)).await.unwrap();
         let w0 = crash.writes();

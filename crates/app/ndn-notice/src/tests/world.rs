@@ -924,6 +924,7 @@ impl Dev {
             policy: Some(pv.clone()),
             claim,
             value: Value::Plain(Bytes::copy_from_slice(value)),
+            path: None,
         };
         self.objects.put(draft).await.unwrap()
     }

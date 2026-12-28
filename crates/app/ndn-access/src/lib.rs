@@ -34,7 +34,7 @@ pub use lists::REFRESH;
 pub use lists::{Changed, LetGo, Readers};
 pub use opener::LocalOpener;
 pub use rekey::Reissued;
-pub use seal::{Opened, Sealed};
+pub use seal::{Opened, Placed, Sealed};
 pub use wire::{
     Acl, AskName, From, KeyName, ListName, ReaderEntry, ReaderList, held_answer, key_list_prefix,
     lid_of, list_prefix,

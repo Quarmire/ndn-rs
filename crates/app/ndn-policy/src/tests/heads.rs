@@ -219,7 +219,7 @@ fn ph1_heads_do_not_depend_on_arrival_order() {
                     if validity[i] {
                         h.insert(vs[i].0.clone(), rank(&vs[i].0, &vs[i].1), &parents[i]);
                     }
-                    let got = h.read(|_| false);
+                    let got = HeadSet::read(&[&h], |_| false);
                     match &first {
                         None => first = Some(got),
                         Some(f) => prop_assert_eq!(f, &got),

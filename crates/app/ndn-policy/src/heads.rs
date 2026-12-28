@@ -149,17 +149,23 @@ impl HeadSet {
         self.valid.is_empty()
     }
 
-    /// H2–H4 in O(heads) (plus the refused Names `missing_parents` skips).
-    pub(crate) fn read(&self, refused: impl Fn(&Name) -> bool) -> Heads {
-        let ranked: Vec<&Name> = self.heads.iter().rev().map(|(_, n)| n).collect();
+    /// H2–H4 of the objects whose valid sets are `of`, together, in O(heads) (plus the refused
+    /// Names `missing_parents` skips, and a sort when there are several).
+    pub(crate) fn read(of: &[&HeadSet], refused: impl Fn(&Name) -> bool) -> Heads {
+        let mut ranked: Vec<(&(Rank, Name), &Member)> = (of.iter())
+            .flat_map(|h| h.heads.iter().rev().map(|at| (at, &h.valid[&at.1])))
+            .collect();
+        if of.len() > 1 {
+            ranked.sort_unstable_by(|a, b| b.0.cmp(a.0));
+        }
         let mut pick = vec![false; ranked.len()];
         let mut per: HashMap<&Name, usize> = HashMap::new();
         let mut taken = 0;
-        for (i, n) in ranked.iter().enumerate() {
+        for (i, (_, m)) in ranked.iter().enumerate() {
             if taken == ALL_MAX {
                 break;
             }
-            let c = per.entry(&self.valid[*n].writer).or_default();
+            let c = per.entry(&m.writer).or_default();
             if *c < PER_WRITER {
                 *c += 1;
                 pick[i] = true;
@@ -179,14 +185,17 @@ impl HeadSet {
             .iter()
             .zip(&pick)
             .filter(|(_, p)| **p)
-            .map(|(n, _)| self.valid[*n].v.clone())
+            .map(|((_, m), _)| m.v.clone())
             .collect();
         // H4: round robin over writers, at most 8 each, 64 in all.
         let mut missing = BTreeSet::new();
-        let mut lists: Vec<_> = self
-            .absent
-            .values()
-            .map(|a| (a.iter().filter(|q| !refused(q)), 0usize))
+        let mut absent: BTreeMap<&Name, Vec<&BTreeSet<Name>>> = BTreeMap::new();
+        for (w, names) in of.iter().flat_map(|h| &h.absent) {
+            absent.entry(w).or_default().push(names);
+        }
+        let mut lists: Vec<_> = absent
+            .into_values()
+            .map(|a| (a.into_iter().flatten().filter(|q| !refused(q)), 0usize))
             .collect();
         let mut moved = true;
         while moved && missing.len() < MISSING_MAX {
@@ -263,12 +272,19 @@ impl Policy {
     /// The heads of `oid` (root ‖ readable) under `p` (H1–H4). Every held version of the
     /// object under `p` is judged (cached verdicts are reused); nothing during D3.9's hold.
     pub async fn heads(&self, p: &PolicyId, oid: &Name) -> Result<Heads, Refused> {
+        self.heads_at(p, std::slice::from_ref(oid)).await
+    }
+
+    /// The heads of the objects `oids` (each root ‖ readable) under `p`, ranked together as if
+    /// they were one object (H2–H4): what stands at a path several of them share. Which of them
+    /// have been removed only who reads their values can tell, and leaves those out.
+    pub async fn heads_at(&self, p: &PolicyId, oids: &[Name]) -> Result<Heads, Refused> {
         self.ensure_auth(p).await?;
+        let oids: BTreeSet<&Name> = oids.iter().collect();
         let held: Vec<VersionName> = {
             let st = self.st();
-            st.oids
-                .get(oid)
-                .into_iter()
+            oids.iter()
+                .filter_map(|oid| st.oids.get(*oid))
                 .flatten()
                 .filter_map(|n| st.vers.get(n))
                 .filter(|v| v.policy_id().as_ref() == Some(p))
@@ -289,10 +305,10 @@ impl Policy {
                     Some(Verdict::Refused(_))
                 )
         };
-        Ok(st
-            .heads
-            .get(&(p.clone(), oid.clone()))
-            .map_or_else(Heads::default, |h| h.read(refused)))
+        let of: Vec<&HeadSet> = (oids.into_iter())
+            .filter_map(|oid| st.heads.get(&(p.clone(), oid.clone())))
+            .collect();
+        Ok(HeadSet::read(&of, refused))
     }
 
     /// Rank every digest equal (ph4: device, then `WSEQ`, decide).

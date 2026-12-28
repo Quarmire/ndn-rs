@@ -722,6 +722,7 @@ async fn pc7_a_stored_version_is_indexed_once_its_certificate_comes() {
                 policy: Some(s.pv.clone()),
                 claim: claim.clone(),
                 value: ndn_object::Value::Plain(Bytes::copy_from_slice(&i.to_be_bytes())),
+                path: None,
             })
             .await
             .unwrap();
@@ -819,6 +820,7 @@ async fn pc7_a_body_in_pieces_is_read_once_and_the_forgotten_stays_so() {
                 policy: None,
                 claim,
                 value: ndn_object::Value::Plain(value),
+                path: None,
             })
             .await
             .unwrap();

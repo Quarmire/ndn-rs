@@ -249,6 +249,7 @@ impl Access {
                 policy: Some(pv.clone()),
                 claim: claim.clone(),
                 value: Value::Plain(acl.encode()),
+                path: None,
             }])
             .await?
             .remove(0);
@@ -1081,5 +1082,6 @@ pub(crate) fn key_draft(
         policy: Some(pv.clone()),
         claim: claim.clone(),
         value: Value::Plain(encode_wrapped(wrapped)),
+        path: None,
     }
 }

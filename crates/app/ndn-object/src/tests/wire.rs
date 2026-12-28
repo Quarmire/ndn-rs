@@ -99,6 +99,7 @@ fn w1_object_codec() {
         Carried::Sealed {
             acl: n("/alice/acl"),
             body: Body::Inline(Bytes::from_static(b"ct")),
+            path: None,
         },
     ] {
         let o = Object {
@@ -332,6 +333,7 @@ async fn w4_sealed_ids_are_opaque() {
         value: Carried::Sealed {
             acl: n("/alice/acl"),
             body: Body::Inline(Bytes::from_static(b"ct")),
+            path: None,
         },
     };
     let wire = signed_version(
@@ -378,6 +380,133 @@ async fn w4_sealed_ids_are_opaque() {
         sv.root(),
         "a sealed continuation keeps the root"
     );
+}
+
+/// no4: `O_PATH` stands last and once, beside a sealed value alone, and is kept as it came.
+#[tokio::test]
+async fn no4_a_sealed_version_s_path() {
+    let sealed = |octets: &[u8]| {
+        let mut v = tlv(ndn_packet::tlv_type::NAME, &name_value(&n("/alice/acl")));
+        v.extend_from_slice(&tlv(O_INLINE, octets));
+        tlv(crate::O_SEALED, &v)
+    };
+    let path = |len: usize| tlv(crate::O_PATH, &vec![5u8; len]);
+    let good = [kind16(), policy(), wseq(1), sealed(b"ct"), path(60)];
+    let o = decode_object(&obj(&good)).unwrap();
+    let Carried::Sealed { path: Some(p), .. } = &o.value else {
+        panic!("{o:?}");
+    };
+    assert_eq!(p[..], [5u8; 60]);
+    assert_eq!(encode_object(&o), obj(&good), "last, after O_SEALED");
+    assert!(decode_object(&obj(&[good.concat(), tlv(0x0866, b"x")])).is_ok());
+    let bad = |fields: &[Vec<u8>], what: &str| {
+        fails(obj(fields), NextStep::FixRequest, 5, what);
+    };
+    let (k, p, w, s) = (kind16(), policy(), wseq(1), sealed(b"ct"));
+    bad(
+        &[k.clone(), p.clone(), w.clone(), path(60), s.clone()],
+        "before O_SEALED",
+    );
+    bad(&[good.concat(), path(60)], "twice");
+    bad(
+        &[k.clone(), p.clone(), w.clone(), inline(3), path(60)],
+        "plain",
+    );
+    for len in [0, 28, 59, 61, 92 + 1, 348] {
+        bad(
+            &[k.clone(), p.clone(), w.clone(), s.clone(), path(len)],
+            &format!("{len} octets"),
+        );
+    }
+    let longest = decode_object(&obj(&[
+        k.clone(),
+        p.clone(),
+        w.clone(),
+        s.clone(),
+        path(316),
+    ]));
+    assert!(longest.is_ok());
+
+    // Put, stored, read back; admitted elsewhere byte for byte.
+    let (_ts, store) = test_store();
+    let a = alice(&store);
+    let pv = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let mut d = data_draft(&a, "x", &pv, vec![]).await;
+    d.oid = None;
+    d.value = Value::Sealed {
+        acl: n("/alice/acl"),
+        ct: Bytes::from(vec![1u8; 2_000]),
+    };
+    d.path = Some(Bytes::from(vec![5u8; 92]));
+    let v = a.put(d.clone()).await.unwrap();
+    let wire = store.fetch(v.name()).unwrap().unwrap();
+    let env = crate::envelope(&wire).unwrap();
+    assert_eq!(env.path, d.path);
+    assert_eq!(a.value(&v, None).await.unwrap(), d.value);
+    let (_ts2, s2) = test_store();
+    let b = objects(&s2, Arc::new(TestSigner::new(8, "/bob/KEY/k")), [0; 32]).unwrap();
+    b.admit(wire.clone()).unwrap();
+    assert_eq!(s2.fetch(v.name()).unwrap(), Some(wire));
+
+    // A plain draft, and a path of another length, are refused before anything is signed.
+    let mut plain = data_draft(&a, "y", &pv, vec![1]).await;
+    plain.path = d.path.clone();
+    let e = a.put(plain).await.unwrap_err();
+    assert!(is(&e, NextStep::FixRequest, 5), "a plain draft: {e}");
+    let mut odd = d.clone();
+    odd.path = Some(Bytes::from_static(b"/notes"));
+    let e = a.put(odd).await.unwrap_err();
+    assert!(is(&e, NextStep::FixRequest, 5), "not a sealed path: {e}");
+
+    // To a reader that doesn't know the number the field is any later one: skipped where it
+    // stands, and the envelope kept.
+    let later = obj(&[good[..4].concat(), tlv(0x0874, &[5u8; 60])]);
+    let bare = decode_object(&obj(&good[..4])).unwrap();
+    assert_eq!(decode_object(&later).unwrap(), bare);
+}
+
+/// no4: an envelope that a path makes longer than one packet is refused when it is made.
+#[tokio::test]
+async fn no4_an_envelope_too_long_with_its_path() {
+    let (_ts, store) = test_store();
+    let long = n(&format!("/{}", "w".repeat(950)));
+    let signer = TestSigner::new(7, "/w/KEY/k1");
+    let own = signer.public();
+    let ledger = crate::LocalLedger::open(store.clone(), &[own]).unwrap();
+    let a = Objects::open(Arc::new(ledger), long, Arc::new(signer), own).unwrap();
+    let pv = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let sealed = |parents: Vec<VersionName>, len: usize| {
+        let (a, pv) = (&a, &pv);
+        async move {
+            let mut d = data_draft(a, "x", pv, vec![]).await;
+            d.oid = None;
+            d.parents = parents;
+            d.value = Value::Sealed {
+                acl: n("/alice/acl"),
+                ct: Bytes::from(vec![1u8; len]),
+            };
+            d
+        }
+    };
+    let first = a.put(sealed(Vec::new(), 1).await).await.unwrap();
+    let mut parents = vec![first];
+    for i in 0..4 {
+        let d = sealed(vec![parents[0].clone()], 2 + i).await;
+        parents.push(a.put(d).await.unwrap());
+    }
+    // Five parents, a policy, a version before it and the Name, of 1,000 octets each.
+    let size = |v: &VersionName| store.fetch(v.name()).unwrap().unwrap().len();
+    let mut len = 1;
+    while size(&a.put(sealed(parents.clone(), len).await).await.unwrap()) < 8_600 {
+        len += 50;
+    }
+    let mut d = sealed(parents, len).await;
+    d.path = Some(Bytes::from(vec![5u8; 60]));
+    assert!(size(&a.put(d.clone()).await.unwrap()) <= crate::REPLY_MAX);
+    d.path = Some(Bytes::from(vec![5u8; 316]));
+    let e = a.put(d).await.unwrap_err();
+    assert!(is(&e, NextStep::FixRequest, 5), "{e}");
+    assert!(e.why.contains("8800"), "{e}");
 }
 
 /// A version Name of `writer` under keyword `kw` for root `[3; 16]` and `readable`.
