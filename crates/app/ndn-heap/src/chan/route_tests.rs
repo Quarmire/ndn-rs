@@ -768,6 +768,47 @@ async fn a_stream_frame_waits_for_the_first_keep_and_a_channel_that_got_none_sen
     assert_eq!(conn.sent.lock().len(), 3);
 }
 
+/// Two receivers judged in at once are each waited for: the first one's `Keep` says nothing of the
+/// other's way, and what greets the other would be lost on it.
+#[tokio::test(start_paused = true)]
+async fn each_receiver_judged_in_at_once_is_waited_for() {
+    let conn = Arc::new(Rec {
+        sent: Default::default(),
+    });
+    let routes = Arc::new(Routes::default());
+    let carrier = Arc::new(ConnectionCarrier::new(
+        Arc::clone(&conn) as Arc<dyn Connection>,
+        Arc::clone(&routes),
+        DatagramSize::Live,
+    ));
+    carrier.receiver_added(7);
+    carrier.receiver_added(7);
+    routes.note_keep(7);
+    let greets = tokio::spawn({
+        let carrier = Arc::clone(&carrier);
+        async move { carrier.send_stream(frame_of(7)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        conn.sent.lock().is_empty(),
+        "sent before the second has a way"
+    );
+    routes.note_keep(7);
+    greets.await.unwrap().unwrap();
+    assert_eq!(conn.sent.lock().len(), 1);
+
+    // One whose `Keep` never comes holds the others up for `ROUTE_WAIT`, once.
+    carrier.receiver_added(7);
+    carrier.receiver_added(7);
+    routes.note_keep(7);
+    let began = tokio::time::Instant::now();
+    carrier.send_stream(frame_of(7)).await.unwrap();
+    carrier.send_stream(frame_of(7)).await.unwrap();
+    assert!(began.elapsed() >= ROUTE_WAIT);
+    assert!(began.elapsed() < ROUTE_WAIT + Duration::from_millis(10));
+    assert_eq!(conn.sent.lock().len(), 3);
+}
+
 /// A connection whose own face takes 100,000 octets and whose forwarder says, as a test moves it,
 /// what the sinks of a channel's route take.
 struct Sinks {

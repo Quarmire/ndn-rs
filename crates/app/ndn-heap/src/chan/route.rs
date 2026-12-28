@@ -194,7 +194,8 @@ impl Routes {
             return;
         }
         let count = up.chans.entry(id).or_default();
-        count.owed = count.owed.max(count.seen + 1);
+        // One more than those already waited for: two may be judged in before either's comes.
+        count.owed = count.owed.max(count.seen) + 1;
     }
 
     /// Whether a stream frame of channel `id` may go now: a `Keep` came back for every receiver
