@@ -27,6 +27,17 @@ pub(super) fn writer(person: &Name) -> Admission {
     }
 }
 
+/// The policy version `admit` answers, with nobody left without a key.
+async fn let_in(
+    access: &crate::Access,
+    p: &PolicyId,
+    a: &Admission,
+) -> Result<VersionName, ndn_refusal::Refused> {
+    let got = access.admit(p, a).await?;
+    assert_eq!((got.pending, got.history_pending), (Vec::new(), 0));
+    Ok(got.policy)
+}
+
 fn reader(person: &Name) -> Admission {
     Admission {
         write: false,
@@ -78,12 +89,13 @@ async fn ja1_one_version_lets_in_and_the_next_call_signs_nothing() {
     // Plain: the policy version alone.
     let (q, _) = laptop.create("notes", &[w.ns("carol")]).await;
     let before = stored(&laptop);
-    let v = access.admit(&q, &writer(&w.ns("bob"))).await.unwrap();
+    let v = let_in(access, &q, &writer(&w.ns("bob"))).await.unwrap();
     assert_eq!(laptop.head(&q).await, v);
     assert_eq!(stored(&laptop), before + 1);
     assert_eq!(laptop.acls(&q).await, vec![None]);
     assert_eq!(writers(&laptop, &q).await, w.all(&["bob", "carol"]));
-    assert_eq!(access.admit(&q, &writer(&w.ns("bob"))).await.unwrap(), v);
+    let again = let_in(access, &q, &writer(&w.ns("bob"))).await;
+    assert_eq!(again.unwrap(), v);
     assert_eq!(stored(&laptop), before + 1);
 
     // Sealed: an object of two versions, each under a list of its own.
@@ -103,7 +115,7 @@ async fn ja1_one_version_lets_in_and_the_next_call_signs_nothing() {
     laptop.policy.refresh().await.unwrap();
     let pols = laptop.versions(&pv.object_prefix()).len();
     let lists = list_prefix(&alice, &lid_of(&p));
-    let v = access.admit(&p, &writer(&w.ns("bob"))).await.unwrap();
+    let v = let_in(access, &p, &writer(&w.ns("bob"))).await.unwrap();
     assert_eq!(laptop.head(&p).await, v);
     assert_eq!(laptop.versions(&pv.object_prefix()).len(), pols + 1);
     assert_eq!(laptop.versions(&lists).len(), 3);
@@ -123,17 +135,17 @@ async fn ja1_one_version_lets_in_and_the_next_call_signs_nothing() {
     // Again, as often as anybody likes.
     let before = stored(&laptop);
     for a in [writer(&w.ns("bob")), reader(&w.ns("bob"))] {
-        assert_eq!(access.admit(&p, &a).await.unwrap(), v);
+        assert_eq!(let_in(access, &p, &a).await.unwrap(), v);
     }
     assert_eq!(stored(&laptop), before);
     // A reader is listed and writes nothing; made a writer later, one version more.
-    let v = access.admit(&p, &reader(&w.ns("dave"))).await.unwrap();
+    let v = let_in(access, &p, &reader(&w.ns("dave"))).await.unwrap();
     assert_eq!(
         the_list(&laptop, &p).await.1,
         w.all(&["bob", "carol", "dave"])
     );
     assert_eq!(writers(&laptop, &p).await, w.all(&["bob"]));
-    let more = access.admit(&p, &writer(&w.ns("dave"))).await.unwrap();
+    let more = let_in(access, &p, &writer(&w.ns("dave"))).await.unwrap();
     assert_ne!(more, v);
     assert_eq!(writers(&laptop, &p).await, w.all(&["bob", "dave"]));
 }
@@ -208,7 +220,7 @@ async fn ja2_who_was_let_go_comes_back_only_by_the_removals_named() {
         assert_reason(access.admit(&p, &a).await, AskOwner, 69);
     }
     assert_eq!(stored(&laptop), nothing);
-    let back = access.admit(&p, &by(vec![first])).await.unwrap();
+    let back = let_in(access, &p, &by(vec![first])).await.unwrap();
     let from = async |v: &VersionName| {
         let body = laptop.policy.body(v).await.unwrap();
         let mut of = body.readmits[0].from.clone();
@@ -242,7 +254,7 @@ async fn ja2_who_was_let_go_comes_back_only_by_the_removals_named() {
     laptop.take(&tablet, &alice).await;
     assert_eq!(laptop.policy.policy_heads(&p).await.unwrap().len(), 2);
     assert_reason(access.admit(&p, &by(vec![])).await, AskOwner, 69);
-    let merged = access.admit(&p, &by(vec![first])).await.unwrap();
+    let merged = let_in(access, &p, &by(vec![first])).await.unwrap();
     assert_eq!(laptop.head(&p).await, merged);
     assert_eq!(from(&merged).await, lanes, "nothing is raised");
     count("merged").await;
@@ -504,14 +516,14 @@ async fn ja8_a_changed_key_makes_one_list_more_and_a_head_out_of_reach_none() {
     let alice = w.ns("alice");
     let (laptop, tablet, p, _) = two_devices(&w, &["carol"]).await;
     let bob = w.ns("bob");
-    let v1 = laptop.access.admit(&p, &writer(&bob)).await.unwrap();
+    let v1 = let_in(&laptop.access, &p, &writer(&bob)).await.unwrap();
     tablet.take(&laptop, &alice).await;
     let new = w.new_enc("bob").await;
     let ctx = w.publish("bob", |b| b.listed = 1);
     laptop.adopt(&ctx);
     let cert = w.p("bob").certs.last().unwrap().clone();
     laptop.insert(&[cert]);
-    let v2 = laptop.access.admit(&p, &writer(&bob)).await.unwrap();
+    let v2 = let_in(&laptop.access, &p, &writer(&bob)).await.unwrap();
     assert_ne!(v1, v2);
     let (a, _) = the_list(&laptop, &p).await;
     let rl = reader_list(&laptop, &a).await;
@@ -519,7 +531,8 @@ async fn ja8_a_changed_key_makes_one_list_more_and_a_head_out_of_reach_none() {
     let l = ListName::parse(&a).unwrap();
     assert_eq!(laptop.versions(&l.key_prefix(&tag)).len(), 1);
     let before = stored(&laptop);
-    assert_eq!(laptop.access.admit(&p, &writer(&bob)).await.unwrap(), v2);
+    let again = let_in(&laptop.access, &p, &writer(&bob)).await;
+    assert_eq!(again.unwrap(), v2);
     assert_eq!(stored(&laptop), before);
     // The tablet's head drops him, and may not be merged yet: signing again wouldn't change it.
     let one = readers(&[w.ns("carol")]);
@@ -528,9 +541,41 @@ async fn ja8_a_changed_key_makes_one_list_more_and_a_head_out_of_reach_none() {
     assert_eq!(laptop.policy.policy_heads(&p).await.unwrap().len(), 2);
     let before = stored(&laptop);
     for _ in 0..3 {
-        assert_eq!(laptop.access.admit(&p, &writer(&bob)).await.unwrap(), v2);
+        let again = let_in(&laptop.access, &p, &writer(&bob)).await;
+        assert_eq!(again.unwrap(), v2);
     }
     assert_eq!(stored(&laptop), before);
+}
+
+/// Whom a new list leaves without a key is told; and one made of two gives those each side
+/// added what was sealed on the other.
+#[tokio::test]
+async fn admit_tells_who_has_no_key_and_gives_both_sides_both() {
+    let w = World::new().await;
+    let alice = w.ns("alice");
+    let (laptop, tablet, p, _) = two_devices(&w, &["carol"]).await;
+    let (bob, carol, dave) = (w.ns("bob"), w.ns("carol"), w.ns("dave"));
+    laptop.access.admit(&p, &writer(&bob)).await.unwrap();
+    let left = laptop.put_sealed(&laptop.head(&p).await, b"left").await;
+    tablet.access.admit(&p, &writer(&dave)).await.unwrap();
+    let right = tablet.put_sealed(&tablet.head(&p).await, b"right").await;
+    laptop.take(&tablet, &alice).await;
+    let_in(&laptop.access, &p, &writer(&bob)).await.unwrap();
+    for (who, dev, v) in [("bob", "laptop", &right), ("dave", "d", &left)] {
+        let d = w.device(who, dev).await;
+        d.take(&laptop, &alice).await;
+        let got = d.access.open_value(v).await.unwrap();
+        assert!(matches!(got, Opened::Value(_)), "{who}: {got:?}");
+    }
+
+    // Carol's key can't be found while Mallory comes in.
+    laptop.spec.stops.hide(Some(carol.clone()));
+    let mallory = writer(&w.ns("mallory"));
+    let got = laptop.access.admit(&p, &mallory).await.unwrap();
+    laptop.spec.stops.hide(None);
+    let who: Vec<&Name> = got.pending.iter().map(|(x, _)| x).collect();
+    assert_eq!(who, vec![&carol]);
+    assert_eq!(laptop.head(&p).await, got.policy);
 }
 
 #[tokio::test]

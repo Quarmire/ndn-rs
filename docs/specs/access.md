@@ -116,9 +116,9 @@ seen by nobody.
   context MustBeFresh and gave `Access::refreshed(reader, &began, version)` the version it
   answered, that version is the one held, and the fetch began within `REFRESH` (else
   `RetryLater` 67 naming the context to fetch), then the history left.
-- **L4 history** (`A_FROM`): a newly added reader with `Current` also gets packets under each
-  list version that is the `ACL_REF` of a valid data head held under `p`; with `History`, under
-  every earlier held version of the list. ≤ 4,096 per call, the rest in `history_pending`. An
+- **L4 history** (`A_FROM`): a newly added reader (one that not every head's list names) with
+  `Current` also gets packets under each list version that is the `ACL_REF` of a valid data head
+  held under `p`; with `History`, under every earlier held version of the list. ≤ 4,096 per call, the rest in `history_pending`. An
   earlier version this device cannot open is named in `pending` with `UseOtherDevice` 1.
 - **L5 `readers(p)`**: the intersection of the reader lists of every `P_ACL` the heads name
   (`Readers.agreed`; a concurrent removal is never undone); the additions only some carry
@@ -182,7 +182,15 @@ seen by nobody.
      `confirm`: whom either side added stays, whom either dropped stays out. The person is added
      with `A_FROM` = current, whom any head removes is taken out, and the person's current key
      must resolve (`RetryLater` 67). Then as `change_list`: the list version, its packets, the
-     policy version, the history.
+     policy version, the history. A reader some head's list doesn't name counts as newly added
+     (L4), so each side's additions get what was sealed on the other.
+
+  `Admitted { policy, pending, history_pending }`: `pending` names whom the new list leaves
+  without a packet and why, as `Changed.pending`, readers there were before included; show it, or
+  nobody learns of them. Once the policy version is signed the answer is `Ok`: the person
+  themselves in `pending` means they are listed and lack a key. The next call gives them one to
+  the new list, `wrap_pending` what is missing of the history; an answer that signed nothing
+  doesn't tell of such a gap.
 
   What it signs replaces all it was built on by one, so it never signs twice over the same heads.
   `mergeable(p)` says beforehand whether step 4 could: 65, 67 or 68 as `admit` would answer.

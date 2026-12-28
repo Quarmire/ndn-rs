@@ -83,6 +83,29 @@ pub struct Admission {
     pub readmit: Vec<[u8; 16]>,
 }
 
+/// What [`Access::admit`] came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    /// The version that lists the person.
+    pub policy: VersionName,
+    /// Whom the new list leaves without a packet, and why, as in [`Changed::pending`]: also
+    /// readers there were before, whose key was not known here. Empty when nothing was signed.
+    pub pending: Vec<(Name, Refused)>,
+    /// History packets left for `wrap_pending`.
+    pub history_pending: u32,
+}
+
+impl Admitted {
+    /// A version alone: no list was made.
+    fn at(policy: VersionName) -> Self {
+        Admitted {
+            policy,
+            pending: Vec::new(),
+            history_pending: 0,
+        }
+    }
+}
+
 /// What a person let in is offered of what was written before (`A_FROM`): what stands now.
 const ADMIT_FROM: From = From::Current;
 
@@ -476,7 +499,11 @@ impl Access {
     /// removal (else `AskOwner` 69), and from above everything of theirs known here. Before
     /// anything is signed: on hold `RetryLater` 70, nothing to build on 68, their key or a list
     /// not held here 67, a reader of a collection without a list `FixRequest` 66.
-    pub async fn admit(&self, p: &PolicyId, a: &Admission) -> Result<VersionName, Refused> {
+    ///
+    /// Once the policy version is signed the answer is `Ok`; whoever lacks a key is in
+    /// [`Admitted::pending`], the person themselves too: another call gives them one to the new
+    /// list, [`wrap_pending`](Self::wrap_pending) what is missing of the history.
+    pub async fn admit(&self, p: &PolicyId, a: &Admission) -> Result<Admitted, Refused> {
         self.owner_only(p)?;
         let _turn = self.turn.lock().await;
         self.no_hold(p).await?;
@@ -488,7 +515,7 @@ impl Access {
         if self.is_in(&base, a).await?
             && let Some((v, _)) = base.first()
         {
-            return Ok(v.clone());
+            return Ok(Admitted::at(v.clone()));
         }
         let (_, merged) = self.policy.merge_base(p).await?;
         for (_, b) in self.heads(p).await? {
@@ -508,7 +535,8 @@ impl Access {
         PolicyBody::decode(&body.encode(), p)?;
         if plain {
             let claim = self.claim(&p.pid).await?;
-            return self.policy.change(&claim, p, body).await;
+            let v = self.policy.change(&claim, p, body).await?;
+            return Ok(Admitted::at(v));
         }
         let mut readers = self.kept_readers(p, &base).await?;
         let removed = self.policy.removed(p).await?;
@@ -530,11 +558,11 @@ impl Access {
         let changed = self
             .change_with(p, &base, &readers, own, parents, None, edit)
             .await?;
-        // Their key changed while the list was made: the next call goes on.
-        match changed.pending.into_iter().find(|(x, _)| *x == a.person) {
-            Some((_, e)) => Err(e),
-            None => Ok(changed.policy),
-        }
+        Ok(Admitted {
+            policy: changed.policy,
+            pending: changed.pending,
+            history_pending: changed.history_pending,
+        })
     }
 
     /// Whether every version of `base` lets `a`'s person in as `a` says: none removes them, each
@@ -805,7 +833,8 @@ impl Access {
             return Err(refusal::refresh_first(&p.pid));
         }
         let plan = self.plan(readers, own).await?;
-        let previous: BTreeSet<Name> = self.listed_now(heads).await;
+        // Whoever only some head's list names lacks what was sealed beside it.
+        let (previous, _) = self.heads_readers(p, heads).await?;
         let (a, plan) = self.write_version(p, &pv, parents, plan).await?;
         let list = ListName::parse(a.name())?;
         let mut pending = plan.pending.clone();
@@ -894,23 +923,6 @@ impl Access {
             .into_iter()
             .filter(|(v, _)| !named.contains(v.name()))
             .collect())
-    }
-
-    /// The persons the heads' current lists name (to tell an addition, L4); empty when
-    /// none opens here.
-    async fn listed_now(&self, heads: &[(VersionName, PolicyBody)]) -> BTreeSet<Name> {
-        let mut out = BTreeSet::new();
-        for acl in Access::acls(heads).into_iter().flatten() {
-            let Ok(a) = ListName::parse(&acl) else {
-                continue;
-            };
-            if let Ok(Got::Yes((_, _, rl))) =
-                self.open_list(&a, |_| refusal::grant_missing("")).await
-            {
-                out.extend(rl.readers.iter().map(|e| e.person.clone()));
-            }
-        }
-        out
     }
 
     /// The earlier list versions a reader added with `e.from` receives (L4): `Current`, the

@@ -51,7 +51,10 @@ async fn whoever_is_not_in_yet_opens_nothing() {
 
             stops.sign_only(Some(k));
             let through = match from {
-                None => access.admit(&p, &writer(&bob)).await.is_ok(),
+                None => {
+                    let r = access.admit(&p, &writer(&bob)).await;
+                    r.is_ok_and(|a| a.pending.is_empty())
+                }
                 Some(from) => {
                     let two = [one, readers_from(std::slice::from_ref(&bob), from)].concat();
                     let r = access.change_list(&p, two).await;
