@@ -32,8 +32,9 @@ generic component of 8 random octets.
   and one sequence. Its **id** is the first 8 octets, big-endian, of SHA-256 over
   `"ndn-channel/channel/1"` ‖ the sender's Name TLV ‖ the collection's Name TLV ‖ the mode as one
   octet ‖ the 32 octets of `S_CKPT_KEY`. A session whose id is another MUST be refused as malformed:
-  every frame shows the id, so without this a member could give his own channel another's id and keep
-  that one from being heard. The checkpoint key is random, so a channel opened anew has a new id.
+  every frame shows the id, so without this a member could give his own channel another's id, and a
+  listener who holds that one would refuse the true one. It protects the listener's table and not the
+  forwarder's (Z14). The checkpoint key is random, so a channel opened anew has a new id.
 - **N2** `<inst>` is drawn once for each program that opens its channels. Two programs of one device
   are two senders. It says nothing about the program.
 - **N3** A program registers `/<D>/32=chan/<inst>` when it opens its first channel and `/<O>/32=sync`
@@ -163,7 +164,7 @@ nobody's: it is treated as a frame that cannot be read (§5, F7).
 | sessions held of one **person**, in one collection and mode | 16 |
 | frames, octets a listener takes with no checkpoint | 4,096 and 4 MiB, then it holds; twice that, and the session ends |
 | runs of replayed sequences not judged yet | 8,192, then the session ends |
-| checkpoints verified | 100/s a channel, 4,000/s in all, an equal part of which is each channel's own |
+| checkpoints verified | 100/s a channel, 4,000/s in all, divided equally between the persons heard, and a person's part between that person's channels |
 | octets of frames held | 4 MiB a channel, an equal part of 16 MiB in all |
 | a message | 64 MiB, its path 255 octets |
 | a queue of a stream | 1 MiB; `Latest` also 4,096 paths |
@@ -200,9 +201,9 @@ checkpoint is the sender's signed list of what it sent (channel.md §15.2).
   that covers it is held back, and 3 s when all are, the sender is idle or the sequence is far ahead.
   After 100 ms without a proof nothing further of the sender is shown; after 3 s the session ends.
 - **F6 The clock of F5 stands still while a frame waits for room in a stream's queue,** for every
-  sender of the process, and goes on from there: one task reads all frames, so no proof can come
-  meanwhile. It does not start again. The 2 s in which a new session's greeting must come (`RetryLater`
-  131) are read off the same clock.
+  sender of the process, and goes on from there: no frame of any channel is read meanwhile, also when
+  the one that waits had waited for a key, so no proof can come. It does not start again. The 2 s in
+  which a new session's greeting must come (`RetryLater` 131) are read off the same clock.
 - **F7** A frame that opens and cannot be read, and a checkpoint that is not signed with `S_CKPT_KEY`,
   end the session. The face either came over is barred, as is the face of a frame a checkpoint
   contradicts. A frame that is only unproven says nothing against its link.
@@ -319,6 +320,10 @@ too.
 - **Z12** Two devices joined by a bare Ethernet segment, with no link, have no live data.
 - **Z13** While a frame waits for room, a message that waits for its name still runs out after 50 ms,
   and is told as missing in the modes that promise every one.
+- **Z14** A forwarder routes an id by the label beside the frame, which nobody signs. A sender whose
+  session a listener holds can label another's id as his own; the other's channel, if it comes over
+  another face and has no route there yet, is then refused by the forwarder (channel.md §14.3). The
+  listener is told `RetryLater` 131 for as long as this is kept up.
 - From channel.md §13.12, unchanged: items 5–8, 13–15, 18, 20, 21, 23, 26–29 and 46–53.
 
 ## 11. Tests

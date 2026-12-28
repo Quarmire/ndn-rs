@@ -856,7 +856,7 @@ impl ChannelRx {
             {
                 break taken;
             }
-            waited = Some(node.rx.clock.stop());
+            waited = Some(node.rx.clock.stop(node.host));
             for sink in sinks.iter() {
                 sink.wait_room().await;
             }
@@ -874,10 +874,7 @@ impl ChannelRx {
             }
             delivery
         };
-        if waited.take().is_some() {
-            // Nothing was due while it stood still.
-            node.host.look_by(now);
-        }
+        drop(waited);
         self.finish(node, post, now, delivery)
     }
 
@@ -1342,10 +1339,8 @@ impl ChannelRx {
         // The cost is bounded before it is paid: a channel and the process verify so many a second,
         // and the rest are dropped here, read by nobody. The checkpoint took its sequence and
         // opened under the key; nothing is concluded about it.
-        let channels = node.rx.open.load(Ordering::Acquire);
-        let ceiling = &node.rx.ceiling;
-        if !st.checkpoint_bucket.take(taken.now) || !ceiling.take(taken.now, &mut st.fair, channels)
-        {
+        let (ceiling, person) = (&node.rx.ceiling, &self.author.by);
+        if !st.checkpoint_bucket.take(taken.now) || !ceiling.take(taken.now, &mut st.fair, person) {
             stats.checkpoints_over_rate.bump();
             return (Delivery::Checkpoint, None);
         }
@@ -1572,7 +1567,8 @@ impl ChannelRx {
     /// frame read is missing.
     fn begins_before(&self, pipe: &mut Pipe, sinks: &[Arc<Sink>]) {
         if let Some((_, lowest)) = pipe.began.take() {
-            self.tell_lost(sinks, lowest - self.start);
+            // It may lie before this receiver's stream.
+            self.tell_lost(sinks, lowest.saturating_sub(self.start));
         }
     }
 
@@ -1974,8 +1970,6 @@ pub(crate) struct Receivers {
     early: Mutex<Early>,
     /// How many frames `early` holds: nothing to sweep while it is zero.
     early_frames: AtomicUsize,
-    /// How many of `channels` there are.
-    open: AtomicUsize,
     /// It stands still while a frame waits for room in an `Items`.
     pub(crate) clock: ReadClock,
     /// When it was last said that the bytes for held frames are used up.
@@ -2007,7 +2001,6 @@ impl Default for Receivers {
             held: AtomicUsize::new(0),
             early: Mutex::default(),
             early_frames: AtomicUsize::new(0),
-            open: AtomicUsize::new(0),
             clock: ReadClock::default(),
             said_starved: Mutex::new(None),
             replaying: AtomicUsize::new(0),
@@ -2097,8 +2090,9 @@ impl Receivers {
         if let Some(old) = channels.insert(session.id(), Arc::clone(&ch)) {
             old.state.lock().ended = true;
             *self.fast.write() = None;
+            self.ceiling.leaves(&old.author.by);
         }
-        self.open.store(channels.len(), Ordering::Release);
+        self.ceiling.joins(&ch.author.by);
         ch
     }
 
@@ -2131,13 +2125,14 @@ impl Receivers {
         let ch = {
             let mut channels = self.channels.lock();
             let of = |ch: &Arc<ChannelRx>| Arc::ptr_eq(&ch.session, session);
-            let ch = match channels.get(&session.id()) {
+            match channels.get(&session.id()) {
                 Some(ch) if of(ch) => channels.remove(&session.id()),
                 _ => None,
-            };
-            self.open.store(channels.len(), Ordering::Release);
-            ch
+            }
         };
+        if let Some(ch) = &ch {
+            self.ceiling.leaves(&ch.author.by);
+        }
         let sinks: Vec<Arc<Sink>> = self
             .sinks
             .lock()

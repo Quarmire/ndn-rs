@@ -113,10 +113,9 @@ impl SinkState {
         None
     }
 
-    /// `from` to `to` of a `Latest` channel are taken back: what is queued of them goes. `lost`: they
-    /// may have stood before something of the sender's, which is told as missed.
-    fn retract_latest(&mut self, device: &Name, channel: u64, (from, to): (u64, u64), lost: bool) {
-        let (mut from, mut to) = (from, to);
+    /// `from` to `to` of a `Latest` channel are taken back: what is queued of them goes. What they
+    /// replaced or outdated is told as missed.
+    fn retract_latest(&mut self, device: &Name, channel: u64, (mut from, mut to): (u64, u64)) {
         if self.retracted.len() >= RETRACTIONS_MAX {
             let of =
                 |n: &Notice| matches!(n, Notice::Retracted { channel: c, .. } if *c == channel);
@@ -131,9 +130,7 @@ impl SinkState {
             }
         }
         let hidden = self.latest.take_back(channel, from, to);
-        if lost {
-            self.latest.lose(hidden);
-        }
+        self.latest.lose(hidden);
         self.retracted.push_back(Notice::Retracted {
             device: device.clone(),
             channel,
@@ -357,7 +354,8 @@ impl Sink {
     }
 
     /// The sequences `from` to `to` of `device`'s channel of `mode` were given and are not proven.
-    /// `lost`: something of the sender's may have been there, which is told as missed.
+    /// `lost`: something of the sender's may have been there, which a mode that promises every
+    /// message tells as missed.
     pub(crate) fn retract(
         &self,
         mode: ChannelMode,
@@ -372,7 +370,7 @@ impl Sink {
                 return;
             }
             if mode == ChannelMode::Latest {
-                st.retract_latest(device, channel, (from, to), lost);
+                st.retract_latest(device, channel, (from, to));
             } else {
                 st.fifo.note(Notice::Retracted {
                     device: device.clone(),

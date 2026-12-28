@@ -565,6 +565,41 @@ async fn a_forged_certificate_keeps_nobody_out() {
     assert_eq!(watch.core.chain().len(), 1);
 }
 
+/// Whoever owns a namespace can certify any number of devices in it. What an ask carries is kept only
+/// where the ask is believed by it.
+#[tokio::test(start_paused = true)]
+async fn an_ask_leaves_no_certificate_that_proves_nothing() {
+    let people = People::new().await;
+    let carols = people.device(CAROL, &[]).await;
+    let laptop = people.device(LAPTOP, &[people.key(CAROL)]).await;
+    let root = Key(n("/carol/KEY/0"));
+    let mut carried = Vec::new();
+    for i in 0..3 {
+        let more = Key(n(&format!("/carol/member/more{i}/KEY/1")));
+        let cert = more.certified(&root, u64::MAX / 1_000_000).await;
+        carried.push(cert.data_wire().unwrap());
+    }
+    let ask = InterestBuilder::new(n("/alice/admin/laptop/32=chan/x"))
+        .app_parameters(b"ask".to_vec())
+        .signature_time(clock());
+    let ask = carols.signer.sign_interest(ask).await.unwrap();
+    let mut bad = ask.to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    let cache = laptop.validator.cert_cache();
+    let kept = || -> usize {
+        let of = |i| cache.all(&n(&format!("/carol/member/more{i}/KEY/1"))).len();
+        (0..3).map(of).sum()
+    };
+    let refused = laptop.core.authenticate(&bad.into(), &carried).await;
+    assert!(refused.is_err());
+    assert_eq!(kept(), 0, "after an ask that nobody signed");
+    carried.extend(carols.core.chain());
+    let signer = laptop.core.authenticate(&ask, &carried).await;
+    assert_eq!(signer, Ok(people.key(CAROL).who()));
+    assert_eq!(kept(), 0, "beside those the ask is believed by");
+    assert_eq!(cache.vouched(&people.key(CAROL).0).len(), 1);
+}
+
 /// A device carries its certificate and those above it, and who lacks them believes it by them.
 #[tokio::test(start_paused = true)]
 async fn an_ask_is_believed_by_the_certificates_it_carries() {

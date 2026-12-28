@@ -24,9 +24,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ndn_packet::Name;
+
 use super::checkpoint::{CHECKPOINT_DEFAULT, Record};
 use super::ring::{HASH_LEN, RING_BYTES, RING_FRAMES};
 use super::tx::{CHECKPOINT_FRAMES, CHECKPOINT_OCTETS};
+use crate::FastMap;
 use crate::rt::Instant;
 
 /// The octets a receiver accepts with no verified checkpoint, which an honest sender stays under
@@ -151,28 +154,51 @@ impl Bucket {
     }
 }
 
-/// The process's ceiling on verified checkpoints ([`NODE_CHECKPOINTS_PER_SEC`]).
-pub(crate) struct Ceiling(parking_lot::Mutex<Bucket>);
+/// The process's ceiling on verified checkpoints ([`NODE_CHECKPOINTS_PER_SEC`]), and how many
+/// channels each person's devices send on here.
+pub(crate) struct Ceiling(parking_lot::Mutex<(Bucket, FastMap<Name, usize>)>);
 
 impl Default for Ceiling {
     fn default() -> Self {
-        Ceiling(parking_lot::Mutex::new(Bucket::new(
-            NODE_CHECKPOINTS_PER_SEC,
-            NODE_CHECKPOINT_BURST,
-        )))
+        let all = Bucket::new(NODE_CHECKPOINTS_PER_SEC, NODE_CHECKPOINT_BURST);
+        Ceiling(parking_lot::Mutex::new((all, FastMap::default())))
     }
 }
 
 impl Ceiling {
-    /// Take one verification of the process's at `now`, for one of its `channels` channels, whose
-    /// fair part `fair` keeps: false when they are spent. An equal part is each channel's own,
-    /// whatever the others take; past it a channel has what they leave.
-    pub(crate) fn take(&self, now: Instant, fair: &mut Bucket, channels: usize) -> bool {
-        let channels = channels.max(1) as f64;
-        fair.rate = NODE_CHECKPOINTS_PER_SEC / channels;
-        fair.burst = (NODE_CHECKPOINT_BURST / channels).max(FAIR_BURST_MIN);
+    /// A channel of `person`'s is heard.
+    pub(crate) fn joins(&self, person: &Name) {
+        *self.0.lock().1.entry(person.clone()).or_default() += 1;
+    }
+
+    /// One that [`Self::joins`] counted is heard no more.
+    pub(crate) fn leaves(&self, person: &Name) {
+        let people = &mut self.0.lock().1;
+        if let Some(channels) = people.get_mut(person) {
+            *channels -= 1;
+            if *channels == 0 {
+                people.remove(person);
+            }
+        }
+    }
+
+    /// Take one verification of the process's at `now`, for a channel of `person`'s, whose own
+    /// part `fair` keeps: false when they are spent. The process's are divided equally between the
+    /// persons heard, and a person's between that person's channels, so nobody has more for having
+    /// more channels. A channel's part is its own, whatever the others take, and is taken from the
+    /// process's all the same; past it a channel has what they leave.
+    pub(crate) fn take(&self, now: Instant, fair: &mut Bucket, person: &Name) -> bool {
+        let (all, people) = &mut *self.0.lock();
+        let hers = people.get(person).copied().unwrap_or(1);
+        let parts = (people.len().max(1) * hers) as f64;
+        fair.rate = NODE_CHECKPOINTS_PER_SEC / parts;
+        fair.burst = (NODE_CHECKPOINT_BURST / parts).max(FAIR_BURST_MIN);
         let own = fair.take(now);
-        self.0.lock().take(now) || own
+        let left = all.take(now);
+        if own && !left {
+            all.tokens -= 1.0;
+        }
+        own || left
     }
 }
 

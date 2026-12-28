@@ -437,6 +437,9 @@ impl Hub {
             return;
         }
         let octets = frame.len();
+        // Frames that waited for a key are taken in by another task: while one of them waits for
+        // room, none is read here either.
+        self.rx.clock.runs().await;
         self.deliver(frame, ingress.0, Instant::now()).await;
         if self.rx.cooperate(octets) {
             rt::yield_now().await;

@@ -145,7 +145,7 @@ pub(crate) struct Hub {
     /// Tells that the task judged what was due.
     pub(crate) judged: Notify,
     /// When the receiver wants to be looked at, since the task last looked.
-    look: Mutex<Option<Instant>>,
+    pub(crate) look: Mutex<Option<Instant>>,
     /// The senders to ask again, by channel.
     asks: Mutex<HashMap<u64, AskAgain>>,
     closed: AtomicBool,

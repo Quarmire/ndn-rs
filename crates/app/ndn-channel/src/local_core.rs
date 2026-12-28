@@ -391,15 +391,26 @@ impl Core for LocalCore {
             // From the top: one below is genuine only while those above it are held. Whoever asks
             // may carry anything, and what is not genuine is kept nowhere: it would stand before a
             // true one of the same key.
+            let cache = self.validator.cert_cache();
+            let mut added = Vec::new();
             for wire in carried.iter().rev() {
                 let read = Data::decode(wire.clone()).ok();
                 if let Some(cert) = read.and_then(|data| Certificate::decode(&data).ok())
                     && self.validator.is_genuine(&cert)
                 {
-                    self.validator.cert_cache().insert_unverified(cert);
+                    let held = cache.all(&cert.key_name());
+                    if !held.iter().any(|c| c.name == cert.name)
+                        && cache.insert_unverified(cert.clone())
+                    {
+                        added.push(cert);
+                    }
                 }
             }
             let signer = self.policy.authenticate_packet(wire).await;
+            // Those the packet was believed by are vouched for now, and stay.
+            for cert in &added {
+                cache.drop_unverified(cert);
+            }
             signer.map_err(|why| match why.reason.next() {
                 NextStep::RetryLater => refusal::unknown_device(why.why),
                 _ => why,

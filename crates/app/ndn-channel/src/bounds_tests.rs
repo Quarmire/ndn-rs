@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use ndn_packet::Name;
-use ndn_transport::{SideClass, SideKind};
+use ndn_transport::{FaceId, SideClass, SideKind};
 
 use crate::api::{Got, Mode, Select};
 use crate::channels::IDLE_MAX;
@@ -280,6 +280,61 @@ async fn a_full_reader_ends_no_session_that_was_not_greeted_yet() {
     assert!(hub.sessions.get(bobs.id).is_none(), "no greeting in 2 s");
 }
 
+/// Frames that waited for a key are taken in by a task of their own, and wait for room there: the
+/// task that reads all frames waits with it. Else frames would go on being read, more of them would
+/// queue behind, and a false message elsewhere would stand for as long as that lasts.
+#[tokio::test(start_paused = true)]
+async fn no_frame_is_read_while_those_that_waited_for_a_key_wait_for_room() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    let bobs = another(&fx, ChannelMode::Latest, "tablet").await;
+    fill(&fx, 1).await;
+    fx.ch.rekey();
+    let msg = |ch: &Forge, seq: u64| ch.data(S, seq, &[bare(1, &seq.to_string().into_bytes())]);
+    assert_eq!(fx.deliver(&msg(&fx.ch, 3)).await, Delivery::Held);
+    fx.take(&[&bobs.data(D, 1, &[bare(1, b"false")])]).await;
+    let answer = fx.ch.answer(&fx.world, fx.ch.record(1, 3_600));
+    let hub = Arc::clone(&fx.world.hub);
+    let look = || hub.rx.look(&hub.rx_node(), Instant::now());
+    let mut taking = pin!(hub.install(answer, false, Instant::now()));
+    assert!(taking.as_mut().now_or_never().is_none(), "3 waits for room");
+    let mut reading = pin!(hub.side_frame(msg(&fx.ch, 4), FaceId(7)));
+    assert!(reading.as_mut().now_or_never().is_none(), "4 is read");
+    after(3_500).await;
+    look();
+    assert!(hub.sessions.get(bobs.id).is_some(), "ended while it waits");
+    assert!(reading.as_mut().now_or_never().is_none(), "4 is read");
+    assert!(matches!(fx.items.next().await, Some(Ok(Got::Live(_)))));
+    taking.await.unwrap();
+    reading.await;
+    let told = fx.told();
+    assert!(
+        told.ends_with(&["/a=3@3".into(), "/a=4@4".into()]),
+        "{told:?}"
+    );
+    // From here on frames are read again, and nothing proves the message.
+    after(3_100).await;
+    look();
+    assert!(hub.sessions.get(bobs.id).is_none(), "it stands for ever");
+}
+
+/// However a frame's wait for room ends, the task looks at once at what was due meanwhile.
+#[tokio::test(start_paused = true)]
+async fn the_task_looks_again_when_a_wait_for_room_is_over() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    fill(&fx, 1).await;
+    let hub = Arc::clone(&fx.world.hub);
+    let frame = fx.ch.data(S, 3, &[bare(1, b"waits")]);
+    let mut waits = pin!(hub.deliver(frame, 7, Instant::now()));
+    assert!(waits.as_mut().now_or_never().is_none());
+    fx.world.pass().await;
+    let session = hub.sessions.get(fx.ch.id).unwrap();
+    hub.rx_node().end_session(&session, &EndReason::Left);
+    assert!(fx.items.next().await.is_some());
+    assert!(matches!(waits.await, Delivery::Dropped(_)));
+    let look = *hub.look.lock();
+    assert!(look.is_some_and(|at| at <= Instant::now()), "{look:?}");
+}
+
 // -- What a false frame takes with it -------------------------------------------------------------------
 
 /// The sequences told as taken back.
@@ -359,6 +414,16 @@ async fn what_a_false_frame_hid_is_told_as_missing() {
         .await;
     assert_eq!(fx.told(), ["lagged 1", "retracted 9-9"]);
 
+    // The same where the sender sent nothing in the false one's place.
+    let mut fx = listener(ChannelMode::Latest).await;
+    fx.deliver_from(&fx.ch.data(D, 2, &[bare(1, b"false")]), HOLDER)
+        .await;
+    let hidden = fx.ch.data(D, 1, &[bare(1, b"true")]);
+    fx.take(&[&hidden]).await;
+    assert_eq!(fx.told(), ["/a=false@2"]);
+    fx.take(&[&fx.ch.checkpoint(3, 1, 3, &[&hidden])]).await;
+    assert_eq!(fx.told(), ["lagged 1", "retracted 2-2"]);
+
     let mut fx = listener(ChannelMode::Reliable).await;
     let truly = |ch: &Forge, seq| ch.data(S, seq, &[bare(1, b"true")]);
     let hello = Control::Hello { seq: 4 };
@@ -373,6 +438,23 @@ async fn what_a_false_frame_hid_is_told_as_missing() {
         .filter_map(|w| w.strip_prefix("lagged ")?.parse::<u64>().ok())
         .sum();
     assert!(lagged >= 4, "{lagged}");
+}
+
+/// A false greeting, and then a frame from before this receiver's stream begins: nothing is missing
+/// before it, and the count of what is stays one of messages.
+#[tokio::test(start_paused = true)]
+async fn a_false_greeting_before_an_older_frame_miscounts_nothing() {
+    let mut fx = Fx::new(ChannelMode::Reliable).await;
+    fx.ch.table = a_is_1();
+    fx.ch.join(&fx.world, 5).await.unwrap();
+    let hello = fx.ch.control(9, Control::Hello { seq: 9 });
+    fx.deliver_from(&hello, HOLDER).await;
+    let older = fx.ch.data(S, 4, &[bare(1, b"true")]);
+    fx.take(&[&older]).await;
+    fx.take(&[&fx.ch.checkpoint(10, 4, 10, &[&older])]).await;
+    let missed = |w: &String| w.strip_prefix("lagged ")?.parse::<u64>().ok();
+    let lagged: u64 = fx.told().iter().filter_map(missed).sum();
+    assert!(lagged < 10, "{lagged}");
 }
 
 // -- Frames that wait for a key --------------------------------------------------------------------------

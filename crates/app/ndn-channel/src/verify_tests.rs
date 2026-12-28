@@ -184,20 +184,31 @@ fn the_bucket_of_a_channel_lets_an_honest_sender_through() {
 fn no_channel_can_use_up_the_verifications_of_the_others() {
     let t0 = Instant::now();
     let ceiling = Ceiling::default();
-    let mut greedy = Bucket::fair();
+    let (carol, alice): (Name, Name) = ("/carol".parse().unwrap(), "/alice".parse().unwrap());
+    // More channels give Carol no more of it: she has 96, Alice one.
+    (0..96).for_each(|_| ceiling.joins(&carol));
+    ceiling.joins(&alice);
+    let mut greedy: Vec<_> = (0..96).map(|_| Bucket::fair()).collect();
     let mut honest = Bucket::fair();
     let mut taken = 0;
     for ms_ in 0..2_000 {
         let now = t0 + ms(ms_);
-        while ceiling.take(now, &mut greedy, 50) {
+        for one in &mut greedy {
+            while ceiling.take(now, one, &carol) {
+                taken += 1;
+            }
+        }
+        if ms_ % 2 == 0 {
+            assert!(ceiling.take(now, &mut honest, &alice), "at {ms_} ms");
             taken += 1;
         }
-        if ms_ % 20 == 0 {
-            assert!(ceiling.take(now, &mut honest, 50), "at {ms_} ms");
-        }
     }
-    // The ceiling, its burst, and at most as much again for the parts.
-    assert!((8_000..8_600).contains(&taken), "{taken}");
+    // The ceiling and its burst; the bursts of the parts come first and are paid back.
+    assert!((8_000..8_300).contains(&taken), "{taken}");
+    // Those who left have no part.
+    (0..96).for_each(|_| ceiling.leaves(&carol));
+    ceiling.take(t0 + ms(2_000), &mut honest, &alice);
+    assert_eq!(honest.rate, NODE_CHECKPOINTS_PER_SEC);
 }
 
 /// Every channel that holds frames may hold an equal part of the process's 16 MiB, at most 4 MiB;
