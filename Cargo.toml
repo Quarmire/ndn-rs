@@ -41,6 +41,7 @@ members = [
     "crates/app/ndn-policy",
     "crates/app/ndn-access",
     "crates/app/ndn-notice",
+    "crates/app/ndn-channel",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
     "examples/hello-node",
@@ -94,6 +95,7 @@ default-members = [
     "crates/app/ndn-policy",
     "crates/app/ndn-access",
     "crates/app/ndn-notice",
+    "crates/app/ndn-channel",
     "crates/forwarding/ndn-mgmt",
     "crates/platform/ndn-observability",
 ]

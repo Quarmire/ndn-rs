@@ -1607,6 +1607,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-channel"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "blake3",
+ "bytes",
+ "chacha20poly1305",
+ "foldhash",
+ "getrandom 0.2.17",
+ "hkdf 0.13.0",
+ "ndn-app",
+ "ndn-packet",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-tlv",
+ "ndn-transport",
+ "parking_lot",
+ "proptest",
+ "ring",
+ "rustix",
+ "sha2 0.11.0",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "web-time",
+ "zeroize",
+]
+
+[[package]]
 name = "ndn-config"
 version = "0.1.0"
 dependencies = [
