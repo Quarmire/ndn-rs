@@ -124,7 +124,7 @@ fn recorded(dev: &Dev) -> usize {
 }
 
 /// Alice's laptop or phone holds a revocation that names a version it lacks.
-fn hold(w: &mut World, p: &PolicyId) {
+pub(crate) fn hold(w: &mut World, p: &PolicyId) {
     let missing = crate::invite::pol_prefix(p)
         .append_component(NameComponent::new(162, Bytes::from_static(&[9; 32])))
         .append_implicit_digest([9; 32]);
@@ -428,8 +428,8 @@ async fn ji3_nobody_poses_as_another() {
     assert!(laptop.told(|t| t.adopted.is_empty()));
     assert_eq!(state(&laptop, &code), CodeState::Open);
     let first = ask(erin, "d", &code).is_let_in(&laptop).await;
-    assert_eq!(laptop.writers(&p).await, [erin.ns.clone()]);
-    assert_eq!(laptop.readers(&p).await, [erin.ns.clone()]);
+    assert_eq!(laptop.writers(&p).await, std::slice::from_ref(&erin.ns));
+    assert_eq!(laptop.readers(&p).await, std::slice::from_ref(&erin.ns));
     assert_eq!(laptop.heads(&p).await[0].name(), &first);
 
     // A key the version held here revokes, shown with the one before it.
@@ -523,8 +523,9 @@ async fn killed_at(first: usize, step: usize) {
             ask(w.p("dave"), "d", &code).is_told(&laptop, USED).await;
         }
         let version = asked.is_let_in(&laptop).await;
-        assert_eq!(laptop.writers(&p).await, [who.ns.clone()], "{k}");
-        assert_eq!(laptop.readers(&p).await, [who.ns.clone()], "{k}");
+        let one = std::slice::from_ref(&who.ns);
+        assert_eq!(laptop.writers(&p).await, one, "{k}");
+        assert_eq!(laptop.readers(&p).await, one, "{k}");
         assert_eq!(policies(&laptop, &p), before + 1, "{k}");
         let signed = laptop.signed(&p);
         assert_eq!(asked.is_let_in(&laptop).await, version);

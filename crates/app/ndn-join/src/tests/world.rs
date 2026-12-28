@@ -15,7 +15,7 @@ use bytes::Bytes;
 use ndn_access::{Access, LocalOpener, PersonKeys, Reader, ValidatorPersonKeys};
 use ndn_app::{AppError, Connection, InProcConnection, Node};
 use ndn_face_local::InProcFace;
-use ndn_notice::{Contexts, Notices, group_of};
+use ndn_notice::{Contexts, Notices};
 use ndn_object::{
     Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value, VersionName,
     key_digest,
@@ -41,7 +41,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
-use super::people::{Key, Person, cert, n, open};
+use super::people::{Key, Person, cert, open};
 use crate::{Adoption, Anchor, Config, Departure, Grant, Host, Joins, Parts};
 
 thread_local! {
@@ -103,13 +103,6 @@ impl Disk {
             .map(|(n, v)| (n.clone(), v.clone()))
             .collect()
     }
-
-    pub(crate) fn image(&self) -> Arc<Disk> {
-        let of = self.st.lock().0.clone();
-        Arc::new(Disk {
-            st: Mutex::new((of, 0)),
-        })
-    }
 }
 
 impl Mounted {
@@ -169,7 +162,6 @@ impl DataStore for Mounted {
 pub(crate) struct Asked {
     pub(crate) by: Name,
     pub(crate) name: Name,
-    pub(crate) wire: Bytes,
     pub(crate) at: Duration,
 }
 
@@ -199,6 +191,8 @@ struct HubState {
     lost: Vec<Name>,
     /// The newest context of each person, for whoever may have it.
     contexts: BTreeMap<Name, Vec<Bytes>>,
+    /// The certificates of their encryption keys, given with the context.
+    keys: BTreeMap<Name, Bytes>,
     /// Persons whose context nobody gives.
     hidden: BTreeSet<Name>,
 }
@@ -251,6 +245,9 @@ impl Hub {
     pub(crate) fn publish(&self, p: &Person) {
         let mut st = self.st.lock();
         st.contexts.insert(p.ns.clone(), p.contexts.clone());
+        for (_, _, wire) in &p.enc {
+            st.keys.insert((*cert(wire).name).clone(), wire.clone());
+        }
     }
 
     fn context(&self, person: &Name) -> Option<Vec<Bytes>> {
@@ -334,7 +331,6 @@ impl Hub {
             st.asks.push(Asked {
                 by: by.clone(),
                 name: name.clone(),
-                wire: wire.clone(),
                 at: self.start.elapsed(),
             });
             let up = st.ports.get(by).is_some_and(|p| p.online);
@@ -601,6 +597,13 @@ impl Host for TestHost {
             let of = of.ok_or_else(|| unwilling("no fresh context"))?;
             let (policy, access) = (self.policy.fetching(), self.policy.fetching());
             take_in(&self.keyring, &of).await;
+            {
+                let st = self.hub.st.lock();
+                let store = &st.ports[&self.device].store;
+                for (_, w) in st.keys.iter().filter(|(k, _)| k.has_prefix(person)) {
+                    store.insert(w.clone())?;
+                }
+            }
             self.policy.refresh().await?;
             let v = open(of.last().unwrap()).version();
             self.policy.refreshed(person, &policy, v);
@@ -707,7 +710,6 @@ pub(crate) struct Dev {
     pub(crate) hub: Arc<Hub>,
     pub(crate) kept: Kept,
     pub(crate) life: Arc<Life>,
-    pub(crate) validator: Arc<Validator>,
     pub(crate) objects: Arc<Objects>,
     pub(crate) policy: Arc<Policy>,
     pub(crate) access: Arc<Access>,
@@ -970,7 +972,7 @@ impl Dev {
             objects: Arc::clone(&objects),
             signer,
             notices: Arc::clone(&notices),
-            validator: Arc::clone(&validator),
+            validator,
             keys,
             app,
             records: disk(3),
@@ -983,7 +985,6 @@ impl Dev {
             hub: Arc::clone(hub),
             kept,
             life,
-            validator,
             objects,
             policy,
             access,
@@ -1143,6 +1144,7 @@ impl Dev {
             true => match self.access.seal(&head, root, id.as_bytes()).await? {
                 ndn_access::Sealed::Value(v) => v,
                 ndn_access::Sealed::Unproven { want } => {
+                    self.notices.want(p, &want);
                     return Err(unwilling(&format!("wants {want:?}")));
                 }
             },
@@ -1160,13 +1162,6 @@ impl Dev {
             path: None,
         };
         self.objects.put(draft).await
-    }
-
-    /// The group of `p` is joined here.
-    pub(crate) fn follows(&self, p: &PolicyId) -> bool {
-        let st = self.hub.st.lock();
-        let groups = &st.ports[&self.name()].groups;
-        groups.iter().any(|g| group_of(p).has_prefix(g))
     }
 }
 
@@ -1247,8 +1242,4 @@ where
 
 pub(crate) async fn secs(s: u64) {
     sleep(Duration::from_secs(s)).await;
-}
-
-pub(crate) fn device_name(p: &str, role: &str, d: &str) -> Name {
-    n(&format!("/{p}/{role}/{d}"))
 }

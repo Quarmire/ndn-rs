@@ -201,10 +201,6 @@ impl Person {
             .collect()
     }
 
-    pub(crate) fn proven_by_name(&self) -> bool {
-        ndn_security::self_certifying::self_certifying_digest(&self.ns).is_ok_and(|d| d.is_some())
-    }
-
     /// What `d` shows in an ask: context, chain, the encryption key's certificate.
     pub(crate) fn shows(&self, d: &str) -> Vec<Bytes> {
         let mut out = vec![self.contexts.last().unwrap().clone()];

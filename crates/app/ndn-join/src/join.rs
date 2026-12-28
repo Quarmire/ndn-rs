@@ -351,6 +351,8 @@ impl Inner {
     async fn until_usable(&self, rec: JoinedRecord) -> Result<Joined, Refused> {
         let p = &rec.collection;
         self.grant_inviter(&rec, rec.role == Role::Write);
+        // The forwarder carries the owner before anything of theirs is asked for.
+        self.settle().await;
         let mut changes = self.parts.notices.changes();
         let until = Instant::now() + self.cfg.ready;
         let mut want = vec![rec.version.clone()];

@@ -4,6 +4,7 @@ mod invite;
 mod join;
 mod people;
 mod records;
+mod settle;
 mod wire;
 mod world;
 

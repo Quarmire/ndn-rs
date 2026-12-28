@@ -12,13 +12,16 @@ mod keys;
 mod records;
 mod refusal;
 mod rt;
+mod settle;
+mod surface;
 pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use ndn_access::{Access, PersonKeys};
 use ndn_notice::Notices;
@@ -31,8 +34,13 @@ use ndn_security::Validator;
 use ndn_signer::{BoxFuture, PacketSigner};
 use ndn_sync::DataStore;
 use parking_lot::Mutex;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::records::{CodeRecord, JoinedRecord, Records};
+use crate::settle::Settled;
+use crate::surface::Views;
+pub use crate::surface::{Collection, Surface};
 
 /// What this crate works on, all of one device.
 pub struct Parts {
@@ -123,8 +131,8 @@ pub trait Host: Send + Sync {
     /// Take in the person, with no network and with the mark of an offline adoption. Given up
     /// on after 5 s. A refusal of `FixRequest` or `AskOwner` is the other side's to mend.
     fn adopt<'a>(&'a self, a: &'a Adoption) -> BoxFuture<'a, Result<(), Refused>>;
-    /// Fetch `person`'s trust context fresh, then tell `Policy::refreshed` and
-    /// `Access::refreshed`.
+    /// Fetch `person`'s trust context fresh, and the certificate of the encryption key it lists
+    /// if that isn't held; then tell `Policy::refreshed` and `Access::refreshed`.
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<(), Refused>>;
     /// Follow `p`: mark its group on the forwarder, `Notices::join`, and `Notices::want` of
     /// `want`. May be called again and again.
@@ -287,6 +295,19 @@ struct Inner {
     /// One ask, one closing, one adoption at a time: what one of them read is still so when it
     /// writes, and no two persons are taken in without knowing of each other.
     turn: tokio::sync::Mutex<()>,
+    settled: Mutex<Settled>,
+    /// One look at everything at a time.
+    settling: tokio::sync::Mutex<()>,
+    /// Held to read by a look and by a merge, so that closing waits for them.
+    busy: tokio::sync::RwLock<()>,
+    /// Asks for a look.
+    wake: Arc<tokio::sync::Notify>,
+    stop: CancellationToken,
+    /// What the filters of the links read, at each packet.
+    views: ArcSwap<Views>,
+    view_changes: watch::Sender<u64>,
+    /// Itself, for what it leaves running.
+    me: Weak<Inner>,
 }
 
 impl std::fmt::Debug for Joins {
@@ -312,7 +333,9 @@ impl Joins {
         let held = |rec: CodeRecord| (rec.token, HeldCode { rec, waiting: None });
         let recs = loaded.joined.clone();
         let joined = |rec: JoinedRecord| (rec.collection.clone(), HeldJoin { rec, waiting: None });
-        let inner = Arc::new(Inner {
+        // Before the first look, so that no change falls in between.
+        let changes = parts.notices.changes();
+        let inner = Arc::new_cyclic(|me| Inner {
             person: parts.objects.writer().clone(),
             parts,
             cfg,
@@ -321,14 +344,22 @@ impl Joins {
             bad_codes: loaded.bad_codes.into_iter().collect(),
             joined: Mutex::new(loaded.joined.into_iter().map(joined).collect()),
             turn: tokio::sync::Mutex::default(),
+            settled: Mutex::default(),
+            settling: tokio::sync::Mutex::default(),
+            busy: tokio::sync::RwLock::default(),
+            wake: Arc::default(),
+            stop: CancellationToken::new(),
+            views: ArcSwap::default(),
+            view_changes: watch::channel(0).0,
+            me: Weak::clone(me),
         });
-        inner.forget();
         // What this device stored just before it stopped may not be indexed yet: without it an
         // ask would be answered with one more admission.
         inner.parts.policy.refresh().await?;
         for rec in &recs {
             inner.look_at(rec).await;
         }
+        inner.settle().await;
         let weak = Arc::downgrade(&inner);
         let prefix = intro_prefix(&inner.parts.device);
         let serving = (inner.parts.app)
@@ -350,6 +381,7 @@ impl Joins {
                     "the forwarder doesn't take its name for asks ({e}); check the connection to it"
                 ))
             })?;
+        rt::spawn(settle::run(Arc::downgrade(&inner), changes));
         Ok(Arc::new(Joins {
             inner,
             serving: Mutex::new(Some(serving)),
@@ -397,11 +429,19 @@ impl Joins {
         self.inner.joined()
     }
 
-    /// Stop answering, once what is under way has ended.
+    /// Stop answering and settling, once what is under way has ended.
     pub async fn close(&self) -> Result<(), Refused> {
         self.serving.lock().take();
+        self.inner.stop.cancel();
+        let _settled = self.inner.busy.write().await;
         let _turn = self.inner.turn.lock().await;
         Ok(())
+    }
+}
+
+impl Drop for Joins {
+    fn drop(&mut self) {
+        self.inner.stop.cancel();
     }
 }
 

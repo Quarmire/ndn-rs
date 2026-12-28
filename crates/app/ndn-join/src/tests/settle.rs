@@ -1,0 +1,761 @@
+//! js1–js6: who may link while who is in, what a link carries, and splits becoming one again.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_access::{Admission, key_list_prefix, lid_of, list_prefix};
+use ndn_notice::group_of;
+use ndn_object::ObjectRoot;
+use ndn_packet::{Name, NameComponent};
+use ndn_policy::PolicyId;
+use ndn_refusal::NextStep::FixRequest;
+
+use super::assert_reason;
+use super::invite::hold;
+use super::people::n;
+use super::world::*;
+use crate::invite::pol_prefix;
+use crate::surface::{ROWS, Row, View};
+use crate::{Code, CodeState, Collection, Offer, Role, Surface};
+
+const DAY: u64 = 24 * HOUR;
+
+fn kw(word: &'static str) -> NameComponent {
+    NameComponent::keyword(Bytes::from_static(word.as_bytes()))
+}
+
+fn version(base: &Name) -> Name {
+    base.clone()
+        .append_component(NameComponent::new(162, Bytes::from_static(&[7; 32])))
+}
+
+fn digest(base: &Name) -> Name {
+    base.clone()
+        .append_component(NameComponent::new(2, Bytes::from_static(&[8; 32])))
+}
+
+fn object(person: &str, id: u8) -> Name {
+    version(&n(person).append_component(kw("obj")).append([id; 16]))
+}
+
+fn copy(holder: &str, of: &Name) -> Name {
+    n(holder)
+        .append_component(kw("held"))
+        .append([1; 8])
+        .append(of.encode_to_tlv())
+}
+
+/// Each row's names, and beside them the nearest that are another collection's, another
+/// person's or nobody's.
+fn beside(row: Row, p: &PolicyId, q: &PolicyId) -> (Vec<Name>, Vec<Name>) {
+    let (lid, other) = (lid_of(p), lid_of(q));
+    let acl = |l: &ObjectRoot| list_prefix(&n("/alice"), l);
+    let of_ntc = |g: &Name| {
+        n("/x/y")
+            .append_component(kw("ntc"))
+            .append_component(g.components().last().unwrap().clone())
+            .append("s")
+            .append_segment(3)
+    };
+    let chan = |g: Name| digest(&g.append_component(kw("chan")));
+    let proof = |v: &Name| {
+        let mut x = n("/bob/member/phone").append_component(kw("held"));
+        for c in v.components() {
+            x = x.append_component(c.clone());
+        }
+        digest(&x.append([3; 16]))
+    };
+    let known = object("/bob", 1);
+    match row {
+        Row::Policy => {
+            let deeper = pol_prefix(p).append("more");
+            let piece = pol_prefix(p).append_component(kw("piece")).append([1; 32]);
+            (
+                vec![version(&pol_prefix(p)), piece.append_segment(0)],
+                vec![version(&pol_prefix(q)), version(&deeper), pol_prefix(p)],
+            )
+        }
+        Row::List => (
+            vec![version(&acl(&lid))],
+            vec![version(&acl(&other)), acl(&lid)],
+        ),
+        Row::KeyPacket => {
+            let key = |l: &ObjectRoot| key_list_prefix(&n("/alice"), l);
+            let at = |l: &ObjectRoot| key(l).append([1; 32]).append([2; 16]);
+            (
+                vec![at(&lid), version(&at(&lid))],
+                vec![version(&at(&other)), key(&lid)],
+            )
+        }
+        Row::Value => (
+            vec![known.clone(), object("/dave", 1), object("/alice", 1)],
+            vec![
+                object("/bob", 2),
+                object("/carol", 1),
+                object("/erin", 1),
+                n("/bob").append_component(kw("obj")),
+            ],
+        ),
+        Row::Notice => (vec![of_ntc(&group_of(p))], vec![of_ntc(&group_of(q))]),
+        Row::HeldCopy => (
+            vec![
+                copy("/x/y", &known),
+                copy("/x/y", &version(&pol_prefix(p))),
+                copy("/x/y", &n("/carol/KEY/1/self/v=1")),
+            ],
+            vec![
+                copy("/x/y", &copy("/x/y", &known)),
+                copy("/x/y", &object("/bob", 2)),
+                copy("/x/y", &version(&pol_prefix(q))),
+                copy("/x/y", &n("/erin/KEY/1/self/v=1")),
+                copy("/x/y", &proof(&known)),
+            ],
+        ),
+        Row::HoldProof => (
+            vec![proof(&known)],
+            vec![proof(&object("/bob", 2)), proof(&version(&pol_prefix(q)))],
+        ),
+        Row::Sync => (
+            vec![group_of(p).append_version(2).append("x")],
+            vec![
+                group_of(q).append_version(2).append("x"),
+                group_of(p).append_version(3).append("x"),
+                n("/bob/32=sync/x"),
+            ],
+        ),
+        Row::Announce => (
+            vec![chan(group_of(p))],
+            vec![
+                chan(group_of(q)),
+                group_of(p).append_component(kw("chan")),
+                chan(group_of(p)).append("more"),
+            ],
+        ),
+        Row::Channel => (
+            vec![
+                digest(&n("/bob/member/phone/32=chan/i")),
+                digest(&n("/alice/member/tablet/32=chan/i")),
+            ],
+            vec![
+                digest(&n("/carol/member/d/32=chan/i")),
+                digest(&n("/dave/member/d/32=chan/i")),
+                digest(&n("/bob/32=chan/i")),
+                n("/bob/member/phone/32=chan"),
+            ],
+        ),
+        Row::Context => (
+            ["alice", "bob", "carol", "dave"]
+                .map(|x| n(&format!("/{x}/32=trust-context")).append_version(1))
+                .to_vec(),
+            vec![n("/erin/32=trust-context").append_version(1)],
+        ),
+        Row::Certificate => (
+            vec![
+                n("/alice/KEY/1/self").append_version(1),
+                n("/bob/member/phone/KEY/1/x").append_version(1),
+                n("/carol/32=enc/KEY/1/x").append_version(1),
+                n("/dave/member/d/KEY/1"),
+            ],
+            vec![
+                n("/erin/member/d/KEY/1/x").append_version(1),
+                n("/carol/32=enc/32=grant/1/2"),
+                n("/carol/32=enc/1"),
+                n("/bob/shared/KEY/a"),
+                n("/bob/photos/of/KEY/a"),
+            ],
+        ),
+        Row::Intro => {
+            let at = |d: &str| digest(&n(d).append_component(kw("intro")));
+            (
+                vec![at("/alice/admin/laptop"), at("/alice/member/tablet")],
+                vec![
+                    at("/bob/member/phone"),
+                    at("/alice/admin/phone"),
+                    n("/alice/admin/laptop/32=intro"),
+                    at("/alice/admin/laptop").append("more"),
+                ],
+            )
+        }
+    }
+}
+
+#[test]
+fn js1_a_link_carries_this_and_nothing_more() {
+    let named = |id: u8| PolicyId {
+        owner: n("/alice"),
+        pid: Name::root().append([id; 16]).append("photos"),
+    };
+    let (p, q) = (named(1), named(2));
+    let set = |of: &[&str]| of.iter().map(|x| n(x)).collect::<BTreeSet<Name>>();
+    let view = View::new(Collection {
+        id: p.clone(),
+        writers: set(&["/alice", "/bob"]),
+        removed: set(&["/dave"]),
+        readers: set(&["/carol"]),
+        write: true,
+        inviter: Some((n("/alice/member/tablet"), [0; 32])),
+    });
+    // Objects with the first id are this collection's, as far as the policy's index knows.
+    let index = |x: &Name| x.components().iter().any(|c| c.value.as_ref() == [1; 16]);
+    let this = n("/alice/admin/laptop");
+    for row in ROWS {
+        let (crosses, not) = beside(row, &p, &q);
+        assert!(!crosses.is_empty() && !not.is_empty(), "{row:?}");
+        for x in &crosses {
+            assert_eq!(view.row(&this, x, &index), Some(row), "{x}");
+            let whole = x.clone().append_implicit_digest([1; 32]);
+            assert_eq!(view.row(&this, &whole, &index), Some(row), "{whole}");
+        }
+        for x in &not {
+            assert_eq!(view.row(&this, x, &index), None, "beside {row:?}: {x}");
+        }
+    }
+    // What this device asks for itself is any value of theirs.
+    let any = |_: &Name| true;
+    let mine = |x: &Name| view.row(&this, x, &any);
+    assert_eq!(mine(&object("/bob", 2)), Some(Row::Value));
+    assert_eq!(mine(&object("/carol", 2)), None);
+    for x in [
+        "/localhost/x",
+        "/",
+        "/bob",
+        "/alice/32=cap/x",
+        "/bob/32=data/x",
+    ] {
+        assert_eq!(mine(&n(x)), None, "{x}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn js1_a_peer_gets_what_the_policy_s_index_knows() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let q = laptop.plain("notes", &[]).await;
+    let (mine, other) = (
+        laptop.write(&p, "in").await.unwrap(),
+        laptop.write(&q, "out").await.unwrap(),
+    );
+    laptop.policy.judge(&mine).await;
+    laptop.policy.judge(&other).await;
+    let s = laptop.joins.surface();
+    let folder = pol_prefix(&p);
+    until("the view names him", Duration::from_secs(5), async || {
+        writers(&s, &p).contains(&n("/bob"))
+    })
+    .await;
+    assert!(s.peer_may_ask(&folder, mine.name()));
+    assert!(!s.peer_may_ask(&folder, other.name()));
+    assert!(!s.peer_may_ask(&folder, &mine.object_prefix()));
+    assert!(s.grant_carries(&folder, other.name()), "asked from here");
+    assert!(!s.grant_carries(&n("/alice/32=data/x"), mine.name()));
+    // Bob's side of the same link.
+    let his = phone.joins.surface();
+    let c = his.collection(&folder).unwrap();
+    assert_eq!(c.inviter, Some((laptop.name(), laptop.kept.key.digest())));
+    assert!(c.write);
+    laptop.joins.close().await.unwrap();
+    drop(laptop);
+    assert!(!s.grant_carries(&folder, mine.name()));
+}
+
+fn writers(s: &Surface, p: &PolicyId) -> BTreeSet<Name> {
+    let c = s.collection(&pol_prefix(p));
+    c.map(|c| c.writers).unwrap_or_default()
+}
+
+async fn made(dev: &Dev, p: &PolicyId, role: Role) -> Code {
+    let offer = Offer {
+        role,
+        ..Offer::default()
+    };
+    dev.joins.invite(p, offer).await.unwrap()
+}
+
+async fn let_in(w: &World, by: &Dev, p: &PolicyId, who: &str, d: &str, role: Role) -> Dev {
+    let code = made(by, p, role).await;
+    let dev = w.device(who, d).await;
+    dev.joins.join(&code.text).await.unwrap();
+    dev
+}
+
+#[tokio::test(start_paused = true)]
+async fn js2_strangers_only_while_a_code_tells_them_something() {
+    set_clock(START);
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let s = laptop.joins.surface();
+    let ask = digest(&laptop.name().append_component(kw("intro")));
+    assert!(!s.open() && !s.carries(&ask));
+    let hour = Offer {
+        valid_for: Duration::from_secs(3_600),
+        ..Offer::default()
+    };
+    let code = laptop.joins.invite(&p, hour.clone()).await.unwrap();
+    assert!(s.open() && s.carries(&ask));
+    for x in [
+        laptop.name().append_component(kw("intro")),
+        ask.clone().append("more"),
+        digest(&n("/alice/member/tablet/32=intro")),
+        pol_prefix(&p).append("x"),
+    ] {
+        assert!(!s.carries(&x), "{x}");
+    }
+    set_clock(START + HOUR + DAY - 1);
+    assert!(s.open() && s.carries(&ask));
+    set_clock(START + HOUR + DAY);
+    assert!(!s.open() && !s.carries(&ask));
+
+    set_clock(START + 2 * DAY);
+    let code2 = laptop.joins.invite(&p, hour).await.unwrap();
+    assert_ne!(code.id, code2.id);
+    laptop.joins.close_code(&code2.id).await.unwrap();
+    set_clock(START + 3 * DAY - 1);
+    assert!(s.open());
+    set_clock(START + 3 * DAY);
+    assert!(!s.open());
+
+    set_clock(START + 4 * DAY);
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    assert!(s.open(), "whoever else has the code is told it was used");
+    set_clock(START + 6 * DAY);
+    assert!(!s.open());
+    drop(phone);
+    set_clock(START);
+}
+
+#[tokio::test(start_paused = true)]
+async fn js3_on_hold_nothing_ends() {
+    let mut w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let key = phone.kept.key.digest();
+    hold(&mut w, &p);
+    laptop.refresh().await;
+    assert!(laptop.policy.on_hold(&p).await.unwrap());
+    secs(30).await;
+    let calm = |d: &Dev| {
+        d.told(|t| assert!(t.revoked.is_empty() && t.departures.is_empty()));
+        assert!(writers(&d.joins.surface(), &p).contains(&n("/alice")));
+    };
+    calm(&laptop);
+    assert!(writers(&laptop.joins.surface(), &p).contains(&n("/bob")));
+    calm(&phone);
+    // The links know nothing after a restart, and are told again.
+    laptop.told(|t| t.grants.clear());
+    let laptop = laptop.restart().await;
+    assert!(laptop.policy.on_hold(&p).await.unwrap());
+    laptop.told(|t| {
+        assert_eq!(t.grants.len(), 1);
+        assert!(t.grants[0].key == key && t.grants[0].write);
+        assert!(t.revoked.is_empty());
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn js4_granted_while_in_and_told_when_let_go() {
+    set_clock(START);
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Read).await;
+    let key = phone.kept.key.digest();
+    let last = |d: &Dev| d.told(|t| t.grants.last().map(|g| (g.key, g.write)));
+    assert_eq!(last(&laptop), Some((key, false)));
+    let carried = |d: &Dev| d.told(|t| t.carried.last().cloned().unwrap());
+    until("carried", Duration::from_secs(5), async || {
+        carried(&laptop).contains(&n("/bob"))
+    })
+    .await;
+    assert!(!carried(&laptop).contains(&n("/alice")));
+    assert!(carried(&phone).contains(&n("/alice")));
+
+    // A reader made a writer.
+    let more = Admission {
+        person: n("/bob"),
+        write: true,
+        readmit: Vec::new(),
+    };
+    laptop.access.admit(&p, &more).await.unwrap();
+    until("he writes", Duration::from_secs(5), async || {
+        last(&laptop) == Some((key, true))
+    })
+    .await;
+    until("he knows", Duration::from_secs(30), async || {
+        last(&phone) == Some((laptop.kept.key.digest(), true))
+    })
+    .await;
+
+    laptop.let_go(&p, &n("/bob")).await;
+    let version = laptop.heads(&p).await.remove(0).name().clone();
+    until("told", Duration::from_secs(5), async || {
+        laptop.told(|t| t.revoked == [(key, p.clone())])
+    })
+    .await;
+    laptop.told(|t| {
+        assert_eq!(t.departures.len(), 1);
+        let d = &t.departures[0];
+        assert_eq!((d.key, &d.person, &d.version), (key, &n("/bob"), &version));
+        assert_eq!(d.until_ms, START + 7 * DAY);
+    });
+    // Only the link back ends at his side, and what he holds stays.
+    until("he knows", Duration::from_secs(30), async || {
+        phone.told(|t| t.revoked == [(laptop.kept.key.digest(), p.clone())])
+    })
+    .await;
+    phone.told(|t| assert!(t.departures.is_empty()));
+    assert_eq!(phone.joins.joined().len(), 1);
+
+    // Told again after a restart, for seven days in all.
+    let clear = |d: &Dev| {
+        d.told(|t| {
+            t.departures.clear();
+            t.revoked.clear();
+            t.grants.clear();
+        });
+    };
+    clear(&laptop);
+    set_clock(START + 6 * DAY);
+    let laptop = laptop.restart().await;
+    laptop.told(|t| {
+        assert_eq!(t.departures[0].until_ms, START + 7 * DAY);
+        assert_eq!((t.revoked.len(), t.grants.len()), (1, 0));
+    });
+    clear(&laptop);
+    set_clock(START + 7 * DAY);
+    let laptop = laptop.restart().await;
+    laptop.told(|t| assert!(t.departures.is_empty() && t.grants.is_empty()));
+    assert!(laptop.joins.codes().is_empty());
+    set_clock(START);
+}
+
+/// Another device lets him go, and this one dies at any point of telling him.
+#[tokio::test(start_paused = true)]
+async fn js4_killed_while_it_ends() {
+    set_clock(START);
+    for k in 0..8 {
+        let w = World::new().await;
+        let (laptop, p) = w.alice().await;
+        let _phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+        let tablet = follower(&w, "tablet", &laptop, &p).await;
+        w.hub.online(&laptop.name(), false);
+        tablet.let_go(&p, &n("/bob")).await;
+        laptop.die_after(k);
+        w.hub.online(&laptop.name(), true);
+        secs(20).await;
+        laptop.told(|t| t.departures.clear());
+        let laptop = laptop.restart().await;
+        laptop.notices.join(&p).await.unwrap();
+        until("told", Duration::from_secs(40), async || {
+            laptop.told(|t| !t.departures.is_empty())
+        })
+        .await;
+        let until_ms = laptop.told(|t| t.departures.remove(0).until_ms);
+        assert_eq!(until_ms, START + 7 * DAY, "{k}");
+        set_clock(START + HOUR);
+        laptop.told(|t| t.departures.clear());
+        let laptop = laptop.restart().await;
+        laptop.told(|t| assert_eq!(t.departures[0].until_ms, until_ms, "{k}"));
+        set_clock(START);
+        let of = laptop.joins.codes();
+        assert!(of.iter().all(|c| matches!(c.state, CodeState::Used { .. })));
+    }
+}
+
+/// Another device of the owner's that holds `p` and follows it.
+async fn follower(w: &World, d: &str, from: &Dev, p: &PolicyId) -> Dev {
+    let dev = w.device("alice", d).await;
+    dev.take(from, p).await;
+    dev.notices.join(p).await.unwrap();
+    dev
+}
+
+/// Each of `by` lets its person in while nobody else hears of it. All are left offline.
+async fn apart(w: &World, by: &[(&Dev, &str, &str)], p: &PolicyId) -> Vec<Dev> {
+    by.iter().for_each(|(d, ..)| w.hub.online(&d.name(), false));
+    let mut all = Vec::new();
+    for (d, who, on) in by {
+        w.hub.online(&d.name(), true);
+        let dev = let_in(w, d, p, who, on, Role::Write).await;
+        w.hub.online(&d.name(), false);
+        w.hub.online(&dev.name(), false);
+        all.push(dev);
+    }
+    all
+}
+
+/// `d` holds the encryption key of each who is let in.
+async fn knows_all(w: &World, d: &Dev) {
+    for x in ["bob", "carol", "dave"] {
+        let _ = d.kept.keyring.adopt(w.p(x).ctx());
+        d.objects.store().insert(w.p(x).enc[0].2.clone()).unwrap();
+    }
+}
+
+fn pols(d: &Dev, p: &PolicyId) -> usize {
+    d.policy.versions(p, Some(&p.pid)).len()
+}
+
+fn waits(d: &Dev) -> Vec<bool> {
+    let all = d.joins.codes();
+    all.iter().map(|c| c.waiting.is_some()).collect()
+}
+
+async fn one_again(all: &[&Dev], p: &PolicyId, who: &[Name]) {
+    until("one list", Duration::from_secs(400), async || {
+        for d in all {
+            if d.heads(p).await.len() != 1 || d.writers(p).await != who {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn js5_apart_and_both_hear_as_it_comes() {
+    two_apart(false, false, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn js5_apart_and_the_laptop_hears_first() {
+    two_apart(true, false, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn js5_apart_and_the_tablet_hears_first() {
+    two_apart(false, true, 1).await;
+}
+
+/// Neither hears what the other made of it, so the split is there again one step on.
+#[tokio::test(start_paused = true)]
+async fn js5_apart_and_both_merge_at_once() {
+    two_apart(true, true, 3).await;
+}
+
+/// The laptop let Bob in while the tablet let Carol in. Those named here hear of the other's
+/// before anyone is online again. `merges` versions make it one.
+async fn two_apart(laptop_hears: bool, tablet_hears: bool, merges: usize) {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let base = pols(&laptop, &p);
+    let by = [(&laptop, "bob", "phone"), (&tablet, "carol", "d")];
+    let joined = apart(&w, &by, &p).await;
+    // Beyond the two that let somebody in.
+    let merged = |d: &Dev| pols(d, &p) - base - 2;
+    let hear = async |d: &Dev, from: &Dev, hears: bool| {
+        if hears {
+            knows_all(&w, d).await;
+            d.take_raw(from, &p.owner).await;
+        }
+    };
+    tokio::join!(
+        hear(&laptop, &tablet, laptop_hears),
+        hear(&tablet, &laptop, tablet_hears)
+    );
+    let hearing = [(&laptop, laptop_hears), (&tablet, tablet_hears)];
+    let hearing = hearing.map(|(d, hears)| hears.then_some(d));
+    let mut firsts = Vec::new();
+    for d in hearing.into_iter().flatten() {
+        assert_eq!(merged(d), 0);
+        let lowest = d.heads(&p).await.remove(0);
+        let own = (d.policy.versions(&p, Some(&p.pid)).into_iter())
+            .any(|(v, s)| v == lowest && s.key_digest == d.kept.key.digest());
+        firsts.push((d, own));
+    }
+    secs(2).await;
+    for (d, own) in &firsts {
+        assert_eq!(
+            merged(d),
+            usize::from(*own),
+            "at once if its head is lowest"
+        );
+    }
+    secs(6).await;
+    for (d, _) in &firsts {
+        assert_eq!(merged(d), 1);
+    }
+
+    let all = [&laptop, &tablet, &joined[0], &joined[1]];
+    all.iter().for_each(|d| w.hub.online(&d.name(), true));
+    one_again(&all, &p, &[n("/bob"), n("/carol")]).await;
+    for (d, id) in [(&joined[0], "b"), (&joined[1], "c")] {
+        until("both write", Duration::from_secs(60), async || {
+            d.write(&p, id).await.is_ok()
+        })
+        .await;
+    }
+    secs(60).await;
+    assert_eq!([merged(&laptop), merged(&tablet)], [merges; 2]);
+    assert_eq!([waits(&laptop), waits(&tablet)], [[false], [false]]);
+}
+
+/// Splits that only a person settles: nothing is signed, and each code says so.
+#[tokio::test(start_paused = true)]
+async fn js5_a_deeper_split_stays() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let by = [
+        (&laptop, "bob", "phone"),
+        (&laptop, "carol", "d"),
+        (&tablet, "dave", "d"),
+    ];
+    let joined = apart(&w, &by, &p).await;
+    let signed = [laptop.signed(&p), tablet.signed(&p)];
+    for d in [&laptop, &tablet] {
+        w.hub.online(&d.name(), true);
+    }
+    until("each says so", Duration::from_secs(60), async || {
+        waits(&laptop) == [true, true] && waits(&tablet) == [true]
+    })
+    .await;
+    secs(900).await;
+    assert_eq!([laptop.signed(&p), tablet.signed(&p)], signed);
+    assert_eq!(laptop.heads(&p).await.len(), 2);
+    let why = laptop.joins.codes()[0].waiting.clone().unwrap().why;
+    assert!(why.contains("merge them"), "{why}");
+    // Tried at 5 s, 10, 20 … and then each five minutes.
+    let tries = tablet.told(|t| t.refreshed);
+    assert!((5..=14).contains(&tries), "{tries}");
+    drop(joined);
+}
+
+#[tokio::test(start_paused = true)]
+async fn js5_three_devices_that_merged_different_heads() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let third = follower(&w, "phone", &laptop, &p).await;
+    let by = [
+        (&laptop, "bob", "phone"),
+        (&tablet, "carol", "d"),
+        (&third, "dave", "d"),
+    ];
+    let joined = apart(&w, &by, &p).await;
+    knows_all(&w, &laptop).await;
+    knows_all(&w, &tablet).await;
+    // The laptop hears of the tablet's head, and the tablet of the third's.
+    let (a, b) = (&p.owner, &p.owner);
+    tokio::join!(laptop.take_raw(&tablet, a), tablet.take_raw(&third, b));
+    secs(8).await;
+    assert_eq!(laptop.heads(&p).await.len(), 1);
+    assert_eq!(tablet.heads(&p).await.len(), 1);
+    let all = [&laptop, &tablet, &third];
+    let signed = all.map(|d| d.signed(&p));
+    all.iter().for_each(|d| w.hub.online(&d.name(), true));
+    until("each says so", Duration::from_secs(120), async || {
+        all.iter().all(|d| waits(d) == [true])
+    })
+    .await;
+    secs(900).await;
+    assert_eq!(all.map(|d| d.signed(&p)), signed);
+    drop(joined);
+}
+
+#[tokio::test(start_paused = true)]
+async fn js5_nothing_is_merged_without_the_owner_s_context() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let by = [(&laptop, "bob", "phone"), (&tablet, "carol", "d")];
+    let _joined = apart(&w, &by, &p).await;
+    laptop.told(|t| {
+        t.no_refresh = true;
+        t.refreshed = 0;
+    });
+    let signed = laptop.signed(&p);
+    laptop.take_raw(&tablet, &p.owner).await;
+    secs(120).await;
+    assert_eq!(laptop.signed(&p), signed);
+    assert_eq!(waits(&laptop), [true]);
+    let tries = laptop.told(|t| t.refreshed);
+    assert!((4..=6).contains(&tries), "{tries}");
+    laptop.told(|t| t.no_refresh = false);
+    until("merged", Duration::from_secs(200), async || {
+        laptop.heads(&p).await.len() == 1
+    })
+    .await;
+    until("settled", Duration::from_secs(5), async || {
+        waits(&laptop) == [false]
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn js5_a_reader_dropped_on_purpose_stays_out() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let carol = let_in(&w, &laptop, &p, "carol", "d", Role::Read).await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let signed = laptop.signed(&p);
+    tablet.access.change_list(&p, Vec::new()).await.unwrap();
+    let version = tablet.heads(&p).await.remove(0).name().clone();
+    let key = carol.kept.key.digest();
+    until("she is out", Duration::from_secs(60), async || {
+        laptop.told(|t| t.revoked == [(key, p.clone())])
+    })
+    .await;
+    secs(600).await;
+    assert_eq!(laptop.signed(&p), signed);
+    assert!(laptop.readers(&p).await.is_empty());
+    laptop.told(|t| assert_eq!(t.departures[0].version, version));
+}
+
+#[tokio::test(start_paused = true)]
+async fn js6_who_may_say_that_one_is_let_go() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let q = laptop.plain("notes", &[]).await;
+    w.hub.online(&laptop.name(), false);
+    laptop.let_go(&p, &n("/bob")).await;
+    let version = laptop.heads(&p).await.remove(0).name().clone();
+    let elsewhere = laptop.heads(&q).await.remove(0).name().clone();
+    let list = laptop.policy.acl_of(&laptop.heads(&p).await[0]).unwrap();
+    let s = phone.joins.surface();
+    let folder = pol_prefix(&p);
+    let followed = phone.told(|t| t.followed.len());
+    let (tablet, carol) = (n("/alice/member/tablet"), n("/carol/member/d"));
+    for (from, folder, v) in [
+        (&carol, &folder, &version),
+        (&p.owner, &folder, &version),
+        (&tablet, &folder, &elsewhere),
+        (&tablet, &pol_prefix(&q), &elsewhere),
+        (&tablet, &folder, &list),
+        (&tablet, &folder, &folder),
+    ] {
+        let r = s.take_departure(from, folder, v).await;
+        assert_reason(r, FixRequest, 162);
+    }
+    assert_eq!(phone.told(|t| t.followed.len()), followed);
+
+    // It counts as what it is, whoever of the owner's devices says so.
+    w.hub.online(&laptop.name(), true);
+    s.take_departure(&tablet, &folder, &version).await.unwrap();
+    assert!(phone.policy.removed(&p).await.unwrap().contains(&n("/bob")));
+
+    // Until he knows, the link carries that version, its pieces, and who the owner is.
+    let l = laptop.joins.surface();
+    assert!(l.departure_carries(&version, &version));
+    let whole = version.clone().append_implicit_digest([1; 32]);
+    assert!(l.departure_carries(&version, &whole));
+    for x in ["/alice/32=trust-context", "/alice/member/tablet/KEY/1/x"] {
+        assert!(
+            l.departure_carries(&version, &n(x).append_version(1)),
+            "{x}"
+        );
+    }
+    for x in [
+        elsewhere,
+        list.clone(),
+        n("/bob/KEY/1"),
+        pol_prefix(&p),
+        object("/alice", 1),
+    ] {
+        assert!(!l.departure_carries(&version, &x), "{x}");
+    }
+    assert!(!l.departure_carries(&list, &list));
+}

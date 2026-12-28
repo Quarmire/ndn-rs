@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_access::Admission;
+use ndn_access::{Admission, Admitted};
 use ndn_object::VERSION_DIGEST;
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Interest, Name, NameComponent, tlv_type};
@@ -61,14 +61,17 @@ impl CodeRecord {
     /// Whether nobody is told of it any more: 24 h after it ended unused, or 7 days after its
     /// person was let go.
     pub(crate) fn forgotten(&self, now: u64) -> bool {
-        let (ended, told) = match self.used {
-            Some(_) => (self.let_go_ms, DEPARTED_MS),
-            None => (
-                Some(self.until_ms.min(self.closed_ms.unwrap_or(u64::MAX))),
-                TOLD_MS,
-            ),
-        };
-        ended.is_some_and(|at| now >= at.saturating_add(told))
+        match self.used {
+            Some(_) => (self.let_go_ms).is_some_and(|at| now >= at.saturating_add(DEPARTED_MS)),
+            None => !self.tells(now),
+        }
+    }
+
+    /// Whether it is open or ended less than 24 h ago, so that whoever has it is told how it
+    /// stands.
+    pub(crate) fn tells(&self, now: u64) -> bool {
+        let ended = self.until_ms.min(self.closed_ms.unwrap_or(u64::MAX));
+        now < ended.saturating_add(TOLD_MS)
     }
 
     /// Whether the claim is `by`'s; `None` while there is none.
@@ -76,6 +79,15 @@ impl CodeRecord {
         let c = self.claim.as_ref()?;
         Some(c.key == by.key && c.digest == by.digest)
     }
+}
+
+/// Whom a new list leaves without a key is told in the log; what `person` lacks is returned.
+pub(crate) fn lacks(p: &PolicyId, a: &Admitted, person: &Name) -> Option<Refused> {
+    for (who, why) in &a.pending {
+        tracing::info!(pid = %p.pid, person = %who, %why, "a list leaves somebody without a key");
+    }
+    let of = a.pending.iter().find(|(who, _)| who == person);
+    of.map(|(_, why)| why.clone())
 }
 
 impl Inner {
@@ -110,6 +122,7 @@ impl Inner {
         let waiting = codes.remove(&rec.token).and_then(|c| c.waiting);
         let rec = rec.clone();
         codes.insert(rec.token, HeldCode { rec, waiting });
+        self.wake.notify_one();
         Ok(())
     }
 
@@ -580,8 +593,8 @@ impl Inner {
             write: rec.role == Role::Write,
             readmit: Vec::new(),
         };
-        let version = match parts.access.admit(&p, &admission).await {
-            Ok(v) => v,
+        let admitted = match parts.access.admit(&p, &admission).await {
+            Ok(a) => a,
             Err(e) if is(&e, NextStep::AskOwner, 69) => {
                 let why = refusal::let_go_tried(&person);
                 return Err(self.no(token, refusal::LET_GO, why));
@@ -592,11 +605,16 @@ impl Inner {
         if let Some(stop) = self.let_go(token, &p, &person).await {
             return Err(stop);
         }
-        rec.used = Some(version.name().clone());
+        // Listed, but without a key: the next ask gives them one.
+        if let Some(why) = lacks(&p, &admitted, &person) {
+            return Err(self.later(token, why));
+        }
+        let version = admitted.policy.name().clone();
+        rec.used = Some(version.clone());
         self.save(&rec).await.map_err(|e| self.later(token, e))?;
         self.wait_for(token, None);
         self.grant_joiner(&rec);
-        Ok(version.name().clone())
+        Ok(version)
     }
 
     /// Why `person` isn't let in when a head, mergeable or not, removes them.
