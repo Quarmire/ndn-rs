@@ -186,3 +186,4 @@ The service is the host of `Joins` (join.md §4):
 | `sd6` | H9 |
 | `sd7`, `sd8` | the limit, H6 |
 | `a_code_lets_somebody_in_and_the_links_hear_of_it` | joining, and commands that get lost |
+| `a_departure_is_told_again_when_the_links_lost_it` | join.md SL3a |

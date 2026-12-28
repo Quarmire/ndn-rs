@@ -98,7 +98,7 @@ impl Parts {
                     continue;
                 };
                 tracing::warn!(why = %e.why, "the links are told of the collections again");
-                telling.again(told);
+                telling.again();
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(PAUSE_MAX);

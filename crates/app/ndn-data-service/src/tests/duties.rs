@@ -161,6 +161,43 @@ async fn a_code_lets_somebody_in_and_the_links_hear_of_it() {
     until(30, served).await;
 }
 
+/// Who was let go hears of it for as long as it says so, though the links lost it meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_departure_is_told_again_when_the_links_lost_it() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", &["alice"]).await;
+    let bob = w.device("bob", "member/phone", &["bob"]).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    let code = alice.service.invite(&p, Offer::default()).await.unwrap();
+    bob.service.join(&code.text).await.unwrap();
+    let agent = alice.kept.agent();
+    let departed = async || {
+        let all = agent.entries.lock();
+        all.iter().any(|e| matches!(e, Entry::Departure(_)))
+    };
+    let granted = async || {
+        let all = agent.entries.lock();
+        all.iter().any(|e| matches!(e, Entry::Grant(_)))
+    };
+    until(30, granted).await;
+    alice.lets_go(&p, &w.ns("bob")).await;
+    until(30, departed).await;
+
+    for over in [false, true] {
+        if over {
+            super::world::hours_pass(24 * 365);
+        }
+        agent.no_links.store(1, Ordering::SeqCst);
+        agent.entries.lock().clear();
+        // Something to tell the links.
+        let q = alice.create(&format!("{over}"), &[]).await.unwrap();
+        alice.service.invite(&q, Offer::default()).await.unwrap();
+        until(10, async || agent.no_links.load(Ordering::SeqCst) == 0).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(departed().await, !over);
+    }
+}
+
 /// A departure a peer tells of is taken only of a collection joined here.
 #[tokio::test(start_paused = true)]
 async fn a_departure_nobody_can_say_is_refused() {

@@ -680,6 +680,21 @@ impl Dev {
     /// The lists of `p` in force, by name.
     pub(crate) async fn lists(&self, p: &PolicyId) -> BTreeSet<Name> {
         let me = self.service.parts();
+    /// `person` is in `p` no more, and nothing of theirs stays.
+    pub(crate) async fn lets_go(&self, p: &PolicyId, person: &Name) {
+        let none = ndn_signer::StreamKey {
+            key_digest: [1; 32],
+            pid: p.pid.clone(),
+            lane: 0,
+        };
+        let bound = ndn_policy::CutBound {
+            held_before_ms: None,
+            upto: vec![(none, 0)],
+        };
+        let me = self.service.parts();
+        me.access.let_go(p, person, bound, &[]).await.unwrap();
+    }
+
         let heads = me.policy.policy_heads(p).await.unwrap();
         heads.iter().filter_map(|v| me.policy.acl_of(v)).collect()
     }

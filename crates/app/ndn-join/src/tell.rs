@@ -26,7 +26,7 @@ pub struct Telling {
     open_until: u64,
     /// By key and folder.
     grants: BTreeMap<([u8; 32], Name), Grant>,
-    /// To be told once the rest was.
+    /// Until each ends: the people let go are told of it when their devices link.
     departures: Vec<Departure>,
 }
 
@@ -36,26 +36,29 @@ impl Telling {
     pub fn entry(&mut self, entry: Entry) -> Option<LinkChange> {
         match &entry {
             Entry::Grant(g) => {
+                // Let in again.
+                self.departures
+                    .retain(|x| (x.key, &x.folder) != (g.key, &g.folder));
                 self.grants.insert((g.key, g.folder.clone()), g.clone());
             }
             Entry::Revoke { key, folder } => {
                 self.grants.remove(&(*key, folder.clone()));
             }
-            Entry::Departure(d) if !self.begun => self.departures.push(d.clone()),
-            Entry::Departure(_) => {}
+            Entry::Departure(d) => {
+                self.departures
+                    .retain(|x| (x.key, &x.folder) != (d.key, &d.folder));
+                self.departures.push(d.clone());
+            }
         }
         self.begun.then_some(LinkChange::Entry(entry))
     }
 
-    /// `changes` did not arrive, or the table lost what it was told: everything is told again.
-    pub fn again(&mut self, changes: Vec<LinkChange>) {
-        let departures = changes.into_iter().filter_map(|c| match c {
-            LinkChange::Entry(Entry::Departure(d)) => Some(d),
-            _ => None,
-        });
+    /// The last changes did not arrive, or the table lost what it was told: everything is told
+    /// again.
+    pub fn again(&mut self) {
         *self = Telling {
             grants: std::mem::take(&mut self.grants),
-            departures: departures.collect(),
+            departures: std::mem::take(&mut self.departures),
             ..Telling::default()
         };
     }
@@ -101,12 +104,13 @@ impl Telling {
             self.open_until = open_until;
             out.push(LinkChange::OpenUntil(open_until));
         }
+        let now_ms = (inner.parts.clock)();
+        self.departures.retain(|d| now_ms < d.until_ms);
         if first {
             let grants = self.grants.values().cloned().map(Entry::Grant);
-            out.extend(grants.map(LinkChange::Entry));
+            let gone = self.departures.iter().cloned().map(Entry::Departure);
+            out.extend(grants.chain(gone).map(LinkChange::Entry));
         }
-        let gone = self.departures.drain(..).map(Entry::Departure);
-        out.extend(gone.map(LinkChange::Entry));
         out
     }
 
