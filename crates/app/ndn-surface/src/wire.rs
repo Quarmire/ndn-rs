@@ -248,8 +248,8 @@ fn marks(v: &Bytes) -> Result<Vec<Mark>, FieldError> {
 
 fn collection(f: &mut Fields) -> Result<Collection, FieldError> {
     let folder = f.name(FOLDER)?;
-    let owner = owner_of(&folder)
-        .ok_or_else(|| shape(format_args!("{folder} is no collection's name")))?;
+    let owner =
+        owner_of(&folder).ok_or_else(|| shape(format_args!("{folder} is no collection's name")))?;
     let mut under = |typ| {
         let name = f.name(typ)?;
         match name.has_prefix(&owner) && name.len() == owner.len() + 2 {
