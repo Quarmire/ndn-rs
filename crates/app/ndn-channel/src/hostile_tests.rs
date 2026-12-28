@@ -79,6 +79,7 @@ impl Reader {
                     self.stands.retain(|seq, _| !(from..=to).contains(seq));
                     self.taken.push((from, to));
                 }
+                Ok(Got::Kept(kept)) => panic!("seed {seed}: {kept:?}"),
                 Err(Notice::SenderEnded { .. }) => self.ended = true,
                 Err(_) => {}
             }

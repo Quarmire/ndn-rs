@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_app::Connection;
+use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use ndn_signer::PacketSigner;
 
 use super::core::Core;
-use super::items::{Items, Sink};
+use super::items::Items;
 use super::refusal;
 use super::task::Hub;
 use super::tx::{Attempt, Refused as NotTaken, SenderCache};
@@ -63,8 +64,30 @@ impl Select {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Got {
+    /// What stands at a path now.
+    Kept(Kept),
     /// A message somebody emitted.
     Live(Message),
+}
+
+/// What stands at a path: the newest there is here when it is given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// Where in the collection.
+    pub path: Name,
+    /// The value, empty when somebody removed it. `None`: nothing stands here any more.
+    pub value: Option<Bytes>,
+    /// The version whose value it is; `None` with no value.
+    pub version: Option<VersionName>,
+    /// The person who wrote it; the empty name with no value.
+    pub by: Name,
+    /// The device it was written on; the empty name with no value.
+    pub device: Name,
+    /// Every version nobody has written over, `version` first: more than one when several were
+    /// written at the same time. Whoever writes here names them as what it replaces.
+    pub heads: Vec<VersionName>,
+    /// How many more there are.
+    pub omitted: u32,
 }
 
 /// A message somebody emitted.
@@ -110,6 +133,11 @@ pub enum Notice {
     SenderEnded {
         /// The device.
         device: Name,
+        /// Why, and what to do.
+        why: Refused,
+    },
+    /// This person may no longer read here. The stream ends after it.
+    KeptEnded {
         /// Why, and what to do.
         why: Refused,
     },
@@ -228,31 +256,34 @@ impl Live {
         Some(Ok(()))
     }
 
-    /// Everything under `what` that is emitted from now on, by this process and by every other
-    /// sender of the collection. It is registered before this returns, so nothing after the call
-    /// is lost.
+    /// What stands under `what`, then every change of it and everything that is emitted there from
+    /// now on, by this process and by every other sender of the collection. It is registered before
+    /// this returns, so nothing after the call is lost.
+    ///
+    /// What is kept in a collection without a list of readers anybody may read; live data is given
+    /// to its writers alone.
     ///
     /// # Errors
     ///
-    /// `FixLocal` 128 when the channels are closed or the forwarder does not register the
+    /// `RetryLater` 128 when it is not known yet whether this person may read here; `AskOwner` 129
+    /// when they may not; `FixLocal` 128 when the channels are closed or the forwarder does not register the
     /// collection's group; `FixRequest` 128 when its owner's name means only this host.
     pub async fn get(&self, what: Select) -> Result<Items, Refused> {
         if self.hub.is_closed() {
             return Err(refusal::closed());
         }
+        self.hub.core.may_read(&self.policy).await?;
         self.hub.joins(&self.policy).await?;
         let begins = !self.hub.rx.wanted(&self.policy);
-        let sink = Arc::new(Sink::new(self.policy.clone(), what));
-        self.hub.rx.add_sink(Arc::clone(&sink));
+        let items = Items::open(&self.hub, &self.policy, what).await;
         // Looked at once the stream is known: whoever closes from here on ends it.
         if self.hub.is_closed() {
-            self.hub.rx.remove_sink(&sink);
             return Err(refusal::closed());
         }
         self.hub.hearing.lock().listens(&self.policy);
         if begins {
             self.hub.who_sends(&self.policy);
         }
-        Ok(Items::new(Arc::clone(&self.hub), sink))
+        Ok(items)
     }
 }

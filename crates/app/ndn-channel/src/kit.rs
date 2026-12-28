@@ -32,7 +32,7 @@ use crate::control::Control;
 use crate::core::table::{Signatures, Table};
 use crate::core::{Core, Parties};
 use crate::frame::{Header, seal};
-use crate::items::{Items, Sink};
+use crate::items::Items;
 use crate::key::ChannelKey;
 use crate::limits::{MESSAGE_DEFAULT, STREAM_FRAME_DEFAULT};
 use crate::message::{MessageWriter, OutMessage};
@@ -422,9 +422,8 @@ impl World {
     }
 
     pub(crate) fn listen_to(&self, what: Select) -> Items {
-        let sink = Arc::new(Sink::new(policy(), what));
-        self.hub.rx.add_sink(Arc::clone(&sink));
-        Items::new(Arc::clone(&self.hub), sink)
+        let items = Items::open(&self.hub, &policy(), what).now_or_never();
+        items.expect("the table waits for nothing")
     }
 
     /// One pass of the task, now.
@@ -453,6 +452,11 @@ pub(crate) fn told(items: &mut Items) -> Vec<String> {
                 String::from_utf8_lossy(&m.bytes[..m.bytes.len().min(16)]),
                 m.seq
             ),
+            Some(Ok(Got::Kept(k))) => match k.value {
+                Some(value) => format!("{} holds {}", k.path, String::from_utf8_lossy(&value)),
+                None => format!("{} is empty", k.path),
+            },
+            Some(Err(Notice::KeptEnded { why })) => format!("kept ended {}", why.reason.n()),
             Some(Err(Notice::Lagged { missed })) => format!("lagged {missed}"),
             Some(Err(Notice::Retracted { from, to, .. })) => format!("retracted {from}-{to}"),
             Some(Err(Notice::SenderEnded { why, .. })) => format!("ended {}", why.reason.n()),

@@ -118,6 +118,7 @@ async fn a_reader_with_a_backlog_is_told_in_its_place() {
         let next = fx.items.next().await.unwrap();
         told_of.push(match next {
             Ok(Got::Live(m)) => String::from_utf8_lossy(&m.bytes).into_owned(),
+            Ok(Got::Kept(kept)) => panic!("{kept:?}"),
             Err(e) => format!("{e:?}").split(' ').next().unwrap().to_string(),
         });
     }

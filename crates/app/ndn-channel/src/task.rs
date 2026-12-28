@@ -34,6 +34,7 @@ use super::channels::{CHANNELS_PER_SENDER, Channels, NotAdmitted, Opening, SendK
 use super::checkpoint::CHECKPOINT_DEFAULT;
 use super::core::{Core, Parties};
 use super::gates::Gates;
+use super::kept::Shelves;
 use super::limits::FRAME_POOL_BYTES;
 use super::local::{Author, Local};
 use super::names;
@@ -112,6 +113,8 @@ pub(crate) struct Hub {
     /// The receiver: the channels this process takes frames of, and the `Items` it pushes to.
     pub(crate) rx: Receivers,
     pub(crate) stats: Stats,
+    /// What is kept in the collections somebody here reads.
+    pub(crate) shelves: Shelves,
     /// The pool of large buffers frames are built and opened in: a sender's stream
     /// frame, a receiver's copy to open in. Bounded by [`FRAME_POOL_BYTES`] and emptied by the
     /// task when idle.
@@ -194,6 +197,9 @@ impl Hub {
         let moved = hub.core.moved();
         hub.tasks
             .spawn(Hub::run(Arc::downgrade(&hub), Arc::clone(&hub.wake), moved));
+        let (kick, moved) = (Arc::clone(&hub.shelves.kick), hub.core.moved());
+        hub.tasks
+            .spawn(Hub::follow(Arc::downgrade(&hub), kick, moved));
         Ok(hub)
     }
 
@@ -219,6 +225,7 @@ impl Hub {
             tx: Tx::default(),
             rx: Receivers::default(),
             stats: Stats::default(),
+            shelves: Shelves::default(),
             pool: FramePool::new(FRAME_POOL_BYTES),
             route: Arc::default(),
             bar,
@@ -620,6 +627,19 @@ impl Hub {
         ])
     }
 
+    /// The task of what is kept: whenever something moved, the shelves are brought up to date.
+    async fn follow(hub: Weak<Hub>, kick: Arc<Notify>, mut moved: watch::Receiver<u64>) {
+        let mut listening = true;
+        loop {
+            let again = {
+                let Some(hub) = hub.upgrade() else { return };
+                let again = hub.shelves.follow(&hub.core).await;
+                again.then(|| Instant::now() + UNDECIDED_EVERY)
+            };
+            wait_for(&kick, &mut moved, &mut listening, again).await;
+        }
+    }
+
     /// The task: a pass, then the wait for what comes first, until the channels are gone.
     async fn run(hub: Weak<Hub>, wake: Arc<Notify>, mut moved: watch::Receiver<u64>) {
         let mut listening = true;
@@ -629,15 +649,7 @@ impl Hub {
                 let next = hub.pass(Instant::now()).await;
                 first([next, *hub.look.lock()])
             };
-            let ticked = pin!(async {
-                // A core that is gone tells nothing more.
-                if !listening || moved.changed().await.is_err() {
-                    listening = false;
-                    pending::<()>().await;
-                }
-            });
-            let woken = pin!(wake.notified());
-            sleep_until(next, select(woken, ticked)).await;
+            wait_for(&wake, &mut moved, &mut listening, next).await;
         }
     }
 
@@ -670,6 +682,24 @@ impl Hub {
         self.tasks.stop();
         self.tasks.ended().await;
     }
+}
+
+/// Wait for `wake` or a tick of `moved`, at most until `at`. A core that is gone tells nothing more:
+/// then it is no longer listened to.
+async fn wait_for(
+    wake: &Notify,
+    moved: &mut watch::Receiver<u64>,
+    listening: &mut bool,
+    at: Option<Instant>,
+) {
+    let ticked = pin!(async {
+        if !*listening || moved.changed().await.is_err() {
+            *listening = false;
+            pending::<()>().await;
+        }
+    });
+    let woken = pin!(wake.notified());
+    sleep_until(at, select(woken, ticked)).await;
 }
 
 /// Wait for `woken`, at most until `at`.

@@ -13,17 +13,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use futures::Stream;
 use futures::future::select;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
-use ndn_refusal::Refused;
+use ndn_refusal::{NextStep, Refused};
+use ndn_signer::BoxFuture;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
 
-use super::api::{Got, Message, Notice, Select};
+use super::api::{Got, Kept, Message, Notice, Select};
+use super::core::Standing;
 use super::fifo::{Entry, Fifo, QUEUE_BYTES};
+use super::kept::{self, Next, Owed, Reader, Shelf};
 use super::latest::{Coalescing, LATEST_BYTES, PAIRS_MAX, Pair};
 use super::local::ReaderWaker;
 use super::task::Hub;
@@ -405,6 +409,10 @@ impl Sink {
         self.room.notify_waiters();
     }
 
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     /// Whether this sink's path filter keeps `path`.
     pub(crate) fn wants(&self, path: &Name) -> bool {
         self.select.matches(path)
@@ -511,9 +519,13 @@ impl Sink {
     }
 }
 
-/// What `get` returns: every message the channels of the collection deliver to this process whose
-/// path matches, and notices.
+/// What `get` returns: what stands in the collection and every message its channels deliver to this
+/// process, at the paths asked for, and notices.
 ///
+/// * **What is kept comes first:** every path at which something stands and whose value is here, in
+///   the order of the paths. Then a path that changed is given as it is when the stream comes to it,
+///   so what stood for a moment in between may be left out and nothing older follows. A value that
+///   is not here yet is fetched and given when it is whole. Changes and messages take turns.
 /// * **Order.** Within one channel: `Reliable` and `Window` in sequence order,
 ///   with a [`Notice::Lagged`] where messages are missing; `Latest`: the newest message per
 ///   path, never an older after a newer. Across channels: arrival order.
@@ -529,15 +541,108 @@ impl Sink {
 ///   [`Notice::Retracted`] names its sequences.
 /// * **Dropping it** cancels it: nothing more is queued for it, and a stalled stream is freed.
 ///
-/// The stream ends when the `Channels` it is of closes.
+/// The stream ends when the `Channels` it is of closes, and after [`Notice::KeptEnded`].
 pub struct Items {
     sink: Arc<Sink>,
     hub: Arc<Hub>,
+    shelf: Arc<Shelf>,
+    reader: Arc<Reader>,
+    /// The value being read.
+    reading: Option<Reading>,
+    /// The kept half is asked first this time.
+    turn: bool,
+    over: bool,
+}
+
+struct Reading {
+    path: Name,
+    stands: Arc<Standing>,
+    value: BoxFuture<'static, Result<Bytes, Refused>>,
 }
 
 impl Items {
-    pub(crate) fn new(hub: Arc<Hub>, sink: Arc<Sink>) -> Items {
-        Items { sink, hub }
+    /// The stream of `what` in `policy`: both halves are registered when this returns.
+    pub(crate) async fn open(hub: &Arc<Hub>, policy: &PolicyId, what: Select) -> Items {
+        let sink = Arc::new(Sink::new(policy.clone(), what.clone()));
+        hub.rx.add_sink(Arc::clone(&sink));
+        let (shelf, reader) = hub
+            .shelves
+            .join(&hub.core, policy, what, Arc::clone(&sink.waker));
+        // From here on dropping it lets go of both.
+        let items = Items {
+            sink,
+            hub: Arc::clone(hub),
+            shelf: Arc::clone(&shelf),
+            reader,
+            reading: None,
+            turn: false,
+            over: false,
+        };
+        if shelf.look(Owed::default()).await {
+            hub.shelves.kick.notify_one();
+        }
+        items
+    }
+
+    fn poll_kept(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Got, Notice>>> {
+        loop {
+            if let Some(mut reading) = self.reading.take() {
+                let Poll::Ready(value) = reading.value.as_mut().poll(cx) else {
+                    self.reading = Some(reading);
+                    return Poll::Pending;
+                };
+                let Reading { path, stands, .. } = reading;
+                match value {
+                    Ok(value) => {
+                        if let Some(kept) = self.shelf.give(&self.reader, path, &stands, value) {
+                            return Poll::Ready(Some(Ok(Got::Kept(kept))));
+                        }
+                    }
+                    Err(why) if why.reason.next() == NextStep::RetryLater => {
+                        let v = stands.version.clone();
+                        self.shelf.fetch(&self.hub.tasks, path, v);
+                    }
+                    Err(why) => kept::unreadable(&path, &stands.version, &why),
+                }
+            }
+            if !self.reader.is_due() {
+                return Poll::Pending;
+            }
+            match self.shelf.next(&self.reader) {
+                Next::Read(path, stands) => {
+                    let value = Box::pin(self.shelf.read(stands.version.clone()));
+                    self.reading = Some(Reading {
+                        path,
+                        stands,
+                        value,
+                    });
+                }
+                Next::Gone(path) => {
+                    return Poll::Ready(Some(Ok(Got::Kept(Kept {
+                        path,
+                        value: None,
+                        version: None,
+                        by: Name::root(),
+                        device: Name::root(),
+                        heads: Vec::new(),
+                        omitted: 0,
+                    }))));
+                }
+                Next::Ended(why) => {
+                    self.over = true;
+                    self.let_go();
+                    return Poll::Ready(Some(Err(Notice::KeptEnded { why })));
+                }
+                Next::Nothing => return Poll::Pending,
+            }
+        }
+    }
+
+    /// Nothing more is taken for this stream.
+    fn let_go(&self) {
+        self.sink.cancel();
+        self.hub.let_go(&self.sink);
+        self.hub.shelves.leave(&self.shelf, &self.reader);
     }
 
     fn poll_live(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Notice>>> {
@@ -562,15 +667,44 @@ impl Stream for Items {
     type Item = Result<Got, Notice>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.poll_live(cx)
-            .map(|next| next.map(|item| item.map(Got::Live)))
+        let this = self.get_mut();
+        if this.over {
+            return Poll::Ready(None);
+        }
+        if !this.reader.has_begun() {
+            this.sink.waker.register(cx.waker());
+            let first = this.poll_kept(cx);
+            if first.is_ready() {
+                this.turn = true;
+                return first;
+            }
+            if !this.reader.has_begun() {
+                // Messages wait until what was kept is given; closing ends the wait.
+                return if this.sink.is_closed() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                };
+            }
+        }
+        this.turn = !this.turn;
+        if this.turn {
+            let kept = this.poll_kept(cx);
+            if kept.is_ready() {
+                return kept;
+            }
+        }
+        match this.poll_live(cx) {
+            Poll::Ready(next) => Poll::Ready(next.map(|item| item.map(Got::Live))),
+            // The waker is registered: what changes after this look wakes it.
+            Poll::Pending => this.poll_kept(cx),
+        }
     }
 }
 
 impl Drop for Items {
     fn drop(&mut self) {
-        self.sink.cancel();
-        self.hub.let_go(&self.sink);
+        self.let_go();
     }
 }
 

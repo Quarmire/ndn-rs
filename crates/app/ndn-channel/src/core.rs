@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use ndn_object::VersionName;
 use ndn_packet::Name;
-use ndn_policy::{PolicyId, Signer};
+use ndn_policy::{Changed, PolicyId, Signer};
 use ndn_refusal::Refused;
 use ndn_signer::BoxFuture;
 use tokio::sync::watch;
@@ -17,6 +18,43 @@ pub struct Parties {
     pub writers: BTreeSet<Name>,
     /// Who may only listen.
     pub readers: BTreeSet<Name>,
+}
+
+/// What stands at a path or of an object: its version of highest rank, and every head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// The version whose value is shown.
+    pub version: VersionName,
+    /// The person who signed it.
+    pub by: Name,
+    /// The device they signed it on.
+    pub device: Name,
+    /// The heads in rank order, `version` first.
+    pub heads: Vec<VersionName>,
+    /// Heads left out of `heads`.
+    pub omitted: u32,
+}
+
+/// An object of a collection that has a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    /// Its id.
+    pub oid: Name,
+    /// Where in the collection it lies, as its winning head says.
+    pub path: Name,
+    /// What stands of it.
+    pub stands: Standing,
+    /// Each of its heads removes it.
+    pub removed: bool,
+}
+
+/// What [`Core::objects`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The objects that have a path.
+    pub objects: Vec<Object>,
+    /// Those of which the path cannot be read yet: something is still to come.
+    pub later: Vec<Name>,
 }
 
 /// The epoch of one policy, read without a lookup.
@@ -54,14 +92,50 @@ pub trait Core: Send + Sync {
 
     /// This device's certificate and its issuers, at most 4 and 6,144 octets, to carry.
     fn chain(&self) -> Vec<Bytes>;
+
+    /// Whether this device's person may read what is kept in `p`. `AskOwner` 129: not, for certain;
+    /// `RetryLater` 128: that is not known yet. A collection on hold can be read: nothing is found
+    /// in it until the hold ends.
+    fn may_read<'a>(&'a self, p: &'a PolicyId) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// The objects that changed since the last call. It empties the queue, so only one program part
+    /// calls it.
+    fn take_changed(&self) -> Changed;
+
+    /// The objects of `p`, or those of them that `of` names, with what stands of each. `None` while
+    /// `p` is on hold: nothing is known of any.
+    fn objects<'a>(
+        &'a self,
+        p: &'a PolicyId,
+        of: Option<&'a [Name]>,
+    ) -> BoxFuture<'a, Result<Option<Found>, Refused>>;
+
+    /// What stands where the objects `oids` of `p` lie together: their heads ranked as one object's.
+    /// `None` when nothing does, or on hold.
+    fn together<'a>(
+        &'a self,
+        p: &'a PolicyId,
+        oids: &'a [Name],
+    ) -> BoxFuture<'a, Result<Option<Standing>, Refused>>;
+
+    /// The value of the version `v`, opened; with `fetch`, from the members too. `RetryLater` when it
+    /// is not here whole.
+    fn value<'a>(
+        &'a self,
+        p: &'a PolicyId,
+        v: &'a VersionName,
+        fetch: bool,
+    ) -> BoxFuture<'a, Result<Bytes, Refused>>;
 }
 
 #[cfg(test)]
 pub(crate) mod table {
     //! A `Core` that is a table in memory: a case about a removal needs no certificates.
 
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ndn_packet::NameComponent;
 
     use parking_lot::Mutex;
 
@@ -73,6 +147,33 @@ pub(crate) mod table {
         /// `None` while undecided.
         parties: Option<Parties>,
         epoch: Arc<AtomicU64>,
+        /// Nothing is known of what is kept.
+        hold: bool,
+        /// Why this person may not read, if so.
+        barred: Option<Refused>,
+        objects: BTreeMap<Name, Object>,
+        later: Vec<Name>,
+    }
+
+    /// What a value costs to have.
+    struct Held {
+        bytes: Bytes,
+        /// So many fetches come to nothing before it is here.
+        fails: Option<u32>,
+    }
+
+    /// A version of `path` in `p` by `device`, told apart by `nth`.
+    pub(crate) fn version(p: &PolicyId, path: &str, device: &str, nth: u8) -> VersionName {
+        let device: Name = device.parse().unwrap();
+        let path: Name = path.parse().unwrap();
+        let mut name = Name::from_components(device.components()[..1].iter().cloned())
+            .append_component(NameComponent::keyword(Bytes::from_static(b"obj")))
+            .append([p.pid.len() as u8; 16]);
+        for c in path.components() {
+            name = name.append_component(c.clone());
+        }
+        let digest = Bytes::copy_from_slice(&[nth; 32]);
+        VersionName::parse(name.append_component(NameComponent::new(162, digest))).unwrap()
     }
 
     pub(crate) type Signatures = Arc<Mutex<HashMap<Bytes, Signer>>>;
@@ -96,6 +197,13 @@ pub(crate) mod table {
         /// The keyring's and the marks' part of every policy's epoch.
         shared: Arc<AtomicU64>,
         ticks: watch::Sender<u64>,
+        values: Mutex<HashMap<Name, Held>>,
+        /// The values opened without a fetch, and the fetches begun, by path.
+        pub(crate) opened: Mutex<Vec<String>>,
+        pub(crate) fetched: Mutex<Vec<String>>,
+        /// The most fetches at once, and how many there are.
+        pub(crate) at_once: Mutex<(usize, usize)>,
+        changed: Mutex<Option<Vec<(PolicyId, Name)>>>,
     }
 
     impl Default for Table {
@@ -111,6 +219,11 @@ pub(crate) mod table {
                 after_look: Mutex::default(),
                 shared: Arc::default(),
                 ticks: watch::Sender::new(0),
+                values: Mutex::default(),
+                opened: Mutex::default(),
+                fetched: Mutex::default(),
+                at_once: Mutex::default(),
+                changed: Mutex::new(None),
             }
         }
     }
@@ -157,6 +270,108 @@ pub(crate) mod table {
         /// This table knows who signed what `all` says from now on.
         pub(crate) fn reads(&self, all: &Signatures) {
             *self.signed.lock() = Arc::clone(all);
+        }
+
+        /// The versions `heads` stand of the object `oid`, which lies at `path`; each head is
+        /// (device, number, value), the first wins. No head: the object stands no more.
+        pub(crate) fn stand(
+            &self,
+            p: &PolicyId,
+            oid: &str,
+            path: &str,
+            heads: &[(&str, u8, &str)],
+        ) {
+            let name: Name = oid.parse().unwrap();
+            let all: Vec<VersionName> = (heads.iter())
+                .map(|(device, nth, _)| version(p, oid, device, *nth))
+                .collect();
+            let object = heads.first().map(|(device, _, _)| {
+                let device: Name = device.parse().unwrap();
+                Object {
+                    oid: name.clone(),
+                    path: path.parse().unwrap(),
+                    stands: Standing {
+                        version: all[0].clone(),
+                        by: Name::from_components(device.components()[..1].iter().cloned()),
+                        device,
+                        heads: all.clone(),
+                        omitted: 0,
+                    },
+                    removed: heads.iter().all(|(_, _, value)| value.is_empty()),
+                }
+            });
+            for (v, (_, _, value)) in all.iter().zip(heads) {
+                let mut values = self.values.lock();
+                values.entry(v.name().clone()).or_insert_with(|| Held {
+                    bytes: Bytes::copy_from_slice(value.as_bytes()),
+                    fails: None,
+                });
+            }
+            {
+                let mut rows = self.rows.lock();
+                let row = rows.entry(p.clone()).or_default();
+                match object {
+                    Some(object) => row.objects.insert(name.clone(), object),
+                    None => row.objects.remove(&name),
+                };
+            }
+            if let Some(changed) = &mut *self.changed.lock() {
+                changed.push((p.clone(), name));
+            }
+            self.ticks.send_modify(|n| *n += 1);
+        }
+
+        /// The usual case: `value` of Alice's laptop stands at `path`, which is the object's id too.
+        pub(crate) fn put(&self, p: &PolicyId, path: &str, nth: u8, value: &str) {
+            self.stand(p, path, path, &[("/alice/laptop", nth, value)]);
+        }
+
+        /// The value of this version of `path` is not here: `fails` fetches come to nothing.
+        pub(crate) fn away(&self, p: &PolicyId, path: &str, nth: u8, fails: u32) {
+            let v = version(p, path, "/alice/laptop", nth);
+            let mut values = self.values.lock();
+            let held = values.entry(v.name().clone()).or_insert_with(|| Held {
+                bytes: Bytes::copy_from_slice(format!("v{nth}").as_bytes()),
+                fails: None,
+            });
+            held.fails = Some(fails);
+        }
+
+        /// What the members give for this version of `path` is not its value.
+        pub(crate) fn damage(&self, p: &PolicyId, path: &str, nth: u8) {
+            self.away(p, path, nth, u32::MAX);
+        }
+
+        /// Too much changed to be told one by one.
+        pub(crate) fn all_changed(&self) {
+            *self.changed.lock() = None;
+            self.ticks.send_modify(|n| *n += 1);
+        }
+
+        fn moved_on(&self, p: &PolicyId, change: impl FnOnce(&mut Row)) {
+            {
+                let mut rows = self.rows.lock();
+                let row = rows.entry(p.clone()).or_default();
+                change(row);
+                row.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            self.ticks.send_modify(|n| *n += 1);
+        }
+
+        /// `p` is on hold, or no longer.
+        pub(crate) fn hold(&self, p: &PolicyId, on: bool) {
+            self.moved_on(p, |row| row.hold = on);
+        }
+
+        /// This person may not read `p` because of `why`, or may.
+        pub(crate) fn bar(&self, p: &PolicyId, why: Option<Refused>) {
+            self.moved_on(p, |row| row.barred = why);
+        }
+
+        /// The path of these objects cannot be read yet.
+        pub(crate) fn hide(&self, p: &PolicyId, oids: &[&str]) {
+            let later = oids.iter().map(|o| o.parse().unwrap()).collect();
+            self.moved_on(p, |row| row.later = later);
         }
 
         fn run(&self, hook: &Mutex<Option<Hook>>) {
@@ -232,6 +447,98 @@ pub(crate) mod table {
 
         fn chain(&self) -> Vec<Bytes> {
             Vec::new()
+        }
+
+        fn may_read<'a>(&'a self, p: &'a PolicyId) -> BoxFuture<'a, Result<(), Refused>> {
+            let why = self.rows.lock().get(p).and_then(|r| r.barred.clone());
+            Box::pin(async move { why.map_or(Ok(()), Err) })
+        }
+
+        fn take_changed(&self) -> Changed {
+            match self.changed.lock().replace(Vec::new()) {
+                Some(these) => Changed::These(these),
+                None => Changed::All,
+            }
+        }
+
+        fn objects<'a>(
+            &'a self,
+            p: &'a PolicyId,
+            of: Option<&'a [Name]>,
+        ) -> BoxFuture<'a, Result<Option<Found>, Refused>> {
+            Box::pin(async move {
+                let rows = self.rows.lock();
+                let Some(row) = rows.get(p) else {
+                    return Ok(Some(Found::default()));
+                };
+                if row.hold {
+                    return Ok(None);
+                }
+                let asked = |oid: &Name| of.is_none_or(|of| of.contains(oid));
+                let objects = row.objects.values().filter(|o| asked(&o.oid));
+                Ok(Some(Found {
+                    objects: (objects.filter(|o| !row.later.contains(&o.oid)).cloned()).collect(),
+                    later: (row.later.iter().filter(|o| asked(o)).cloned()).collect(),
+                }))
+            })
+        }
+
+        /// The highest digest of a winner wins.
+        fn together<'a>(
+            &'a self,
+            p: &'a PolicyId,
+            oids: &'a [Name],
+        ) -> BoxFuture<'a, Result<Option<Standing>, Refused>> {
+            Box::pin(async move {
+                let rows = self.rows.lock();
+                let Some(row) = rows.get(p).filter(|r| !r.hold) else {
+                    return Ok(None);
+                };
+                let mut of: Vec<&Standing> = (oids.iter())
+                    .filter_map(|oid| row.objects.get(oid))
+                    .map(|o| &o.stands)
+                    .collect();
+                of.sort_by_key(|s| std::cmp::Reverse(s.version.digest()));
+                Ok(of.first().map(|first| Standing {
+                    heads: of.iter().flat_map(|s| s.heads.iter().cloned()).collect(),
+                    ..(*first).clone()
+                }))
+            })
+        }
+
+        fn value<'a>(
+            &'a self,
+            _: &'a PolicyId,
+            v: &'a VersionName,
+            fetch: bool,
+        ) -> BoxFuture<'a, Result<Bytes, Refused>> {
+            Box::pin(async move {
+                let path = Name::from_components(v.readable().iter().cloned()).to_string();
+                if fetch {
+                    self.fetched.lock().push(path);
+                    {
+                        let mut at_once = self.at_once.lock();
+                        at_once.1 += 1;
+                        at_once.0 = at_once.0.max(at_once.1);
+                    }
+                    crate::rt::sleep(std::time::Duration::from_millis(10)).await;
+                    self.at_once.lock().1 -= 1;
+                } else {
+                    self.opened.lock().push(path);
+                }
+                let mut values = self.values.lock();
+                let held = values.get_mut(v.name()).expect("a version that was put");
+                match (&mut held.fails, fetch) {
+                    (None, _) => {}
+                    (Some(0), true) => held.fails = None,
+                    (Some(u32::MAX), true) => return Err(refusal::too_large("piece", 2, 1)),
+                    (Some(left), fetch) => {
+                        *left -= u32::from(fetch);
+                        return Err(refusal::undecided(format_args!("{} is not here", v.name())));
+                    }
+                }
+                Ok(held.bytes.clone())
+            })
         }
     }
 

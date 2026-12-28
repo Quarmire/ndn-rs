@@ -21,6 +21,7 @@ mod frame;
 mod gates;
 mod history;
 mod items;
+mod kept;
 mod key;
 mod latest;
 mod limits;
@@ -59,6 +60,8 @@ mod frag_tests;
 #[cfg(test)]
 mod hostile_tests;
 #[cfg(test)]
+mod kept_tests;
+#[cfg(test)]
 mod kit;
 #[cfg(test)]
 mod local_tests;
@@ -75,8 +78,8 @@ mod task_tests;
 #[cfg(test)]
 mod tx_tests;
 
-pub use crate::api::{Channels, Got, Live, Message, Mode, Notice, Select};
-pub use crate::core::{Core, Epoch, Parties};
+pub use crate::api::{Channels, Got, Kept, Live, Message, Mode, Notice, Select};
+pub use crate::core::{Core, Epoch, Found, Object, Parties, Standing};
 pub use crate::items::Items;
 
 /// The map of the per-message paths: `foldhash` is seeded per map, as SipHash is, and the
