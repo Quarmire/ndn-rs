@@ -57,6 +57,22 @@ pub(crate) fn private() -> Refused {
     of(NextStep::FixRequest, 193, why.into())
 }
 
+/// `FixRequest` 195: a split is settled among whom its lists name.
+pub(crate) fn in_no_list(who: &Name) -> Refused {
+    let why = format!(
+        "{who} is in none of the lists this split is between; settle it without them, then \
+         invite them"
+    );
+    of(NextStep::FixRequest, 195, why)
+}
+
+/// `RetryLater` 198: the split is no more, and somebody else is in.
+pub(crate) fn settled_otherwise() -> Refused {
+    let why = "who is in this collection was settled meanwhile, on this or another device, and \
+               not as you say; look who is in now";
+    of(NextStep::RetryLater, 198, why.into())
+}
+
 /// `RetryLater` 197: nobody gives a person's trust context as it is now.
 pub(crate) fn not_fresh(person: &Name, e: impl Display) -> Refused {
     let why = format!(

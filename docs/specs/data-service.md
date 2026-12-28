@@ -1,9 +1,10 @@
 # The data service (`ndn-data-service`)
 
 Status: normative; being built at refounding stage 7. What this text has is built: opening, the
-trust contexts of co-writers, one feed of changes, the alerts, following and ending. Writing,
-reading and the duties of an owner's device come with it. Crate `crates/app/ndn-data-service`,
-over `ndn-object`, `ndn-policy`, `ndn-access`, `ndn-notice` and `ndn-channel`; never on
+trust contexts of co-writers, one feed of changes, the alerts, following, joining, the duties of
+an owner's device and ending. Writing and reading, and what a revocation asks of the owner's
+devices, come with it. Crate `crates/app/ndn-data-service`,
+over `ndn-object`, `ndn-policy`, `ndn-access`, `ndn-notice`, `ndn-join` and `ndn-channel`; never on
 `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
 
 One program for each person and device keeps the person's shared collections: it alone has the
@@ -38,7 +39,7 @@ Each step comes before the next:
 - **O4** A keyring of the service's own takes every trust context the agent keeps, then those kept
   under `context/`. Without the own person's: `FixLocal` 195. A validator over it gets the
   suspect marks, set to what the agent says: a key it doesn't name is unmarked, and a time ahead
-  of this device's clock counts from now.
+  of this device's clock counts from now. A mark that is there only ever moves to an earlier time.
 - **O5** This device's certificates are inserted as vouched for by their holder. **Before O6:**
   else `Policy::open` holds back what this device signed until a network brings them. A chain
   that doesn't begin with this device's key: `FixLocal` 195.
@@ -47,7 +48,9 @@ Each step comes before the next:
   after each change), `/<device>/32=ntc` and `/<device>/32=held`, where it tells hold proofs from
   held copies (object.md §5.1). **All on the connection it also asks from:** a name answered for on
   another face would be asked of that one, and never of the network.
-- **O8** Every collection held is followed. One that can't be is listed with the reason.
+- **O8** Every collection held is followed, after one word to the agent for all of them. One that
+  can't be is listed with the reason, and tried again in each round (§7).
+- **O9** The codes and joins (`ndn_join::Joins`) are opened, on the same connection and store.
 
 A refusal after O6 began ends in order what runs.
 
@@ -59,7 +62,17 @@ A refusal after O6 began ends in order what runs.
   (their held copies), then the network by name. If nobody has it: again after 1 s, then twice as
   long each time, at most 60 s, and at once when others may have it.
 - A version older than the one held never takes its place, whoever gives it. If the agent keeps
-  the person later, its versions count from then on, and newer ones come from there.
+  the person later, its versions count from then on, and newer ones come from there. If it kept
+  them earlier, the first version it gave is kept with the later ones: without it nobody is taken
+  again at a start.
+- **H2 `refresh(person)`** gets a trust context as it is **now**; what this device or its agent
+  holds is no answer. The time is taken first (`Policy::fetching`). A person the agent keeps: the
+  agent fetches past its own publisher and every cache and says which version it got, and the
+  service waits until it has it (5 s). Anybody else: asked of the network, `MustBeFresh`. On the
+  root device, where the versions are made, the version held is the answer. Then the certificate
+  of the encryption key it lists: from 3 devices of the person's collections, then by name. Then
+  `Policy::refreshed` and `Access::refreshed`; an answer other than the version held is refused
+  (`RetryLater` 197), and nothing is merged or wrapped on it.
 
 ## 4. One feed
 
@@ -85,16 +98,51 @@ in words, each thing once in a run:
   writers and readers, whoever signed what is held), then joins. **If the agent refuses, nothing is
   joined** and the refusal is given. The set the agent carries is replaced whole; it changes when
   who is in the collections does.
-- At most 32 collections of other people: a link's greeting can't name more. The 33rd is refused
-  `FixLocal` 193 before the agent is asked.
+- At most `ndn_security::FOLLOWED_GROUPS_MAX` = 256 collections, one's own among them: a link's
+  greeting can't name more. One more is refused `FixLocal` 193 before the agent is asked, and a
+  join before the inviter is. Held already at a start, it waits with that reason, one's own last.
 
-## 7. Ending
+### 6a. Joining
+
+The service is the host of `Joins` (join.md §4):
+
+- **H4** Somebody is taken in by the agent under a random id. Whatever is not answered with a yes
+  within the 5 s the joins wait, refused, late or lost, is undone under that id, again and again
+  until the agent says so (after 1 s, doubling to 60 s): from then on the id takes in nobody. If
+  they were unknown here before, their context is held no more.
+- **H5** The person as shown to others is asked of the agent at the start and when a context
+  changes; the address is what the agent said last; reaching an inviter is the agent's.
+- The links are told by `Agent::links` what `ndn_join::Telling` finds (join.md §6a), at each
+  change. A command that isn't taken: after 1 s, doubling to 60 s, everything again.
+- **H6** This person's private collection (its `pid` ends with `private`) invites nobody:
+  `FixRequest` 193.
+
+## 7. What an owner's device does by itself
+
+- **H7 The round,** at the start and every 600 s: what couldn't be followed is tried again; the
+  own context and that of everybody a list names is refreshed (H2); every own list gives its
+  readers the packets they lack. Somebody listed whose context changes is refreshed at once.
+- **H8** An own list is made anew with the same readers when a revocation made it stale; when a
+  reader who had no key has one now, and the key of nobody else it names is unknown (they would
+  lose theirs); and when several current lists name the same people. The device that signed the
+  current list (of several, that of the lowest-named head) does so at once, any other after 10
+  minutes if it is still to be done. Before it signs, it fetches the own context anew.
+- **One person** other than the owner makes the owner sign at most once an hour in one
+  collection; each time after that the wait doubles, to a day. It begins anew after a quiet time
+  as long as the next wait. Until the list is made nobody seals (`RetryLater` 66). A try that
+  fails is made again after 5 s, doubling to 10 minutes.
+- **H9 A split.** Current lists that don't name the same people, those let go left out, are for a
+  person to settle: `splits()` names the collections, `split(p)` who is in everywhere and who only
+  somewhere, `settle(p, people)` makes the one list. Said twice it changes nothing. `FixRequest`
+  195 for somebody no list names, `RetryLater` 198 when it is settled otherwise.
+
+## 8. Ending
 
 - **T4** When the agent ends (its events end), the service ends in order: `Ended::AgentGone`.
-- **T5** `close`: nothing new is taken, what runs is let finish, then the notices, the objects, the
-  store. After 20 s it ends anyway: whatever was answered is on the disk.
+- **T5** `close`: nothing new is taken, the joins are closed, what runs is let finish, then the
+  notices, the objects, the store. After 20 s it ends anyway: whatever was answered is on the disk.
 
-## 8. Reasons
+## 9. Reasons
 
 **192–223** of each class, shared with the service's client ([next-step.md](next-step.md)).
 
@@ -102,11 +150,15 @@ in words, each thing once in a run:
 |---|---|
 | `RetryLater` 192 | the service is ending, or the forwarder takes no name; ask again |
 | `FixLocal` 192 | another program of this person has the store; use it, or close it |
-| `FixLocal` 193 | this device follows 32 collections of other people; leave one |
+| `RetryLater` 197 | nobody gives a trust context as it is now; it is asked again |
+| `RetryLater` 198 | the split was settled otherwise; look who is in |
+| `FixRequest` 193 | a private collection invites nobody |
+| `FixRequest` 195 | a split is settled among whom its lists name |
+| `FixLocal` 193 | this device follows 256 collections; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
 
-## 9. Tests
+## 10. Tests
 
 `ndn-data-service/src/tests`: real keys and stores on one forwarder, with a scripted agent.
 
@@ -120,4 +172,12 @@ in words, each thing once in a run:
 | `so6` | §4 |
 | `so7` | §5 |
 | `the_agents_marks_are_in_force_here` | O4 |
-| `a_collection_the_agent_does_not_carry_is_not_joined` | H1 |
+| `a_collection_the_agent_does_not_carry_is_not_joined` | H1, the limit |
+| `sd1` | H2: a cache and the agent are behind the network, or nobody answers |
+| `sd2` | H4: too late, never, the answer lost |
+| `sd3`, `sd9` | H7, H8's readers without a key |
+| `sd4`, `sd5` | H8: two devices, a key only replaced, one person again and again |
+| `lists_made_apart_for_the_same_people_become_one` | H8 |
+| `sd6` | H9 |
+| `sd7`, `sd8` | the limit, H6 |
+| `a_code_lets_somebody_in_and_the_links_hear_of_it` | joining, and commands that get lost |

@@ -27,6 +27,7 @@ use tokio_util::task::TaskTracker;
 use crate::agent::{Agent, AgentKeys, Event, Me};
 use crate::alerts::{Alert, Alerts};
 use crate::contexts::Persons;
+use crate::duties::{Split, Splits};
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
 use crate::refusal;
@@ -108,6 +109,9 @@ pub(crate) struct Parts {
     signer: Arc<dyn PacketSigner>,
     joins: OnceLock<Arc<Joins>>,
     pub(crate) hosted: Hosted,
+    /// Ticks when everybody was looked after.
+    pub(crate) rounds: watch::Sender<u64>,
+    pub(crate) splits: Splits,
     feed: Arc<Feed>,
     alerts: Alerts,
     /// The followed collections, and why nothing of one comes or goes.
@@ -305,6 +309,8 @@ impl Service {
             signer,
             joins: OnceLock::new(),
             hosted: Hosted::default(),
+            rounds: watch::Sender::new(0),
+            splits: watch::Sender::new(Arc::default()),
             feed: Feed::new(core),
             followed: Mutex::default(),
             carried: tokio::sync::Mutex::default(),
@@ -374,6 +380,25 @@ impl Service {
     /// The collections of others this device was let into, and what each still lacks.
     pub fn joined(&self) -> Result<Vec<JoinedEntry>, Refused> {
         Ok(self.parts.joins()?.joined())
+    }
+
+    /// This person's collections in which nobody can write until a person settles who is in,
+    /// now and at each change.
+    pub fn splits(&self) -> watch::Receiver<Arc<BTreeSet<PolicyId>>> {
+        self.parts.splits.subscribe()
+    }
+
+    /// Whom the lists of `p` agree on, and whom only some name; `None` once they agree.
+    pub async fn split(&self, p: &PolicyId) -> Result<Option<Split>, Refused> {
+        self.parts.split(p).await
+    }
+
+    /// End the split of `p`: beside its writers, just these people are in. Any device of the
+    /// person's may; it is gone on all of them then. The same said twice changes nothing.
+    /// `FixRequest` 195 for somebody no list names, `RetryLater` 198 when it is settled
+    /// otherwise.
+    pub async fn settle(&self, p: &PolicyId, people: &[Name]) -> Result<(), Refused> {
+        self.parts.settle(p, people).await
     }
 
     /// The collections kept here.
@@ -462,6 +487,8 @@ impl Parts {
         self.run(Arc::clone(&self.feed).run());
         self.run(Self::watch_changes(me.clone(), self.feed.ticks()));
         self.run(Self::watch_contexts(me.clone(), contexts));
+        self.run(Self::rounds(me.clone()));
+        self.run(Self::attend(me.clone()));
         // Not among the others: it ends them.
         tokio::spawn(Self::watch_agent(me, events, self.stop.clone()));
         Ok(())
@@ -592,6 +619,23 @@ impl Parts {
                 self.followed.lock().insert(p, Some(e));
             }
         }
+    }
+
+    /// Follow what could not be followed before.
+    pub(crate) async fn follow_waiting(&self) {
+        let waiting: Vec<PolicyId> = {
+            let followed = self.followed.lock();
+            let off = followed.iter().filter(|(_, waiting)| waiting.is_some());
+            off.map(|(p, _)| p.clone()).collect()
+        };
+        if !waiting.is_empty() {
+            self.follow_all(waiting).await;
+        }
+    }
+
+    /// Ticks after each turn of the feed.
+    pub(crate) fn ticks(&self) -> watch::Receiver<u64> {
+        self.feed.ticks()
     }
 
     pub(crate) async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {

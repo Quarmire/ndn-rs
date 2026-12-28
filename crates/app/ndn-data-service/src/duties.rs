@@ -1,0 +1,448 @@
+//! What an owner's device does for its collections by itself: everyone's trust context is fetched
+//! anew in time, readers who lack a key get one, and a list that nobody may write under any more
+//! is made anew. A split it can't mend alone is a person's to settle.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use ndn_access::{KeyAnswer, Opening, REFRESH, Reader, lid_of};
+use ndn_object::Oid;
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::Refused;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::refusal;
+use crate::service::Parts;
+
+/// How often everyone's trust context is fetched anew.
+const ROUND: Duration = Duration::from_millis(REFRESH);
+/// How long the device that signed a list has to make it anew, before another one does.
+const OTHERS_AFTER: Duration = Duration::from_secs(600);
+/// How long one person's revocations wait for each other in one collection: after the first, and
+/// at most.
+const AGAIN: Duration = Duration::from_secs(3_600);
+const AGAIN_MAX: Duration = Duration::from_secs(24 * 3_600);
+/// How long after a list could not be made it is tried again: at first, and at most.
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(600);
+
+/// A collection whose lists, made apart, don't name the same people. Nobody can write in it
+/// until one says who is in, with [`Service::settle`](crate::Service::settle).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Split {
+    /// Whom every list names.
+    pub everywhere: Vec<Name>,
+    /// Whom only some name.
+    pub apart: Vec<Name>,
+}
+
+/// Whom the current lists of a collection name; nobody who was let go.
+struct Lists {
+    /// How many there are.
+    count: usize,
+    everywhere: Vec<Reader>,
+    apart: Vec<Reader>,
+}
+
+/// What a list is to be made anew for.
+#[derive(Default)]
+struct Wanting {
+    /// Lists made apart that name the same people.
+    torn: bool,
+    /// Who revoked a key it was made with, or has a key only since.
+    by: BTreeSet<Name>,
+}
+
+/// When something may be done next, and how long after that.
+#[derive(Clone, Copy)]
+struct Pace {
+    next: Instant,
+    pause: Duration,
+}
+
+impl Pace {
+    fn later(self, max: Duration) -> Pace {
+        Pace {
+            next: Instant::now() + self.pause,
+            pause: (self.pause * 2).min(max),
+        }
+    }
+}
+
+/// What one run of the service remembers of its duties.
+#[derive(Default)]
+struct Duties {
+    /// The policy's authority and the keyring's generation at which nothing was to be done.
+    quiet: BTreeMap<PolicyId, (u64, u64)>,
+    /// The lists that don't open here, and what decided it.
+    shut: BTreeMap<PolicyId, Opening>,
+    /// Since when a list is to be made anew.
+    since: BTreeMap<PolicyId, Instant>,
+    /// The next try at a list, until nothing is left to do.
+    tried: BTreeMap<PolicyId, Pace>,
+    /// The next time a person's revocation counts in a collection.
+    limits: BTreeMap<(PolicyId, Name), Pace>,
+    /// The versions of the trust contexts looked at.
+    seen: BTreeMap<Name, u64>,
+}
+
+impl Parts {
+    /// The collections of this person's own that are held here.
+    fn own(&self) -> Vec<PolicyId> {
+        let mut all = self.policy.policies();
+        all.retain(|p| p.owner == self.me.person);
+        all
+    }
+
+    /// Fetch everyone's context anew who is listed in some collection, and give a key to who
+    /// lacks one; for ever.
+    pub(crate) async fn rounds(me: Weak<Parts>) {
+        loop {
+            {
+                let Some(me) = me.upgrade() else { return };
+                me.round().await;
+            }
+            tokio::time::sleep(ROUND).await;
+        }
+    }
+
+    async fn round(&self) {
+        self.follow_waiting().await;
+        let mut whom = vec![self.me.person.clone()];
+        whom.extend(self.access.refresh_targets().await.unwrap_or_default());
+        let own = self.own();
+        for p in &own {
+            whom.extend(self.access.keyless(p).await.unwrap_or_default());
+        }
+        for person in &whom {
+            if let Err(e) = self.refresh(person).await {
+                tracing::debug!(%person, why = %e.why, "not refreshed");
+            }
+        }
+        for p in &own {
+            self.wrap(p).await;
+        }
+        self.rounds.send_modify(|n| *n += 1);
+    }
+
+    /// Give the readers of `p` the keys they lack.
+    async fn wrap(&self, p: &PolicyId) {
+        if let Err(e) = self.access.wrap_pending(p).await {
+            tracing::debug!(collection = %p.prefix(), why = %e.why, "nobody is given a key");
+        }
+    }
+
+    /// See to the lists of this person's own collections, at each change; for ever.
+    pub(crate) async fn attend(me: Weak<Parts>) {
+        let mut duties = Duties::default();
+        let (mut ticks, mut moved, mut rounds) = {
+            let Some(me) = me.upgrade() else { return };
+            duties.meet(&me);
+            (me.ticks(), me.persons.moved(), me.rounds.subscribe())
+        };
+        loop {
+            let due = {
+                let Some(me) = me.upgrade() else { return };
+                ticks.borrow_and_update();
+                moved.borrow_and_update();
+                duties.see_persons(&me).await;
+                duties.see_lists(&me).await
+            };
+            let due = async {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                r = ticks.changed() => if r.is_err() { return },
+                r = moved.changed() => if r.is_err() { return },
+                // Somebody's key may have come.
+                r = rounds.changed() => match r {
+                    Ok(()) => {
+                        duties.quiet.clear();
+                        duties.shut.clear();
+                    }
+                    Err(_) => return,
+                },
+                () = due => {}
+            }
+        }
+    }
+
+    async fn lists(&self, p: &PolicyId) -> Result<Lists, Refused> {
+        let heads = self.policy.policy_heads(p).await?;
+        let named: BTreeSet<Name> = heads.iter().filter_map(|v| self.policy.acl_of(v)).collect();
+        let readers = self.access.readers(p).await?;
+        let gone = self.policy.removed(p).await?;
+        let stay = |of: Vec<Reader>| {
+            let of = of.into_iter().filter(|r| !gone.contains(&r.person));
+            of.collect::<Vec<_>>()
+        };
+        let mut apart = stay(readers.confirm);
+        apart.extend(stay(readers.elsewhere));
+        Ok(Lists {
+            count: named.len(),
+            everywhere: stay(readers.agreed),
+            apart,
+        })
+    }
+
+    /// The split of `p` a person has to settle, if there is one.
+    pub(crate) async fn split(&self, p: &PolicyId) -> Result<Option<Split>, Refused> {
+        let lists = self.lists(p).await?;
+        let names = |of: Vec<Reader>| of.into_iter().map(|r| r.person).collect();
+        Ok((!lists.apart.is_empty()).then(|| Split {
+            everywhere: names(lists.everywhere),
+            apart: names(lists.apart),
+        }))
+    }
+
+    /// `people`, and nobody else, are in `p` beside its writers: one list for all its lists.
+    pub(crate) async fn settle(&self, p: &PolicyId, people: &[Name]) -> Result<(), Refused> {
+        self.refresh(&self.me.person).await?;
+        let lists = self.lists(p).await?;
+        let wanted: BTreeSet<&Name> = people.iter().collect();
+        if lists.apart.is_empty() {
+            let now: BTreeSet<&Name> = lists.everywhere.iter().map(|r| &r.person).collect();
+            return match now == wanted {
+                true => Ok(()),
+                false => Err(refusal::settled_otherwise()),
+            };
+        }
+        let mut readers = lists.everywhere;
+        readers.extend(lists.apart);
+        readers.retain(|r| wanted.contains(&r.person));
+        if let Some(who) = people
+            .iter()
+            .find(|x| !readers.iter().any(|r| r.person == **x))
+        {
+            return Err(refusal::in_no_list(who));
+        }
+        self.make_list(p, readers).await
+    }
+
+    /// A list of `p` with these readers in place of all there are.
+    async fn make_list(&self, p: &PolicyId, readers: Vec<Reader>) -> Result<(), Refused> {
+        for r in &readers {
+            if !matches!(self.keys.current(&r.person).await, KeyAnswer::Key(_)) {
+                self.fetch_key(&r.person).await;
+            }
+        }
+        let made = self.access.change_list(p, readers).await?;
+        for (person, why) in made.pending {
+            tracing::info!(%person, why = %why.why, "they are in, and read once their key is known");
+        }
+        Ok(())
+    }
+
+    /// What the list of `p` is to be made anew for.
+    async fn wanting(&self, p: &PolicyId) -> Result<Wanting, Refused> {
+        let mut by = self.access.stale_by(p).await?;
+        by.extend(self.served_late(p).await?);
+        let lists = self.lists(p).await?;
+        if !lists.apart.is_empty() {
+            return Ok(Wanting::default());
+        }
+        Ok(Wanting {
+            torn: lists.count > 1,
+            by,
+        })
+    }
+
+    /// Who has a key only since `p`'s list was made. Nobody while the key of somebody else it
+    /// names isn't known here: a new list would take theirs away.
+    async fn served_late(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
+        let keyless = self.access.keyless(p).await?;
+        let mut late = BTreeSet::new();
+        if keyless.is_empty() {
+            return Ok(late);
+        }
+        for r in self.access.readers(p).await?.agreed {
+            let had_none = keyless.contains(&r.person);
+            match self.keys.current(&r.person).await {
+                KeyAnswer::Key(_) if had_none => {
+                    late.insert(r.person);
+                }
+                KeyAnswer::Key(_) => {}
+                _ if had_none => {}
+                _ => return Ok(BTreeSet::new()),
+            }
+        }
+        Ok(late)
+    }
+
+    /// Whether this device signed the list of `p`; of several, that of the lowest-named head.
+    async fn signed_list(&self, p: &PolicyId) -> Result<bool, Refused> {
+        let mut heads = self.policy.policy_heads(p).await?;
+        heads.sort();
+        let list = Oid {
+            root: lid_of(p),
+            readable: Vec::new(),
+        };
+        let signed = self.policy.versions(p, Some(&list.pid()));
+        let own = self.objects.key_digest();
+        let of = heads.iter().find_map(|v| self.policy.acl_of(v));
+        Ok(of.is_some_and(|a| (signed.iter()).any(|(v, s)| *v.name() == a && s.key_digest == own)))
+    }
+
+    /// Make the list of `p` anew with who is in it.
+    async fn list_anew(&self, p: &PolicyId, by: &BTreeSet<Name>) -> Result<(), Refused> {
+        self.refresh(&self.me.person).await?;
+        for person in by.iter().filter(|x| **x != self.me.person) {
+            if let Err(e) = self.refresh(person).await {
+                tracing::debug!(%person, why = %e.why, "not refreshed");
+            }
+        }
+        let lists = self.lists(p).await?;
+        if !lists.apart.is_empty() {
+            return Ok(());
+        }
+        self.make_list(p, lists.everywhere).await
+    }
+}
+
+impl Duties {
+    /// Everybody whose context is held now, as far as the first round goes.
+    fn meet(&mut self, me: &Parts) {
+        for c in me.validator.keyring().contexts() {
+            self.seen.insert(c.namespace().clone(), c.version());
+        }
+    }
+
+    /// Give a key to whoever is listed and has another context than before.
+    async fn see_persons(&mut self, me: &Arc<Parts>) {
+        let mut news = BTreeSet::new();
+        for c in me.validator.keyring().contexts() {
+            let (person, version) = (c.namespace(), c.version());
+            if self.seen.get(person) != Some(&version) {
+                self.seen.insert(person.clone(), version);
+                news.insert(person.clone());
+            }
+        }
+        news.remove(&me.me.person);
+        if news.is_empty() {
+            return;
+        }
+        for p in me.own() {
+            let listed = me.access.agreed(&p).await.unwrap_or_default();
+            let mut any = false;
+            for person in listed.iter().filter(|x| news.contains(*x)) {
+                any |= me.refresh(person).await.is_ok();
+            }
+            if any {
+                me.wrap(&p).await;
+            }
+        }
+    }
+
+    /// Make anew the lists that are due, and say which are split. When to look again.
+    async fn see_lists(&mut self, me: &Arc<Parts>) -> Option<Instant> {
+        let mut due: Option<Instant> = None;
+        let mut splits = BTreeSet::new();
+        for p in me.own() {
+            let at = (
+                me.policy.authority(&p).load(Ordering::Acquire),
+                me.validator.keyring().generation(),
+            );
+            if self.quiet.get(&p) == Some(&at) {
+                continue;
+            }
+            let Ok(opening) = me.access.opening(&p).await else {
+                continue;
+            };
+            if self.shut.get(&p) == Some(&opening) {
+                continue;
+            }
+            match self.see_list(me, &p).await {
+                Ok(None) => {
+                    if matches!(me.split(&p).await, Ok(Some(_))) {
+                        splits.insert(p);
+                    } else {
+                        self.quiet.insert(p, at);
+                    }
+                }
+                Ok(Some(next)) => due = Some(due.map_or(next, |d| d.min(next))),
+                Err(e) => {
+                    tracing::info!(collection = %p.prefix(), why = %e.why, "its list does not open");
+                    self.shut.insert(p, opening);
+                }
+            }
+        }
+        me.splits.send_if_modified(|now| {
+            let other = **now != splits;
+            if other {
+                *now = Arc::new(splits);
+            }
+            other
+        });
+        due
+    }
+
+    /// Make the list of `p` anew if that is due. When it is to be looked at again, if anything
+    /// is left to do.
+    async fn see_list(
+        &mut self,
+        me: &Arc<Parts>,
+        p: &PolicyId,
+    ) -> Result<Option<Instant>, Refused> {
+        let want = me.wanting(p).await?;
+        if !want.torn && want.by.is_empty() {
+            self.since.remove(p);
+            self.tried.remove(p);
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let mut at = *self.since.entry(p.clone()).or_insert(now);
+        if !me.signed_list(p).await? {
+            at += OTHERS_AFTER;
+        }
+        // What this person's own devices do counts at once.
+        if !want.torn && !want.by.contains(&me.me.person) {
+            let of = |x: &Name| self.limits.get(&(p.clone(), x.clone())).map(|l| l.next);
+            at = at.max(
+                want.by
+                    .iter()
+                    .map(|x| of(x).unwrap_or(now))
+                    .min()
+                    .unwrap_or(now),
+            );
+        }
+        if let Some(t) = self.tried.get(p) {
+            at = at.max(t.next);
+        }
+        if now < at {
+            return Ok(Some(at));
+        }
+        let first = Pace {
+            next: now,
+            pause: RETRY,
+        };
+        let next = self.tried.get(p).copied().unwrap_or(first).later(RETRY_MAX);
+        self.tried.insert(p.clone(), next);
+        if let Err(e) = me.list_anew(p, &want.by).await {
+            tracing::info!(collection = %p.prefix(), why = %e.why, "its list is not made anew yet");
+            return Ok(Some(next.next));
+        }
+        self.since.remove(p);
+        for person in want.by {
+            let first = Pace {
+                next: now,
+                pause: AGAIN,
+            };
+            let last = self.limits.get(&(p.clone(), person.clone())).copied();
+            // Quiet for as long as it would have to wait next: it begins anew.
+            let last = last.filter(|l| now < l.next + l.pause).unwrap_or(first);
+            self.limits
+                .insert((p.clone(), person), last.later(AGAIN_MAX));
+        }
+        Ok(Some(next.next))
+    }
+}
+
+/// The collections whose split a person has to settle.
+pub(crate) type Splits = watch::Sender<Arc<BTreeSet<PolicyId>>>;

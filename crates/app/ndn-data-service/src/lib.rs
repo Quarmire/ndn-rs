@@ -5,6 +5,7 @@
 mod agent;
 mod alerts;
 mod contexts;
+mod duties;
 mod feed;
 mod host;
 mod refresh;
@@ -17,5 +18,6 @@ mod tests;
 
 pub use agent::{Agent, Event, Me, Serving};
 pub use alerts::{Alert, What};
+pub use duties::Split;
 pub use feed::{Changes, FeedCore};
 pub use service::{Collection, Config, Ended, Service};

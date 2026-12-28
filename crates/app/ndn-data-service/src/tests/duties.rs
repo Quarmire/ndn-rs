@@ -1,5 +1,6 @@
 //! What the service does for the owner and the readers of its collections without being asked.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -253,4 +254,263 @@ async fn sd8_a_private_collection_invites_nobody() {
         .unwrap_err();
     assert!(is(&e, NextStep::FixRequest, 193), "{e}");
     assert!(alice.service.codes().unwrap().is_empty());
+}
+
+const EVERYBODY: &[&str] = &["alice", "bob", "carol", "dora"];
+
+/// `who` has another encryption key from now on, and revokes the last one if `revokes`; `knows`
+/// are told by their agents.
+async fn changes_key(w: &mut World, who: &'static str, n: u64, revokes: bool, knows: &[&Dev]) {
+    let person = w.people.get_mut(who).unwrap();
+    if revokes {
+        person.revoked.push(person.enc_key());
+    }
+    person.change_key(n).await;
+    person.publish();
+    for d in knows {
+        let now = w.contexts(EVERYBODY);
+        d.kept.agent().contexts.send_replace(now);
+    }
+}
+
+fn minutes(n: u64) -> Duration {
+    Duration::from_secs(60 * n)
+}
+
+/// sd3: everyone's context is fetched anew every ten minutes, and a collection the agent did not
+/// carry at first is tried again.
+#[tokio::test(start_paused = true)]
+async fn sd3_the_round() {
+    let w = World::new().await;
+    let _online = w.publishes("bob").await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    laptop.list(&p, &[w.ns("bob")]).await.unwrap();
+    let kept = laptop.kept.clone();
+    laptop.service.close().await.unwrap();
+    drop(laptop);
+
+    let agent = Arc::clone(kept.agent());
+    *agent.no_carry.lock() = Some(super::refused("no"));
+    let again = kept.open().await.unwrap();
+    assert!(again.service.collections()[0].waiting.is_some());
+    tokio::time::sleep(minutes(1)).await;
+    *agent.no_carry.lock() = None;
+    agent.refreshed.lock().clear();
+    let count = |who: &str| {
+        let all = agent.refreshed.lock();
+        all.iter().filter(|x| **x == w.ns(who)).count()
+    };
+    tokio::time::sleep(minutes(31)).await;
+    assert_eq!(again.service.collections()[0].waiting, None);
+    assert!((3..=4).contains(&count("bob")), "{}", count("bob"));
+    assert!((3..=4).contains(&count("alice")), "{}", count("alice"));
+    assert_eq!(count("carol"), 0, "she is in none");
+}
+
+/// sd9: a reader who had no key gets one once they have, though another one still has none, and
+/// nobody loses theirs: while the certificate of a reader's key isn't to be had, the list stays.
+#[tokio::test(start_paused = true)]
+async fn sd9_a_reader_without_a_key_gets_one_later() {
+    let mut w = World::new().await;
+    for who in ["bob", "dora"] {
+        let person = w.people.get_mut(who).unwrap();
+        person.unlisted = true;
+        person.publish();
+    }
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let me = laptop.service.parts();
+    let packets = || {
+        let of = ndn_access::key_list_prefix(&p.owner, &ndn_access::lid_of(&p));
+        me.objects.store().held(&of).len()
+    };
+    let all = [w.ns("bob"), w.ns("carol"), w.ns("dora")];
+    laptop.list(&p, &all).await.unwrap();
+    let keyless = async || me.access.keyless(&p).await.unwrap().len();
+    assert_eq!(keyless().await, 2);
+    let first = laptop.lists(&p).await;
+
+    let bob = w.people.get_mut("bob").unwrap();
+    bob.unlisted = false;
+    changes_key(&mut w, "bob", 2, false, &[&laptop]).await;
+    let _bob = w.publishes("bob").await;
+    tokio::time::sleep(minutes(25)).await;
+    assert_eq!(laptop.lists(&p).await, first, "carol would lose hers");
+
+    // Her key's certificate comes: she gets a packet to the list there is, then he to a new one.
+    let before = packets();
+    let _carol = w.publishes("carol").await;
+    until(11 * 60, async || keyless().await == 1).await;
+    assert!(packets() > before);
+    let now = laptop.lists(&p).await;
+    assert_ne!(now, first);
+    assert_eq!(me.access.agreed(&p).await.unwrap().len(), 3);
+    tokio::time::sleep(minutes(30)).await;
+    assert_eq!(laptop.lists(&p).await, now, "and that is all");
+}
+
+/// sd4: a list that a reader's revocation made stale is made anew with the same readers, at once
+/// by the device that signed it, and by another one only after ten minutes. A key that is only
+/// replaced changes nothing.
+#[tokio::test(start_paused = true)]
+async fn sd4_one_device_makes_a_stale_list_anew() {
+    let mut w = World::new().await;
+    let _carol = w.publishes("carol").await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let online = w.publishes("bob").await;
+    let readers = [w.ns("bob"), w.ns("carol")];
+    for d in [&laptop, &phone] {
+        for x in &readers {
+            d.service.parts().refresh(x).await.unwrap();
+        }
+    }
+    laptop.list(&p, &readers).await.unwrap();
+    follows(&phone, &p, &laptop).await;
+    let first = laptop.lists(&p).await;
+    let old = w.people["bob"].enc_key();
+    drop(online);
+
+    changes_key(&mut w, "bob", 2, false, &[&laptop, &phone]).await;
+    let online = w.publishes("bob").await;
+    tokio::time::sleep(minutes(30)).await;
+    assert_eq!(laptop.lists(&p).await, first, "a key replaced");
+    drop(online);
+
+    w.people.get_mut("bob").unwrap().revoked.push(old);
+    changes_key(&mut w, "bob", 3, false, &[&laptop, &phone]).await;
+    let online = w.publishes("bob").await;
+    until(30, async || laptop.lists(&p).await != first).await;
+    let second = laptop.lists(&p).await;
+    until(30, async || phone.lists(&p).await == second).await;
+    tokio::time::sleep(minutes(30)).await;
+    for d in [&laptop, &phone] {
+        assert_eq!(d.lists(&p).await, second, "one device did it");
+        assert!(!d.service.parts().access.stale(&p).await.unwrap());
+        assert_eq!(d.service.parts().access.agreed(&p).await.unwrap().len(), 2);
+        assert!(
+            d.service
+                .parts()
+                .access
+                .keyless(&p)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(online);
+
+    // The laptop is off.
+    tokio::time::sleep(minutes(120)).await;
+    laptop.service.close().await.unwrap();
+    changes_key(&mut w, "bob", 5, true, &[&phone]).await;
+    let _online = w.publishes("bob").await;
+    tokio::time::sleep(minutes(9)).await;
+    assert_eq!(phone.lists(&p).await, second);
+    until(120, async || phone.lists(&p).await != second).await;
+}
+
+/// sd5: a reader who revokes again and again makes the owner sign at most once an hour, then
+/// ever more rarely. Until then nobody seals under the stale list.
+#[tokio::test(start_paused = true)]
+async fn sd5_one_reader_is_heeded_once_an_hour() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let access = &laptop.service.parts().access;
+    let mut online = w.publishes("bob").await;
+    laptop.service.parts().refresh(&w.ns("bob")).await.unwrap();
+    laptop.list(&p, &[w.ns("bob")]).await.unwrap();
+    let mut key = 1;
+    for wait in [0, 60, 120, 240] {
+        let before = laptop.lists(&p).await;
+        key += 1;
+        drop(online);
+        changes_key(&mut w, "bob", key, true, &[&laptop]).await;
+        online = w.publishes("bob").await;
+        if wait > 0 {
+            tokio::time::sleep(minutes(wait - 5)).await;
+            assert_eq!(laptop.lists(&p).await, before, "within {wait} min");
+            assert!(access.stale(&p).await.unwrap());
+        }
+        until(10 * 60, async || laptop.lists(&p).await != before).await;
+        until(10, async || !access.stale(&p).await.unwrap()).await;
+    }
+}
+
+/// Two devices of the owner's make a list for the same people at the same moment: one of them
+/// makes one of the two, and nobody is asked.
+#[tokio::test(start_paused = true)]
+async fn lists_made_apart_for_the_same_people_become_one() {
+    let w = World::new().await;
+    let (laptop, phone, _tablet) = three(&w).await;
+    let p = laptop.1.clone();
+    let (laptop, phone) = (laptop.0, phone);
+    let who = [w.ns("bob"), w.ns("carol")];
+    let (a, b) = tokio::join!(laptop.list(&p, &who), phone.list(&p, &who));
+    a.and(b).unwrap();
+    let mut apart = false;
+    until(60, async || {
+        apart |= laptop.lists(&p).await.len() > 1;
+        let (a, b) = (laptop.lists(&p).await, phone.lists(&p).await);
+        apart && a.len() == 1 && a == b
+    })
+    .await;
+    assert!(laptop.service.splits().borrow().is_empty());
+}
+
+/// Three devices of alice's that hold one collection bob reads.
+async fn three(w: &World) -> ((Dev, PolicyId), Dev, Dev) {
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+    let tablet = w.device("alice", "admin/tablet", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    laptop.list(&p, &[w.ns("bob")]).await.unwrap();
+    for d in [&phone, &tablet] {
+        follows(d, &p, &laptop).await;
+        d.service.parts().refresh(&w.ns("alice")).await.unwrap();
+    }
+    ((laptop, p), phone, tablet)
+}
+
+/// sd6: three devices let three different people read at the same moment. Each says who is in
+/// everywhere and who isn't; one word on one device settles it on all.
+#[tokio::test(start_paused = true)]
+async fn sd6_a_split_is_settled_once() {
+    let w = World::new().await;
+    let ((laptop, p), phone, tablet) = three(&w).await;
+    let (bob, carol, dora) = (w.ns("bob"), w.ns("carol"), w.ns("dora"));
+    let with = |x: &Name| [bob.clone(), x.clone()];
+    let (one, two, three) = (with(&carol), with(&dora), [bob.clone()]);
+    let (a, b, c) = tokio::join!(
+        laptop.list(&p, &one),
+        phone.list(&p, &two),
+        tablet.list(&p, &three)
+    );
+    a.and(b).and(c).unwrap();
+    let all = [&laptop, &phone, &tablet];
+    for d in all {
+        until(60, async || d.service.splits().borrow().contains(&p)).await;
+        until(60, async || {
+            let split = d.service.split(&p).await.unwrap();
+            split.is_some_and(|s| s.everywhere == [bob.clone()] && s.apart.len() == 2)
+        })
+        .await;
+    }
+    let e = phone.service.settle(&p, &[w.ns("alice").append("x")]).await;
+    assert!(is(&e.unwrap_err(), NextStep::FixRequest, 195));
+    phone.service.settle(&p, &with(&carol)).await.unwrap();
+    let now = phone.lists(&p).await;
+    assert_eq!(now.len(), 1);
+    for d in all {
+        until(60, async || d.lists(&p).await == now).await;
+        until(60, async || d.service.splits().borrow().is_empty()).await;
+        assert_eq!(d.service.split(&p).await.unwrap(), None);
+    }
+    laptop.service.settle(&p, &with(&carol)).await.unwrap();
+    assert_eq!(laptop.lists(&p).await, now, "said twice");
+    let e = laptop.service.settle(&p, &with(&dora)).await.unwrap_err();
+    assert!(is(&e, NextStep::RetryLater, 198), "{e}");
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::wire::WRAPPED_LEN;
-use ndn_access::{HeldPersonKeys, PersonOpen};
+use ndn_access::{From, HeldPersonKeys, PersonOpen, Reader};
 use ndn_app::{Connection, EngineAppExt, Node, ServeGuard};
 use ndn_cert::AnchorLink;
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
@@ -89,6 +89,8 @@ pub(crate) struct Person {
     enc: Key,
     enc_cert: Bytes,
     pub(crate) revoked: Vec<Name>,
+    /// The next versions of the trust context list no encryption key.
+    pub(crate) unlisted: bool,
     /// Every version of the trust context, oldest first.
     pub(crate) contexts: Vec<Bytes>,
 }
@@ -107,6 +109,7 @@ impl Person {
             enc,
             enc_cert,
             revoked: Vec::new(),
+            unlisted: false,
             contexts: Vec::new(),
         };
         p.publish();
@@ -143,8 +146,10 @@ impl Person {
         }
         let mut ctx = SignedTrustContext::hierarchical(self.ns.clone())
             .with_version(self.contexts.len() as u64 + 1)
-            .schema_authoritative()
-            .with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.name.clone());
+            .schema_authoritative();
+        if !self.unlisted {
+            ctx = ctx.with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.name.clone());
+        }
         for key in &self.revoked {
             ctx = ctx.with_revocation(key.clone());
         }
@@ -203,6 +208,8 @@ pub(crate) struct TestAgent {
     /// is said here, and none at all with `offline`.
     pub(crate) fresh: Mutex<BTreeMap<Name, u64>>,
     pub(crate) offline: AtomicBool,
+    /// Whose context it was asked to fetch anew.
+    pub(crate) refreshed: Mutex<Vec<Name>>,
     /// Whom it took in from codes, and what happens to the next ones.
     pub(crate) keeps: Arc<Mutex<Keeps>>,
     /// Answers for the links; the next commands it refuses, and the entries it gave them.
@@ -372,6 +379,7 @@ impl Agent for TestAgent {
     }
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<u64, Refused>> {
         Box::pin(async move {
+            self.refreshed.lock().push(person.clone());
             if self.offline.load(Ordering::SeqCst) {
                 return Err(no(8, "nobody answers"));
             }
@@ -416,7 +424,7 @@ impl World {
             .unwrap();
         shutdown.detach();
         let mut people = BTreeMap::new();
-        for who in ["alice", "bob", "carol"] {
+        for who in ["alice", "bob", "carol", "dora"] {
             people.insert(who, Person::new(who).await);
         }
         World { engine, people }
@@ -511,6 +519,7 @@ impl World {
             asked: AtomicU64::new(0),
             fresh: Mutex::default(),
             offline: AtomicBool::new(false),
+            refreshed: Mutex::default(),
             keeps: Arc::new(Mutex::new(keeps)),
             table,
             no_links: AtomicU64::new(0),
@@ -627,6 +636,28 @@ impl Dev {
         me.objects.store().barrier().await?;
         self.service.follow(&p, &[], &self.device()).await?;
         Ok(p)
+    }
+
+    /// Only these persons read `p` from now on.
+    pub(crate) async fn list(&self, p: &PolicyId, readers: &[Name]) -> Result<(), Refused> {
+        let me = self.service.parts();
+        let of = readers.iter().map(|person| Reader {
+            person: person.clone(),
+            from: From::Now,
+        });
+        let first = me.access.readers(p).await?.agreed.is_empty();
+        match first {
+            true => me.access.create_list(p, of.collect()).await?,
+            false => me.access.change_list(p, of.collect()).await?,
+        };
+        Ok(())
+    }
+
+    /// The lists of `p` in force, by name.
+    pub(crate) async fn lists(&self, p: &PolicyId) -> BTreeSet<Name> {
+        let me = self.service.parts();
+        let heads = me.policy.policy_heads(p).await.unwrap();
+        heads.iter().filter_map(|v| me.policy.acl_of(v)).collect()
     }
 
     /// `person` may write in `p` from now on.
