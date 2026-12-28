@@ -1,5 +1,7 @@
 # Invite: introductions to a space by a code
 
+The introductions of the retiring data layer; new code uses [join.md](join.md).
+
 - **Status:** Normative. The introductions of `ndn-invite`: a stranger who holds
   only a code joins a [heap](heap.md) space, with no second gesture by the owner
   and no prior trust either way. It carries over the protocol of the former

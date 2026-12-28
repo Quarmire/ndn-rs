@@ -1,0 +1,258 @@
+# Joining by a code (`ndn-join`)
+
+Status: normative; built at refounding stage 6. Crate `crates/app/ndn-join`, over `ndn-policy`,
+`ndn-access`, `ndn-object`, `ndn-notice`, `ndn-security`, `ndn-cert`, `ndn-pair-code` and
+`ndn-app`; never on `ndn-heap`, `ndn-invite` or `ndn-namespace`.
+
+A device of a collection's owner makes a **code**; another person types it. One sealed ask and
+its sealed answer tell each device who the other is, and the owner's device signs the policy
+version that lets the joiner in ([access.md](access.md) `admit`). **That version alone is the
+admission.** Every other record here may be lost at the cost of a new code, never of a wrong
+member. A link opened for a joiner is a path and never a right.
+
+The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119. `O` is the owner, `D` the
+inviting device, `J` the joining device, `p` the collection: its policy (`O`, `pid`).
+
+## 1. Names and wire
+
+| What | Name | Signed by |
+|---|---|---|
+| ask (Interest, `MustBeFresh`, lifetime 4 s) | `/<D>/32=intro/<ParametersSha256Digest>` | nobody; the asker's proof is inside |
+| answer (Data, FreshnessPeriod 0) | the ask's name | `D`'s device key |
+| proof (inside the ask, never fetched) | `/<J>/32=ask/<binding>`, empty Content | `J`'s device key |
+
+`binding` = SHA-256(`"ndn-join ask\0"` ‖ `D`'s Name TLV ‖ token ‖ `J_CREDENTIALS` TLV ‖
+`J_LINEAGE` TLV, if any), one generic component of 32 octets.
+
+| Type | Name | Value |
+|---|---|---|
+| 0x0891 | `JOIN_ASK` | the ask's parameters are exactly one: `J_TOKEN`, `J_SEALED` |
+| 0x0893 | `J_TOKEN` | 16 octets: which code the ask is for |
+| 0x0895 | `J_SEALED` | nonce 12 ‖ tag 16 ‖ ciphertext. In an ask it holds `J_CREDENTIALS`, `J_LINEAGE`?, `J_PROOF`; in an answer `J_RESULT` and, when it lets in, `J_CREDENTIALS`, `J_LINEAGE`? |
+| 0x0897 | `JOIN_ANSWER` | the answer's Content is exactly one: `J_SEALED` |
+| 0x0899 | `J_CREDENTIALS` | whole Data packets: the person's signed trust context, the certificates from the device's key to that context's anchor (at most 8), and in an ask last the certificate of the person's encryption key |
+| 0x089B | `J_LINEAGE` | whole Data packets, oldest first, of a self-certifying person only; at most 16 and 24 KiB |
+| 0x089D | `J_PROOF` | one Data packet, the asker's proof |
+| 0x089F | `J_RESULT` | a reason, u16 big-endian ([next-step.md](next-step.md) §3). 0 lets in and is followed by the role (u8: 1 read, 2 write) and the Name TLV of the policy version that let the person in; any other value ends the answer |
+
+- Fields come in the order given, each once. Odd types are critical. Even numbers of the block
+  are reserved for additive fields: an unknown one is passed over.
+- An unknown critical field in an opened answer ends the join with `Upgrade` 160. In an ask it
+  is silence, with a line in the log. Any other break is silence for an ask, and an answer that
+  breaks the shape counts as no answer.
+- An ask and an answer are each one packet of at most 65,536 octets. An inviter MUST know before
+  it shows a code that its answer fits (`FixLocal` 161).
+
+**Keys.** The code holds a secret of 16 octets of the system's randomness.
+
+| Value | Made by |
+|---|---|
+| token | `ndn_pair_code::hint_token(secret)` |
+| ask key, answer key, 32 octets each | HKDF-SHA256(ikm = secret, no salt, info = `"ndn-join/ask/1"` or `"ndn-join/answer/1"` ‖ `D`'s Name TLV) |
+| sealing | ChaCha20-Poly1305, a fresh nonce each time. AAD of an ask: `D`'s Name TLV ‖ token; of an answer: the ask's whole Name TLV |
+
+The code itself is `ndn-pair-code`'s short code: `D`, one address or relay, the secret, and the
+fingerprint of the anchor of `O`, whole for a self-certifying person, else keyed.
+
+## 2. Making and ending codes
+
+- **II1** `p` is this device's person's own (`AskOwner` 160), and the device is an admin or
+  member device (`UseOtherDevice` 160).
+- **II2** The code names the first address the link layer gives that others can reach, else the
+  first relay the person's context advertises. With neither, `invite` looks again for 5 s, then
+  answers `RetryLater` 160 and records nothing.
+- **II3** Refused before anything is recorded: `p` on hold, or no version of it, or this
+  device's person's encryption key, to be used just now (after one `Host::refresh`;
+  `RetryLater` 162); `Read` on a collection without a list, a time outside 60 s to 7 days, a 65th
+  open code, or a split that a person must settle first (`FixRequest` 162); a chain, context,
+  lineage or link key this device can't show (`FixLocal` 161).
+- **II4** The record is synced before the code is returned. The code's text is kept nowhere.
+- **II5** `close_code` takes the same turn as an ask. If the person of its claim is in by then,
+  the code counts as used. Closing again changes nothing.
+- **II6** `codes()` lists the id (the token), collection, role, end, one state (open, used by a
+  person, expired, closed) and what the last ask is waiting for. Never the secret.
+- **II7** A code that ended unused is forgotten 24 h after; until then its holder is told how it
+  ended. A used one is kept while its person is in, and 7 days after they were let go.
+
+## 3. Answering
+
+In this order; from step 3 on one ask at a time, whatever its code (the **turn**).
+
+1. **Silence**, a Nack, the same for each: the parameters don't parse; no code has the token; the
+   seal doesn't open. A wrong secret isn't counted: a typo is caught by the code's checksum, and
+   what is left is guessing 128 bits.
+2. **Credentials**, by themselves: the context opens under its own anchor and is valid now; the
+   proof has the name `binding` gives and is signed by a key of `J` that chains to that anchor
+   under the context's schema; `J` lies under its namespace. Else silence and a line in the log.
+   Then, before anything is adopted: the lineage reaches the context, and the encryption
+   certificate is the one the context lists (else `FixRequest` 163); the key may sign its
+   person's versions (else `UseOtherDevice` 160).
+3. **Whose the code is.** Used by this key: the same answer again, or `AskInviter` 165 if a head
+   removes the person. Claimed by this key: go on. Another key's, the same person's included:
+   `AskInviter` 160.
+4. **Open.** Closed `AskInviter` 162; past its end `AskInviter` 161, unless the person of this
+   key's claim is in already.
+5. **The person** is not the root, a reserved or shared name, this person or above or below it,
+   nor above or below one trusted here, nor one trusted under another anchor (`FixRequest` 163).
+   No head removes them (`AskInviter` 165). None of these spends the code.
+6. **Claim**, synced: the key's name and digest, the person, whether they were held here before.
+7. **Adopt** (`Host::adopt`, at most 5 s). A refusal that is the joiner's to mend drops the claim
+   and answers `FixRequest` 163; any other keeps it: `RetryLater` 162.
+8. **Again, by what is held now**: step 2 under the held context. A failure drops the claim only
+   if the person was held before it; else the claim stays, so that one code never brings in a
+   second person.
+9. **`Access::admit`**, repeatable. A hold, a split or trouble of its own keeps the claim and
+   answers `RetryLater` 162, with the cause in the code's `waiting`; so does a person listed but
+   left without a key, whom the next ask gives one. A removal by any head, mergeable or not,
+   is looked for once more: `AskInviter` 165.
+10. **Use**, synced; the link is granted; the answer.
+
+An inviter MUST NOT answer anything as done before its record is synced.
+
+## 4. Joining
+
+- **IJ1** A code that doesn't read, or names a device under `/localhost` or `/localhop`:
+  `FixRequest` 160.
+- **IJ2** Before anything is sent: a device of this person's own is `FixRequest` 161; one of a
+  person trusted here under another anchor than the code's is `AskInviter` 164.
+- **IJ3** This device can show who it is (`FixLocal` 161), is an admin or member device
+  (`UseOtherDevice` 160) and holds its person's encryption key.
+- **IJ4** `Host::reach` until the join ends, however it ends; a failed dial is tried again. A
+  relay's name is the ask's ForwardingHint.
+- **IJ5** Asks for 30 s in all: the same Interest while nothing comes; after `RetryLater` 162 a
+  new one, 1, 2, 4, then 8 s apart. Then `RetryLater` 161, or 162 if the inviter said so.
+- **IJ6** An answer that doesn't open counts as nothing. One that lets in is taken whole or not
+  at all: signed by a key of `D` that chains to the anchor whose fingerprint the code has,
+  admitting to a policy version of that person's. Else `AskInviter` 163, and nothing is adopted.
+  A refusal carries no credentials; it is believed because it opened.
+- **IJ7** The inviter's person is judged as in step 5 (`AskInviter` 164), adopted, and the
+  answer's signature checked again by what is held then.
+- **IJ8** The join is written down, synced; then the inviter's link is granted and the
+  collection followed. The same code again starts here and asks nobody, unless the policy held
+  here removes this person: then the record is dropped, and a code asks anew.
+- **IJ9** `join` returns once it is true, or after 60 s with `RetryLater` 163 naming what is
+  missing. To write: the heads count this person as a writer, and with a list a value seals here
+  and now. To read: the list opens and names this person. The collection stays followed either
+  way, and `joined()` says what it still lacks.
+
+## 5. Keeping it so
+
+At the start and at every tick of `Notices::changes()`, for every collection with a used code or
+a join here. It is read off the heads; no mark is kept.
+
+- **IS1** On hold, or with no version held, everything stays as it was: the link that would be
+  cut may be the one that brings the end of the hold. After a restart the links are told again
+  what the records say.
+- **IS2** Whom a head lists may link, with the role the policy gives now.
+- **IS3** Whom a head removes, or a single head lists neither as writer nor as reader, is let go:
+  `Host::departure` names the version that says so, then the grant ends. They are told for 7
+  days from the first time, over restarts. At the joiner's side only the grant ends: what is held
+  stays readable.
+- **IS4 A split.** While a person this device let in is in, and several heads don't all list them
+  or name more than one list, it fetches `O`'s context fresh, then the keys of readers it
+  lacks (at most 10 s), and calls `admit` again: at once if the lowest-named head is its own,
+  else after 5 s, doubling at each try to 5 minutes. It signs only while there is more than one
+  head. A failed refresh signs nothing. A split deeper than one step, or one that three devices
+  merged differently, stays, and each code's `waiting` says so (Ri4).
+
+## 6. What a link carries
+
+The folder of a collection is `/<O>/32=pol/<pid>`. A name, with or without an implicit digest,
+crosses a link for it only if it is one of these. `W` is each writer, `O` among them; `G` each
+person a head removes; `R` each reader the list names if it opens here.
+
+| Name | |
+|---|---|
+| `/<O>/32=pol/<pid>/162=…`, `/<O>/32=pol/<pid>/32=piece/…` | policy versions and their pieces |
+| `/<O>/32=acl/<lid>/…`, `/<O>/32=key/<lid>/…` | the list, its key packets |
+| `/<W>/32=obj/…`, `/<G>/32=obj/…` | values. Asked by the peer: only the full name of a version of `p` known here, or of a piece of one. A name of another collection and one never heard of are refused alike; a prefix never crosses |
+| `/<any device>/32=ntc/<gid>/…` | notices |
+| `/<any device>/32=held/<nonce>/<X>` | a held copy, when this table carries `X` itself |
+| `/<any device>/32=held/<version>/<nonce>…` | a hold proof, when this table carries the version |
+| `/<O>/32=sync/<gid>/v=2…`, `/<O>/32=sync/<gid>/32=chan/<digest>` | "something is new"; a channel's announce |
+| `/<device of W>/32=chan/…` | channel asks and sessions |
+| trust context, key and certificate names of every `W`, `G` and `R` | `/<person>/32=enc/KEY/…` among them, never the grants under `32=enc` |
+| `/<D>/32=intro/<digest>` | asking again |
+
+Nothing else: no other collection, no other notice group, no `32=cap`, nothing under `/localhost`.
+The names under the peer's own device are the link layer's to add.
+
+- **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
+  24 h ago, and carries only `/<D>/32=intro/<digest>`. A used code counts until its time is over.
+- **Let go.** The link carries only the policy version that says so, its pieces and `O`'s trust
+  context and certificates. The person's device takes it as any version
+  (`Surface::take_departure`) if the teller is a device of `O` and the version is one of a
+  collection joined here; else `FixRequest` 162.
+- `Surface` reads a view that is replaced whole at each change, without a lock.
+
+## 7. Records
+
+In a store that is never served, each a version octet (1) and its fields, synced before what
+follows from it is done.
+
+| Key | Holds |
+|---|---|
+| `/localhost/ndn-join/code/<token>` | the collection, role, end, secret; then the claim, the version that let its person in, when they were let go, when it was closed |
+| `/localhost/ndn-join/in/<O's Name TLV>/<pid's Name TLV>` | the token, role, inviting device and its key's digest, the admitting version |
+
+A record that can't be read costs its own code or join and no other (`FixLocal` 160). A damaged
+join is mended by joining again.
+
+## 8. Refusals
+
+| Reason | When | On the wire |
+|---|---|---|
+| `FixRequest` 160 | the code doesn't read | |
+| `FixRequest` 161 | the code is for a collection of one's own | |
+| `FixRequest` 162 | an offer this device or collection can't make; no such code; a departure that isn't one | |
+| `FixRequest` 163 | the joiner's name or credentials conflict with what the inviter trusts | yes |
+| `FixLocal` 160 | the records can't be read or synced | |
+| `FixLocal` 161 | this device can't show who it is, or the forwarder doesn't take its name | |
+| `RetryLater` 160 | no address others can reach | |
+| `RetryLater` 161 | the inviter doesn't answer | |
+| `RetryLater` 162 | the inviter can't let anyone in just now | yes |
+| `RetryLater` 163 | let in, and not usable here yet: what is missing | |
+| `AskOwner` 160 | the collection is another person's | |
+| `AskInviter` 160, 161, 162 | the code was used, expired, closed | yes |
+| `AskInviter` 163 | what answered isn't the person the code names | |
+| `AskInviter` 164 | the inviter's name conflicts with one trusted here | |
+| `AskInviter` 165 | the person was let go | yes |
+| `UseOtherDevice` 160 | a guest or node device | yes |
+| `Upgrade` 160 | an unknown critical field in an answer | |
+
+## 9. Residuals
+
+- **Ri1** Whoever holds the code and stands where `D`'s address is learns who the joiner is. The
+  keys come from the code alone: someone who recorded the exchange and finds the code later
+  learns the person, the collection and the role.
+- **Ri2** The secret of an open code lies in the store as plainly as the collection's data. A
+  store restored from before a use lets one more holder of the code in until it expires.
+- **Ri4** A split deeper than one step, or merged differently by three devices, needs a person:
+  `Access::readers` shows who is in everywhere and who only here or there, `change_list` settles
+  it. Until then nobody seals and no code lets anybody in. A split in which nobody this device
+  let in has a part is left alone too.
+- **Ri5** The code names one address or one relay. If that changes, the code is dead.
+- **Ri6** Only the device that typed the code links with the inviter, and only with the device
+  that made it.
+- **Ri7** A value sealed by a member who hadn't heard of the joiner yet uses the list before
+  them; it opens after the next `wrap_pending`. So does a merged list for a reader whose key
+  didn't come in time.
+- **Ri8** Each admission makes a list version and one key packet per reader.
+- **Ri9** A co-writer whose person isn't self-certifying and isn't held here gets no route.
+- **Ri10** An NFD on the path carries at most 8,800 octets: a person with a long key history
+  doesn't fit.
+- **Ri11** Someone with the code and a revoked key of `O`'s can answer with an older context: at a
+  first meeting nothing newer is held to compare with.
+
+## 10. Tests
+
+| Id | Test |
+|---|---|
+| jw1–jw4 | the ask and the answer against octets made from this text alone; fields unknown, repeated, out of order; every octet flipped; an answer to another ask |
+| jr1 | records after a crash, and damaged ones |
+| ji1–ji11 | §2 and §3: what can't be offered; silence; credentials; a claim and an adoption killed at every write; two askers at once; ends and forgetting |
+| jj1–jj8 | §4, on a simulated network in paused time: nothing sent for a code that can't be joined by; false inviters; nobody answers; later, then in; killed once let in; each missing piece; another device; let go and in again |
+| js1 | §6's table: each row crosses, its nearest neighbour doesn't |
+| js2, js3, js4 | strangers; a hold; grants, departures and seven days over restarts and kills |
+| js5 | §5's splits: two let in apart, whoever hears first, both merging at once; deeper; three devices; no fresh context; a reader dropped on purpose |
+| js6 | who may tell of a departure, and what its link carries |

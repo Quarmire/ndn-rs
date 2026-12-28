@@ -364,15 +364,20 @@ impl Joins {
         let prefix = intro_prefix(&inner.parts.device);
         let serving = (inner.parts.app)
             .serve(prefix, move |ask, reply| {
-                let inner = weak.upgrade();
+                // A task of its own: in a browser the answer isn't `Send`, which the handler
+                // must be. The handler waits for it, so that the node counts it as under way.
+                let (done, ended) = tokio::sync::oneshot::channel::<()>();
+                if let Some(inner) = weak.upgrade() {
+                    rt::spawn(async move {
+                        let _done = done;
+                        let _ = match inner.answer(&ask).await {
+                            Some(wire) => reply.respond_bytes(wire).await,
+                            None => reply.nack(NackReason::NoRoute).await,
+                        };
+                    });
+                }
                 async move {
-                    let Some(inner) = inner else {
-                        return;
-                    };
-                    let _ = match inner.answer(&ask).await {
-                        Some(wire) => reply.respond_bytes(wire).await,
-                        None => reply.nack(NackReason::NoRoute).await,
-                    };
+                    let _ = ended.await;
                 }
             })
             .await

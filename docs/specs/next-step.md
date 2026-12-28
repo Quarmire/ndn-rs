@@ -181,11 +181,29 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-notice` | `Upgrade` 96 | an unknown critical field in `NOTICE` |
 | `ndn-notice` | `AskOwner` 96 | this device may not announce in the collection |
 | `ndn-notice` | `FixLocal` 96 | this device's own notices, records or store failed, or were opened wrongly |
+| `ndn-join` | `FixRequest` 160 | the code doesn't read |
+| `ndn-join` | `FixRequest` 161 | the code is for a collection of one's own |
+| `ndn-join` | `FixRequest` 162 | an offer this device or collection can't make, no such code, or a departure that isn't one |
+| `ndn-join` | `FixRequest` 163 | the joiner's name or credentials conflict with what the inviter trusts |
+| `ndn-join` | `FixLocal` 160 | the records of codes and joins can't be read or synced |
+| `ndn-join` | `FixLocal` 161 | this device can't show who it is, or the forwarder doesn't take its name for asks |
+| `ndn-join` | `RetryLater` 160 | this device has no address others can reach |
+| `ndn-join` | `RetryLater` 161 | the inviter doesn't answer |
+| `ndn-join` | `RetryLater` 162 | the inviter can't let anyone in just now |
+| `ndn-join` | `RetryLater` 163 | let in, and not usable here yet: what is missing |
+| `ndn-join` | `AskOwner` 160 | the collection is another person's |
+| `ndn-join` | `AskInviter` 160, 161, 162 | the code was used, expired, closed |
+| `ndn-join` | `AskInviter` 163 | what answered isn't the person the code names |
+| `ndn-join` | `AskInviter` 164 | the inviter's name conflicts with one trusted here |
+| `ndn-join` | `AskInviter` 165 | the person was let go |
+| `ndn-join` | `UseOtherDevice` 160 | a guest or node device |
+| `ndn-join` | `Upgrade` 160 | an unknown critical field in an answer |
 
 Numbers are global per class. **32–63 in each class** belong to the refounding's object
 layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
 [policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); **96–127** to
-`ndn-notice` ([notice.md](notice.md)); other modules take numbers below 32 or from 128.
+`ndn-notice` ([notice.md](notice.md)); **160–191** to `ndn-join` ([join.md](join.md)); other
+modules take numbers below 32 or from 128 that no other has.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.
 
