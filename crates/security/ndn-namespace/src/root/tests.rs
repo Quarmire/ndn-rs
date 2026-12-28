@@ -646,6 +646,17 @@ async fn lt1_a_revoked_device_key_says_when_it_was_lost() {
 
     let phone = n("/a/member/phone/KEY/k");
     let mut planned = revoke::plan(&pib, None, &phone, None, None).unwrap();
+    planned.lost = Some(now_ms() + 60_000);
+    let none = end_keys::Ending::none();
+    let refused = revoke::revoke(planned, &phone, none, &pib, &Device::NotRunning, &secrets)
+        .await
+        .unwrap_err();
+    assert!(refused.refusal.is(code::CUT_REFUSED), "{refused:?}");
+    assert!(refused.refusal.reason.contains("future"), "{refused:?}");
+    let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
+    assert!(!held.is_revoked(&phone), "nothing was signed");
+
+    let mut planned = revoke::plan(&pib, None, &phone, None, None).unwrap();
     planned.lost = Some(1_234);
     let none = end_keys::Ending::none();
     revoke::revoke(planned, &phone, none, &pib, &Device::NotRunning, &secrets)

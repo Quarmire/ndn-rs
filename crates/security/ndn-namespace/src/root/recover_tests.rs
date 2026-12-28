@@ -801,6 +801,27 @@ async fn hk_a_recovery_lets_the_collections_make_ready() {
     }
 }
 
+/// lt1: a recovery refuses a loss that is still to come, before it asks anybody for anything.
+#[tokio::test]
+async fn lt1_a_recovery_refuses_a_loss_to_come() {
+    let line = Line::new(5).await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
+    asked.lost = Some(u64::MAX);
+    let refused = recover(asked, &device, &secrets(&line))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        refused.refusal.is(code::CUT_REFUSED),
+        "{:?}",
+        refused.refusal
+    );
+    device.stop().await;
+}
+
 /// lt2: a cut that says only when its key was lost accepts nothing the key signed, whether or
 /// not the cut names the public key, and whether or not the reader holds the certificate.
 #[tokio::test]

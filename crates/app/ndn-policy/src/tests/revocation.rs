@@ -77,6 +77,33 @@ async fn rv3_context_exact_honoured_ranges_ignored() {
     refused(&d.judge(&v2).await, AskOwner, 38);
 }
 
+/// lt2: a cut that says only when its key was lost keeps nothing the key wrote.
+#[tokio::test]
+async fn lt2_a_context_s_cut_with_only_a_time_keeps_nothing() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    let (v, w) = s.bob.data(&s.pv, &oid(&n("/bob"), "x"), b"1").await;
+    d.take(&[w]).await;
+    assert!(valid(&d.judge(&v).await));
+    let key = &s.pp.bob;
+    for digest in [None, Some(ndn_security::public_key_digest(&key.raw()))] {
+        let mut cut = ndn_security::RevocationCut::new(key.name.clone());
+        cut.set_lost_at(u64::MAX);
+        if let Some(d) = digest {
+            cut.set_key_digest(d);
+        }
+        assert!(cut.names_nothing());
+        let version = if digest.is_none() { 2 } else { 3 };
+        d.adopt(
+            context(&s.pp.roots["bob"], version)
+                .with_revocation(key.name.clone())
+                .with_revocation_cut(cut),
+        );
+        refused(&d.judge(&v).await, AskOwner, 38);
+    }
+}
+
 /// A source answering `Revoked` with nothing kept, or failing to read.
 struct Fixed(Option<bool>);
 

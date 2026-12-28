@@ -257,6 +257,27 @@ pub async fn revoke(
     })
 }
 
+/// When the key was lost: what the person said, else now. A time to come is refused
+/// (`cut-refused`): readers would each take their own clock for it. `given`: the times the cuts
+/// carry themselves.
+pub(super) fn loss_time(
+    lost: Option<u64>,
+    given: impl IntoIterator<Item = u64>,
+) -> Result<u64, RootError> {
+    let now = super::enc::now_ms();
+    if let Some(at) = lost.into_iter().chain(given).find(|at| *at > now) {
+        return Err(RootError::new(
+            code::CUT_REFUSED,
+            format!(
+                "{} is in the future: give the time the device was lost; nothing was signed",
+                format_when(at)
+            ),
+        )
+        .with("lost", format_when(at)));
+    }
+    Ok(lost.unwrap_or(now))
+}
+
 fn nothing_to_revoke(held_version: u64) -> RootError {
     RootError::new(
         code::NOTHING_TO_SIGN,
@@ -292,7 +313,7 @@ pub(super) async fn sign_revoking(
     (pib_dir, device, secrets): Target<'_>,
 ) -> Result<(ContextBump, HandedOver, Option<super::enc::EncRotated>), RootError> {
     let held_version = root.context.version();
-    let lost_at = lost.unwrap_or_else(super::enc::now_ms);
+    let lost_at = loss_time(lost, cut.and_then(|c| c.cut.lost_at()))?;
     check_device(device, pib_dir).await?;
     if let Some(cut) = cut {
         store_manifest(pib_dir, root.context.namespace(), cut)?;

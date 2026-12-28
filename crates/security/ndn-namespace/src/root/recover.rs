@@ -407,7 +407,7 @@ pub async fn recover(
         key_store,
         without_escrow,
     } = request;
-    let lost_at = lost.unwrap_or_else(super::enc::now_ms);
+    let lost_at = super::revoke::loss_time(lost, cuts.iter().map(|c| c.lost))?;
     // A cut file is checked before anything is asked: bounded at or before
     // the loss time, so it cannot accept what a thief wrote after it, and
     // carrying its manifest or its tips.
