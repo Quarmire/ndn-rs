@@ -500,8 +500,12 @@ impl Duties {
             let last = last.filter(|l| now < l.next + l.pause).unwrap_or(first);
             let pace = last.later(AGAIN_MAX);
             self.limits.insert((p.clone(), person.clone()), pace);
-            if person != me.me.person {
-                me.keep_limit(p, &person, &pace).await?;
+            // The list is made: that this isn't kept over a restart is no reason to look at it
+            // no more.
+            if person != me.me.person
+                && let Err(e) = me.keep_limit(p, &person, &pace).await
+            {
+                tracing::warn!(%person, why = %e.why, "when they count again is not kept");
             }
         }
         Ok(Some(next.next))
