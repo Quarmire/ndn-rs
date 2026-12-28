@@ -133,6 +133,42 @@ async fn nb2_invented_names_displace_nobody() {
     assert_eq!(c.asked_for(&long), 0);
 }
 
+/// Invented names, each of them news, send no member more of the asks than the others.
+#[tokio::test(start_paused = true)]
+async fn nb2_invented_names_load_no_member_alone() {
+    let w = World::new().await;
+    let (o, p, pv, c) = followed(&w, &[&w.pp.bob]).await;
+    let phone = w.device(&w.pp.phone).await;
+    phone.notices.join(&p).await.unwrap();
+    until("the policy", LONG, async || phone.has(pv.name())).await;
+    phone.put(&pv, "a", b"0").await;
+    until("both are heard", LONG, async || {
+        let of = c.notices.devices(&p);
+        of.contains(&o.device()) && of.contains(&phone.device())
+    })
+    .await;
+    secs(10).await;
+    w.hub.clear();
+    // One at a time, each looked at for the first time only.
+    for i in 0..30 {
+        w.hub
+            .shout(&p, &[(n("/bob/member").append(format!("x{i}")), 3)]);
+        secs(3).await;
+    }
+    let asked = c.asked();
+    let of = |d: &Dev| {
+        let first = (0..30).filter(|i| {
+            let at = n("/bob/member").append(format!("x{i}"));
+            let mut held = (asked.iter()).filter(|a| a.name.has_prefix(&at) && a.of.is_some());
+            held.next().is_some_and(|a| a.of == Some(d.device()))
+        });
+        first.count()
+    };
+    let (laptop, phone) = (of(&o), of(&phone));
+    assert!(laptop + phone >= 20, "{laptop} and {phone}");
+    assert!(laptop > 0 && phone > 0, "{laptop} and {phone}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn nb2_one_member_s_many_devices_leave_the_others_their_places() {
     let w = World::new().await;

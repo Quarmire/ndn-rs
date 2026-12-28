@@ -428,6 +428,12 @@ impl Inner {
             let others: Vec<Name> = (g.devices().into_iter())
                 .filter(|d| *d != device && *d != self.device)
                 .collect();
+            // Invented names are all new: no one member is asked for them all.
+            let from = if vouched.contains(&device) || others.is_empty() {
+                0
+            } else {
+                fastrand::usize(..others.len())
+            };
             st.asks.turn += 1;
             let c = g.claims.get_mut(&device)?;
             c.asking = true;
@@ -443,7 +449,7 @@ impl Inner {
                     Some(device.clone())
                 } else {
                     (!others.is_empty())
-                        .then(|| others[c.tries as usize / 2 % others.len()].clone())
+                        .then(|| others[(from + c.tries as usize / 2) % others.len()].clone())
                 },
                 news: c.tries == 0,
                 over: c.over.clone(),
