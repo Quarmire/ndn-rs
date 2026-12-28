@@ -523,7 +523,8 @@ impl Access {
 
     /// HP3: answer a hold-proof ask (a signed Interest) received on `face`. `Ok(None)` (send
     /// nothing) when over a budget, when the ask is not for this device, when the asker is
-    /// not an authenticated holder, or when this device does not hold the payload whole.
+    /// not an authenticated holder, or when this device does not hold the payload whole. What it
+    /// proves is durable first: the asker may forget its own copy on it.
     pub async fn answer(&self, ask: &Bytes, face: u64) -> Result<Option<Bytes>, Refused> {
         let now = self.now();
         let i = Interest::decode(ask.clone()).ok();
@@ -557,6 +558,7 @@ impl Access {
         let Some(octets) = self.held_whole(&a.version, &f).await else {
             return Ok(None);
         };
+        self.objects.store().barrier().await?;
         let held = held_answer(&a.nonce, f.size, |i| Ok(chunk(&octets, i)))?;
         let data =
             DataBuilder::new((*i.name).clone(), &encode_held(&held)).freshness(Duration::ZERO);

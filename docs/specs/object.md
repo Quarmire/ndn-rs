@@ -336,7 +336,11 @@ Rules:
    - `Ok` means handed to the store, which survives kill -9. The version is durable across
      power loss at the next `Store::sync`. Until then `Store::is_unsynced` says so, and no other
      device learns of it: `serve` syncs before it gives such a version (and gives nothing while
-     that fails), and a notice that names it is synced with it ([notice.md](notice.md)).
+     that fails), a held copy of it is not given, and a notice that names it is synced with it
+     ([notice.md](notice.md)). The same holds of every `pol` version stored, whoever signed it.
+   - A sync that failed is the store's last: the disk may tell of an error once and lose what was
+     written before, so every later `sync`, `barrier`, reservation and signature is refused
+     (`FixLocal` 1) until the store is opened again.
    - Natively, the store's blocking `sync` runs on `spawn_blocking` unless
      `sync_is_immediate()`; on wasm32 it runs inline.
    - A signer refusal passes through unchanged.
@@ -357,8 +361,8 @@ Rules:
    - **Reservations** (L3, L4): `reserve(c, n)`, `n` in 1..=64 (`FixRequest` 33), at most 4
      open per claim (`RetryLater` 36), past 2^63 `FixLocal` 33. When the last position passes
      the synced `R`, `R` = last + 64 (never below an `R` written) is written with `last` and
-     synced **before** `reserve` returns. A failed sync is sticky (`FixLocal` 1). Each stream
-     is read by key when first used; it resumes at `max(R, last.wseq) + 1`.
+     synced **before** `reserve` returns. A failed sync is the store's last (`FixLocal` 1). Each
+     stream is read by key when first used; it resumes at `max(R, last.wseq) + 1`.
    - **`signed`** (L5, L6) verifies every version under the claim's key, its signer digest,
      lane and `pid`, its position in an open reservation above `last`, and `WPREV` = `last`
      (`FixRequest` 35); then records `pend/` and `last` in one `apply`.

@@ -467,13 +467,61 @@ async fn no1_what_is_not_durable_is_not_given() {
     a.put(d.clone()).await.unwrap();
     s.sync().unwrap();
     let v = a.put(d).await.unwrap();
+    let next = data_draft(&a, "d", &p, b"e".to_vec()).await;
     life.fail_sync(true);
     assert_eq!(ask(&v).await, None);
     assert!(ask(&p).await.is_some(), "durable already");
+    // The disk says such an error once: that a later sync ends well proves nothing.
     life.fail_sync(false);
-    assert!(ask(&v).await.is_some());
+    assert_eq!(ask(&v).await, None);
+    for _ in 0..2 {
+        let e = s.barrier().await.unwrap_err();
+        assert!(is(&e, NextStep::FixLocal, 1), "{e}");
+        assert!(e.why.contains("reopen"), "{e}");
+    }
+    let e = a.put(next).await.unwrap_err();
+    assert!(is(&e, NextStep::FixLocal, 1), "{e}");
     cancel.cancel();
     srv.await.unwrap().unwrap();
+    drop(a);
+    let again = Store::open(disk.mount_after_kill(&life, false)).unwrap();
+    again.barrier().await.unwrap();
+}
+
+/// The store says of every policy version stored since the last sync that it isn't durable,
+/// whoever signed it and by whichever way it came; and gives nobody a held copy of what isn't.
+#[tokio::test]
+async fn no1_a_policy_version_of_others_is_unsynced_too() {
+    let (_ts, theirs) = test_store();
+    let bob = alice(&theirs);
+    let p = bob.put(pol_draft(&bob, "p").await).await.unwrap();
+    let d = data_draft(&bob, "d", &p, b"d".to_vec()).await;
+    let v = bob.put(d).await.unwrap();
+    let wire = |v: &VersionName| theirs.fetch(v.name()).unwrap().unwrap();
+    let (_ts, s) = test_store();
+    s.insert(wire(&v)).unwrap();
+    assert!(!s.is_unsynced(v.name()), "data of others");
+    s.insert(wire(&p)).unwrap();
+    assert!(s.is_unsynced(p.name()));
+    let device = n("/bob/phone");
+    let copy = |v: &VersionName| {
+        let name = [
+            NameComponent::keyword(Bytes::from_static(b"held")),
+            NameComponent::generic(Bytes::from_static(&[9; 8])),
+            NameComponent::generic(v.name().encode_to_tlv()),
+        ]
+        .into_iter()
+        .fold(device.clone(), Name::append_component);
+        let ask = ndn_packet::encode::InterestBuilder::new(name).build();
+        crate::held_answer(&s, &ndn_packet::Interest::decode(ask).unwrap())
+    };
+    assert!(copy(&v).is_some());
+    assert!(copy(&p).is_none());
+    s.insert(wire(&p)).unwrap();
+    assert!(s.is_unsynced(p.name()), "the same again changes nothing");
+    s.barrier().await.unwrap();
+    assert!(!s.is_unsynced(p.name()));
+    assert!(copy(&p).is_some());
 }
 
 /// A writer-signed envelope whose `O_BLOB` names a payload digest its own tree does not hold:

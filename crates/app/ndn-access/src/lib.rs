@@ -173,15 +173,26 @@ impl Access {
     }
 
     /// Admit what [`put`](Self::put) stored into the policy, durable by then: its own versions
-    /// are judged like any other.
+    /// are judged like any other. One the policy holds back is durable too, and a refusal.
     pub(crate) async fn show(&self, made: &[VersionName]) -> Result<(), Refused> {
+        let mut held_back = None;
         for v in made {
             let wire = self.wire(v.name())?.ok_or_else(|| {
                 refusal::local(format_args!("{} was put and is not held", v.name()))
             })?;
-            self.policy.admit(wire).await?;
+            if let ndn_policy::Admitted::Pending { want } = self.policy.admit(wire).await?
+                && held_back.is_none()
+            {
+                held_back = Some(refusal::held_back(v.name(), &want));
+            }
         }
-        Ok(())
+        match held_back {
+            Some(e) => {
+                self.objects.store().barrier().await?;
+                Err(e)
+            }
+            None => Ok(()),
+        }
     }
 
     /// The held copy of the version Name `n`.

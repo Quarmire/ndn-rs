@@ -395,7 +395,7 @@ impl People {
         ]
     }
 
-    fn root_of(&self, k: &Key) -> &Key {
+    pub(crate) fn root_of(&self, k: &Key) -> &Key {
         let p = k.name.components()[0].value.clone();
         &self.roots[std::str::from_utf8(&p).unwrap()]
     }

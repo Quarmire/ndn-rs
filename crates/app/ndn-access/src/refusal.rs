@@ -298,6 +298,24 @@ pub(crate) fn not_held(want: &[ndn_packet::Name]) -> Refused {
     )
 }
 
+/// `RetryLater` 67: `name`, just signed, waits for `want`, which proves this device's own key.
+pub(crate) fn held_back(name: &ndn_packet::Name, want: &[ndn_packet::Name]) -> Refused {
+    let names: Vec<String> = want.iter().map(ToString::to_string).collect();
+    refused(
+        NextStep::RetryLater,
+        67,
+        format!(
+            "{name} is signed and kept, and doesn't count here yet: this device's own key can't be \
+             proven; fetch {}, and don't sign it again",
+            if names.is_empty() {
+                "its certificate and its person's trust context".to_owned()
+            } else {
+                names.join(", ")
+            }
+        ),
+    )
+}
+
 /// `RetryLater` 67: `person`'s context was not refreshed within [`crate::REFRESH`], so
 /// `wrap_pending` wraps nothing to them (L3, "refreshed first"); names what to fetch.
 pub(crate) fn not_refreshed(person: &ndn_packet::Name) -> Refused {

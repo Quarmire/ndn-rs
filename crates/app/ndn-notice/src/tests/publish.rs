@@ -83,7 +83,8 @@ async fn np1_every_version_in_order_and_no_number_skipped() {
     assert!(n < 101, "a burst shares notices: {n}");
     until("the group hears it", LONG, async || told(&o) == n).await;
 
-    // A sync that fails announces nothing, says why, and is tried again.
+    // A sync that fails announces nothing and says why; that a later one ends well proves
+    // nothing, so nothing is announced until the store is opened again.
     o.disks[0].fail_sync(true);
     let v = o.objects.store().insert(
         // Written past the ledger, whose own sync would refuse the put.
@@ -94,8 +95,15 @@ async fn np1_every_version_in_order_and_no_number_skipped() {
     secs(30).await;
     assert_eq!(told(&o), n);
     o.disks[0].fail_sync(false);
-    until("announced", LONG, async || told(&o) == n + 1).await;
+    secs(200).await;
+    assert_eq!(told(&o), n);
+    assert_reason(o.notices.announced(&p).await, NextStep::FixLocal, 96);
+    // Closing says so too, and the store can be opened again after it.
+    assert_reason(o.notices.close().await, NextStep::FixLocal, 1);
+    let o = o.restart(None, false).await;
+    o.notices.join(&p).await.unwrap();
     o.notices.announced(&p).await.unwrap();
+    until("announced", LONG, async || told(&o) == n + 1).await;
 }
 
 /// A version of the laptop's own key, made on another store.
@@ -662,12 +670,21 @@ async fn np7_no_ask_brings_out_a_notice_before_it_is_announced() {
     let first = Notice::name_of(&me, &crate::wire::gid_of(&p), 1);
     assert!(o.notices.answer(&ask(first.clone())).is_some());
     assert!(o.notices.answer(&copy(&first)).is_some());
+    // A version of its own is given as a held copy once it is durable, like its notice.
+    o.notices.hold(true);
+    let v = o.put(&pv, "early", b"early").await;
+    o.policy.refresh().await.unwrap();
+    assert!(o.notices.answer(&copy(v.name())).is_none());
+    o.notices.hold(false);
+    o.notices.announced(&p).await.unwrap();
+    assert!(o.notices.answer(&copy(v.name())).is_some());
+    let at = told(&o) + 1;
     // The next one is stored, and its sync fails.
     o.disks[0].fail_sync(true);
     let wire = other_store_version(&w, &pv).await;
     o.objects.store().insert(wire).unwrap();
     assert_reason(o.notices.announced(&p).await, NextStep::FixLocal, 96);
-    let next = Notice::name_of(&me, &crate::wire::gid_of(&p), 2);
+    let next = Notice::name_of(&me, &crate::wire::gid_of(&p), at);
     assert!(o.has(&next), "stored");
     let full = o.objects.store().held(&next)[0].clone();
     for name in [&next, &full] {
@@ -676,6 +693,8 @@ async fn np7_no_ask_brings_out_a_notice_before_it_is_announced() {
     }
     // Nor after a restart, until it is synced.
     o.disks[0].fail_sync(false);
+    let o = o.restart(None, false).await;
+    o.notices.join(&p).await.unwrap();
     until("announced", LONG, async || {
         o.notices.announced(&p).await.is_ok()
     })

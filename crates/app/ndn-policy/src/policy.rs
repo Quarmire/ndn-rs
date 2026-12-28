@@ -876,6 +876,9 @@ impl Policy {
                 pre_bound: Mutex::default(),
             }),
         };
+        // An earlier process may have ended before it synced what it stored, and this one goes
+        // by all of it.
+        p.inner.objects.store().barrier().await?;
         // What was stored and not indexed before the process ended: this device would sign again
         // what it doesn't know it signed.
         p.index_new().await;
@@ -1484,10 +1487,11 @@ impl Policy {
             .inner
             .objects
             .admit_authenticated(wire, &signer.key_digest)?;
-        // From here on the index, the heads and the change feeds tell of it. What decides who
-        // may write and read is durable by then, or a power loss would take back what somebody
-        // acted on. Whatever was stored before it is covered too. A data version is told of on
-        // this device alone until a notice names it, which is synced with it.
+        // From here on the index, the heads and the change feeds tell of it, and a hold may end
+        // by it. What this device signed and every policy version is durable by then, or a power
+        // loss would take back what somebody acted on. Whatever was stored before it is covered
+        // too. A data version is told of on this device alone until a notice names it, which is
+        // synced with it.
         let store = self.inner.objects.store();
         if env.kind < KIND_DATA_MIN && store.is_unsynced(&name) {
             store.barrier().await?;
@@ -2013,8 +2017,13 @@ impl Policy {
     /// Index what was stored since the last call. A version whose signer can't be told yet
     /// waits in `unindexed`, and the next open looks at it again.
     async fn index_new(&self) {
-        let cursor = self.st().cursor;
-        let (names, next) = self.inner.objects.admitted_since(cursor);
+        let mut cursor = self.st().cursor;
+        let (mut names, next) = self.inner.objects.admitted_since(cursor);
+        if next < cursor {
+            // A power loss took objects these records know of: their numbers are given again.
+            cursor = 0;
+            names = self.inner.objects.admitted_since(cursor).0;
+        }
         // A hole in the sequence: no Name's own number is known.
         let whole = names.len() as u64 == next - cursor;
         for (i, n) in names.into_iter().enumerate() {
@@ -3241,6 +3250,11 @@ impl Policy {
         }
         for v in pols {
             self.index_stored(v.name(), own_ratify).await?;
+        }
+        let held_back = (with.iter().chain(pols)).find(|v| !self.known(v));
+        if let Some(v) = held_back {
+            self.inner.objects.store().barrier().await?;
+            return Err(refusal::held_back(v.name()));
         }
         self.ensure_auth(p).await
     }

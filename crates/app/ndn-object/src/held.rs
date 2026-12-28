@@ -93,8 +93,9 @@ pub(crate) fn answers(asked: &Name, got: &Name) -> bool {
 /// The packet `store` holds for `ask`, a held-copy ask, in a DigestSha256 Data named as the
 /// ask, of FreshnessPeriod 0. A key's Name (`…/KEY/<id>`) is answered with the newest
 /// certificate held under it, `<ns>/32=trust-context` with the newest context version.
-/// Nothing for a packet over 8,000 octets, a host-scoped or `32=cap` name, or what is not
-/// held. It judges nothing: whether this device answers at all is the caller's rule.
+/// Nothing for a packet over 8,000 octets, a host-scoped or `32=cap` name, what is not held, or
+/// a version that is not durable yet ([`Store::is_unsynced`]). It judges nothing: whether this
+/// device answers at all is the caller's rule.
 pub fn held_answer(store: &Store, ask: &Interest) -> Option<Bytes> {
     let device = ask
         .name
@@ -111,6 +112,9 @@ pub fn held_answer(store: &Store, ask: &Interest) -> Option<Bytes> {
         None => name,
         Some(_) => newest(store, &name)?,
     };
+    if store.is_unsynced(&at) {
+        return None;
+    }
     let packet = store.fetch(&at).ok().flatten()?;
     if packet.len() > COPY_MAX {
         return None;

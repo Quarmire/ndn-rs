@@ -322,6 +322,18 @@ pub(crate) fn chain_unproven(key: &Name, missing: &Name) -> Refused {
     )
 }
 
+/// `RetryLater` 37: `name`, just signed, waits for what proves this device's own key.
+pub(crate) fn held_back(name: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        37,
+        format!(
+            "{name} is signed and kept, and not in force here yet: this device's own certificate or \
+             its person's trust context is missing; fetch it, and don't sign it again"
+        ),
+    )
+}
+
 /// `AskOwner` 35: the named policy version is not in force.
 pub(crate) fn not_in_force(name: &Name, pv: &Name) -> Refused {
     refused(

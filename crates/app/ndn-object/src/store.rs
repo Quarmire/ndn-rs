@@ -6,7 +6,7 @@
 //! so one kind's scan never lists another name's records).
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use ndn_packet::meta_info::ContentType;
@@ -224,8 +224,8 @@ struct Plan {
     displaced: Vec<Displaced>,
     /// Versions stored for the first time at their Name and digest, in order.
     admitted: Vec<Name>,
-    /// This writer's own versions among the batch.
-    own: Vec<Name>,
+    /// What of the batch goes among the store's unsynced versions.
+    unsynced: Vec<Name>,
 }
 
 impl Plan {
@@ -278,8 +278,19 @@ struct Shared {
     adm: Mutex<u64>,
     /// That number again, for those who wait for the next admission.
     admitted: watch::Sender<u64>,
-    /// This writer's own versions stored since the last sync: a power loss takes them back.
+    /// This writer's own versions and everybody's policy versions stored since the last sync: a
+    /// power loss takes them back.
     unsynced: Mutex<HashSet<Name>>,
+    /// One sync at a time: the disk tells of an error once, to whichever sync comes first.
+    syncing: Mutex<()>,
+    /// Why a sync failed. What was written before it may be lost whatever a later one says, so
+    /// none is made any more.
+    failed: OnceLock<String>,
+}
+
+/// Whether `name` is a policy version's: what decides who may write and read.
+fn is_policy(name: &Name) -> bool {
+    VersionName::parse(name.clone()).is_ok_and(|v| v.keyword() == b"pol")
 }
 
 /// `adm/<seq u64>`: the version Name stored at admission sequence `seq`.
@@ -342,6 +353,8 @@ impl Store {
                 adm: Mutex::new(adm),
                 admitted: watch::Sender::new(adm),
                 unsynced: Mutex::default(),
+                syncing: Mutex::default(),
+                failed: OnceLock::new(),
             }),
         })
     }
@@ -434,8 +447,8 @@ impl Store {
         }
         ops.extend(plan.records);
         ops.extend(extra);
-        if !plan.own.is_empty() {
-            self.inner.unsynced.lock().extend(plan.own);
+        if !plan.unsynced.is_empty() {
+            self.inner.unsynced.lock().extend(plan.unsynced);
         }
         if !ops.is_empty() {
             ds.apply(ops);
@@ -495,7 +508,7 @@ impl Store {
             for d in earlier {
                 plan.displaced.push((name.clone(), digest, d));
             }
-            plan.own.push(name);
+            plan.unsynced.push(name);
             return Ok(Inserted::New);
         }
         if list.contains(&digest) {
@@ -511,6 +524,9 @@ impl Store {
             }
             if !intact {
                 plan.data.push(StoreOp::Insert(full, wire));
+            }
+            if is_version && is_policy(&name) {
+                plan.unsynced.push(name);
             }
             return Ok(Inserted::New);
         }
@@ -532,12 +548,18 @@ impl Store {
             if list.len() < VERSION_COPIES_MAX {
                 list.push(digest);
                 plan.data.push(StoreOp::Insert(full, wire));
+                if is_policy(&name) {
+                    plan.unsynced.push(name);
+                }
             }
             return Ok(Inserted::Equivocation { first });
         }
         list.push(digest);
         plan.data.push(StoreOp::Insert(full, wire));
         if is_version {
+            if is_policy(&name) {
+                plan.unsynced.push(name.clone());
+            }
             plan.admitted.push(name);
         }
         Ok(Inserted::New)
@@ -746,27 +768,49 @@ impl Store {
         false
     }
 
-    /// The durability barrier (blocking); a failure is `FixLocal` 1.
+    /// The durability barrier (blocking); a failure is `FixLocal` 1, and so is every later call
+    /// until the store is opened again.
     pub fn sync(&self) -> Result<(), Refused> {
+        let _one = self.inner.syncing.lock();
+        self.check_failed()?;
         // Under the write lock, so that what is noted here is written.
         let covered = {
             let _w = self.inner.write.lock();
             self.inner.unsynced.lock().clone()
         };
-        self.inner.ds.sync().map_err(|e| {
-            refusal::local(format_args!(
-                "the store failed to make its writes durable ({e}); repair the storage and reopen"
-            ))
-        })?;
+        self.inner
+            .ds
+            .sync()
+            .map_err(|e| self.sync_failed(&e.to_string()))?;
         if !covered.is_empty() {
             self.inner.unsynced.lock().retain(|n| !covered.contains(n));
         }
         Ok(())
     }
 
-    /// Whether `name` (with or without an implicit digest) is a version of this writer's own
-    /// that a power loss would take back: whoever tells of it or gives it away awaits
-    /// [`barrier`](Self::barrier) first.
+    /// A sync failed, for `why`: no later one is made.
+    pub(crate) fn sync_failed(&self, why: &str) -> Refused {
+        let _ = self.inner.failed.set(why.to_owned());
+        refusal::local(format_args!(
+            "the store failed to make its writes durable ({why}); repair the storage and reopen \
+             the store"
+        ))
+    }
+
+    /// `FixLocal` 1 once a sync failed.
+    pub(crate) fn check_failed(&self) -> Result<(), Refused> {
+        match self.inner.failed.get() {
+            Some(why) => Err(refusal::local(format_args!(
+                "an earlier sync failed ({why}), so what was written may be lost and nothing is \
+                 signed or made durable; repair the storage and reopen the store"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `name` (with or without an implicit digest) is a version of this writer's own, or
+    /// a policy version of anybody's, that a power loss would take back: whoever goes by it,
+    /// tells of it or gives it away awaits [`barrier`](Self::barrier) first.
     pub fn is_unsynced(&self, name: &Name) -> bool {
         let own = self.inner.unsynced.lock();
         !own.is_empty()

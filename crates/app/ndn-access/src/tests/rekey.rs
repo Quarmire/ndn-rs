@@ -12,7 +12,7 @@ use super::world::*;
 use crate::wire::{KeyName, ListName, lid_of};
 
 /// A new code-3 key `E′` of alice, certified and held on `root` (RK2).
-async fn rotate(w: &mut World, root: &Dev) -> (Enc, ndn_security::PersonEncKey) {
+pub(super) async fn rotate(w: &mut World, root: &Dev) -> (Enc, ndn_security::PersonEncKey) {
     let e2 = w.new_enc("alice").await;
     root.spec.pib.store_secret(&e2.key, &e2.secret).unwrap();
     root.insert(&[w.p("alice").certs.last().unwrap().clone()]);

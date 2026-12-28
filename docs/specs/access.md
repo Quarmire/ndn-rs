@@ -101,7 +101,9 @@ the next is taken. Claims are asked for right before signing and never kept, as 
 
 **Durable before told.** Each of these calls returns once what it signed is on the disk, and
 nobody hears of it before ([policy.md](policy.md) §7a): the list, its packets and the policy
-version by one sync, however many there are, and a history (L4) by a second. The two stay apart
+version by one sync, however many there are, and a history (L4) by a second. What the policy holds
+back, as this device's own key can't be proven just then, is durable and refused (`RetryLater` 67
+or 37): it is not to be signed again. The syncs stay apart
 as a power loss may keep a later write and lose an earlier one: the history of a policy version
 that is gone would be keys for somebody not let in.
 
@@ -302,6 +304,7 @@ envelopes, inline values and `pol`/`acl`/`key`/`cap` versions stay (D4.9).
   (face, claimed asker key), so junk claiming a key on one face spends nothing of that key's
   asks on another; the rest dropped), then the Name parses with `H` this device, the asker is
   authenticated and a holder, and `V`'s payload is held whole and verified; else nothing. The
+  store is synced before the proof is signed, as the asker may forget its own copy on it. The
   payload read whole and verified is kept per (prefix, digest) with the full Names of its
   pieces held then (≤ 8 payloads), and read again whenever those Names change (a forget, a
   copy inserted).

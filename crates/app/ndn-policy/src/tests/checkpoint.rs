@@ -1364,6 +1364,180 @@ async fn pa43_a_checkpoint_is_durable_once_it_is_named() {
     );
 }
 
+/// `d` after a power loss that kept what wasn't synced of its objects, of its policy's records,
+/// or of neither.
+async fn after_power_loss(
+    mut d: Device,
+    disk: &Arc<ndn_sync::test_kit::Disk>,
+    [objects, records]: [bool; 2],
+) -> Device {
+    let life = Arc::default();
+    d.ds = if objects {
+        disk.mount_after_kill(&life, false)
+    } else {
+        disk.mount(&life, false)
+    };
+    if !records {
+        d.records = Arc::new(Counting::default());
+    }
+    let certs = d.certs.clone();
+    d.restart(certs).await
+}
+
+/// The two stores of a device need not lose the same: each may keep what the other lost.
+const KEPT: [[bool; 2]; 3] = [[false, true], [true, false], [false, false]];
+
+async fn writes(d: &Device, p: &PolicyId, who: &str) -> bool {
+    let m = d.policy.members(p).await.unwrap();
+    m.writers.contains(&n(who))
+}
+
+/// Another device's removal, once this one goes by it, is not taken back by a power loss.
+#[tokio::test]
+async fn pa43_a_power_loss_takes_back_no_removal_of_another_device() {
+    for kept in KEPT {
+        let f = flow().await;
+        let disk = Arc::<ndn_sync::test_kit::Disk>::default();
+        let ds = disk.mount(&Arc::default(), false);
+        let d = Device::on_store(&f.pp, &f.pp.k3, ds.clone()).await;
+        d.take(&[f.w(&f.pv)]).await;
+        d.policy.refresh().await.unwrap();
+        ds.sync().unwrap();
+        let next = with_removal(body(&[&f.pp.bob]), removal("/mallory", 1, None));
+        let p2 = f.laptop.change(&f.p, next).await;
+        d.take(&[f.w(&p2)]).await;
+        d.policy.refresh().await.unwrap();
+        assert!(!writes(&d, &f.p, "/mallory").await);
+        let d = after_power_loss(d, &disk, kept).await;
+        d.policy.refresh().await.unwrap();
+        assert!(!writes(&d, &f.p, "/mallory").await, "kept {kept:?}");
+        assert!(writes(&d, &f.p, "/bob").await);
+    }
+}
+
+/// A hold that ended by a checkpoint does not stay over without it: whoever a revoked key let
+/// go is not back after a power loss.
+#[tokio::test]
+async fn pa43_a_power_loss_ends_no_hold_without_its_checkpoint() {
+    for kept in KEPT {
+        let f = flow().await;
+        let entry = removal("/mallory", 1, None);
+        let next = with_removal(body(&[&f.pp.bob]), entry);
+        let p2 = f.laptop.change(&f.p, next).await;
+        set_clock(2_000);
+        f.root.take(&[f.w(&p2)]).await;
+        set_clock(6_000);
+        let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+        let cp = &r[0].checkpoints[0];
+        let disk = Arc::<ndn_sync::test_kit::Disk>::default();
+        let ds = disk.mount(&Arc::default(), false);
+        let d = Device::on_store(&f.pp, &f.pp.k3, ds.clone()).await;
+        d.take(&[f.w(&f.pv)]).await;
+        d.adopt(ctx);
+        d.policy.refresh().await.unwrap();
+        ds.sync().unwrap();
+        d.take(&[f.root.wire(cp.name())]).await;
+        d.policy.refresh().await.unwrap();
+        assert_eq!(
+            d.policy.policy_heads(&f.p).await.unwrap(),
+            std::slice::from_ref(cp),
+            "the hold is over"
+        );
+        let d = after_power_loss(d, &disk, kept).await;
+        d.policy.refresh().await.unwrap();
+        assert!(!writes(&d, &f.p, "/mallory").await, "kept {kept:?}");
+        let heads = d.policy.policy_heads(&f.p).await.unwrap();
+        assert_eq!(heads, std::slice::from_ref(cp));
+    }
+}
+
+/// What a killed process stored without a sync is durable before the next one goes by it.
+#[tokio::test]
+async fn pa43_what_a_killed_process_stored_is_durable_once_known() {
+    let mut known = 0;
+    for k in 0.. {
+        let f = flow().await;
+        let disk = Arc::<ndn_sync::test_kit::Disk>::default();
+        let life = Arc::<ndn_sync::test_kit::Life>::default();
+        let ds = disk.mount(&life, false);
+        let mut d = Device::on_store(&f.pp, &f.pp.k3, ds.clone()).await;
+        d.take(&[f.w(&f.pv)]).await;
+        ds.sync().unwrap();
+        let next = with_removal(body(&[&f.pp.bob]), removal("/mallory", 1, None));
+        let p2 = f.laptop.change(&f.p, next).await;
+        life.die_after(k);
+        d.take(&[f.w(&p2)]).await;
+        let whole = !life.is_dead();
+        d.ds = disk.mount_after_kill(&Arc::default(), false);
+        d.records = Arc::new(Counting::default());
+        let certs = d.certs.clone();
+        let d = d.restart(certs).await;
+        if d.policy.known(&p2) {
+            known += 1;
+            let lost = disk.unsynced();
+            assert!(!lost.iter().any(|x| x.has_prefix(p2.name())), "at {k}");
+        }
+        if whole {
+            break;
+        }
+    }
+    assert!(known > 0);
+}
+
+/// A version this device can't yet prove it may sign is no success: the call says so, and the
+/// version is durable and stands once the certificate is here.
+#[tokio::test]
+async fn pa43_a_version_held_back_is_no_success() {
+    let f = flow().await;
+    let disk = Arc::<ndn_sync::test_kit::Disk>::default();
+    let mut d = Device::on_store(&f.pp, &f.pp.k1, disk.mount(&Arc::default(), false)).await;
+    d.certs = Arc::new(ndn_security::CertCache::new());
+    let certs = d.certs.clone();
+    let d = d.restart(certs).await;
+    let o = oid(&n("/o"), "mine");
+    let claim = d.claim(&o.pid()).await;
+    let e = d.policy.create(&claim, o.clone(), body(&[&f.pp.bob])).await;
+    let e = e.expect_err("not in force");
+    is(&e, ndn_refusal::NextStep::RetryLater, 37);
+    assert!(e.why.contains("don't sign it again"), "{e}");
+    let p = PolicyId {
+        owner: n("/o"),
+        pid: o.pid(),
+    };
+    assert!(d.policy.policy_heads(&p).await.unwrap().is_empty());
+    let version = |x: &Name| crate::policy::bare(x);
+    let lost = disk.unsynced();
+    assert!(!lost.iter().any(|x| VersionName::parse(version(x)).is_ok()));
+    let cert = f.pp.k1.certified_by(f.pp.root_of(&f.pp.k1), 0, u64::MAX);
+    let name = (*cert.name).clone();
+    d.certs.insert(cert);
+    d.policy.fetched(&name).await;
+    d.policy.refresh().await.unwrap();
+    assert_eq!(d.policy.policy_heads(&p).await.unwrap().len(), 1);
+}
+
+/// Records that know of more than the objects hold: the device opens, and passes over nothing
+/// it stores from then on.
+#[tokio::test]
+async fn pa43_opens_when_the_records_outlive_the_objects() {
+    let f = flow().await;
+    let disk = Arc::<ndn_sync::test_kit::Disk>::default();
+    let ds = disk.mount(&Arc::default(), false);
+    let d = Device::on_store(&f.pp, &f.pp.k3, ds.clone()).await;
+    d.take(&[f.w(&f.pv)]).await;
+    ds.sync().unwrap();
+    let bob = Pen::new(&f.pp.bob);
+    let (_, w) = bob.data(&f.pv, &oid(&n("/bob"), "a"), b"a").await;
+    d.take(&[w]).await;
+    d.policy.refresh().await.unwrap();
+    let d = after_power_loss(d, &disk, [false, true]).await;
+    let (b, w) = bob.data(&f.pv, &oid(&n("/bob"), "b"), b"b").await;
+    d.objects.store().insert(w).unwrap();
+    d.policy.refresh().await.unwrap();
+    assert!(d.policy.known(&b));
+    assert!(valid(&d.judge(&b).await));
+}
+
 /// A device killed at any write of a put knows, when `Policy::open` returns, every version its
 /// store holds: a call that asks who is in must not sign it a second time.
 #[tokio::test]

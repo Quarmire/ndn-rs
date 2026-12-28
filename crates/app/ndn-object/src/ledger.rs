@@ -126,7 +126,6 @@ pub struct LocalLedger {
     unclean: bool,
     /// Streams whose `pend/` records at open end at their `last`: replayed, so no gap.
     replayed: HashMap<StreamKey, u64>,
-    failed: Mutex<Option<String>>,
     clean_on_disk: AtomicBool,
     lanes: std::sync::atomic::AtomicU32,
 }
@@ -275,7 +274,7 @@ pub(crate) async fn sync(store: &Store) -> Result<(), Refused> {
         let s = store.clone();
         return tokio::task::spawn_blocking(move || s.sync())
             .await
-            .map_err(|e| refusal::local(format_args!("the store's sync did not finish ({e})")))?;
+            .map_err(|e| store.sync_failed(&format!("it did not finish: {e}")))?;
     }
     store.sync()
 }
@@ -352,7 +351,6 @@ impl LocalLedger {
             verbs: tokio::sync::Mutex::new(()),
             unclean: !clean,
             replayed,
-            failed: Mutex::new(None),
             clean_on_disk: AtomicBool::new(clean),
             lanes: std::sync::atomic::AtomicU32::new(LANES),
         })
@@ -395,19 +393,11 @@ impl LocalLedger {
     }
 
     pub(crate) fn check_failed(&self) -> Result<(), Refused> {
-        match self.failed.lock().clone() {
-            Some(why) => Err(refusal::local(format_args!(
-                "an earlier sync failed ({why}); nothing is reserved or signed until the store \
-                 is reopened"
-            ))),
-            None => Ok(()),
-        }
+        self.store.check_failed()
     }
 
     async fn sync(&self) -> Result<(), Refused> {
-        sync(&self.store).await.inspect_err(|e| {
-            *self.failed.lock() = Some(e.why.clone());
-        })
+        sync(&self.store).await
     }
 
     /// The stream `s`, read from its records by key the first time.

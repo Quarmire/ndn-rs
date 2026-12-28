@@ -102,6 +102,7 @@ async fn no1_a_held_copy_comes_back_byte_for_byte() {
     ] {
         s.insert(w.clone()).unwrap();
     }
+    s.sync().unwrap();
 
     let (node, face) = node();
     let net = Net::new(node, Duration::from_millis(500));
@@ -278,6 +279,7 @@ async fn no3_the_name_then_the_holders() {
         .await
         .unwrap();
     let (node, face) = node();
+    s.sync().unwrap();
     let away = n("/dave/member/away");
     let net = Net::new(node, Duration::from_secs(4)).with_sources(vec![away.clone(), n(HOLDER)]);
     let mut asked = holder(face, s.clone());

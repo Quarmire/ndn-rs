@@ -75,15 +75,24 @@ impl Disk {
     /// The disk as the new process `life` sees it: without what was not synced, and writes of
     /// earlier processes no longer reach it. `slow`: its syncs take a while, on another thread.
     pub fn mount(self: &Arc<Disk>, life: &Arc<Life>, slow: bool) -> Arc<dyn DataStore> {
+        {
+            let mut st = lock(&self.st);
+            let undone = std::mem::take(&mut st.unsynced);
+            for (name, was) in undone.into_iter().rev() {
+                match was {
+                    Some(v) => st.now.insert(name, v),
+                    None => st.now.remove(&name),
+                };
+            }
+        }
+        self.mount_after_kill(life, slow)
+    }
+
+    /// As [`mount`](Self::mount), when only the last process ended and the machine went on: what
+    /// was not synced is still there, and still lost with the power.
+    pub fn mount_after_kill(self: &Arc<Disk>, life: &Arc<Life>, slow: bool) -> Arc<dyn DataStore> {
         let mut st = lock(&self.st);
         st.run += 1;
-        let undone = std::mem::take(&mut st.unsynced);
-        for (name, was) in undone.into_iter().rev() {
-            match was {
-                Some(v) => st.now.insert(name, v),
-                None => st.now.remove(&name),
-            };
-        }
         Arc::new(Mounted {
             disk: Arc::clone(self),
             life: Arc::clone(life),
