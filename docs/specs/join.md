@@ -154,7 +154,7 @@ a join here. It is read off the heads; no mark is kept.
 
 - **IS1** On hold, or with no version held, everything stays as it was: the link that would be
   cut may be the one that brings the end of the hold. After a restart the links are told again
-  what   the records say, and carry what the persons they name need.
+  what the records say, and carry what the persons they name need.
 - **IS1a** Whether a person is in has one answer: a removal by any head says no; a head that
   lists them as a writer, or every list, or one that added them, says yes; one of several lists
   that names them while the others dropped them says nothing, and so does a list that doesn't
@@ -296,4 +296,5 @@ join is mended by joining again.
 | js1 | §6's table: each row crosses, its nearest neighbour doesn't |
 | js2, js3, js4 | strangers; a hold; grants, departures and seven days over restarts and kills |
 | js5 | §5's splits: two let in apart, whoever hears first, both merging at once; deeper; three devices; no fresh context; a reader dropped on purpose |
+| jl1–jl7, jl10–jl12 | §6 over real links (ndn-ext `ndn-link`): readers hear at once; guests read each other and no other collection; each answers for themselves; let go, online and away; a reader made a writer; held copies alone; forwarders that validate |
 | js6 | who may tell of a departure, and what its link carries |
