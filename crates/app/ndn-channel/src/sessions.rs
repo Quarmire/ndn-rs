@@ -291,7 +291,7 @@ impl RecvSession {
     }
 
     /// The key epoch of the key held now.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-kit"))]
     pub(crate) fn key_epoch(&self) -> u32 {
         self.state.lock().current.epoch
     }

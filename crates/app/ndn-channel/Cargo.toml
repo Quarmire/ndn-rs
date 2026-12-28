@@ -9,6 +9,10 @@ license.workspace = true
 [package.metadata.scope]
 classification = "spec"
 
+[features]
+# What a member who holds a channel's key could forge (`test_kit`), for the conformance cases.
+test-kit = []
+
 [dependencies]
 ndn-object    = { path = "../ndn-object" }
 ndn-policy    = { path = "../ndn-policy" }

@@ -44,6 +44,8 @@ mod sessions;
 mod since;
 mod table;
 mod task;
+#[cfg(feature = "test-kit")]
+pub mod test_kit;
 mod tx;
 mod varint;
 mod verify;
