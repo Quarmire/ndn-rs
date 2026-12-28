@@ -38,13 +38,6 @@ pub(crate) fn inbound_meta_from_face_addr(
 /// that still waits for Data keeps its sending end open while it waits.
 pub const APP_FACE_DRAIN: Duration = Duration::from_secs(1);
 
-/// Yields a stream lane makes, looking for room each time, before it sleeps between looks: the
-/// one schedule of every wait for room at a sink ([`crate::side::ROOM_YIELDS`]).
-const LANE_YIELDS: u32 = crate::side::ROOM_YIELDS;
-/// The first sleep between looks; it doubles after each [`LANE_BACKOFF_EVERY`] looks, to 16 times
-/// this.
-const LANE_RECHECK: Duration = Duration::from_millis(1);
-const LANE_BACKOFF_EVERY: u32 = 32;
 /// How often a stream lane that waits at a sink tells its ring (`SideFeedback::stream_wait`): at
 /// least once a second, inside the two seconds a ring's writer trusts a declared wait for.
 const LANE_NOTE_EVERY: Duration = Duration::from_secs(1);
@@ -140,11 +133,12 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
             side.wait(&mut waits);
             side.look(&mut waits, face_id, &frame, &face_table);
             loop {
-                if yields < LANE_YIELDS {
+                // The one schedule of every wait for room at a sink.
+                if yields < crate::side::ROOM_YIELDS {
                     yields += 1;
                     tokio::task::yield_now().await;
                 } else {
-                    let step = LANE_RECHECK * (1 << (sleeps / LANE_BACKOFF_EVERY).min(4));
+                    let step = crate::side::room_backoff(sleeps);
                     sleeps += 1;
                     waited += step;
                     tokio::select! {
