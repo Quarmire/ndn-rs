@@ -110,8 +110,11 @@ TLV ‖ `pid`'s Name TLV)[..16].
   says nothing, and a member may never have it: while nothing was looked for in vain, four copies
   are asked for, at 0, 0.25, 0.75 and 1.75 s, each of the next member, the earlier asks staying
   open. A version a notice names is asked for at the same times, of the device that gave the
-  notice, in its first round of sources only. The look ends with the copy or with what the names bring, whichever is accepted
-  first.
+  notice, in its first round of sources only.
+  Each copy is judged for itself as it comes, those that wait for a certificate beside the others,
+  one search for each ask at most. Only an accepted notice ends the look, of a copy or of a name:
+  a false one delays no true one. Who gave a false one, or one whose certificate nobody had, is
+  asked last at that device's next looks.
   Devices not vouched for share 4 looks per group, the one not looked at for longest first.
 - **What changed ends the pauses**, of looks and of what is owed, in the group it concerns: a path
   toward somebody who may announce came up, who may announce changed, a person is heard for the
@@ -124,8 +127,8 @@ TLV ‖ `pid`'s Name TLV)[..16].
   most 4 of keys not revoked, and raises `NoticeAlert::Forked`. The one `N_PREV` names is fetched by its digest, so
   a fork is followed down to where it began. A notice held of a key in doubt is no answer.
 - **Certificates.** For a signer whose certificate is missing, lapsed or of a revoked issuer,
-  the certificate and at most 4 issuers, all under the person's own namespace, are asked of one
-  source at a time, one search per key. What proves not genuine is dropped again. The genuine
+  the certificate and at most 4 issuers, all under the person's own namespace, are asked of who
+  gave the notice, at once, then of one source at a time, one search per key. What proves not genuine is dropped again. The genuine
   certificates of whoever signed something kept, and their trust contexts, are kept and given to
   others, however they came. The search ends with the first genuine certificate that
   is valid now and whose issuer nobody revoked and is an anchor or has such a one itself. A trust context is wanted from the host

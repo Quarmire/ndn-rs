@@ -511,6 +511,61 @@ async fn nf15_a_look_asks_one_member_after_the_other() {
     }
 }
 
+/// A member who gives a false notice, well-formed and first of all, delays the true one by no
+/// round, whatever key it names; and is asked last from then on.
+#[tokio::test(start_paused = true)]
+async fn nf15_a_false_copy_ends_no_round() {
+    for turn in 0..12 {
+        let w = World::new().await;
+        let ([o, liar], p, c) = two_members(&w).await;
+        c.keyring.adopt(Arc::new(w.pp.context("bob", 1))).unwrap();
+        if turn % 3 == 0 {
+            // Both wait for his certificate, which the laptop has.
+            c.certs.remove(&w.pp.bob.name);
+            let cert = w.certs[2].data_wire().unwrap();
+            w.hub.lie(&o.device(), &w.pp.bob.name, cert);
+        }
+        let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+        let me = w.pp.bob.device();
+        let nobodys = me.clone().append("KEY").append("none");
+        let forge = |seq: u64| {
+            let at = Notice::name_of(&me, &gid_of(&p), seq);
+            let content = Notice {
+                device: me.clone(),
+                gid: gid_of(&p),
+                seq,
+                prev: (seq > 1).then_some([1; 32]),
+                names: absent(&w.pp.bob, 5..6),
+            }
+            .content();
+            let locator = [&w.pp.bob.name, &nobodys][turn % 2];
+            let wire = forged(&w.pp.mallory, locator, &at, &content);
+            w.hub.lie(&liar.device(), &at, wire);
+            at
+        };
+        let at = forge(1);
+        let wire = bob.write(absent(&w.pp.bob, 0..1));
+        bob.tell();
+        // The false one is there first, whoever is asked first.
+        sleep(Duration::from_millis(100)).await;
+        w.hub.lie(&o.device(), &at, wire);
+        let most = Duration::from_millis(1_200);
+        until("the true one", most, async || held(&c, &me, &p) == 1).await;
+        secs(20).await;
+        for seq in 2..5 {
+            let at = forge(seq);
+            let wire = bob.write(absent(&w.pp.bob, 0..1));
+            w.hub.lie(&o.device(), &at, wire);
+            w.hub.clear();
+            bob.tell();
+            until("the next", most, async || held(&c, &me, &p) == seq).await;
+            let asked = c.asked();
+            let first = asked.iter().find(|a| a.name == at && a.of.is_some());
+            assert_eq!(first.unwrap().of, Some(o.device()), "turn {turn}, {seq}");
+        }
+    }
+}
+
 /// A pause ends when something changed that may bring the answer, and not for more than four
 /// changes a minute, however many there are.
 #[tokio::test(start_paused = true)]
