@@ -1,0 +1,185 @@
+//! Which objects lie at which path of a collection. A sealed object's name doesn't say, so it is
+//! read once and then kept up with what changes.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use ndn_channel::{Core as _, LocalCore, Object};
+use ndn_notice::Changed;
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::Refused;
+use parking_lot::Mutex;
+
+use crate::feed::Changes;
+use crate::refusal;
+
+/// What is to be read again.
+enum Due {
+    Everything,
+    These(BTreeSet<Name>),
+}
+
+impl Due {
+    fn add(&mut self, oid: Name) {
+        if let Due::These(these) = self {
+            these.insert(oid);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    at: BTreeMap<Name, BTreeSet<Name>>,
+    of: HashMap<Name, Name>,
+}
+
+impl Index {
+    fn remove(&mut self, oid: &Name) {
+        if let Some(path) = self.of.remove(oid)
+            && let Some(there) = self.at.get_mut(&path)
+        {
+            there.remove(oid);
+            if there.is_empty() {
+                self.at.remove(&path);
+            }
+        }
+    }
+
+    fn set(&mut self, oid: Name, path: Name) {
+        self.remove(&oid);
+        self.at.entry(path.clone()).or_default().insert(oid.clone());
+        self.of.insert(oid, path);
+    }
+}
+
+/// One collection written or read here in this run.
+pub(crate) struct Place {
+    due: Mutex<Due>,
+    index: tokio::sync::Mutex<Index>,
+    /// Held by whoever writes: one after the other.
+    pub(crate) turn: tokio::sync::Mutex<()>,
+}
+
+pub(crate) struct Places {
+    core: Arc<LocalCore>,
+    changes: Changes,
+    of: Mutex<BTreeMap<PolicyId, Arc<Place>>>,
+}
+
+impl Places {
+    pub(crate) fn new(core: Arc<LocalCore>, changes: Changes) -> Places {
+        Places {
+            core,
+            changes,
+            of: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn of(&self, p: &PolicyId) -> Arc<Place> {
+        let mut all = self.of.lock();
+        let new = || {
+            Arc::new(Place {
+                due: Mutex::new(Due::Everything),
+                index: tokio::sync::Mutex::default(),
+                turn: tokio::sync::Mutex::default(),
+            })
+        };
+        Arc::clone(all.entry(p.clone()).or_insert_with(new))
+    }
+
+    /// `oid` of `p` changed, and nobody was told yet.
+    pub(crate) fn changed(&self, p: &PolicyId, oid: Name) {
+        self.of(p).due.lock().add(oid);
+    }
+
+    /// Tell each collection what changed in it.
+    fn hear(&self) {
+        let all = self.of.lock();
+        match self.changes.take() {
+            Changed::All => {
+                for place in all.values() {
+                    *place.due.lock() = Due::Everything;
+                }
+            }
+            Changed::These(these) => {
+                for (p, oid) in these {
+                    if let Some(place) = all.get(&p) {
+                        // Another policy may let others' versions count.
+                        let mut due = place.due.lock();
+                        match oid == p.pid {
+                            true => *due = Due::Everything,
+                            false => due.add(oid),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The objects of `p` at `path` as they stand now. `RetryLater` 128 on a hold.
+    pub(crate) async fn at(&self, p: &PolicyId, path: &Name) -> Result<Vec<Object>, Refused> {
+        self.hear();
+        let place = self.of(p);
+        let mut index = place.index.lock().await;
+        let due = std::mem::replace(&mut *place.due.lock(), Due::These(BTreeSet::new()));
+        if let Err(e) = self.catch_up(p, &place, &mut index, &due).await {
+            // It is due still.
+            let mut again = place.due.lock();
+            match due {
+                Due::Everything => *again = Due::Everything,
+                Due::These(these) => these.into_iter().for_each(|oid| again.add(oid)),
+            }
+            return Err(e);
+        }
+        let mut oids: Vec<Name> = index.at.get(path).into_iter().flatten().cloned().collect();
+        drop(index);
+        let plain = p.pid.components().iter().chain(path.components()).cloned();
+        let plain = Name::from_components(plain);
+        if !oids.contains(&plain) {
+            oids.push(plain);
+        }
+        let mut found = self.objects(p, Some(&oids)).await?;
+        found.objects.retain(|o| o.path == *path);
+        Ok(found.objects)
+    }
+
+    async fn objects(
+        &self,
+        p: &PolicyId,
+        of: Option<&[Name]>,
+    ) -> Result<ndn_channel::Found, Refused> {
+        let found = self.core.objects(p, of).await?;
+        found.ok_or_else(refusal::on_hold)
+    }
+
+    async fn catch_up(
+        &self,
+        p: &PolicyId,
+        place: &Place,
+        index: &mut Index,
+        due: &Due,
+    ) -> Result<(), Refused> {
+        let found = match due {
+            Due::Everything => {
+                let found = self.objects(p, None).await?;
+                *index = Index::default();
+                found
+            }
+            Due::These(these) if these.is_empty() => return Ok(()),
+            Due::These(these) => {
+                let of: Vec<Name> = these.iter().cloned().collect();
+                let found = self.objects(p, Some(&of)).await?;
+                these.iter().for_each(|oid| index.remove(oid));
+                found
+            }
+        };
+        for o in found.objects {
+            index.set(o.oid, o.path);
+        }
+        // Where these lie isn't known yet.
+        let mut again = place.due.lock();
+        found.later.into_iter().for_each(|oid| again.add(oid));
+        Ok(())
+    }
+}

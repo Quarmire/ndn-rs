@@ -48,6 +48,10 @@ impl Feed {
         })
     }
 
+    pub(crate) fn local(&self) -> &Arc<LocalCore> {
+        &self.core
+    }
+
     pub(crate) fn changes(&self) -> Changes {
         let queue = Arc::<Mutex<Queue>>::default();
         self.readers.lock().push(Arc::downgrade(&queue));

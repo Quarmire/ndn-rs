@@ -182,6 +182,10 @@ pub(crate) struct Kept {
     space: Arc<AtomicU64>,
     /// How many octets may be on their way to one program.
     pub(crate) room: u64,
+    /// Its disk takes a while to sync.
+    pub(crate) slow: bool,
+    /// Programs end by themselves here, and the power never goes.
+    pub(crate) after_kill: bool,
     agent: Arc<TestAgent>,
 }
 
@@ -230,6 +234,10 @@ pub(crate) struct TestAgent {
     pub(crate) table: Table,
     pub(crate) no_links: AtomicU64,
     pub(crate) entries: Mutex<Vec<Entry>>,
+    /// It has the person's keys and can't use them now.
+    pub(crate) locked: AtomicBool,
+    /// How often it was asked for a content key.
+    pub(crate) opened: AtomicU64,
     /// How many commands it took.
     pub(crate) commands: AtomicU64,
     /// The programs it gave a pass.
@@ -317,7 +325,10 @@ impl Agent for TestAgent {
         self.contexts.subscribe()
     }
     fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> BoxFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
-        self.held.tags(t_pub)
+        match self.locked.load(Ordering::SeqCst) {
+            true => Box::pin(async { Err(no(8, "the keys are locked")) }),
+            false => self.held.tags(t_pub),
+        }
     }
     fn unwrap<'a>(
         &'a self,
@@ -325,6 +336,7 @@ impl Agent for TestAgent {
         name: &'a Name,
         wrapped: &'a [u8; WRAPPED_LEN],
     ) -> BoxFuture<'a, Result<ContentKey, Refused>> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
         self.held.unwrap(t_pub, name, wrapped)
     }
     fn anchor(&self) -> BoxFuture<'_, Result<Anchor, Refused>> {
@@ -593,6 +605,8 @@ impl World {
             table,
             no_links: AtomicU64::new(0),
             entries: Mutex::default(),
+            locked: AtomicBool::new(false),
+            opened: AtomicU64::new(0),
             commands: AtomicU64::new(0),
             passes: Mutex::default(),
             faces: Mutex::default(),
@@ -604,6 +618,8 @@ impl World {
             disk: Arc::default(),
             space: Arc::new(AtomicU64::new(100 << 30)),
             room: crate::service::ROOM,
+            slow: false,
+            after_kill: false,
             agent: Arc::new(agent),
         }
     }
@@ -649,7 +665,10 @@ impl Kept {
     }
 
     pub(crate) async fn open_as(&self, life: &Arc<Life>) -> Result<Dev, Refused> {
-        let ds: Arc<dyn DataStore> = self.disk.mount(life, false);
+        let ds: Arc<dyn DataStore> = match self.after_kill {
+            true => self.disk.mount_after_kill(life, self.slow),
+            false => self.disk.mount(life, self.slow),
+        };
         let agent = Arc::clone(&self.agent) as Arc<dyn Agent>;
         let (space, disk) = (Arc::clone(&self.space), Arc::clone(&self.disk));
         let measure = move || {

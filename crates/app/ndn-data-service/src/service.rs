@@ -9,10 +9,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_access::{Access, LocalOpener, PersonKeys, ValidatorPersonKeys};
 use ndn_app::{Node, ServeGuard};
-use ndn_channel::LocalCore;
+use ndn_channel::{Kept, LocalCore};
 use ndn_join::{Code, CodeEntry, Joined, JoinedEntry, Joins, Offer};
 use ndn_notice::{Contexts, Notices, group_of};
-use ndn_object::{HeldAsk, LocalLedger, Net, Objects, Store, held_ask};
+use ndn_object::{HeldAsk, LocalLedger, Net, Objects, Store, VersionName, held_ask};
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_policy::{ContextRevocations, MarkRevocations, Policy, PolicyId, ValidatorTrust};
 use ndn_refusal::{NextStep, Refused};
@@ -28,18 +28,22 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::agent::{Agent, AgentKeys, Event, Me};
+use crate::agent::{Agent, Event, Me};
 use crate::alerts::{Alert, Alerts};
 use crate::contexts::Persons;
 use crate::duties::{Split, Splits};
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
+use crate::keys::AgentKeys;
+use crate::make::{LetGo, Lost, Members, Sharing, is_private};
 use crate::peer::Peer;
+use crate::places::Places;
 use crate::refusal;
 use crate::session::Budgets;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
 use crate::values::Disk;
+use crate::write::{Intents, Syncs};
 
 /// How long one ask of the network is awaited.
 pub(crate) const ASK_FOR: Duration = Duration::from_secs(4);
@@ -47,9 +51,6 @@ pub(crate) const ASK_FOR: Duration = Duration::from_secs(4);
 const CHAIN_MAX: usize = 9;
 /// How long ending takes at most.
 const CLOSE_WITHIN: Duration = Duration::from_secs(20);
-/// What a private collection's name ends with, behind its root.
-const PRIVATE: &[u8] = b"private";
-
 /// Where the service keeps what it keeps.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -124,6 +125,11 @@ pub(crate) struct Parts {
     pub(crate) budgets: Budgets,
     /// How often this device got another certificate.
     pub(crate) renewals: AtomicU64,
+    pub(crate) places: Places,
+    pub(crate) intents: Intents,
+    pub(crate) syncs: Syncs,
+    /// Held while a collection is made.
+    pub(crate) making: tokio::sync::Mutex<()>,
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// What the agent carries, held while that and the followed collections change.
@@ -139,7 +145,7 @@ pub(crate) struct Parts {
 
 /// Whether the links can name `more` beside `groups`; what they name already they can.
 /// `FixLocal` 193.
-fn room(groups: &BTreeSet<Name>, more: &Name) -> Result<(), Refused> {
+pub(crate) fn room(groups: &BTreeSet<Name>, more: &Name) -> Result<(), Refused> {
     if groups.contains(more) {
         return Ok(());
     }
@@ -299,7 +305,7 @@ impl Service {
         let opener = LocalOpener::new(
             Arc::clone(&policy),
             Arc::clone(&objects),
-            Arc::new(AgentKeys(Arc::clone(&agent))),
+            Arc::new(AgentKeys::new(Arc::clone(&agent), Arc::clone(&keyring))),
         );
         let access = Arc::new(Access::open(
             Arc::clone(&policy),
@@ -333,7 +339,12 @@ impl Service {
             Arc::clone(&validator),
             me.key.clone(),
         );
+        let feed = Feed::new(core);
         let parts = Arc::new(Parts {
+            places: Places::new(Arc::clone(feed.local()), feed.changes()),
+            intents: Intents::open(&ds),
+            syncs: Syncs::default(),
+            making: tokio::sync::Mutex::default(),
             alerts: Alerts::new(me.clone()),
             disk: of.disk,
             budgets: Budgets::new(of.room),
@@ -356,7 +367,7 @@ impl Service {
             hosted: Hosted::default(),
             rounds: watch::Sender::new(0),
             splits: watch::Sender::new(Arc::default()),
-            feed: Feed::new(core),
+            feed,
             followed: Mutex::default(),
             carried: tokio::sync::Mutex::default(),
             serving: Mutex::default(),
@@ -393,11 +404,71 @@ impl Service {
         Ok(())
     }
 
+    /// The collection of this person's with the root `root`, 16 random octets, made if it isn't
+    /// there. Asked again with the same root it is the same one. Durable by then. `FixLocal`
+    /// 193, before anything is signed, when this device's links can't name one more.
+    pub async fn create(&self, root: [u8; 16], sharing: Sharing) -> Result<PolicyId, Refused> {
+        self.parts.create(root, sharing).await
+    }
+
+    /// Who `p` is for.
+    pub async fn sharing(&self, p: &PolicyId) -> Result<Sharing, Refused> {
+        self.parts.sharing(p).await
+    }
+
+    /// Save `value` at `path` of `p` over what stands there; an empty one removes that. The
+    /// version, durable by then, or `None` when there was nothing to remove.
+    ///
+    /// `id`: 16 random octets for this write. Whoever didn't hear the answer asks once more with
+    /// the same `id` and value and `again`: then what was saved is not saved a second time, over
+    /// what others wrote since. After 10 minutes, or 4,096 other writes, that isn't known any
+    /// more (`RetryLater` 196).
+    ///
+    /// # Errors
+    ///
+    /// `AskOwner` 128 for a person who may not write; `RetryLater` 128 while that isn't known, 65
+    /// to 67 while nothing can be sealed for the readers; `FixRequest` 128 for a path of no or
+    /// more than 255 octets and a value over 64 MiB, 201 for an `id` used with another value.
+    pub async fn put(
+        &self,
+        p: &PolicyId,
+        path: &Name,
+        value: &Bytes,
+        id: &[u8; 16],
+        again: bool,
+    ) -> Result<Option<VersionName>, Refused> {
+        self.parts.put(p, path, value, id, again).await
+    }
+
+    /// What stands at `path` of `p`, fetched from the others if it isn't here; `None` for
+    /// nothing.
+    pub async fn read(&self, p: &PolicyId, path: &Name) -> Result<Option<Kept>, Refused> {
+        self.parts.read(p, path).await
+    }
+
+    /// Who is in `p`.
+    pub async fn members(&self, p: &PolicyId) -> Result<Members, Refused> {
+        self.parts.members(p).await
+    }
+
+    /// `person` is in `p` no more; what of theirs is here stays. If something would be lost to
+    /// everybody by it, nothing is done and the answer says how much: ask the person, then call
+    /// again with that as `agreed`. `seen`: [`Members::version`], as it was when they were chosen;
+    /// without it somebody let go already stays so, though they were let in again meanwhile.
+    pub async fn let_go(
+        &self,
+        p: &PolicyId,
+        person: &Name,
+        seen: Option<&Name>,
+        agreed: Option<Lost>,
+    ) -> Result<LetGo, Refused> {
+        self.parts.let_go(p, person, seen, agreed).await
+    }
+
     /// A code that lets one person into `p`, as [`Joins::invite`] makes it. `FixRequest` 193 for
     /// this person's private collection.
     pub async fn invite(&self, p: &PolicyId, offer: Offer) -> Result<Code, Refused> {
-        let last = p.pid.components().get(1..).and_then(<[_]>::last);
-        if last.is_some_and(|c| c.value[..] == *PRIVATE) {
+        if is_private(p) {
             return Err(refusal::private());
         }
         self.parts.joins()?.invite(p, offer).await
@@ -544,7 +615,7 @@ impl Parts {
     ) -> Result<(), Refused> {
         self.serve().await?;
         self.serve_lists().await;
-        self.follow_all(self.policy.policies()).await;
+        self.follow_finished(self.policy.policies()).await;
         self.renew_anchor().await;
         let me = Arc::downgrade(self);
         let joins = Joins::open(self.for_joins(), joins).await?;
@@ -691,16 +762,23 @@ impl Parts {
         }
     }
 
+    /// Follow these but for those whose making isn't finished: nobody is told of them.
+    async fn follow_finished(&self, mut all: Vec<PolicyId>) {
+        let unfinished = self.finish_all().await;
+        all.retain(|p| !unfinished.contains(p));
+        if !all.is_empty() {
+            self.follow_all(all).await;
+        }
+    }
+
     /// Follow what could not be followed before.
     pub(crate) async fn follow_waiting(&self) {
-        let waiting: Vec<PolicyId> = {
+        let mut waiting = self.policy.policies();
+        {
             let followed = self.followed.lock();
-            let off = followed.iter().filter(|(_, waiting)| waiting.is_some());
-            off.map(|(p, _)| p.clone()).collect()
-        };
-        if !waiting.is_empty() {
-            self.follow_all(waiting).await;
+            waiting.retain(|p| followed.get(p).is_none_or(Option::is_some));
         }
+        self.follow_finished(waiting).await;
     }
 
     /// Ticks after each turn of the feed.

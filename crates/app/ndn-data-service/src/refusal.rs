@@ -58,6 +58,82 @@ pub(crate) fn agent_unfit(why: impl Display) -> Refused {
     of(NextStep::FixLocal, 195, format!("{why}; {what}"))
 }
 
+/// `RetryLater` 128, as the channels' own: a revocation names versions that aren't here.
+pub(crate) fn on_hold() -> Refused {
+    let why = "a revocation names versions of this collection that are not here yet, and until \
+               they are nobody knows what stands in it; try again then";
+    of(NextStep::RetryLater, 128, why.into())
+}
+
+/// `AskOwner` 128, as the channels' own: this person writes nowhere in it.
+pub(crate) fn may_not_write() -> Refused {
+    let why = "you may read this collection and not write in it; ask its owner to let you write";
+    of(NextStep::AskOwner, 128, why.into())
+}
+
+/// `FixRequest` 128: a path nothing can lie at.
+pub(crate) fn bad_path(octets: usize) -> Refused {
+    let why = format!("a path has 1 to 255 octets, and this one has {octets}; use a shorter one");
+    of(NextStep::FixRequest, 128, why)
+}
+
+/// `FixRequest` 192: a path the agent signs nothing at.
+pub(crate) fn key_in_path() -> Refused {
+    let why = "a path can't have a part named exactly KEY: below that name lie only \
+               certificates; use another word, for instance Key";
+    of(NextStep::FixRequest, 192, why.into())
+}
+
+/// `FixRequest` 128: a value too large.
+pub(crate) fn too_large(octets: usize) -> Refused {
+    let why = format!(
+        "a value has at most 64 MiB, and this one has {} MiB; save it in parts, each at a path of \
+         its own",
+        octets >> 20
+    );
+    of(NextStep::FixRequest, 128, why)
+}
+
+/// `FixRequest` 200: a name that is no collection's.
+pub(crate) fn not_a_collection() -> Refused {
+    let why = "this is no collection's name; take one from the collections kept here";
+    of(NextStep::FixRequest, 200, why.into())
+}
+
+/// `FixRequest` 201: the same write asked for again with something else.
+pub(crate) fn other_value() -> Refused {
+    let why = "this write was asked for before with another value; save the new value as a write \
+               of its own";
+    of(NextStep::FixRequest, 201, why.into())
+}
+
+/// `FixRequest` 202: a root used for another collection.
+pub(crate) fn made_otherwise() -> Refused {
+    let why = "there is a collection with this root already, for others than asked for now; draw \
+               a new root for a new collection";
+    of(NextStep::FixRequest, 202, why.into())
+}
+
+/// `RetryLater` 67, as the lists' own: a key is on its way.
+pub(crate) fn key_not_here() -> Refused {
+    let why = "what is needed to seal this for the readers did not come in time; it is asked for \
+               still, so try again soon";
+    of(NextStep::RetryLater, 67, why.into())
+}
+
+/// `RetryLater` 196: a write nobody remembers.
+pub(crate) fn not_known_if_saved() -> Refused {
+    let why = "it is not known any more whether this was saved; read what stands there, then \
+               decide whether to save it again";
+    of(NextStep::RetryLater, 196, why.into())
+}
+
+/// `AskOwner` 194: only the owner says who is in.
+pub(crate) fn owner_only() -> Refused {
+    let why = "only the owner of a collection lets somebody go from it; ask them";
+    of(NextStep::AskOwner, 194, why.into())
+}
+
 /// `RetryLater` 192: the agent doesn't say who a program is.
 pub(crate) fn agent_silent() -> Refused {
     let why = "your agent did not say in time which program this is; try again, and restart the \

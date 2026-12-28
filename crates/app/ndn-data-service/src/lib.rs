@@ -8,7 +8,10 @@ mod contexts;
 mod duties;
 mod feed;
 mod host;
+mod keys;
+mod make;
 mod peer;
+mod places;
 mod refresh;
 mod refusal;
 mod service;
@@ -18,9 +21,11 @@ mod suspects;
 #[cfg(test)]
 mod tests;
 mod values;
+mod write;
 
 pub use agent::{Agent, App, Event, Me, Serving};
 pub use alerts::{Alert, What};
 pub use duties::Split;
 pub use feed::{Changes, FeedCore};
+pub use make::{LetGo, Lost, Members, Sharing};
 pub use service::{Collection, Config, Ended, Service};

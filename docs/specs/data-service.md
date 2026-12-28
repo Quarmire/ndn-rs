@@ -2,8 +2,9 @@
 
 Status: normative; being built at refounding stage 7. What this text has is built: opening, the
 trust contexts of co-writers, one feed of changes, the alerts, following, joining, the duties of
-an owner's device, fetching values, the data core of another program, and ending. Writing and
-reading, and what a revocation asks of the owner's devices, come with it. Crates
+an owner's device, making collections, writing and reading in them, letting somebody go, fetching
+values, the data core of another program, and ending. What a revocation asks of the owner's
+devices comes with it. Crates
 `crates/app/ndn-data-service`, and `ndn-data-client` for the other programs, over `ndn-object`,
 `ndn-policy`, `ndn-access`, `ndn-notice`, `ndn-join` and `ndn-channel`; never on `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
 
@@ -26,6 +27,8 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `context/<person>/<version>` | a trust context of a person the agent doesn't keep: the signed packet; the person as a Name TLV in one component, the version 8 octets |
 | `instance` | 16 random octets, drawn once and synced before they are used: `Access`'s claims (signer.md) |
 | `heeded/<collection>/<person>` | §7: when that person's revocations count again, and the next wait, 8 octets each, in ms |
+| `making/<collection>` | §6b: this collection lacks its first list |
+| `put/<id>` | §6b: what a write was about to sign: the object, its parents, the value's SHA-256, when |
 
 Integers are big-endian. None of it leaves the device.
 
@@ -123,6 +126,45 @@ The service is the host of `Joins` (join.md §4):
   (`Notices::ways_changed`).
 - **H6** This person's private collection (its `pid` ends with `private`) invites nobody:
   `FixRequest` 193.
+
+### 6b. Making, writing, reading, letting go
+
+- **M1 Making** is asked for with 16 random octets, the root, and for whom: `Private` (this person
+  alone, for good; its `pid` ends with `private`), `Shared` or `Public`. The same root gives the
+  same collection again; for others than before: `FixRequest` 202. Whether the links can name one
+  more is asked before anything is signed (`FixLocal` 193).
+- **M2** All but a public one get their list, naming the owner alone, before anybody is told of
+  them. `making` is on the disk before the first version of the rules is; a start and each round
+  give the list to those that lack it, and until then nothing is followed, listed or written.
+- **P1** A path has 1 to 255 octets, a value at most 64 MiB (`FixRequest` 128). No part of a path
+  is `KEY`, in a sealed collection either (`FixRequest` 192): the agent signs no such name.
+- **P2** Who may write is decided by the rules alone: somebody let go, who can't open the list any
+  more, hears that they may not write (`AskOwner` 128) and not to wait.
+- **P3** A value goes on from what stands at its path: its version names the heads as parents, at
+  most 8, the next one the rest. Other objects at that path are removed by the same write, or two
+  things would lie there. An empty value removes what stands; where nothing does, nothing is
+  signed.
+- **P4** What sealing needs and lacks (`Sealed::Unproven`) is asked for and awaited, 10 s at most
+  (`RetryLater` 67). A stale list is refused `RetryLater` 66; on the owner's devices, that make it
+  anew by themselves (§7), it is awaited like the rest.
+- **P5** The writes of one collection come one after the other, and each knows those before it.
+  Answered is a write once it is on the disk; those that wait for that at the same time share a
+  sync.
+- **P6 Asked again.** Each write has 16 random octets of its own. `put` keeps under them what is
+  about to be signed. Asked again, with the same octets and value, the version of this device's
+  with those parents and that value is the answer if there is one, else it is written now: so a
+  write whose answer got lost is not written over what came since. Remembered are 4,096 of at most
+  10 minutes; `RetryLater` 196 for any other, `FixRequest` 201 for another value.
+- **P7** What the agent said about a key is kept in memory, 64 answers of each kind, until this
+  person's trust context changes. Whether a key counts is decided each time, before it is used.
+- **Reading** gives what stands of all objects at the path together, fetched if it isn't here.
+- **H10 Letting go.** Everything of theirs that is here stays. What came from them and doesn't
+  count yet, or is known to be missing, would be lost to everybody: then nothing is done and the
+  answer is what would be lost, as a digest and a number. Asked again with that digest it is done,
+  if that is still all; else the answer is the new digest. Somebody let go already is let go no
+  second time, unless the caller names a version of the rules that is in force and has them in:
+  another device let them in again beside this one's rules. If another device's rules are not
+  built on yet, the own trust context is refreshed first; without a network it is done beside them.
 
 ## 7. What an owner's device does by itself
 
@@ -240,18 +282,24 @@ and let every other record pass.
 | Reason | When, and what to do |
 |---|---|
 | `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, or the forwarder takes no name; ask again |
+| `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
 | `RetryLater` 194 | too much is on its way to this program, or too many programs; read, then ask again |
 | `RetryLater` 199 | whether a key stands isn't known in this program; it is judged when it asks again |
 | `Upgrade` 192 | the program and the service are of different versions; restart both |
 | `FixLocal` 192 | another program of this person has the store; use it, or close it |
 | `RetryLater` 197 | nobody gives a trust context as it is now; it is asked again |
 | `RetryLater` 198 | the split was settled otherwise; look who is in |
+| `AskOwner` 194 | only the owner lets somebody go |
+| `FixRequest` 192 | a path with a part named `KEY` |
 | `FixRequest` 193 | a private collection invites nobody |
 | `FixRequest` 195 | a split is settled among whom its lists name |
 | `FixRequest` 196 | no version of something kept in that collection |
 | `FixRequest` 197 | a request longer than a record |
 | `FixRequest` 198 | the pass is another program's |
 | `FixRequest` 199 | a session hears of 256 collections |
+| `FixRequest` 200 | a name that is no collection's |
+| `FixRequest` 201 | a write asked for again with another value |
+| `FixRequest` 202 | a root used for a collection for others |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
@@ -281,6 +329,11 @@ and let every other record pass.
 | `a_code_lets_somebody_in_and_the_links_hear_of_it` | joining, and commands that get lost |
 | `a_departure_is_told_again_when_the_links_lost_it` | join.md SL3a |
 | `what_the_links_held_back_is_asked_for_at_once` | §6a: `Notices::ways_changed` |
+| `sw1`–`sw3`, `sw11` | P1, P3 |
+| `sw4`, `sw5` | P5, P6: the power goes; killed at every write, then asked again |
+| `sw6`, `sw7` | P4, P2, P7 |
+| `sw8` | M1, M2: killed at every write; one too many |
+| `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
 | `cl3b` | K2: a revocation in a new trust context |

@@ -4,6 +4,7 @@ mod duties;
 mod remote;
 mod values;
 mod world;
+mod write;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

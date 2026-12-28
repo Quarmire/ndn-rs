@@ -1,0 +1,724 @@
+//! Making a collection, writing and reading in it, and letting somebody go.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_channel::Core as _;
+use ndn_join::Offer;
+use ndn_object::VersionName;
+use ndn_packet::Name;
+use ndn_policy::{PolicyId, Readmit};
+use ndn_refusal::{NextStep, Refused};
+use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_sync::test_kit::Life;
+
+use super::world::{Dev, World, hours_pass, until};
+use super::{heads, is};
+use crate::{LetGo, Sharing};
+
+const EVERYBODY: &[&str] = &["alice", "bob", "carol", "dora"];
+
+/// A write of its own each time.
+fn id() -> [u8; 16] {
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id).unwrap();
+    id
+}
+
+async fn put(d: &Dev, p: &PolicyId, path: &str, value: &str) -> Result<VersionName, Refused> {
+    let (path, value) = (
+        path.parse().unwrap(),
+        Bytes::copy_from_slice(value.as_bytes()),
+    );
+    let saved = d.service.put(p, &path, &value, &id(), false).await?;
+    Ok(saved.expect("something was saved"))
+}
+
+async fn remove(d: &Dev, p: &PolicyId, path: &str) -> Option<VersionName> {
+    let (path, nothing) = (path.parse().unwrap(), Bytes::new());
+    let done = d.service.put(p, &path, &nothing, &id(), false).await;
+    done.unwrap()
+}
+
+/// The value at `path` and how many versions stand there.
+async fn read(d: &Dev, p: &PolicyId, path: &str) -> Option<(String, usize)> {
+    let path: Name = path.parse().unwrap();
+    let kept = d.service.read(p, &path).await.unwrap()?;
+    let value = String::from_utf8(kept.value.unwrap().to_vec()).unwrap();
+    Some((value, kept.heads.len() + kept.omitted as usize))
+}
+
+fn parents(d: &Dev, v: &VersionName) -> Vec<Name> {
+    let store = d.service.parts().objects.store();
+    let wire = store.fetch(v.name()).unwrap().unwrap();
+    ndn_object::envelope(&wire).unwrap().parents
+}
+
+/// How many objects not removed lie at `path`.
+async fn objects(d: &Dev, p: &PolicyId, path: &str) -> usize {
+    let path: Name = path.parse().unwrap();
+    let all = d.service.core().objects(p, None).await.unwrap().unwrap();
+    let there = all.objects.iter().filter(|o| o.path == path && !o.removed);
+    there.count()
+}
+
+/// alice's laptop with a collection bob writes and reads in, and bob's phone.
+async fn shared(w: &World, sharing: Sharing) -> (Dev, Dev, PolicyId) {
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let _online = w.publishes("bob").await;
+    alice.service.parts().refresh(&w.ns("bob")).await.unwrap();
+    let p = alice.service.create([1; 16], sharing).await.unwrap();
+    let code = alice.service.invite(&p, Offer::default()).await.unwrap();
+    bob.service.join(&code.text).await.unwrap();
+    until(60, async || put(&bob, &p, "/bob", "here").await.is_ok()).await;
+    until(60, async || read(&alice, &p, "/bob").await.is_some()).await;
+    (alice, bob, p)
+}
+
+/// sw1: a value is saved, saved over, removed and saved again, each over what stood there; in a
+/// collection of each kind.
+#[tokio::test(start_paused = true)]
+async fn sw1_a_value_goes_on_from_what_stands() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    for (n, sharing) in [
+        (1, Sharing::Private),
+        (2, Sharing::Shared),
+        (3, Sharing::Public),
+    ] {
+        let p = alice.service.create([n; 16], sharing).await.unwrap();
+        assert_eq!(alice.service.sharing(&p).await.unwrap(), sharing);
+        assert_eq!(read(&alice, &p, "/a/b").await, None);
+        let one = put(&alice, &p, "/a/b", "one").await.unwrap();
+        assert!(parents(&alice, &one).is_empty());
+        let two = put(&alice, &p, "/a/b", "two").await.unwrap();
+        assert_eq!(parents(&alice, &two), [one.name().clone()]);
+        assert_eq!(read(&alice, &p, "/a/b").await, Some(("two".into(), 1)));
+        let long = "l".repeat(100_000);
+        put(&alice, &p, "/c", &long).await.unwrap();
+        assert_eq!(read(&alice, &p, "/c").await, Some((long, 1)));
+
+        let gone = remove(&alice, &p, "/a/b").await.unwrap();
+        assert_eq!(parents(&alice, &gone), [two.name().clone()]);
+        assert_eq!(read(&alice, &p, "/a/b").await, None);
+        assert_eq!(remove(&alice, &p, "/a/b").await, None, "nothing is there");
+        put(&alice, &p, "/a/b", "three").await.unwrap();
+        assert_eq!(read(&alice, &p, "/a/b").await, Some(("three".into(), 1)));
+        assert_eq!(objects(&alice, &p, "/a/b").await, 1);
+    }
+    let p = alice
+        .service
+        .create([1; 16], Sharing::Private)
+        .await
+        .unwrap();
+    for path in [Name::root(), Name::root().append([b'x'; 254])] {
+        let e = put(&alice, &p, &path.to_string(), "x").await.unwrap_err();
+        assert!(is(&e, NextStep::FixRequest, 128), "{e}");
+    }
+}
+
+/// sw11: a path with a part named `KEY` is refused, whatever the collection, and before
+/// anything is kept or signed for it.
+#[tokio::test(start_paused = true)]
+async fn sw11_nothing_lies_below_key() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    for (n, sharing) in [(1, Sharing::Shared), (2, Sharing::Public)] {
+        let p = alice.service.create([n; 16], sharing).await.unwrap();
+        for value in ["x", ""] {
+            for path in ["/KEY", "/a/KEY/b"] {
+                let (path, value) = (path.parse().unwrap(), Bytes::from(value));
+                let e = alice.service.put(&p, &path, &value, &id(), false).await;
+                let e = e.unwrap_err();
+                assert!(is(&e, NextStep::FixRequest, 192), "{e}");
+            }
+        }
+        let kept = alice
+            .service
+            .parts()
+            .ds
+            .scan_under(&crate::store::record("put"), 0);
+        assert!(kept.is_empty());
+        for path in ["/Key", "/a/KEYS"] {
+            put(&alice, &p, path, "x").await.unwrap();
+        }
+        for (at, _) in alice
+            .service
+            .parts()
+            .ds
+            .scan_under(&crate::store::record("put"), 0)
+        {
+            alice.service.parts().ds.remove(&at);
+        }
+    }
+}
+
+/// sw2: what two devices saved at one path apart is one again with the next save there.
+#[tokio::test(start_paused = true)]
+async fn sw2_two_objects_at_a_path_become_one() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = alice
+        .service
+        .create([1; 16], Sharing::Shared)
+        .await
+        .unwrap();
+    for value in ["one", "two", "three"] {
+        alice.seal(&p, "/x", value).await;
+    }
+    until(10, async || objects(&alice, &p, "/x").await == 3).await;
+    put(&alice, &p, "/x", "four").await.unwrap();
+    assert_eq!(objects(&alice, &p, "/x").await, 1);
+    assert_eq!(read(&alice, &p, "/x").await, Some(("four".into(), 1)));
+    for value in ["five", "six"] {
+        alice.seal(&p, "/x", value).await;
+    }
+    until(10, async || objects(&alice, &p, "/x").await == 3).await;
+    remove(&alice, &p, "/x").await.unwrap();
+    assert_eq!(read(&alice, &p, "/x").await, None);
+    assert_eq!(objects(&alice, &p, "/x").await, 0);
+}
+
+/// sw3: more versions stand than a new one can name: it names eight, and the next the rest.
+#[tokio::test(start_paused = true)]
+async fn sw3_nine_versions_that_stand_become_one_in_two_steps() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = alice
+        .service
+        .create([1; 16], Sharing::Public)
+        .await
+        .unwrap();
+    for i in 0..9 {
+        alice.put(&p, "/a", &[], &i.to_string()).await.unwrap();
+    }
+    until(10, async || {
+        read(&alice, &p, "/a").await.is_some_and(|r| r.1 == 9)
+    })
+    .await;
+    let one = put(&alice, &p, "/a", "x").await.unwrap();
+    assert_eq!(parents(&alice, &one).len(), 8);
+    assert_eq!(read(&alice, &p, "/a").await.unwrap().1, 2);
+    put(&alice, &p, "/a", "y").await.unwrap();
+    assert_eq!(read(&alice, &p, "/a").await, Some(("y".into(), 1)));
+}
+
+/// sw4: what was answered outlives the power; and writes that wait together share their syncs.
+#[tokio::test(start_paused = true)]
+async fn sw4_an_answer_is_on_the_disk() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = alice
+        .service
+        .create([1; 16], Sharing::Shared)
+        .await
+        .unwrap();
+    alice.service.close().await.unwrap();
+    let mut kept = alice.kept.clone();
+    drop(alice);
+    kept.slow = true;
+    let alice = kept.open().await.unwrap();
+    put(&alice, &p, "/0", "0").await.unwrap();
+    let before = alice.life.syncs();
+    let all = (1..=100).map(|i| {
+        let (d, p) = (&alice, &p);
+        async move { put(d, p, &format!("/{i}"), &i.to_string()).await }
+    });
+    for done in futures::future::join_all(all).await {
+        done.unwrap();
+    }
+    let syncs = alice.life.syncs() - before;
+    assert!(syncs <= 40, "{syncs} syncs for 100 writes");
+    // The power goes.
+    let again = alice.killed().await.open().await.unwrap();
+    for i in 0..=100 {
+        let there = read(&again, &p, &format!("/{i}")).await;
+        assert_eq!(there, Some((i.to_string(), 1)));
+    }
+}
+
+/// sw5: the program is killed at each of its writes to the disk, and the same save asked for
+/// once more by whoever heard no answer: it is saved, and once. If somebody saved over it
+/// meanwhile, theirs stands.
+#[tokio::test(start_paused = true)]
+async fn sw5_a_save_asked_for_again_is_one_save() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+    let p = laptop
+        .service
+        .create([1; 16], Sharing::Public)
+        .await
+        .unwrap();
+    let want = heads(&laptop, &p).await;
+    let from = laptop.device();
+    phone.service.follow(&p, &want, &from).await.unwrap();
+    until(60, async || heads(&phone, &p).await == want).await;
+    let mut kept = laptop.kept.clone();
+    laptop.service.close().await.unwrap();
+    drop(laptop);
+    kept.after_kill = true;
+    let (path, value): (Name, _) = ("/a".parse().unwrap(), Bytes::from_static(b"mine"));
+    let mut done = false;
+    for n in 0.. {
+        assert!(n < 200, "it never finishes");
+        let path = path.clone().append(n.to_string());
+        let at = path.to_string();
+        let life = Arc::<Life>::default();
+        let dev = kept.open_as(&life).await.unwrap();
+        until(60, async || {
+            dev.service.parts().policy.policies().contains(&p)
+        })
+        .await;
+        let id = id();
+        life.die_after(n);
+        let _ = dev.service.put(&p, &path, &value, &id, false).await;
+        done = !life.is_dead();
+        dev.killed().await;
+
+        let dev = kept.open().await.unwrap();
+        let over = n % 2 == 1 && read(&dev, &p, &at).await.is_some();
+        if over {
+            // Somebody saw it, and saved over it.
+            until(600, async || read(&phone, &p, &at).await.is_some()).await;
+            put(&phone, &p, &at, "newer").await.unwrap();
+            let newer = Some(("newer".to_owned(), 1));
+            until(600, async || read(&dev, &p, &at).await == newer).await;
+        }
+        let again = dev.service.put(&p, &path, &value, &id, true).await;
+        let stands = read(&dev, &p, &at).await;
+        match again {
+            // It was killed before it knew of this write at all.
+            Err(e) => {
+                assert!(is(&e, NextStep::RetryLater, 196), "after {n}: {e}");
+                assert_eq!(stands, None, "after {n}");
+            }
+            Ok(v) => {
+                let own = dev
+                    .service
+                    .parts()
+                    .policy
+                    .versions(&p, Some(&v.unwrap().pid()));
+                let own = own.iter().filter(|(_, s)| s.device == dev.device());
+                assert_eq!(own.count(), 1, "after {n}");
+                let expected = if over { "newer" } else { "mine" };
+                assert_eq!(stands, Some((expected.into(), 1)), "after {n}");
+            }
+        }
+        dev.killed().await;
+        if done {
+            break;
+        }
+    }
+    assert!(done);
+
+    // Two saves of one value are two; one asked for again with another value is none.
+    let dev = kept.open().await.unwrap();
+    let one = put(&dev, &p, "/b", "same").await.unwrap();
+    let id = id();
+    let b: Name = "/b".parse().unwrap();
+    let same = Bytes::from_static(b"same");
+    let two = dev.service.put(&p, &b, &same, &id, false).await.unwrap();
+    assert_ne!(two, Some(one));
+    let e = dev.service.put(&p, &b, &value, &id, true).await;
+    assert!(is(&e.unwrap_err(), NextStep::FixRequest, 201));
+    // What another write of this device's put in its place first doesn't count for it.
+    let e = dev.service.put(&p, &b, &same, &[9; 16], true).await;
+    assert!(is(&e.unwrap_err(), NextStep::RetryLater, 196));
+    // After an hour nobody remembers.
+    hours_pass(1);
+    put(&dev, &p, "/c", "x").await.unwrap();
+    let e = dev.service.put(&p, &b, &same, &id, true).await;
+    assert!(is(&e.unwrap_err(), NextStep::RetryLater, 196));
+}
+
+/// sw5: killed before anything was signed, and then this device saved something else over the
+/// same: the save asked for again is saved, for what is there isn't its value.
+#[tokio::test(start_paused = true)]
+async fn sw5_another_value_in_the_same_place_is_no_answer() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop
+        .service
+        .create([1; 16], Sharing::Public)
+        .await
+        .unwrap();
+    let first = put(&laptop, &p, "/a", "first").await.unwrap();
+    let mut kept = laptop.kept.clone();
+    kept.after_kill = true;
+    laptop.service.close().await.unwrap();
+    drop(laptop);
+    let (path, value): (Name, _) = ("/a".parse().unwrap(), Bytes::from_static(b"mine"));
+    let id = id();
+    // As far as the record of it and no farther.
+    let mut n = 0;
+    let laptop = loop {
+        let life = Arc::<Life>::default();
+        let dev = kept.open_as(&life).await.unwrap();
+        n += 1;
+        life.die_after(n);
+        let _ = dev.service.put(&p, &path, &value, &id, false).await;
+        dev.killed().await;
+        let dev = kept.open().await.unwrap();
+        let intents = dev
+            .service
+            .parts()
+            .ds
+            .scan_under(&crate::store::record("put"), 0);
+        if !intents.is_empty() {
+            break dev;
+        }
+        dev.killed().await;
+    };
+    assert_eq!(read(&laptop, &p, "/a").await, Some(("first".into(), 1)));
+    let anew = laptop
+        .put(&p, "/a", &[first], "written anew")
+        .await
+        .unwrap();
+    until(10, async || {
+        read(&laptop, &p, "/a").await == Some(("written anew".into(), 1))
+    })
+    .await;
+    let saved = laptop.service.put(&p, &path, &value, &id, true).await;
+    assert_ne!(saved.unwrap(), Some(anew));
+    assert_eq!(read(&laptop, &p, "/a").await, Some(("mine".into(), 1)));
+}
+
+/// sw6: a value nobody may seal just now is refused with what helps; what the owner's device
+/// mends by itself is waited for.
+#[tokio::test(start_paused = true)]
+async fn sw6_sealing_waits_for_what_it_needs() {
+    let mut w = World::new().await;
+    let (alice, bob, p) = shared(&w, Sharing::Shared).await;
+    let online = w.publishes("carol").await;
+    let carol = w.ns("carol");
+    alice.service.parts().refresh(&carol).await.unwrap();
+    alice.list(&p, &[w.ns("bob"), carol]).await.unwrap();
+    let before = alice.lists(&p).await;
+    until(60, async || bob.lists(&p).await == before).await;
+
+    // Carol has another key and revokes the old one.
+    let revokes = async |w: &mut World, n: u64| {
+        let person = w.people.get_mut("carol").unwrap();
+        person.revoked.push(person.enc_key());
+        person.change_key(n).await;
+        person.publish();
+        w.contexts(EVERYBODY)
+    };
+    let now = revokes(&mut w, 2).await;
+    drop(online);
+    let _online = w.publishes("carol").await;
+    alice.kept.agent().contexts.send_replace(now);
+    while !alice.service.parts().access.stale(&p).await.unwrap() {
+        tokio::task::yield_now().await;
+    }
+    put(&alice, &p, "/a", "sealed anew").await.unwrap();
+    let after = alice.lists(&p).await;
+    assert_ne!(after, before);
+    until(60, async || bob.lists(&p).await == after).await;
+
+    // Somebody who only writes is told to wait: the owner's devices don't know of it yet.
+    let now = revokes(&mut w, 3).await;
+    bob.kept.agent().contexts.send_replace(now);
+    until(30, async || {
+        bob.service.parts().access.stale(&p).await.unwrap()
+    })
+    .await;
+    let begun = tokio::time::Instant::now();
+    let e = put(&bob, &p, "/b", "x").await.unwrap_err();
+    assert!(is(&e, NextStep::RetryLater, 66), "{e}");
+    assert!(begun.elapsed() < Duration::from_secs(1));
+
+    // Somebody who is nobody here.
+    let dora = w.device("dora", "member/phone", EVERYBODY).await;
+    let want = heads(&alice, &p).await;
+    let from = alice.device();
+    dora.service.follow(&p, &want, &from).await.unwrap();
+    until(60, async || !heads(&dora, &p).await.is_empty()).await;
+    let e = put(&dora, &p, "/c", "x").await.unwrap_err();
+    assert_eq!(e.reason.next(), NextStep::AskOwner, "{e}");
+}
+
+/// sw7: the agent is asked once for a key, and what it said is good for no longer than the right
+/// it was asked under.
+#[tokio::test(start_paused = true)]
+async fn sw7_a_kept_key_outlives_no_right() {
+    let mut w = World::new().await;
+    let (alice, bob, p) = shared(&w, Sharing::Shared).await;
+    let agent = Arc::clone(bob.kept.agent());
+    let asked = || agent.opened.load(Ordering::SeqCst);
+    let before = asked();
+    for i in 0..20 {
+        put(&bob, &p, "/n", &i.to_string()).await.unwrap();
+        read(&bob, &p, "/n").await.unwrap();
+    }
+    assert_eq!(asked(), before, "20 values");
+    let last = Some(("19".to_owned(), 1));
+    until(60, async || read(&alice, &p, "/n").await == last).await;
+
+    let done = alice.service.let_go(&p, &w.ns("bob"), None, None).await;
+    assert_eq!(done.unwrap(), LetGo::Done);
+    until(60, async || put(&bob, &p, "/n", "late").await.is_err()).await;
+    let e = put(&bob, &p, "/n", "late").await.unwrap_err();
+    assert_eq!(e.reason.next(), NextStep::AskOwner, "{e}");
+
+    // The own key changed: the agent decides anew.
+    let own = bob.service.create([2; 16], Sharing::Private).await.unwrap();
+    put(&bob, &own, "/a", "x").await.unwrap();
+    let before = asked();
+    read(&bob, &own, "/a").await.unwrap();
+    assert_eq!(asked(), before);
+    let person = w.people.get_mut("bob").unwrap();
+    person.change_key(2).await;
+    person.publish();
+    bob.kept
+        .agent()
+        .contexts
+        .send_replace(w.contexts(EVERYBODY));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = bob.service.read(&own, &"/a".parse().unwrap()).await;
+    assert!(asked() > before);
+}
+
+/// sw8: asked for twice with one root it is one collection, and killed at any write in between
+/// nobody gets to see one that lacks its list.
+#[tokio::test(start_paused = true)]
+async fn sw8_a_collection_is_made_whole_or_not_at_all() {
+    let w = World::new().await;
+    let first = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let one = first
+        .service
+        .create([1; 16], Sharing::Shared)
+        .await
+        .unwrap();
+    let two = first
+        .service
+        .create([1; 16], Sharing::Shared)
+        .await
+        .unwrap();
+    assert_eq!(one, two);
+    let e = first.service.create([1; 16], Sharing::Public).await;
+    assert!(is(&e.unwrap_err(), NextStep::FixRequest, 202));
+    assert_eq!(first.service.collections().len(), 1);
+    first.service.close().await.unwrap();
+    let mut before = first.kept.clone();
+    drop(first);
+    before.after_kill = true;
+    let mut done = false;
+    for n in 0..100u8 {
+        let kept = before.with_disk(before.backup());
+        let life = Arc::<Life>::default();
+        let dev = kept.open_as(&life).await.unwrap();
+        life.die_after(n.into());
+        let made = dev.service.create([n + 10; 16], Sharing::Private).await;
+        done = made.is_ok() && !life.is_dead();
+        dev.killed().await;
+        let dev = kept.open().await.unwrap();
+        for c in dev.service.collections() {
+            let of = dev.service.parts();
+            let heads = of.policy.policy_heads(&c.id).await.unwrap();
+            let sealed = heads.iter().all(|v| of.policy.acl_of(v).is_some());
+            assert!(sealed && !heads.is_empty(), "after {n}");
+        }
+        let p = dev
+            .service
+            .create([n + 10; 16], Sharing::Private)
+            .await
+            .unwrap();
+        put(&dev, &p, "/a", "private").await.unwrap();
+        assert!(dev.lists(&p).await.len() == 1, "after {n}");
+        dev.killed().await;
+        if done {
+            break;
+        }
+    }
+    assert!(done);
+}
+
+/// sw8: while a collection can't get its list, for the agent is locked, it is nobody's to see and
+/// nothing is written in it; the next round makes it whole.
+#[tokio::test(start_paused = true)]
+async fn sw8_nothing_is_written_before_the_list() {
+    let w = World::new().await;
+    let dev = w.device("alice", "admin/laptop", EVERYBODY).await;
+    dev.kept.agent().locked.store(true, Ordering::SeqCst);
+    let made = dev.service.create([5; 16], Sharing::Shared).await;
+    made.unwrap_err();
+    let p = dev.service.parts().policy.policies()[0].clone();
+    let refused = async || {
+        assert!(dev.service.collections().is_empty());
+        let e = put(&dev, &p, "/a", "not for everybody").await;
+        assert!(is(&e.unwrap_err(), NextStep::RetryLater, 67));
+    };
+    refused().await;
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    refused().await;
+    dev.kept.agent().locked.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    assert_eq!(dev.service.collections().len(), 1);
+    assert_eq!(dev.lists(&p).await.len(), 1);
+    put(&dev, &p, "/a", "for me").await.unwrap();
+}
+
+/// sw8: one more collection than the links can name is refused before anything is signed.
+#[tokio::test(start_paused = true)]
+async fn sw8_one_too_many_is_never_signed() {
+    let w = World::new().await;
+    let dev = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let theirs = |i: usize| PolicyId {
+        owner: w.ns("bob"),
+        pid: Name::root().append([i as u8; 16]),
+    };
+    let me = dev.service.parts();
+    me.follow_all((0..FOLLOWED_GROUPS_MAX).map(theirs).collect())
+        .await;
+    let e = dev.service.create([200; 16], Sharing::Shared).await;
+    assert!(is(&e.unwrap_err(), NextStep::FixLocal, 193));
+    let all = dev.service.parts().policy.policies();
+    assert!(!all.iter().any(|p| p.pid == Name::root().append([200; 16])));
+}
+
+/// sw9: letting somebody go is asked twice and done once; what would be lost by it is agreed to
+/// first, and as it is at that moment.
+#[tokio::test(start_paused = true)]
+async fn sw9_letting_somebody_go_is_done_once() {
+    let w = World::new().await;
+    let (alice, bob, p) = shared(&w, Sharing::Shared).await;
+    let him = w.ns("bob");
+    let removals = async || {
+        let me = alice.service.parts();
+        let (_, body) = me.policy.merge_base(&p).await.unwrap();
+        body.removes.iter().filter(|r| r.person == him).count()
+    };
+    let members = alice.service.members(&p).await.unwrap();
+    assert!(members.writers.contains(&him) && members.settled);
+    let let_go = async |seen: Option<&Name>| alice.service.let_go(&p, &him, seen, None).await;
+    assert_eq!(let_go(Some(&members.version)).await.unwrap(), LetGo::Done);
+    assert_eq!(let_go(Some(&members.version)).await.unwrap(), LetGo::Done);
+    assert_eq!(let_go(None).await.unwrap(), LetGo::Done);
+    assert_eq!(removals().await, 1);
+    let now = alice.service.members(&p).await.unwrap();
+    assert!(!now.writers.contains(&him) && !now.readers.contains(&him));
+    assert_eq!(read(&alice, &p, "/bob").await, Some(("here".into(), 1)));
+
+    // Killed right after, nobody heard the answer.
+    let kept = alice.kept.clone();
+    alice.killed().await;
+    let alice = kept.open().await.unwrap();
+    let again = alice.service.let_go(&p, &him, Some(&members.version), None);
+    assert_eq!(again.await.unwrap(), LetGo::Done);
+    let me = alice.service.parts();
+    let (_, body) = me.policy.merge_base(&p).await.unwrap();
+    assert_eq!(body.removes.len(), 1);
+
+    // Let in again, and let go again: that is another time.
+    let readmit = Offer {
+        readmit: Some(him.clone()),
+        ..Offer::default()
+    };
+    let code = alice.service.invite(&p, readmit).await.unwrap();
+    // Until the network has forgotten the program that was killed.
+    until(60, async || bob.service.join(&code.text).await.is_ok()).await;
+    until(60, async || put(&bob, &p, "/bob", "back").await.is_ok()).await;
+    let back = Some(("back".to_owned(), 1));
+    until(60, async || read(&alice, &p, "/bob").await == back).await;
+    let members = alice.service.members(&p).await.unwrap();
+    assert!(members.writers.contains(&him));
+    let gone = alice.service.let_go(&p, &him, Some(&members.version), None);
+    assert_eq!(gone.await.unwrap(), LetGo::Done);
+    let (_, body) = me.policy.merge_base(&p).await.unwrap();
+    assert_eq!(body.removes.len(), 2);
+
+    let e = bob.service.let_go(&p, &w.ns("alice"), None, None).await;
+    assert!(is(&e.unwrap_err(), NextStep::AskOwner, 194));
+}
+
+/// sw9: another device let them in again while this one's rules went another way. Whoever saw
+/// them let in, and lets them go, does so anew: the two would become one with them in it.
+#[tokio::test(start_paused = true)]
+async fn sw9_somebody_seen_let_in_again_is_let_go_anew() {
+    let w = World::new().await;
+    let him = w.ns("bob");
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+    let writers = [him.clone()];
+    let p = laptop.create("notes", &writers).await.unwrap();
+    let gone = laptop.service.let_go(&p, &him, None, None).await;
+    assert_eq!(gone.unwrap(), LetGo::Done);
+    let of = laptop.service.parts();
+    let (_, body) = of.policy.merge_base(&p).await.unwrap();
+    assert_eq!(body.removes.len(), 1, "{body:?}");
+    let now = heads(&laptop, &p).await;
+    let from = laptop.device();
+    phone.service.follow(&p, &now, &from).await.unwrap();
+    until(60, async || heads(&phone, &p).await == now).await;
+    let laptop = laptop.killed().await;
+
+    let me = phone.service.parts();
+    me.refresh(&p.owner).await.unwrap();
+    let (_, mut body) = me.policy.merge_base(&p).await.unwrap();
+    let removal = body.removes[0].clone();
+    body.readmits.push(Readmit {
+        person: him.clone(),
+        rid: removal.rid,
+        from: Vec::new(),
+    });
+    body.writers.push(him.clone());
+    let claim = me.claim(&p).await.unwrap();
+    let back = me.policy.change(&claim, &p, body).await.unwrap();
+    let phone = phone.killed().await;
+    let laptop = laptop.open().await.unwrap();
+    laptop.let_write(&p, &w.ns("carol")).await.unwrap();
+    // It comes after this device last knew the newest of its person's keys.
+    hours_pass(1);
+    let _phone = phone.open().await.unwrap();
+    until(600, async || heads(&laptop, &p).await.len() == 2).await;
+
+    let let_go = async |seen: Option<&Name>| {
+        let done = laptop.service.let_go(&p, &him, seen, None).await;
+        assert_eq!(done.unwrap(), LetGo::Done);
+        let of = laptop.service.parts();
+        of.policy.merge_base(&p).await.unwrap().1.removes.len()
+    };
+    assert_eq!(let_go(None).await, 1);
+    assert_eq!(let_go(Some(back.name())).await, 2);
+    assert_eq!(heads(&laptop, &p).await.len(), 1, "the two became one");
+    let all = laptop.service.members(&p).await.unwrap();
+    assert!(!all.writers.contains(&him));
+}
+
+/// sw9: a version of theirs this device can't judge yet is lost if they are let go now: that is
+/// said, and a yes counts for exactly what was said.
+#[tokio::test(start_paused = true)]
+async fn sw9_what_would_be_lost_is_agreed_to_first() {
+    let w = World::new().await;
+    let (alice, bob, p) = shared(&w, Sharing::Public).await;
+    let him = w.ns("bob");
+    // His next value names one that never comes.
+    let kept = alice.kept.clone();
+    alice.service.close().await.unwrap();
+    drop(alice);
+    put(&bob, &p, "/one", "never comes").await.unwrap();
+    let two = put(&bob, &p, "/two", "comes").await.unwrap();
+    let store = bob.service.parts().objects.store();
+    let wire = store.fetch(two.name()).unwrap().unwrap();
+    let _off = bob.killed().await;
+    let alice = kept.open().await.unwrap();
+    alice.service.parts().policy.admit(wire).await.unwrap();
+    until(30, async || read(&alice, &p, "/two").await.is_some()).await;
+    let would = alice.service.let_go(&p, &him, None, None).await.unwrap();
+    let LetGo::WouldLose { lost, count } = would else {
+        panic!("{would:?}");
+    };
+    assert!(count >= 1);
+    let members = alice.service.members(&p).await.unwrap();
+    assert!(members.writers.contains(&him), "nothing was done");
+    let other = crate::Lost([7; 32]);
+    let again = alice.service.let_go(&p, &him, None, Some(other)).await;
+    assert_eq!(again.unwrap(), LetGo::WouldLose { lost, count });
+    let done = alice.service.let_go(&p, &him, None, Some(lost)).await;
+    assert_eq!(done.unwrap(), LetGo::Done);
+}

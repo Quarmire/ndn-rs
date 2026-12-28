@@ -1739,6 +1739,7 @@ dependencies = [
  "ndn-strategy",
  "ndn-surface",
  "ndn-sync",
+ "ndn-tlv",
  "parking_lot",
  "rustix",
  "sha2 0.11.0",

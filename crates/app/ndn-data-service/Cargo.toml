@@ -30,7 +30,9 @@ bytes         = { workspace = true, features = ["std"] }
 fs4           = "1.1"
 futures       = { workspace = true }
 getrandom     = { workspace = true }
+ndn-tlv       = { workspace = true, features = ["std"] }
 parking_lot   = { workspace = true }
+sha2          = { workspace = true }
 tokio         = { workspace = true, features = ["sync", "macros", "time", "rt", "io-util", "net"] }
 tokio-util    = { workspace = true }
 tracing       = { workspace = true }
@@ -42,7 +44,6 @@ rustix = { version = "1.1", features = ["process", "event"] }
 ndn-engine   = { workspace = true }
 ndn-strategy = { workspace = true }
 ndn-sync     = { workspace = true, features = ["store-fjall", "test-kit"] }
-sha2         = { workspace = true }
 tempfile     = "3.20"
 tokio        = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 

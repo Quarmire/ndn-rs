@@ -1,0 +1,479 @@
+//! Writing and reading (`docs/specs/data-service.md`, Writing).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_access::Sealed;
+use ndn_channel::{Core as _, Kept, Object};
+use ndn_object::{Draft, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope};
+use ndn_packet::fields::{FieldError, Fields, write_name, write_names, write_number};
+use ndn_packet::{Name, NameComponent};
+use ndn_policy::{Admitted, PolicyId};
+use ndn_refusal::{NextStep, Reason, Refused};
+use ndn_signer::{Claim, StreamLedger as _};
+use ndn_sync::DataStore;
+use ndn_tlv::{TlvWriter, varu64_size};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+
+use crate::refusal;
+use crate::service::Parts;
+use crate::store::record;
+
+/// The most octets of a path.
+const PATH_MAX: usize = 255;
+/// How long what a sealed value needs may take to come.
+const NEEDS_WITHIN: Duration = Duration::from_secs(10);
+/// How long it is remembered what a `put` was about to write, and of how many.
+const ASKED_AGAIN_MS: u64 = 600_000;
+const REMEMBERED: usize = 4_096;
+/// The versions of one `put_many`.
+const BATCH: usize = 64;
+
+const OID: u64 = 0x81;
+const PARENT: u64 = 0x83;
+const DIGEST: u64 = 0x85;
+const AT: u64 = 0x87;
+
+/// What a `put` was about to write.
+#[derive(Debug, PartialEq, Eq)]
+struct Intent {
+    oid: Name,
+    parents: Vec<Name>,
+    /// Of the value.
+    digest: [u8; 32],
+    at_ms: u64,
+}
+
+impl Intent {
+    fn encode(&self) -> Bytes {
+        let mut w = TlvWriter::new();
+        write_name(&mut w, OID, &self.oid);
+        write_names(&mut w, PARENT, &self.parents);
+        w.write_tlv(DIGEST, &self.digest);
+        write_number(&mut w, AT, self.at_ms);
+        w.finish()
+    }
+
+    fn decode(kept: Bytes) -> Result<Intent, FieldError> {
+        let mut f = Fields::read(kept)?;
+        let intent = Intent {
+            oid: f.name(OID)?,
+            parents: f.names(PARENT)?,
+            digest: f.array(DIGEST)?,
+            at_ms: f.number(AT)?,
+        };
+        f.end(OID..=AT)?;
+        Ok(intent)
+    }
+}
+
+/// `/localhost/ndn-data/put/<id>`.
+fn intent_at(id: &[u8; 16]) -> Name {
+    record("put").append(id)
+}
+
+/// The `put`s remembered, oldest first.
+pub(crate) struct Intents(Mutex<VecDeque<(u64, Name)>>);
+
+impl Intents {
+    pub(crate) fn open(ds: &Arc<dyn DataStore>) -> Intents {
+        let mut all: Vec<(u64, Name)> = Vec::new();
+        for (at, kept) in ds.scan_under(&record("put"), 0) {
+            match Intent::decode(kept) {
+                Ok(i) => all.push((i.at_ms, at)),
+                Err(_) => ds.remove(&at),
+            }
+        }
+        all.sort();
+        Intents(Mutex::new(all.into()))
+    }
+
+    /// Remember `intent` under `id`, and forget what is too old or too much.
+    fn keep(&self, ds: &Arc<dyn DataStore>, id: &[u8; 16], intent: &Intent) {
+        let at = intent_at(id);
+        ds.insert(at.clone(), intent.encode());
+        let mut all = self.0.lock();
+        all.retain(|(_, other)| *other != at);
+        all.push_back((intent.at_ms, at));
+        while let Some((since, _)) = all.front()
+            && (all.len() > REMEMBERED || intent.at_ms.saturating_sub(*since) > ASKED_AGAIN_MS)
+            && let Some((_, old)) = all.pop_front()
+        {
+            ds.remove(&old);
+        }
+    }
+}
+
+/// Makes writes durable, those that wait together by one sync.
+#[derive(Default)]
+pub(crate) struct Syncs {
+    /// How many asked for it, each after its write.
+    asked: AtomicU64,
+    /// Up to which they have it, held while that goes on.
+    durable: tokio::sync::Mutex<u64>,
+}
+
+/// Why something isn't written.
+enum Not {
+    /// For good, or until the caller asks again.
+    Refused(Refused),
+    /// What it needs may come: this is why, if it doesn't.
+    Yet(Refused),
+}
+
+impl From<Refused> for Not {
+    fn from(e: Refused) -> Not {
+        Not::Refused(e)
+    }
+}
+
+fn digest(value: &[u8]) -> [u8; 32] {
+    Sha256::digest(value).into()
+}
+
+/// Of the objects at one path: what stands there is that of these alone.
+fn standing(there: &[Object]) -> Vec<&Object> {
+    let live: Vec<&Object> = there.iter().filter(|o| !o.removed).collect();
+    match live.is_empty() {
+        true => there.iter().collect(),
+        false => live,
+    }
+}
+
+impl Parts {
+    /// Write `value` at `path` of `p` over what stands there; an empty one removes it. `id` tells
+    /// this write from every other; `again`: it was asked for before and nobody heard the answer.
+    /// The version, durable by then; `None` when there was nothing to remove.
+    pub(crate) async fn put(
+        &self,
+        p: &PolicyId,
+        path: &Name,
+        value: &Bytes,
+        id: &[u8; 16],
+        again: bool,
+    ) -> Result<Option<VersionName>, Refused> {
+        let key_word = NameComponent::generic(Bytes::from_static(b"KEY"));
+        let octets = path_len(path);
+        if !(1..=PATH_MAX).contains(&octets) {
+            return Err(refusal::bad_path(octets));
+        }
+        // A plain value's path is in its name, and under `KEY` lie certificates: the agent signs
+        // no such name. It is the same for a sealed one, whatever the collection becomes later.
+        if path.components().contains(&key_word) {
+            return Err(refusal::key_in_path());
+        }
+        if value.len() as u64 > VALUE_MAX {
+            return Err(refusal::too_large(value.len()));
+        }
+        let place = self.places.of(p);
+        let written = {
+            let _turn = place.turn.lock().await;
+            match again {
+                true => match self.written(p, id, value).await? {
+                    Some(v) => Some(v),
+                    None => self.write(p, path, value, id).await?,
+                },
+                false => self.write(p, path, value, id).await?,
+            }
+        };
+        if written.is_some() {
+            self.synced().await?;
+        }
+        Ok(written)
+    }
+
+    /// The version that the `put` of this `id` made, if it came so far. `RetryLater` 196 when
+    /// nothing is known of it.
+    async fn written(
+        &self,
+        p: &PolicyId,
+        id: &[u8; 16],
+        value: &Bytes,
+    ) -> Result<Option<VersionName>, Refused> {
+        let kept = self.ds.get(&intent_at(id));
+        let intent = kept.and_then(|kept| Intent::decode(kept).ok());
+        let intent = intent.ok_or_else(refusal::not_known_if_saved)?;
+        if intent.digest != digest(value) {
+            return Err(refusal::other_value());
+        }
+        let own = self.objects.key_digest();
+        for (v, signer) in self.policy.versions(p, Some(&intent.oid)) {
+            if signer.key_digest != own {
+                continue;
+            }
+            let held = self.objects.store().fetch(v.name())?;
+            let held = held.map(|wire| envelope(&wire)).transpose()?;
+            if held.is_none_or(|e| e.parents != intent.parents) {
+                continue;
+            }
+            // Another write of this device's may have had the same place: only the value tells.
+            let there = self.feed.local().value(p, &v, false).await;
+            if there.is_ok_and(|there| digest(&there) == intent.digest) {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn write(
+        &self,
+        p: &PolicyId,
+        path: &Name,
+        value: &Bytes,
+        id: &[u8; 16],
+    ) -> Result<Option<VersionName>, Refused> {
+        let until = Instant::now() + NEEDS_WITHIN;
+        let mut ticks = self.ticks();
+        loop {
+            ticks.borrow_and_update();
+            let why = match self.try_write(p, path, value, id).await {
+                Ok(written) => return Ok(written),
+                Err(Not::Refused(e)) => return Err(e),
+                Err(Not::Yet(e)) => e,
+            };
+            let moved = tokio::time::timeout_at(until, ticks.changed()).await;
+            if !matches!(moved, Ok(Ok(()))) {
+                return Err(why);
+            }
+        }
+    }
+
+    async fn try_write(
+        &self,
+        p: &PolicyId,
+        path: &Name,
+        value: &Bytes,
+        id: &[u8; 16],
+    ) -> Result<Option<VersionName>, Not> {
+        let head = self.may_write(p).await?;
+        let sealed = self.policy.acl_of(&head).is_some();
+        let there = self.places.at(p, path).await?;
+        let removes = value.is_empty();
+        if removes && there.iter().all(|o| o.removed) {
+            return Ok(None);
+        }
+        // What is written goes on from what stands, if that is of the collection's kind.
+        let stands = standing(&there);
+        let oids: Vec<Name> = stands.iter().map(|o| o.oid.clone()).collect();
+        let winner = match oids.is_empty() {
+            true => None,
+            false => self.feed.local().together(p, &oids).await?,
+        };
+        let main = winner.and_then(|w| {
+            let oid = w.version.pid();
+            stands.into_iter().find(|o| o.oid == oid)
+        });
+        let mut drafts = Vec::new();
+        let claim = self.claim(p).await?;
+        let main = match main {
+            Some(o) if self.is_sealed(o)? == sealed => Some(o),
+            _ => None,
+        };
+        if main.is_some() || !removes {
+            let draft = self.draft(p, path, &head, &claim, main, sealed, value);
+            drafts.push(draft.await?);
+        }
+        // Each other object there is removed, or it would stand beside this one.
+        let others = (there.iter())
+            .filter(|o| !o.removed && main.is_none_or(|m| m.oid != o.oid))
+            .take(BATCH - 1);
+        let nothing = Bytes::new();
+        for o in others {
+            let kind = self.is_sealed(o)?;
+            let draft = self.draft(p, path, &head, &claim, Some(o), kind, &nothing);
+            drafts.push(draft.await?);
+        }
+
+        let first = &drafts[0];
+        let oid = first.oid.as_ref().ok_or_else(refusal::not_a_collection)?;
+        let intent = Intent {
+            oid: oid.pid(),
+            parents: first.parents.iter().map(|v| v.name().clone()).collect(),
+            digest: digest(value),
+            at_ms: (self.clock)(),
+        };
+        self.intents.keep(&self.ds, id, &intent);
+        let made = self.objects.put_many(drafts).await?;
+        for v in &made {
+            // The next write finds it, though nobody was told yet.
+            let held = self.objects.store().fetch(v.name())?;
+            let wire =
+                held.ok_or_else(|| refusal::store_failed(v.name(), "it was just written"))?;
+            if let Admitted::Pending { want } = self.policy.admit(wire).await? {
+                tracing::warn!(version = %v.name(), ?want, "an own version doesn't count yet");
+            }
+            self.places.changed(p, v.pid());
+        }
+        Ok(made.into_iter().next())
+    }
+
+    /// The policy version to write under, if this person may write in `p`: `AskOwner` 128 if
+    /// not, `RetryLater` 128 while that isn't known.
+    async fn may_write(&self, p: &PolicyId) -> Result<VersionName, Refused> {
+        // Of the rules alone: somebody let go can't open the list any more, and is to hear why.
+        let writers = self.policy.members(p).await?.writers;
+        if writers.is_empty() {
+            return Err(refusal::on_hold());
+        }
+        if !writers.contains(&self.me.person) {
+            return Err(refusal::may_not_write());
+        }
+        // Written now, it would be plain.
+        if self.is_unfinished(p) {
+            return Err(refusal::key_not_here());
+        }
+        let mut heads = self.policy.policy_heads(p).await?;
+        heads.sort();
+        for head in heads {
+            let body = self.policy.body(&head).await?;
+            if p.owner == self.me.person || body.writers.contains(&self.me.person) {
+                return Ok(head);
+            }
+        }
+        Err(refusal::on_hold())
+    }
+
+    /// Whether the object is sealed, as its winning head says.
+    fn is_sealed(&self, o: &Object) -> Result<bool, Refused> {
+        let head = self.objects.store().fetch(o.stands.version.name())?;
+        let head = head.ok_or_else(|| {
+            refusal::store_failed(o.stands.version.name(), "it stands and isn't there")
+        })?;
+        Ok(envelope(&head)?.acl.is_some())
+    }
+
+    /// A version with `value` that goes on from `from`, or a new object at `path`.
+    #[allow(clippy::too_many_arguments)]
+    async fn draft(
+        &self,
+        p: &PolicyId,
+        path: &Name,
+        head: &VersionName,
+        claim: &Claim,
+        from: Option<&Object>,
+        sealed: bool,
+        value: &Bytes,
+    ) -> Result<Draft, Not> {
+        let parents: Vec<VersionName> = (from.into_iter())
+            .flat_map(|o| o.stands.heads.iter())
+            .take(PARENTS_MAX)
+            .cloned()
+            .collect();
+        let pid = p.pid.components();
+        let plain = |rest: &Name| -> Result<Oid, Refused> {
+            let (root, below) = pid
+                .split_first()
+                .and_then(|(root, below)| Some((root.value[..].try_into().ok()?, below)))
+                .ok_or_else(refusal::not_a_collection)?;
+            Ok(Oid {
+                root: ndn_object::ObjectRoot(root),
+                readable: below.iter().chain(rest.components()).cloned().collect(),
+            })
+        };
+        let (oid, value, path) = match sealed {
+            false => (plain(path)?, Value::Plain(value.clone()), None),
+            true => {
+                let root = match parents.first() {
+                    Some(v) => v.root(),
+                    None => self.objects.reserve_sealed_root()?,
+                };
+                let value = match self.access.seal(head, root, value).await {
+                    Ok(Sealed::Value(value)) => value,
+                    Ok(Sealed::Unproven { want }) => {
+                        self.notices.want(p, &want);
+                        return Err(Not::Yet(refusal::key_not_here()));
+                    }
+                    // An owner's device mends its lists by itself.
+                    Err(e) if p.owner == self.me.person && mends(&e) => return Err(Not::Yet(e)),
+                    Err(e) => return Err(e.into()),
+                };
+                let sealed_path = self.access.seal_path(&value, root, path).await?;
+                let oid = Oid {
+                    root,
+                    readable: Vec::new(),
+                };
+                (oid, value, Some(sealed_path))
+            }
+        };
+        Ok(Draft {
+            oid: Some(oid),
+            kind: KIND_DATA_MIN,
+            parents,
+            policy: Some(head.clone()),
+            claim: claim.clone(),
+            value,
+            path,
+        })
+    }
+
+    /// This store's claim on the stream of `p`: one for each collection, the same in each run.
+    pub(crate) async fn claim(&self, p: &PolicyId) -> Result<Claim, Refused> {
+        let mut instance = Sha256::new();
+        instance.update(b"ndn-data/claim/1");
+        instance.update(p.prefix().encode_to_tlv());
+        let instance: [u8; 32] = instance.finalize().into();
+        let mut first = [0; 16];
+        first.copy_from_slice(&instance[..16]);
+        let ledger = self.objects.ledger();
+        ledger.claim(self.objects.key_digest(), &p.pid, first).await
+    }
+
+    /// Return once everything written so far is on the disk.
+    async fn synced(&self) -> Result<(), Refused> {
+        let mine = self.syncs.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut durable = self.syncs.durable.lock().await;
+        if *durable < mine {
+            let all = self.syncs.asked.load(Ordering::SeqCst);
+            self.objects.store().barrier().await?;
+            *durable = all;
+        }
+        Ok(())
+    }
+
+    /// What stands at `path` of `p`, with its value, fetched if it isn't here; `None` for
+    /// nothing.
+    pub(crate) async fn read(&self, p: &PolicyId, path: &Name) -> Result<Option<Kept>, Refused> {
+        let core = self.feed.local();
+        core.may_read(p).await?;
+        let there = self.places.at(p, path).await?;
+        let live: Vec<Name> = (there.iter())
+            .filter(|o| !o.removed)
+            .map(|o| o.oid.clone())
+            .collect();
+        if live.is_empty() {
+            return Ok(None);
+        }
+        let Some(stands) = core.together(p, &live).await? else {
+            return Ok(None);
+        };
+        let value = core.value(p, &stands.version, true).await?;
+        Ok(Some(Kept {
+            path: path.clone(),
+            value: Some(value),
+            version: Some(stands.version),
+            by: stands.by,
+            device: stands.device,
+            heads: stands.heads,
+            omitted: stands.omitted,
+        }))
+    }
+}
+
+/// Whether the owner's own device ends this by making the list anew.
+fn mends(e: &Refused) -> bool {
+    [65, 66]
+        .map(|n| Reason::new(NextStep::RetryLater, n))
+        .contains(&e.reason)
+}
+
+/// The octets of the components of `path`, as the channels count them.
+fn path_len(path: &Name) -> usize {
+    let one =
+        |c: &NameComponent| varu64_size(c.typ) + varu64_size(c.value.len() as u64) + c.value.len();
+    path.components().iter().map(one).sum()
+}

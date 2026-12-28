@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_access::PersonOpen;
 use ndn_access::wire::WRAPPED_LEN;
 use ndn_app::Connection;
 use ndn_join::{Adoption, Anchor};
@@ -14,7 +13,7 @@ use ndn_packet::Name;
 use ndn_pair_code::LinkHint;
 use ndn_refusal::Refused;
 use ndn_security::ContentKey;
-use ndn_signer::{BoxFuture, OpenFuture, PacketSigner};
+use ndn_signer::{BoxFuture, PacketSigner};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Whose device this is, and the key it signs with.
@@ -134,22 +133,4 @@ pub trait Agent: Send + Sync {
         groups: &'a [Name],
         persons: &'a [Name],
     ) -> BoxFuture<'a, Result<(), Refused>>;
-}
-
-/// Opens lists with the keys the agent holds.
-pub(crate) struct AgentKeys(pub(crate) Arc<dyn Agent>);
-
-impl PersonOpen for AgentKeys {
-    fn unwrap<'a>(
-        &'a self,
-        t_pub: &'a [u8; 32],
-        name: &'a Name,
-        wrapped: &'a [u8; WRAPPED_LEN],
-    ) -> OpenFuture<'a, Result<ContentKey, Refused>> {
-        self.0.unwrap(t_pub, name, wrapped)
-    }
-
-    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
-        self.0.tags(t_pub)
-    }
 }
