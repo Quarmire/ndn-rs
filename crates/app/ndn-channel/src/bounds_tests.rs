@@ -554,6 +554,29 @@ async fn a_checkpoint_that_was_overtaken_proves_what_it_lists() {
     assert_eq!(fx.told(), Vec::<String>::new());
 }
 
+/// A false message beside true ones is taken back by the checkpoint that covers it, however far
+/// datagrams overtook that one, and only it.
+#[tokio::test(start_paused = true)]
+async fn an_overtaken_checkpoint_takes_back_the_false_message_alone() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let first = fx.ch.data(D, 1, &[bare(1, b"first")]);
+    fx.take(&[&first]).await;
+    assert_eq!(fx.told(), ["/a=first@1"]);
+    fx.deliver_from(&fx.ch.data(D, 2, &[bare(1, b"false")]), HOLDER)
+        .await;
+    assert_eq!(fx.told(), ["/a=false@2"]);
+    let later = fx.ch.data(D, 20_000, &[bare(1, b"later")]);
+    fx.take(&[&later]).await;
+    assert_eq!(fx.told(), ["/a=later@20000"]);
+    fx.take(&[&fx.ch.checkpoint(4, 1, 4, &[&first])]).await;
+    let told = fx.told();
+    assert_eq!(taken_back(&told), [(2, 2)], "{told:?}");
+    assert_eq!(fx.world.bars.list(), [HOLDER]);
+    fx.take(&[&fx.ch.checkpoint(20_001, 4, 20_001, &[&later])])
+        .await;
+    assert_eq!(fx.told(), Vec::<String>::new());
+}
+
 /// Whoever relays puts a copy of an old checkpoint in the place of a frame: the next checkpoint lists
 /// that frame, and the reader is told that it is missing. A checkpoint of the sender's own is no gap.
 #[tokio::test(start_paused = true)]
