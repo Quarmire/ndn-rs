@@ -24,7 +24,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::feed::FeedCore;
-use crate::peer::Peer;
+use crate::peer::{Peer, Whose};
 use crate::refusal;
 use crate::service::Parts;
 
@@ -32,8 +32,9 @@ use crate::service::Parts;
 const SESSIONS_MAX: usize = 64;
 /// How long a program may take to say who it is.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
-/// The connections at once that have not said so yet.
+/// The connections at once that have not said so yet, in all and of one program.
 const GREETING_MAX: usize = 16;
+const GREETING_OF_ONE: usize = 2;
 /// The collections one session hears of.
 const OPEN_MAX: usize = 256;
 /// The signers one session hears of; past them, the one named longest ago is forgotten.
@@ -50,7 +51,8 @@ const UNIT: u64 = 1024;
 /// What the programs take up.
 pub(crate) struct Budgets {
     sessions: Arc<Semaphore>,
-    greeting: Semaphore,
+    /// How many of whose haven't said who they are.
+    greeting: Mutex<HashMap<Whose, usize>>,
     /// By process.
     programs: Mutex<HashMap<u32, Weak<Program>>>,
     /// The one value at a time that is larger than a program's room.
@@ -75,11 +77,22 @@ impl Budgets {
     pub(crate) fn new(octets: u64) -> Budgets {
         Budgets {
             sessions: Arc::new(Semaphore::new(SESSIONS_MAX)),
-            greeting: Semaphore::new(GREETING_MAX),
+            greeting: Mutex::default(),
             programs: Mutex::default(),
             large: Arc::new(Semaphore::new(1)),
             units: u32::try_from(octets / UNIT).unwrap_or(u32::MAX),
         }
+    }
+
+    /// A place for one more that hasn't said who it is, if there is one.
+    fn greets(&self, whose: Whose) -> Option<Greets<'_>> {
+        let mut all = self.greeting.lock();
+        let of_one = all.get(&whose).copied().unwrap_or(0);
+        if of_one >= GREETING_OF_ONE || all.values().sum::<usize>() >= GREETING_MAX {
+            return None;
+        }
+        all.insert(whose.clone(), of_one + 1);
+        Some(Greets(self, whose))
     }
 
     fn program(&self, pid: u32) -> Arc<Program> {
@@ -132,6 +145,21 @@ impl Room {
             && let Some(more) = self.units.num_permits().checked_sub(units)
         {
             drop(self.units.split(more));
+        }
+    }
+}
+
+/// A connection that hasn't said who it is, until this is dropped.
+struct Greets<'a>(&'a Budgets, Whose);
+
+impl Drop for Greets<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.greeting.lock();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
         }
     }
 }
@@ -350,8 +378,8 @@ impl Parts {
     {
         let pid = peer.pid();
         let (mut from, mut to) = tokio::io::split(socket);
-        let (Ok(greeting), Ok(_place)) = (
-            self.budgets.greeting.try_acquire(),
+        let (Some(greeting), Ok(_place)) = (
+            self.budgets.greets(peer.whose()),
             Arc::clone(&self.budgets.sessions).try_acquire_owned(),
         ) else {
             tracing::warn!(

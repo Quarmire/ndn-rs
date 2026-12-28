@@ -186,7 +186,20 @@ async fn rc3_nobody_takes_much_before_they_greet() {
         let read = tokio::time::timeout(Duration::from_millis(1), m.read(&mut [0])).await;
         there += usize::from(read.is_err());
     }
-    assert!((1..=16).contains(&there), "{there}");
+    assert_eq!(there, 2, "of one process");
+    // Another program is not kept out by it.
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    let other = std::os::unix::process::parent_id();
+    let parts = Arc::clone(alice.service.parts());
+    tokio::spawn(parts.attend_to(theirs, Peer::new(Some(other))));
+    let hello = Hello {
+        version: wire::VERSION,
+        pass: pass(&alice, other),
+        label: "other".into(),
+    };
+    let hello = wire::record(wire::HELLO, 0, &hello.encode());
+    ours.write_all(&hello).await.unwrap();
+    assert_eq!(next_of(&mut ours).await.typ, wire::WELCOME);
     // They are gone after 5 s, and whoever greets is taken in.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let _core = remote(&alice, None).await;

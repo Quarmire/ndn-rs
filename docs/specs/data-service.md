@@ -220,7 +220,9 @@ service (`Service::accept`).
 5 s, in at most 4 KiB, with a pass its agent gave it; `Agent::who` says which process that was,
 and it must be the peer's (`FixRequest` 198) and still live: the service holds the peer's process
 (a pidfd, on Linux and Android) from the moment it connects. At most 64 connections, of them at
-most 16 that haven't greeted yet; one more is closed.
+most 16 that haven't greeted yet, and of these at most 2 of one process; one more is closed. The
+processes that see other mounts than the service, a sandbox's, count as one, and so do those that
+can't be looked at. (So the service itself must not be given mounts of its own.)
 
 **The records.** Length (u32) of what follows, type (u8), number of the request (u32, 0 for none),
 body; at most 1 MiB. Bodies are fields as `ndn_packet::fields` reads them: an unknown odd type is
