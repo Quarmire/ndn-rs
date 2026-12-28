@@ -824,6 +824,50 @@ async fn js5_a_list_that_left_somebody_without_a_key() {
     );
 }
 
+/// The laptop brings Bob back while the tablet, whose list still lets him go, lets Carol in: the
+/// list made of the two has both. Dave stays in throughout: what was made of a list that names
+/// nobody is a person's to settle.
+#[tokio::test(start_paused = true)]
+async fn js5_brought_back_while_another_was_let_in() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let daves = let_in(&w, &laptop, &p, "dave", "d", Role::Write).await;
+    let bob = n("/bob");
+    laptop.let_go(&p, &bob).await;
+    until("he knows", Duration::from_secs(30), async || {
+        phone.policy.removed(&p).await.unwrap().contains(&bob)
+    })
+    .await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    w.hub.online(&tablet.name(), false);
+    let back = Offer {
+        readmit: Some(bob.clone()),
+        ..Offer::default()
+    };
+    let code = laptop.joins.invite(&p, back).await.unwrap();
+    phone.joins.join(&code.text).await.unwrap();
+    for d in [&laptop, &phone, &daves] {
+        w.hub.online(&d.name(), false);
+    }
+    let carols = apart(&w, &[(&tablet, "carol", "d")], &p).await;
+    let mut who = [n("/carol"), n("/dave")];
+    who.sort();
+    assert_eq!(tablet.writers(&p).await, who);
+
+    // The laptop, whose code brought him back, makes one of both.
+    knows_all(&w, &laptop).await;
+    laptop.take_raw(&tablet, &p.owner).await;
+    let mut who = [bob, n("/carol"), n("/dave")];
+    who.sort();
+    one_again(&[&laptop], &p, &who).await;
+    let all = [&laptop, &tablet, &phone, &daves, &carols[0]];
+    all.iter().for_each(|d| w.hub.online(&d.name(), true));
+    one_again(&all, &p, &who).await;
+    // The list names him too, and he opens it.
+    assert_eq!(phone.readers(&p).await, who);
+}
+
 /// Splits that only a person settles: nothing is signed, and each code says so.
 #[tokio::test(start_paused = true)]
 async fn js5_a_deeper_split_stays() {
