@@ -398,7 +398,7 @@ its links use that the device follows the space (ndn-link.md §5.10).
   group (the namespace's whole group `<owner>/32=sync`, which is the prefix of
   every space of the owner, or a name of another shape) is refused
   (`transit-not-personal`, naming what it lacks); a mark that would make the
-  node follow more groups than a hello names (32) is refused whole
+  node follow more groups than a hello names (256) is refused whole
   (`transit-follows-full`); a node that runs no QUIC links refuses it
   (`links-not-running`). A face's followed groups end with the face, like
   its other marks, and the relays are told the smaller set.
@@ -438,7 +438,7 @@ its links use that the device follows the space (ndn-link.md §5.10).
 | code | status | retry | next | params | meaning |
 |---|---|---|---|---|---|
 | `transit-not-personal` | 400 | no | fix-request | `namespace`, `why`? (a name with `32=sync`) | the name is neither a self-certifying namespace, an introduction's prefix (`<device>/32=intro`, `<device>/32=hint`) nor a followed space's sync group (`<owner>/32=sync/<space>`); adopt it on the node, or let a link carry it |
-| `transit-follows-full` | 409 | no | fix-request | `namespace` (the group asked), `followed`, `max` | the mark would make the node follow more space groups than a link's hello names (32): release a space no longer followed |
+| `transit-follows-full` | 409 | no | fix-request | `namespace` (the group asked), `followed`, `max` | the mark would make the node follow more space groups than a link's hello names (256), or longer names than it has room for (then without `followed` and `max`): release a space no longer followed |
 | `transit-not-permitted` | 403 | no | fix-local | `uid`, `daemon_uid`, `groups`, `transit_groups` (`, `-separated; empty: none) | the caller is a local user who is neither an operator nor in a transit group |
 
 **Threat note: who may mark, and what a local app then receives.** Only a

@@ -120,10 +120,10 @@ pub use suspect::{
     SuspectMarks, SuspectStore,
 };
 pub use trust_context::{
-    AdvertisedRelay, ContextExplanation, CutRange, CutTip, EnrollmentHint, KeyRole, LinkPolicy,
-    OpenContextError, RevocationCut, SchemaBlob, SchemaFormat, SignedTrustContext,
-    SignedTrustContextError, SigningPair, anchor_fingerprint, context_namespace_of, dryrun_orphans,
-    public_key_digest, signed_region_digest, sync_group,
+    AdvertisedRelay, ContextExplanation, CutRange, CutTip, EnrollmentHint, FOLLOWED_GROUPS_MAX,
+    KeyRole, LinkPolicy, OpenContextError, RevocationCut, SchemaBlob, SchemaFormat,
+    SignedTrustContext, SignedTrustContextError, SigningPair, anchor_fingerprint,
+    context_namespace_of, dryrun_orphans, public_key_digest, signed_region_digest, sync_group,
 };
 pub use trust_schema::{
     NamePattern, PatternComponent, PatternParseError, SchemaGate, SchemaMatch, SchemaRule,

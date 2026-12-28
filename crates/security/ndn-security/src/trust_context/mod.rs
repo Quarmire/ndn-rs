@@ -79,6 +79,11 @@ pub fn sync_group(namespace: &Name) -> Name {
         )))
 }
 
+/// The most groups below their owners' sync groups one device follows at once: what it tells a
+/// relay it uses, and what the relay routes to it. Each costs the relay a route, and a silent one
+/// about a Sync Interest in four minutes.
+pub const FOLLOWED_GROUPS_MAX: usize = 256;
+
 /// Which encoding the schema bytes use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaFormat {
