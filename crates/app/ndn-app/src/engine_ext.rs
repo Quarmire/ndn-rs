@@ -244,6 +244,10 @@ impl Connection for EngineConnection {
         Ok(())
     }
 
+    fn may_pin(&self) {
+        self.engine.set_local_fields(self.face_id, true);
+    }
+
     fn side_frame_max(&self) -> usize {
         self.inner.side_frame_max()
     }
@@ -404,10 +408,7 @@ impl EngineAppExt for ForwarderEngine {
     }
 
     fn app_consumer(&self, cancel: CancellationToken) -> Consumer {
-        let face_id = self.faces().alloc_id();
-        let (face, handle) = InProcFace::new(face_id, APP_FACE_BUFFER);
-        self.add_face(face, cancel);
-        Consumer::from_handle(handle)
+        Consumer::new(self.app_face(cancel).connection)
     }
 
     fn app_face(&self, cancel: CancellationToken) -> AppFace {

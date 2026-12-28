@@ -427,12 +427,15 @@ impl Consumer {
 
     /// Sends an LP `NextHopFaceId` header so the forwarder skips FIB
     /// lookup and uses `face_id` directly. Caller keeps `face_id`
-    /// valid — an unknown id is dropped.
+    /// valid — an unknown id is dropped. Over an embedded engine's connection
+    /// this always holds; a daemon honours it only from a face that management
+    /// allowed LocalFields, and else forwards by its routes.
     pub async fn fetch_on(
         &mut self,
         face_id: ndn_transport::FaceId,
         name: impl Into<Name>,
     ) -> Result<Data, AppError> {
+        self.conn.may_pin();
         let wire = InterestBuilder::new(name)
             .lifetime(DEFAULT_INTEREST_LIFETIME)
             .pin_face(face_id.0)
@@ -447,6 +450,7 @@ impl Consumer {
         face_id: ndn_transport::FaceId,
         builder: InterestBuilder,
     ) -> Result<Data, AppError> {
+        self.conn.may_pin();
         let (wire, timeout) = builder.pin_face(face_id.0).build_with_timeout();
         self.fetch_wire(wire, timeout).await
     }

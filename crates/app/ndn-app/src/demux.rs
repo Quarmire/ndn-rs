@@ -447,6 +447,10 @@ impl Connection for DemuxConnection {
         self.inner.side_frame_max()
     }
 
+    fn may_pin(&self) {
+        self.inner.may_pin();
+    }
+
     fn open_side(&self) {
         self.inner.open_side();
     }

@@ -204,6 +204,13 @@ pub trait Connection: Send + Sync {
         self.send(encode_lp_with_headers(&wire, &headers)).await
     }
 
+    /// Called before an Interest that names the face it goes out of
+    /// ([`Consumer::fetch_on`](crate::Consumer::fetch_on)): a forwarder ignores that from a face
+    /// it didn't allow it (LocalFields), and forwards by its routes. An embedded engine's
+    /// connection has it allowed for its own face. Nothing by default: over a socket the client
+    /// asks management (`faces/update`) itself.
+    fn may_pin(&self) {}
+
     /// The longest side frame (a channel frame: [`ndn_transport::SIDE_MARKER`] first) this
     /// connection carries to its forwarder, `0` for one that carries none (the default).
     fn side_frame_max(&self) -> usize {

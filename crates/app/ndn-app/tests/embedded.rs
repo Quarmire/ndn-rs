@@ -13,8 +13,55 @@ use ndn_packet::Name;
 use ndn_packet::encode::DataBuilder;
 use ndn_transport::FaceId;
 
-use ndn_app::{Consumer, EngineBuilder, Producer};
+use ndn_app::{Consumer, DemuxConnection, EngineAppExt, EngineBuilder, Producer};
 use ndn_engine::EngineConfig;
+use tokio_util::sync::CancellationToken;
+
+/// A fetch over a named face goes there and nowhere else, whatever the routes say.
+#[tokio::test]
+async fn a_fetch_over_a_named_face_ignores_the_routes() {
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .build()
+        .await
+        .expect("engine build");
+    let cancel = CancellationToken::new();
+    let prefix: Name = "/test".parse().unwrap();
+    let mut faces = Vec::new();
+    for (says, routed) in [(&b"routed"[..], true), (b"named", false)] {
+        let app = engine.app_face(cancel.child_token());
+        if routed {
+            engine.fib().add_nexthop(&prefix, app.id, 0);
+        }
+        faces.push(app.id);
+        let producer = Producer::new(app.connection, prefix.clone());
+        tokio::spawn(async move {
+            producer
+                .serve(move |interest, responder| async move {
+                    let wire = DataBuilder::new((*interest.name).clone(), says).build();
+                    responder.respond_bytes(wire).await.ok();
+                })
+                .await
+        });
+    }
+    // A node's fetches go over a connection that sorts the replies.
+    let node = DemuxConnection::new(engine.app_face(cancel.child_token()).connection);
+    for mut consumer in [
+        engine.app_consumer(cancel.child_token()),
+        Consumer::new(node),
+    ] {
+        let said = async |d: Result<ndn_packet::Data, ndn_app::AppError>| {
+            d.unwrap().content().unwrap().clone()
+        };
+        let name = |x: &str| prefix.clone().append(x);
+        assert_eq!(said(consumer.fetch(name("a")).await).await, "routed");
+        assert_eq!(
+            said(consumer.fetch_on(faces[1], name("b")).await).await,
+            "named"
+        );
+    }
+    cancel.cancel();
+    shutdown.shutdown().await;
+}
 
 /// Full end-to-end test: Consumer sends Interest, Producer replies with Data.
 #[tokio::test]
