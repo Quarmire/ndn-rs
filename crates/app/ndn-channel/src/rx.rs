@@ -497,9 +497,7 @@ struct RxState {
     own: Since,
     /// What was replayed by the frames that are not judged, and since the first that shifted.
     replays: VecDeque<Replayed>,
-    /// How many checkpoints this channel may have verified ([`Bucket::for_period`]), and its part
-    /// of the process's.
-    checkpoint_bucket: Bucket,
+    /// What this channel took of its part of the checks the process makes ([`Ceiling`]).
     fair: Bucket,
     /// Messages were dropped for want of their name.
     nameless: bool,
@@ -654,7 +652,6 @@ impl ChannelRx {
                 shifted: false,
                 own: Since::default(),
                 replays: VecDeque::new(),
-                checkpoint_bucket: Bucket::for_period(period),
                 fair: Bucket::fair(),
                 nameless: false,
                 look_at: None,
@@ -989,6 +986,9 @@ impl ChannelRx {
                 stats.replayed.bump();
                 return Delivery::Dropped(Dropped::Replayed);
             }
+            // Datagrams overtake the stream that carries the checkpoints, by any number of
+            // sequences. One is judged by its own signature and what it covers.
+            Replay::TooOld if header.kind == SideKind::Checkpoint => {}
             Replay::TooOld => {
                 stats.too_old.bump();
                 return Delivery::Dropped(Dropped::TooOld);
@@ -1153,9 +1153,6 @@ impl ChannelRx {
         post: &mut Post,
     ) -> Delivery {
         let stats = node.stats;
-        // What was accepted earns the verification of the checkpoints that cover it
-        // ([`Bucket::credit`]): a sender at the rate of its link signs more than two a period.
-        st.checkpoint_bucket.credit(kept.octets);
         let read = kept.at;
         st.verify.offer(kept);
         match st.verify.silence(read) {
@@ -1336,17 +1333,22 @@ impl ChannelRx {
     ) -> (Delivery, Option<u64>) {
         let stats = node.stats;
         stats.checkpoints.bump();
-        // The cost is bounded before it is paid: a channel and the process verify so many a second,
-        // and the rest are dropped here, read by nobody. The checkpoint took its sequence and
-        // opened under the key; nothing is concluded about it.
-        let (ceiling, person) = (&node.rx.ceiling, &self.author.by);
-        if !st.checkpoint_bucket.take(taken.now) || !ceiling.take(taken.now, &mut st.fair, person) {
-            stats.checkpoints_over_rate.bump();
-            return (Delivery::Checkpoint, None);
-        }
         let Ok(record) = Record::decode(plaintext) else {
             return (self.unreadable(node, taken.ingress, post), None);
         };
+        // One that reaches no further than those verified can judge nothing: a copy, which any holder
+        // of the key can seal again, costs no verification. So a channel verifies what its sender
+        // signed, once each, and at most one that is false.
+        if record.hi <= st.verify.reached() {
+            return (Delivery::Checkpoint, None);
+        }
+        // A sender may sign more than this process will verify. The rest are dropped, and nothing is
+        // concluded about them.
+        let (ceiling, person) = (&node.rx.ceiling, &self.author.by);
+        if !ceiling.take(taken.now, &mut st.fair, person) {
+            stats.checkpoints_over_rate.bump();
+            return (Delivery::Checkpoint, None);
+        }
         if !record.verify(self.channel, taken.epoch, self.session.checkpoint_key()) {
             stats.bad_checkpoints.bump();
             let what = "a checkpoint of this channel is not the sender's";

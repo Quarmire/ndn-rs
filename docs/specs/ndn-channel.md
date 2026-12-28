@@ -164,7 +164,7 @@ nobody's: it is treated as a frame that cannot be read (§5, F7).
 | sessions held of one **person**, in one collection and mode | 16 |
 | frames, octets a listener takes with no checkpoint | 4,096 and 4 MiB, then it holds; twice that, and the session ends |
 | runs of replayed sequences not judged yet | 8,192, then the session ends |
-| checkpoints verified | 100/s a channel, 4,000/s in all, divided equally between the persons heard, and a person's part between that person's channels |
+| checkpoints verified | 4,000/s in all, divided equally between the persons heard, and a person's part between that person's channels |
 | octets of frames held | 4 MiB a channel, an equal part of 16 MiB in all |
 | a message | 64 MiB, its path 255 octets |
 | a queue of a stream | 1 MiB; `Latest` also 4,096 paths |
@@ -187,6 +187,9 @@ checkpoint is the sender's signed list of what it sent (channel.md §15.2).
   covers its sequence and does not list it, when a checkpoint begins above it, and when the session
   ends with it unproven. The sequences told are those that were given and are not proven: a
   message proven before is never among them because a false frame named sequences on both sides of it.
+  A checkpoint counts however far datagrams overtook it, and is verified once: one that reaches no
+  further than those verified before is dropped unverified. A true message is taken back only where the
+  checkpoint that lists it did not come, or came over the limit of §4.
 - **F3 A frame that can change how others are read** (a control frame, a message that carries its
   name, a fragment) and is not proven takes with it everything given since it was read. The names are
   forgotten, a message being gathered is dropped, and the sender is asked again. What was taken back

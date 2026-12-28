@@ -155,29 +155,6 @@ fn the_count_holds_at_an_honest_senders_bound_and_ends_at_twice_it() {
     }
 }
 
-/// Two checkpoints a period, a burst of 64, and what an honest sender earns by what it sends.
-#[test]
-fn the_bucket_of_a_channel_lets_an_honest_sender_through() {
-    let t0 = Instant::now();
-    let mut b = Bucket::for_period(ms(20));
-    for _ in 0..CHECKPOINT_BURST as usize {
-        assert!(b.take(t0));
-    }
-    assert!(!b.take(t0));
-    assert!(b.take(t0 + ms(10)), "100 a second");
-    assert!(!b.take(t0 + ms(10)));
-    b.credit(CHECKPOINT_OCTETS);
-    assert!(b.take(t0 + ms(10)), "512 KiB earn one");
-    for _ in 0..CHECKPOINT_FRAMES {
-        b.credit(1);
-    }
-    assert!((b.tokens() - 1.0).abs() < 0.01, "1,024 frames earn one");
-    // A slow sender's bucket still fills four times a second.
-    let mut slow = Bucket::for_period(ms(2_000));
-    while slow.take(t0) {}
-    assert!(slow.take(t0 + ms(250)));
-}
-
 /// Greedy channels take all the verifications of the process: each other channel still has an equal
 /// part, a second and at once.
 #[test]

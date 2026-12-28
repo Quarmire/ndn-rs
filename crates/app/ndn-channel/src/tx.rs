@@ -1008,8 +1008,7 @@ impl TxChannel {
     /// through here.** Outside an `END` and a fragmented message's own (queued with the message),
     /// none is queued while one waits (it lists everything sent by the time it is written). A
     /// checkpoint asked for by the **period's timer or an idle channel** is also not queued within
-    /// half a period of the last queued or written, so those are never closer than half a period
-    /// (the receiver's bucket verifies two a period: [`Bucket::for_period`](super::verify::Bucket::for_period));
+    /// half a period of the last queued or written, so those are never closer than half a period;
     /// one asked for by the **octets or frames written** ([`Why::Octets`]) has no such spacing:
     /// it is due by what was sent, not by the clock, and there is one for each
     /// [`CHECKPOINT_OCTETS`] or [`CHECKPOINT_FRAMES`] written, so the signatures are bounded by

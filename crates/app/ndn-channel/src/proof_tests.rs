@@ -20,7 +20,7 @@ use crate::ring::frame_hash;
 use crate::rt::Instant;
 use crate::rx::{Delivery, Dropped};
 use crate::sessions::EndReason;
-use crate::verify::{CHECKPOINT_BURST, UNCOVERED_FRAMES, UNCOVERED_OCTETS};
+use crate::verify::{UNCOVERED_FRAMES, UNCOVERED_OCTETS};
 use crate::wire::{Bind, ChannelMode};
 
 const D: SideClass = SideClass::Datagram;
@@ -161,8 +161,8 @@ async fn a_renewal_with_another_checkpoint_key_is_refused() {
     assert!(fx.holds_session());
 }
 
-/// Verifying costs, and a holder of the key can seal a genuine checkpoint again for ever: a channel
-/// verifies a burst, then so many a second. What is dropped is no forgery.
+/// Verifying costs, and a holder of the key can seal a genuine checkpoint again for ever: it is
+/// verified once. A copy is no forgery.
 #[tokio::test(start_paused = true)]
 async fn a_checkpoint_sealed_again_and_again_is_not_verified_each_time() {
     let fx = listener(ChannelMode::Latest).await;
@@ -171,13 +171,9 @@ async fn a_checkpoint_sealed_again_and_again_is_not_verified_each_time() {
     for i in 0..400 {
         fx.take(&[&fx.ch.checkpoint(2 + i, 1, 2, &[&one])]).await;
     }
-    let burst = CHECKPOINT_BURST as u64;
-    assert_eq!(fx.stats().checkpoints_verified.get(), burst);
-    assert_eq!(fx.stats().checkpoints_over_rate.get(), 400 - burst);
+    assert_eq!(fx.stats().checkpoints_verified.get(), 1);
+    assert_eq!(fx.stats().checkpoints_over_rate.get(), 0);
     assert!(fx.world.bars.list().is_empty() && fx.holds_session());
-    after(1_100).await;
-    fx.take(&[&fx.ch.checkpoint(1_000, 1, 2, &[&one])]).await;
-    assert_eq!(fx.stats().checkpoints_verified.get(), burst + 1);
 }
 
 // -- Silence, mismatch, the end ----------------------------------------------------------------

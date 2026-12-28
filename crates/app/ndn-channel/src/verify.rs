@@ -26,9 +26,8 @@ use std::time::Duration;
 
 use ndn_packet::Name;
 
-use super::checkpoint::{CHECKPOINT_DEFAULT, Record};
+use super::checkpoint::Record;
 use super::ring::{HASH_LEN, RING_BYTES, RING_FRAMES};
-use super::tx::{CHECKPOINT_FRAMES, CHECKPOINT_OCTETS};
 use crate::FastMap;
 use crate::rt::Instant;
 
@@ -66,15 +65,6 @@ pub(crate) fn unchecked_max(period: Duration) -> Duration {
     (period * 4).max(Duration::from_millis(100))
 }
 
-/// The checkpoints a channel may have verified a second, whatever its period: a channel of a
-/// slow sender (2 s period, one checkpoint a second at most) is never starved by a bucket sized
-/// to it.
-const CHECKPOINTS_FLOOR_PER_SEC: f64 = 4.0;
-
-/// How many checkpoints a channel may have verified in a burst: after congestion on a stream a
-/// relay hands over what it held at once.
-pub(crate) const CHECKPOINT_BURST: f64 = 64.0;
-
 /// The checkpoints a process verifies a second across all its channels, and the burst: each costs a
 /// hash of its list and an Ed25519 verification (about 41 µs), on the one task that reads every
 /// channel's frames (channel.md, 13.12 item 15). 4,000 a second is a sixth of a core.
@@ -108,16 +98,6 @@ impl Bucket {
         }
     }
 
-    /// The bucket of one channel whose sender says it checkpoints every `period`: two checkpoints a
-    /// period (a genuine sender sends one, and one more at an `END` or after idle), at least
-    /// [`CHECKPOINTS_FLOOR_PER_SEC`] a second and at most what a period of [`CHECKPOINT_DEFAULT`]
-    /// needs, however short a one is named, with [`CHECKPOINT_BURST`] in hand.
-    pub(crate) fn for_period(period: Duration) -> Bucket {
-        let per_sec =
-            (2.0 / period.max(CHECKPOINT_DEFAULT).as_secs_f64()).max(CHECKPOINTS_FLOOR_PER_SEC);
-        Bucket::new(per_sec, CHECKPOINT_BURST)
-    }
-
     /// One channel's fair part of the process's ceiling: see [`Ceiling::take`].
     pub(crate) fn fair() -> Bucket {
         Bucket::new(NODE_CHECKPOINTS_PER_SEC, NODE_CHECKPOINT_BURST)
@@ -136,21 +116,6 @@ impl Bucket {
         } else {
             false
         }
-    }
-
-    /// Credit what a frame that opened brought in: an honest sender signs a checkpoint for each
-    /// [`CHECKPOINT_OCTETS`] or [`CHECKPOINT_FRAMES`] it writes (`tx.rs`), so a frame earns the
-    /// larger of its share of the one and of the other, up to the burst. Time refills the bucket
-    /// as well ([`Self::take`]).
-    pub(crate) fn credit(&mut self, octets: usize) {
-        let earned = (octets as f64 / CHECKPOINT_OCTETS as f64).max(1.0 / CHECKPOINT_FRAMES as f64);
-        self.tokens = (self.tokens + earned).min(self.burst);
-    }
-
-    /// The tokens it holds, as of the last [`Self::take`] (no refill is counted).
-    #[cfg(test)]
-    pub(crate) fn tokens(&self) -> f64 {
-        self.tokens
     }
 }
 

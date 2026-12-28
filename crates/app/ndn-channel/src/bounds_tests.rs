@@ -18,7 +18,6 @@ use crate::message::OutMessage;
 use crate::rt::Instant;
 use crate::rx::Delivery;
 use crate::sessions::EndReason;
-use crate::verify::CHECKPOINT_BURST;
 use crate::wire::{Bind, ChannelMode};
 
 const D: SideClass = SideClass::Datagram;
@@ -538,30 +537,43 @@ async fn forgotten_names_come_from_the_next_answer_alone() {
 
 // -- Checkpoints cost -----------------------------------------------------------------------------------
 
-/// A session names its period; however short it is, a channel verifies no more than one of 20 ms
-/// needs.
+/// Datagrams overtake the stream that carries the checkpoints: one that comes far behind them proves
+/// what it lists all the same.
 #[tokio::test(start_paused = true)]
-async fn a_channel_that_names_a_short_period_verifies_no_more_for_it() {
-    let fx = Fx::new(ChannelMode::Latest).await;
-    let mut ch = Forge::new(ChannelMode::Latest, &fx.ch.who);
-    ch.inst = "i2";
-    let mut record = ch.record(1, 3_600);
-    record.ckpt_ms = 1;
-    let answer = ch.answer(&fx.world, record);
-    let hub = &fx.world.hub;
-    hub.install(answer, true, Instant::now()).await.unwrap();
-    let one = ch.data(D, 1, &[named(1, &letter(b'a'), b"x")]);
-    let deliver = |frame: Bytes| hub.deliver(frame, 7, Instant::now());
-    deliver(one.clone()).await;
-    for i in 0..1_000 {
-        for more in 0..2 {
-            deliver(ch.checkpoint(2 + 2 * i + more, 1, 2, &[&one])).await;
+async fn a_checkpoint_that_was_overtaken_proves_what_it_lists() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let (first, later) = (
+        fx.ch.data(D, 1, &[bare(1, b"first")]),
+        fx.ch.data(D, 20_000, &[bare(1, b"later")]),
+    );
+    fx.take(&[&first, &later]).await;
+    assert_eq!(fx.told().last().unwrap(), "/a=later@20000");
+    fx.take(&[&fx.ch.checkpoint(2, 1, 2, &[&first])]).await;
+    fx.take(&[&fx.ch.checkpoint(20_001, 2, 20_001, &[&later])])
+        .await;
+    assert_eq!(fx.told(), Vec::<String>::new());
+}
+
+/// A listener that loses most of a fast sender's messages gets its checkpoints all the same, one for
+/// each 1,024 frames sent: what it was given is proven by them and not taken back.
+#[tokio::test(start_paused = true)]
+async fn a_listener_that_loses_most_keeps_what_was_proven() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let mut lo = 1;
+    let mut told = Vec::new();
+    for _ in 0..1_000 {
+        for _ in 0..2 {
+            let one = fx.ch.data(D, lo, &[bare(1, b"x")]);
+            let hi = lo + 1_024;
+            fx.take(&[&one, &fx.ch.checkpoint(hi, lo, hi, &[&one])])
+                .await;
+            lo = hi + 1;
         }
+        told.extend(fx.told());
         after(1).await;
     }
-    let verified = hub.stats.rx.checkpoints_verified.get();
-    let most = CHECKPOINT_BURST as u64 + 105;
-    assert!(verified <= most, "{verified} in a second");
+    let back = taken_back(&told);
+    assert!(back.is_empty(), "{} of 2,000 taken back", back.len());
 }
 
 // -- What is let go ---------------------------------------------------------------------------------------

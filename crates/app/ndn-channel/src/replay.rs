@@ -13,7 +13,8 @@
 //! past every genuine frame still to come, and the silence rule ends the session at 3 s. A
 //! checkpoint is judged by its own signature and by no silence, so it does not move the window: one
 //! of the sender's, sealed again far ahead, would silence it for good. A copy of it is read again,
-//! which changes nothing and is metered.
+//! which changes nothing and costs no verification. For the same reason one below the window is read
+//! ([`Replay::TooOld`]): datagrams overtake the stream it comes on.
 //!
 //! No clock is read.
 
