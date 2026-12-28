@@ -9,7 +9,10 @@ use bytes::Bytes;
 use ndn_config::{ControlParameters, ControlResponse};
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::InProcFace;
-use ndn_mgmt::{MgmtHandles, mount_management};
+use ndn_mgmt::{
+    FaceProvisioner, MgmtHandles, ProvisionError, ProvisionRequest, ProvisionedFace,
+    mount_management,
+};
 use ndn_packet::{Name, encode::InterestBuilder};
 use ndn_transport::{BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FaceId};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +27,10 @@ struct TestEnv {
 }
 
 async fn setup() -> TestEnv {
+    setup_with(Vec::new()).await
+}
+
+async fn setup_with(face_provisioners: Vec<Arc<dyn FaceProvisioner>>) -> TestEnv {
     let (app_face, app_handle) = InProcFace::new(APP_FACE_ID, 64);
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
         .face(app_face)
@@ -34,7 +41,7 @@ async fn setup() -> TestEnv {
     let cancel = CancellationToken::new();
     let mgmt_handles = MgmtHandles {
         extra_modules: Vec::new(),
-        face_provisioners: Vec::new(),
+        face_provisioners,
         control_surfaces: Vec::new(),
         events: Default::default(),
         security_is_ephemeral: true,
@@ -191,6 +198,44 @@ async fn faces_create_idempotent_records_partial_failures() {
         "mtu refusal must appear in partial_failures: {failures:?}",
     );
 
+    env.cancel.cancel();
+}
+
+/// Refuses what is asked for by the last word of the URI.
+struct Refuses;
+
+#[async_trait::async_trait]
+impl FaceProvisioner for Refuses {
+    fn handles(&self, uri: &str) -> bool {
+        uri.starts_with("shm://")
+    }
+
+    async fn provision(
+        &self,
+        req: ProvisionRequest<'_>,
+    ) -> Result<ProvisionedFace, ProvisionError> {
+        Err(match req.uri {
+            "shm://taken" => ProvisionError::Taken("you have one".into()),
+            _ => ProvisionError::Full("close a program".into()),
+        })
+    }
+}
+
+/// A provisioner's refusal says which: the requester has one (409), or a limit is reached (429).
+#[tokio::test]
+async fn faces_create_says_why_a_provisioner_makes_no_face() {
+    let env = setup_with(vec![Arc::new(Refuses)]).await;
+    for (uri, code, text) in [
+        ("shm://taken", 409, "you have one"),
+        ("shm://full", 429, "close a program"),
+    ] {
+        let params = ControlParameters {
+            uri: Some(uri.to_owned()),
+            ..Default::default()
+        };
+        let got = dispatch(&env, b"create", &params).await;
+        assert_eq!((got.status_code, got.status_text.as_str()), (code, text));
+    }
     env.cancel.cancel();
 }
 

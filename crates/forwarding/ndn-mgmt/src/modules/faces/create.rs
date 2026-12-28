@@ -93,6 +93,8 @@ pub(super) async fn faces_create(
                 Err(crate::ProvisionError::BadParams(m)) => {
                     ControlResponse::error(status::BAD_PARAMS, m)
                 }
+                Err(crate::ProvisionError::Taken(m)) => ControlResponse::error(status::CONFLICT, m),
+                Err(crate::ProvisionError::Full(m)) => ControlResponse::error(status::TOO_MANY, m),
                 Err(crate::ProvisionError::Server(m)) => {
                     ControlResponse::error(status::SERVER_ERROR, m)
                 }

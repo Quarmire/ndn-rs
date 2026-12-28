@@ -29,6 +29,10 @@ pub struct ProvisionedFace {
 pub enum ProvisionError {
     /// Malformed client input → `400 BAD_PARAMS`.
     BadParams(String),
+    /// The requester has already what it asks for, and may have one → `409 CONFLICT`.
+    Taken(String),
+    /// A limit is reached → `429 TOO_MANY`.
+    Full(String),
     /// Backend / dialing failure → `500 SERVER_ERROR`.
     Server(String),
 }

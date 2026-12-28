@@ -229,6 +229,8 @@ impl MgmtClient {
     /// minted control token (ndn-rs `shm://` Option-A bootstrap). The router
     /// uses the token to gate the fd handoff on the derived control socket; the
     /// caller then connects to `control_socket_path(token)` to receive the fds.
+    /// The parameters go in ApplicationParameters: a name is logged and shown,
+    /// and the token must be neither.
     pub async fn face_create_shm(
         &self,
         uri: &str,
@@ -241,7 +243,10 @@ impl MgmtClient {
             shm_control_token: Some(token),
             ..Default::default()
         };
-        self.command(module::FACES, verb::CREATE, &params).await
+        let name = dataset_name(module::FACES, verb::CREATE);
+        let command =
+            build_signed_interest_with_lifetime(&self.signing, name, None, Some(params.encode()));
+        command_answer(self.send_raw(command.await?).await?)
     }
 
     /// Destroy a face: `faces/destroy`.
@@ -1470,16 +1475,7 @@ impl MgmtClient {
         params: &ControlParameters,
     ) -> Result<ControlParameters, ForwarderError> {
         let name = command_name(module_name, verb_name, params);
-        let resp = self.send_interest(name).await?;
-
-        if !resp.is_ok() {
-            return Err(ForwarderError::Command {
-                code: resp.status_code,
-                text: resp.status_text,
-            });
-        }
-
-        Ok(resp.body.unwrap_or_default())
+        command_answer(self.send_interest(name).await?)
     }
 
     /// Send a dataset Interest and return raw content bytes.
@@ -1629,6 +1625,17 @@ impl MgmtClient {
         let content = self.whole_content(data, None).await?;
         ControlResponse::decode(content).map_err(|_| ForwarderError::MalformedResponse)
     }
+}
+
+/// The parameters a command was answered with; a non-OK answer is [`ForwarderError::Command`].
+fn command_answer(resp: ControlResponse) -> Result<ControlParameters, ForwarderError> {
+    if !resp.is_ok() {
+        return Err(ForwarderError::Command {
+            code: resp.status_code,
+            text: resp.status_text,
+        });
+    }
+    Ok(resp.body.unwrap_or_default())
 }
 
 /// `…/v=<n>` when `name` is segment 0 of a dataset version

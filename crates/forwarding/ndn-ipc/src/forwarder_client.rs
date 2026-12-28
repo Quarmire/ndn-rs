@@ -51,6 +51,9 @@ pub enum ForwarderError {
     /// text so this core crate need not know the data plane's error type.
     #[error("data-plane error: {0}")]
     DataPlane(String),
+    /// [`ForwarderClient::require_shm`]: there is no shared memory, and what to do.
+    #[error("no shared memory with the forwarder: {0}")]
+    NoSharedMemory(String),
 }
 
 /// A pluggable client-side data plane for a [`ForwarderClient`].
@@ -202,8 +205,7 @@ impl ForwarderClient {
         face_socket: impl AsRef<Path>,
         mtu: Option<usize>,
     ) -> Result<Self, ForwarderError> {
-        let auto_name = format!("app-{}-{}", std::process::id(), next_shm_id());
-        Self::connect_with_name(face_socket, Some(&auto_name), mtu).await
+        Self::connect_with_name(face_socket, Some(&auto_shm_name()), mtu).await
     }
 
     /// Connect using only the Unix socket for data (no SHM attempt).
@@ -225,22 +227,48 @@ impl ForwarderClient {
         let control = Arc::new(ndn_face::local::ipc_face_connect(FaceId(0), &path).await?);
         let mut client = Self::over_control(control);
 
-        if let (Some(name), Some(factory)) = (shm_name, data_plane_factory()) {
-            match factory
-                .connect(&client.mgmt, name, mtu, client.cancel.child_token())
-                .await
-            {
-                Ok(dp) => {
-                    // The control face now carries management only.
-                    client.mux.discard_data();
-                    client.transport = DataTransport::External(dp);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "data-plane setup failed, falling back to Unix");
-                }
-            }
+        if let (Some(name), Some(factory)) = (shm_name, data_plane_factory())
+            && let Err(e) = client.attach(factory, name, mtu).await
+        {
+            tracing::warn!(error = %e, "data-plane setup failed, falling back to Unix");
         }
         Ok(client)
+    }
+
+    /// This client with the shared-memory data plane, or
+    /// [`NoSharedMemory`](ForwarderError::NoSharedMemory) with why there is none: never the socket
+    /// instead.
+    pub async fn require_shm(mut self) -> Result<Self, ForwarderError> {
+        if self.is_shm() {
+            return Ok(self);
+        }
+        let factory = data_plane_factory().ok_or_else(|| {
+            ForwarderError::NoSharedMemory(
+                "this program did not set it up: call ndn_ipc_shm::install() once when it starts"
+                    .into(),
+            )
+        })?;
+        match self.attach(factory, &auto_shm_name(), None).await {
+            Ok(()) => Ok(self),
+            // What the forwarder says is meant for the reader; its code is not.
+            Err(ForwarderError::Command { text, .. }) => Err(ForwarderError::NoSharedMemory(text)),
+            Err(e) => Err(ForwarderError::NoSharedMemory(e.to_string())),
+        }
+    }
+
+    /// Send and receive over the data plane `factory` makes from here on.
+    async fn attach(
+        &mut self,
+        factory: &dyn DataPlaneFactory,
+        name: &str,
+        mtu: Option<usize>,
+    ) -> Result<(), ForwarderError> {
+        let cancel = self.cancel.child_token();
+        let plane = factory.connect(&self.mgmt, name, mtu, cancel).await?;
+        // The control face now carries management only.
+        self.mux.discard_data();
+        self.transport = DataTransport::External(plane);
+        Ok(())
     }
 
     /// A Unix-data-plane client over `control`, read only by its [`FaceMux`].
@@ -501,9 +529,11 @@ impl Drop for ForwarderClient {
     }
 }
 
-fn next_shm_id() -> u32 {
+/// A name for a shared-memory face of this process, no two the same.
+fn auto_shm_name() -> String {
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("app-{}-{n}", std::process::id())
 }
 
 /// Unwraps an LPv2 `Fragment` and discards LP headers; passes
