@@ -108,6 +108,7 @@ use tracing::warn;
 
 mod hold;
 pub use hold::LOCAL_HOLD_MAX;
+pub(crate) use hold::Waits;
 
 /// The clock a [`SideTable`] reads: monotonic nanoseconds ([`SideTable::new`] builds it from the
 /// engine runtime's `Now::now`, not the wall clock).
@@ -652,8 +653,6 @@ struct FaceEntry {
     stream_lossy_until: AtomicU64,
     /// How many times in a row the face held a stream lane for the bound.
     stream_strikes: AtomicU32,
-    /// What the face held up, if it is a program of this device ([`LOCAL_HOLD_MAX`]).
-    account: hold::Account,
     /// The face is a ring's reader face bound by [`SideTable::bind_ring`], and the id it is
     /// bound to: the only id its frames may carry.
     ring_bound: AtomicBool,
@@ -687,7 +686,6 @@ impl FaceEntry {
             strikes: Mutex::new(Strikes::default()),
             stream_lossy_until: AtomicU64::new(0),
             stream_strikes: AtomicU32::new(0),
-            account: hold::Account::default(),
             ring_bound: AtomicBool::new(false),
             ring_id: AtomicU64::new(0),
             unflushed: AtomicBool::new(false),

@@ -86,6 +86,8 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
     } = lane;
     // Frames of a ring were handed to sinks since the last flush, and how many in this pass.
     let (mut flush_due, mut pass) = (false, 0u32);
+    // How long it waited for programs of this device, across frames.
+    let mut waits = crate::side::Waits::default();
     loop {
         let recv = face.recv_side_stream();
         tokio::pin!(recv);
@@ -135,8 +137,8 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
             side.ring_wait(face_id, &face_table, true);
             let mut noted = runtime.now();
             let (mut yields, mut sleeps, mut waited) = (0u32, 0u32, Duration::ZERO);
-            // The time a program of this device is waited for is counted across frames.
-            let mut hold = side.hold(face_id, &frame, &face_table);
+            side.wait(&mut waits);
+            side.look(&mut waits, face_id, &frame, &face_table);
             loop {
                 if yields < LANE_YIELDS {
                     yields += 1;
@@ -153,7 +155,7 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
                 }
                 let room = side.stream_room(face_id, &frame, &face_table);
                 if room || sleeps > 0 {
-                    side.look(&mut hold, face_id, &frame, &face_table);
+                    side.look(&mut waits, face_id, &frame, &face_table);
                 }
                 if room {
                     break;
@@ -167,6 +169,7 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
                     noted = runtime.now();
                 }
             }
+            waits.over();
             side.ring_wait(face_id, &face_table, false);
         }
         let outcome = side.on_frame(face_id, frame, &face_table);

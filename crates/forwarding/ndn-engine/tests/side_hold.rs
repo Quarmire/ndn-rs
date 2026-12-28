@@ -82,7 +82,7 @@ impl World {
         }
     }
 
-    /// Whoever waits for a sink looked again, all of a look after this was called.
+    /// Whoever waits for a sink looked again, all of a look after this was called, or nobody waits.
     async fn looked(&self) {
         let given_up = self.stats().stream_demoted;
         let looks = || -> u32 {
@@ -95,7 +95,9 @@ impl World {
         let before = looks();
         for _ in 0..2_000 {
             // Some may belong to a look that had begun.
-            if looks() >= before + 8 || self.stats().stream_demoted > given_up {
+            let s = self.stats();
+            let waits = s.stream_held > s.frames_in;
+            if looks() >= before + 8 || s.stream_demoted > given_up || !waits {
                 return;
             }
             tokio::time::sleep(Duration::from_micros(500)).await;
@@ -213,6 +215,65 @@ async fn two_senders_that_wait_for_one_program_count_its_time_once() {
     w.pass(Duration::from_millis(700)).await;
     w.until("both frames go on", |s| s.frames_in == 2).await;
     assert_eq!(w.stats().stream_demoted, 1, "{:?}", w.stats());
+}
+
+/// A program that goes on taking the frames of one sender has still no room for the other's.
+#[tokio::test]
+async fn what_a_program_takes_from_one_sender_does_not_excuse_it_to_another() {
+    let w = world(2, &[FaceKind::Shm]).await;
+    let app = &w.sinks[0];
+    app.log.full.store(true, Ordering::Relaxed);
+    app.log.only.store(1, Ordering::Relaxed);
+    w.sources[1].inject_stream(stream(FaceId(2)));
+    w.until("the other's frame is held", |s| s.stream_held == 1)
+        .await;
+    let mut taken = 0;
+    // A frame of the first each 120 ms, which it has room for when it waited half of that.
+    while w.stats().stream_demoted == 0 && taken < 24 {
+        app.log.full.store(true, Ordering::Relaxed);
+        w.sources[0].inject_stream(stream(FaceId(1)));
+        w.until("its next frame is held", |s| s.stream_held == taken + 2)
+            .await;
+        w.looked().await;
+        w.rt.advance(Duration::from_millis(60));
+        w.looked().await;
+        app.log.full.store(false, Ordering::Relaxed);
+        taken += 1;
+        w.until("it is given that", |s| {
+            s.frames_in >= taken || s.stream_demoted > 0
+        })
+        .await;
+        w.rt.advance(Duration::from_millis(60));
+        w.looked().await;
+    }
+    let s = w.stats();
+    assert_eq!((s.stream_stalled, s.stream_demoted), (0, 1), "{s:?}");
+    assert!(taken > 10, "not before its time: {taken}");
+}
+
+/// Two programs that have no room by turns hold up the frame as one that never has: each is counted
+/// its time, and once one is given up the frame goes on when the other has room.
+#[tokio::test]
+async fn programs_that_have_no_room_by_turns_do_not_excuse_each_other() {
+    let w = world(1, &[FaceKind::Shm, FaceKind::Shm]).await;
+    w.sinks[0].log.full.store(true, Ordering::Relaxed);
+    w.sources[0].inject_stream(stream(FaceId(1)));
+    w.until("the frame is held", |s| s.stream_held == 1).await;
+    w.looked().await;
+    for turn in 0..90 {
+        w.rt.advance(Duration::from_millis(50));
+        w.looked().await;
+        // The next is full before the other has room, so the frame finds no gap.
+        let [first, next] = [turn % 2, (turn + 1) % 2];
+        w.sinks[next].log.full.store(true, Ordering::Relaxed);
+        w.sinks[first].log.full.store(false, Ordering::Relaxed);
+        if w.stats().frames_in > 0 {
+            break;
+        }
+    }
+    let s = w.stats();
+    let told = (s.frames_in, s.stream_stalled, s.stream_demoted);
+    assert_eq!(told, (1, 0, 1), "{s:?}");
 }
 
 #[tokio::test]

@@ -3,16 +3,18 @@
 //! A face's stream lane waits, before it hands on a frame, until every sink of the frame's route has
 //! room. A link is waited for up to [`STREAM_HOLD_MAX`](super::STREAM_HOLD_MAX) a frame. A program of
 //! this device is not: while a lane waits, the sender's other listeners hear nothing, its proofs
-//! among it, and give it up after 3 s. So the time a program was waited for is **counted across
-//! frames**, and at [`LOCAL_HOLD_MAX`] the lane stops waiting for it as for any sink that held it for
-//! too long.
+//! among it, and give it up after 3 s. So each lane **counts across frames** how long it waited for
+//! each program, and at [`LOCAL_HOLD_MAX`] stops waiting for it as for any sink that held it for too
+//! long.
 //!
-//! * *Booked:* at each look of a waiting lane, the time since its last look, to each program that had
-//!   no room then. Two lanes that wait for one program at once count its time once.
-//! * *Given back:* a little for each frame it takes, so that one that keeps taking them is waited
-//!   for however long; and the time in which nobody waited for it.
+//! * *Counted:* at each look, the time since the last one, to each program that had no room then.
+//! * *Given back:* when the frame has gone on, a little to each program it waited for, so that one
+//!   that keeps taking them is waited for however long; and the time between two frames that waited.
+//!
+//! What a lane counts is its own: whatever the program takes from others, and whoever sends to it,
+//! changes nothing of it.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,99 +24,103 @@ use tracing::warn;
 
 use super::{FaceEntry, SideTable, bump, ns};
 
-/// How long a program of this device may hold up others, in all, before the lanes that feed it stop
-/// waiting for it ([`STREAM_LOSSY_BASE`](super::STREAM_LOSSY_BASE) says for how long). Below the 3 s
+/// How long a program of this device may hold up a sender's other listeners, in all, before nobody
+/// waits for it ([`STREAM_LOSSY_BASE`](super::STREAM_LOSSY_BASE) says for how long). Below the 3 s
 /// after which a listener gives up a sender whose proofs do not come.
 pub const LOCAL_HOLD_MAX: Duration = Duration::from_secs(2);
 
-/// What a program is given back for a frame it takes: with this, one that takes 16 a second is
-/// waited for as long as it likes.
+/// The most a program is given back for a frame it takes: with this, one that takes 16 a second of
+/// a lane is waited for as long as it likes.
 const CREDIT: Duration = LOCAL_HOLD_MAX.checked_div(32).expect("not by zero");
 
-/// The most that one look books: who was not run itself blames nobody for it.
+/// The most that one look counts: who was not run itself blames nobody for it.
 const LOOK_MAX: Duration = Duration::from_millis(250);
 
-/// What a program held up.
+/// How long one lane waited for programs of this device (times in ns, of the table's clock).
 #[derive(Default)]
-pub(super) struct Account(Mutex<Held>);
-
-#[derive(Default)]
-struct Held {
-    /// In all, less what it was given back (ns).
-    waited: u64,
-    /// Until when that is booked (the table's clock).
-    until: u64,
-}
-
-/// One frame's wait, at the lane that waits.
-pub(crate) struct Hold {
-    /// The programs that had no room at the last look.
-    waited_for: Vec<(FaceId, Arc<FaceEntry>)>,
-    /// When that was.
+pub(crate) struct Waits {
+    programs: Vec<Waited>,
+    /// The last look, or when the last frame that waited went on.
     looked: u64,
 }
 
-impl Held {
-    fn book(&mut self, since: u64, now: u64) {
-        let waited = now.saturating_sub(since.max(self.until));
-        self.waited += waited.min(ns(LOOK_MAX));
-        self.until = self.until.max(now);
-    }
+/// How long it waited for one program.
+struct Waited {
+    face: FaceId,
+    entry: Arc<FaceEntry>,
+    /// In all, less what was given back.
+    all: u64,
+    /// For the frame that waits now.
+    frame: u64,
+    /// It had no room at the last look.
+    full: bool,
+}
 
-    fn give_back(&mut self, time: u64) {
-        self.waited = self.waited.saturating_sub(time);
+impl Waits {
+    /// The frame that waited goes on.
+    pub(crate) fn over(&mut self) {
+        for program in &mut self.programs {
+            program.all -= std::mem::take(&mut program.frame).min(ns(CREDIT));
+            program.full = false;
+        }
     }
 }
 
 impl SideTable {
-    /// `frame`, which came over `from`'s channel stream, begins to wait for room.
-    pub(crate) fn hold(&self, from: FaceId, frame: &Bytes, faces: &FaceTable) -> Hold {
-        let mut hold = Hold {
-            waited_for: Vec::new(),
-            looked: self.now(),
-        };
-        self.look(&mut hold, from, frame, faces);
-        hold
+    /// A frame begins to wait for room: [`look`](Self::look) follows.
+    pub(crate) fn wait(&self, waits: &mut Waits) {
+        let now = self.now();
+        let between = now.saturating_sub(waits.looked);
+        waits.programs.retain_mut(|program| {
+            program.all = program.all.saturating_sub(between);
+            program.all > 0
+        });
+        waits.looked = now;
     }
 
-    /// `frame` waited since the last look of `hold`: book that, and stop waiting for each program
-    /// that held up others for too long.
-    pub(crate) fn look(&self, hold: &mut Hold, from: FaceId, frame: &Bytes, faces: &FaceTable) {
+    /// `frame`, which came over `from`'s channel stream, waits: count the time since the last look,
+    /// and give up each program that held it up for too long.
+    pub(crate) fn look(&self, waits: &mut Waits, from: FaceId, frame: &Bytes, faces: &FaceTable) {
         let now = self.now();
-        let waited_for = self.full_programs(from, frame, faces, now);
-        let still = |face: &FaceId| waited_for.iter().any(|(id, _)| id == face);
-        for (face, entry) in &hold.waited_for {
-            let mut held = entry.account.0.lock().unwrap();
-            held.book(hold.looked, now);
-            if !still(face) {
-                held.give_back(ns(CREDIT));
-            } else if held.waited >= ns(LOCAL_HOLD_MAX) {
-                held.waited = 0;
-                drop(held);
-                let penalty = entry.demote_stream(now);
-                bump(&self.counters.stream_demoted);
-                warn!(
-                    target: "ndn_engine::side",
-                    source = %from,
-                    sink = %face,
-                    penalty_s = penalty.as_secs(),
-                    "a program of this device held up the stream frames of others for {} s in all: \
-                     it loses those it has no room for, without anybody waiting for it, for {} s",
-                    LOCAL_HOLD_MAX.as_secs(),
-                    penalty.as_secs()
-                );
+        let waited = now.saturating_sub(waits.looked).min(ns(LOOK_MAX));
+        waits.looked = now;
+        for program in &mut waits.programs {
+            if std::mem::take(&mut program.full) {
+                program.all += waited;
+                program.frame += waited;
             }
         }
-        for (face, entry) in &waited_for {
-            if !hold.waited_for.iter().any(|(id, _)| id == face) {
-                let mut held = entry.account.0.lock().unwrap();
-                let nobody_waited = now.saturating_sub(held.until);
-                held.give_back(nobody_waited);
-                held.until = held.until.max(now);
+        for (face, entry) in self.full_programs(from, frame, faces, now) {
+            let at = waits.programs.iter().position(|p| p.face == face);
+            let at = at.unwrap_or_else(|| {
+                waits.programs.push(Waited {
+                    face,
+                    entry,
+                    all: 0,
+                    frame: 0,
+                    full: true,
+                });
+                waits.programs.len() - 1
+            });
+            let program = &mut waits.programs[at];
+            if program.all < ns(LOCAL_HOLD_MAX) {
+                program.full = true;
+                continue;
             }
+            (program.all, program.frame, program.full) = (0, 0, false);
+            let penalty = program.entry.demote_stream(now);
+            bump(&self.counters.stream_demoted);
+            warn!(
+                target: "ndn_engine::side",
+                source = %from,
+                sink = %face,
+                penalty_s = penalty.as_secs(),
+                "a program of this device held up the stream frames of others for {} s in all: it \
+                 loses those it has no room for, without anybody waiting for it, for {} s",
+                LOCAL_HOLD_MAX.as_secs(),
+                penalty.as_secs()
+            );
         }
-        hold.waited_for = waited_for;
-        hold.looked = now;
     }
 
     /// The programs of this device `frame` has to wait for now.
