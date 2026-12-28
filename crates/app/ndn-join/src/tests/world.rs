@@ -945,7 +945,8 @@ impl Dev {
     pub(crate) async fn restart_with(self, kept: Kept, cfg: Config) -> Dev {
         let (hub, run) = (Arc::clone(&self.hub), self.run + 1);
         self.life.die_after(0);
-        self.notices.close().await.unwrap();
+        // It stops everything, and then says so if the disk failed before.
+        let _ = self.notices.close().await;
         drop(self);
         Dev::open(&hub, kept, run, cfg).await.unwrap()
     }

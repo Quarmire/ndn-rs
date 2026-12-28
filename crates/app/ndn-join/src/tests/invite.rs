@@ -1225,7 +1225,8 @@ async fn ji10_a_host_that_doesn_t_answer_holds_up_nothing() {
     let r = laptop.joins.close_code(&codes[2].id).await;
     assert_reason(r, FixLocal, 1);
     assert_eq!(state(&laptop, &codes[2]), CodeState::Open);
-    laptop.fail_sync(false);
+    // It is trusted again once it was opened anew.
+    let laptop = laptop.restart().await;
     erin.is_let_in(&laptop).await;
 }
 
