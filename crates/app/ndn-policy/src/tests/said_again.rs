@@ -5,7 +5,7 @@ use ndn_packet::Name;
 
 use super::n;
 use super::world::*;
-use crate::{Caps, Changed, PolicyId};
+use crate::{Caps, Changed, PolicyBody, PolicyId};
 
 /// `O`'s collection in which Bob, Carol and Alice write; what Mallory writes there doesn't count,
 /// as what a removed device wrote.
@@ -24,13 +24,23 @@ const ALICE: usize = 2;
 const LOST: usize = 3;
 
 async fn by() -> By {
-    set_clock(1_000);
     let pp = people();
+    let writers = body(&[&pp.bob, &pp.carol, &pp.alice]);
+    of(pp, writers).await
+}
+
+/// The same with everybody a writer.
+async fn by_all_four() -> By {
+    let pp = people();
+    let writers = body(&[&pp.bob, &pp.carol, &pp.alice, &pp.mallory]);
+    of(pp, writers).await
+}
+
+async fn of(pp: People, writers: PolicyBody) -> By {
+    set_clock(1_000);
     let owner = Device::new(&pp, &pp.k2).await;
     let o = oid(&n("/o"), "photos");
-    let (p, pv) = owner
-        .create(&o, body(&[&pp.bob, &pp.carol, &pp.alice]))
-        .await;
+    let (p, pv) = owner.create(&o, writers).await;
     let d = Device::new(&pp, &pp.k3).await;
     d.take(&[owner.wire(pv.name())]).await;
     let pens = [
@@ -258,6 +268,132 @@ async fn by3_a_walk_has_an_end() {
     };
     assert_eq!(within(100).await, Some(last));
     assert_eq!(within(60).await, None);
+}
+
+/// What stands of the object: each value, and whose it is shown to be.
+async fn shown(w: &By) -> Vec<(String, Name)> {
+    let mut out = Vec::new();
+    for head in w.d.policy.heads(&w.p, &w.o.pid()).await.unwrap().all {
+        let wire = w.d.wire(head.name());
+        let value = ndn_object::envelope(&wire).unwrap().inline.unwrap();
+        let said = w.d.policy.said_again(&w.p, &head).await.unwrap();
+        let by = said.map_or_else(|| head.writer(), |(of, _)| of.writer());
+        out.push((String::from_utf8(value.to_vec()).unwrap(), by));
+    }
+    out.sort();
+    out
+}
+
+/// Alice's device joins what the loss of `who` tears, and then they are lost.
+async fn loses(w: &By, who: &[usize]) {
+    let keys = who.iter().map(|i| w.pens[*i].key.digest()).collect();
+    for torn in w.d.policy.torn(&w.p, &keys).await.unwrap() {
+        let Some(anew) = torn.anew() else { continue };
+        let wire = w.d.wire(anew.of.name());
+        let value = ndn_object::envelope(&wire).unwrap().inline.unwrap();
+        let mut before: Option<VersionName> = None;
+        for row in anew.rows {
+            assert!((1..=8).contains(&row.len()));
+            let parents = row.into_iter().map(|q| q.or(before.clone()).unwrap());
+            let (v, wire) = w.pens[ALICE]
+                .put(&w.pv, &w.o, anew.kind, parents.collect(), 1, &value)
+                .await;
+            w.d.take(&[wire]).await;
+            before = Some(v);
+        }
+    }
+    for i in who {
+        let key = &w.pens[*i].key;
+        w.d.adopt(revoking(w.pp.root_of(key), 2, key, &[]));
+    }
+    w.d.policy.refresh().await.unwrap();
+}
+
+/// sr11: whatever several people wrote over one another, after one of them, then another, or
+/// both at once are lost, the same values stand as before, one for one; and whoever is not lost
+/// is shown as before, too.
+#[tokio::test]
+async fn sr11_what_stood_stands_after_a_loss() {
+    const OTHER: usize = LOST;
+    // A history: who wrote over which earlier ones. First those of the plan's table.
+    let mut all: Vec<Vec<(usize, Vec<usize>)>> = vec![
+        vec![(OTHER, vec![]), (BOB, vec![0])],
+        vec![
+            (CAROL, vec![]),
+            (BOB, vec![0]),
+            (BOB, vec![1]),
+            (OTHER, vec![2]),
+            (BOB, vec![3]),
+        ],
+        vec![(OTHER, vec![]), (BOB, vec![0]), (CAROL, vec![1])],
+        vec![(OTHER, vec![]), (BOB, vec![0]), (OTHER, vec![1])],
+        vec![(OTHER, vec![]), (BOB, vec![0]), (OTHER, vec![0])],
+    ];
+    // Thirty turns between somebody lost and somebody who isn't.
+    let turns = |i: usize| {
+        (
+            if i % 2 == 0 { OTHER } else { BOB },
+            Vec::from_iter(i.checked_sub(1)),
+        )
+    };
+    all.push((0..60).map(turns).collect());
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut roll = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % n).unwrap()
+    };
+    for _ in 0..40 {
+        let len = 3 + roll(12);
+        let mut one = Vec::new();
+        for i in 0..len {
+            let named = if i == 0 { 0 } else { roll(3) };
+            let on: Vec<usize> = (0..named).map(|_| roll(i as u64)).collect();
+            one.push((roll(4), on));
+        }
+        all.push(one);
+    }
+    for (n, history) in all.iter().enumerate() {
+        for losses in [
+            vec![vec![BOB]],
+            vec![vec![BOB, CAROL]],
+            vec![vec![BOB], vec![CAROL]],
+        ] {
+            let w = by_all_four().await;
+            let mut made: Vec<VersionName> = Vec::new();
+            for (i, (who, on)) in history.iter().enumerate() {
+                let mut on: Vec<VersionName> = on.iter().map(|j| made[*j].clone()).collect();
+                on.sort();
+                on.dedup();
+                let pen = &w.pens[*who];
+                let value = format!("v{i}");
+                let put = pen.put(&w.pv, &w.o, KIND_DATA_MIN, on, 1, value.as_bytes());
+                let (v, wire) = put.await;
+                w.d.take(&[wire]).await;
+                made.push(v);
+            }
+            let before = shown(&w).await;
+            for who in &losses {
+                loses(&w, who).await;
+            }
+            let lost: Vec<Name> = (losses.iter().flatten())
+                .map(|i| w.pens[*i].key.person())
+                .collect();
+            let alice = w.pens[ALICE].key.person();
+            let expected: Vec<(String, Name)> = (before.into_iter())
+                .map(|(value, by)| match lost.contains(&by) {
+                    true => (value, alice.clone()),
+                    false => (value, by),
+                })
+                .collect();
+            assert_eq!(
+                shown(&w).await,
+                expected,
+                "{n}: {history:?}, losing {losses:?}"
+            );
+        }
+    }
 }
 
 /// by6: a version of another collection is nobody's word here.

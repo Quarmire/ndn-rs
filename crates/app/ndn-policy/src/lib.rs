@@ -28,6 +28,7 @@ pub use policy::{
     Admitted, Fetching, MayAnnounce, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted,
 };
 pub use revocation::{ContextRevocations, Manifest, MarkRevocations, Revocation, RevocationSource};
+pub use said_again::{Anew, Torn};
 pub use trust::{Signer, Trust, TrustVerdict, ValidatorTrust};
 pub use wire::{
     Checkpoint, Cut, FromPos, Keep, PolicyBody, PolicyId, Readmit, Removal, Tip, Unknown,

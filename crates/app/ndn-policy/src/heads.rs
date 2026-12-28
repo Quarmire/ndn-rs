@@ -154,6 +154,11 @@ impl HeadSet {
         self.valid.contains_key(name)
     }
 
+    /// Every version that counts, and what it names.
+    pub(crate) fn counting(&self) -> impl Iterator<Item = (&Name, &BTreeSet<Name>)> {
+        self.valid.iter().map(|(name, m)| (name, &m.parents))
+    }
+
     /// Every head.
     pub(crate) fn standing(&self) -> impl Iterator<Item = &Name> {
         self.heads.iter().map(|(_, name)| name)

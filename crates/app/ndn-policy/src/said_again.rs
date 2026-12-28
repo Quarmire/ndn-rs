@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN, VersionName};
+use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN, PARENTS_MAX, VersionName};
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 
@@ -150,6 +150,65 @@ impl Walk<'_> {
     }
 }
 
+/// A head that will stand no more, or beside older values, once what some keys signed counts no
+/// more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Torn {
+    pub head: VersionName,
+    /// One of the keys signed it.
+    pub lost: bool,
+    /// The version it says again, if it is shown as that one's writer's and none of the keys
+    /// signed that.
+    pub again: Option<VersionName>,
+    /// What it was built on that would stand again.
+    pub beneath: Vec<VersionName>,
+}
+
+/// What to sign in place of a [`Torn`] head, so that afterwards the same stands as before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Anew {
+    pub kind: u64,
+    /// The version whose value it has.
+    pub of: VersionName,
+    /// The parents of each version, one after the other; `None` is the one before.
+    pub rows: Vec<Vec<Option<VersionName>>>,
+}
+
+impl Torn {
+    /// `None`: what stood last stands again by itself.
+    pub fn anew(&self) -> Option<Anew> {
+        let mut rest = self.beneath.clone();
+        let (kind, of, lead) = match (&self.again, self.lost) {
+            (None, true) => {
+                // The head itself comes last: what is before it in a row stands meanwhile.
+                rest.push(self.head.clone());
+                (KIND_DATA_MIN, self.head.clone(), None)
+            }
+            (None, false) => (KIND_SAID_AGAIN, self.head.clone(), Some(self.head.clone())),
+            (Some(of), lost) => {
+                if lost && rest == [of.clone()] {
+                    return None;
+                }
+                rest.retain(|v| v != of);
+                rest.insert(0, self.head.clone());
+                (KIND_SAID_AGAIN, of.clone(), Some(of.clone()))
+            }
+        };
+        let mut rows: Vec<Vec<Option<VersionName>>> = Vec::new();
+        let mut rest = rest.into_iter().map(Some).peekable();
+        while rest.peek().is_some() {
+            let mut row: Vec<_> = lead.clone().map(Some).into_iter().collect();
+            if !rows.is_empty() {
+                row.push(None);
+            }
+            let left = PARENTS_MAX - row.len();
+            row.extend(rest.by_ref().take(left));
+            rows.push(row);
+        }
+        Some(Anew { kind, of, rows })
+    }
+}
+
 impl Policy {
     /// The version of `p` that `v`, which stands there, says again, and who signed that: whose
     /// value it is to be shown as, if the values are the same, which only who reads them can
@@ -181,16 +240,70 @@ impl Policy {
         Ok(answer)
     }
 
-    /// Which of `these` the version `v` was built on, through whatever is held between them,
-    /// counting or not.
-    pub fn beneath(&self, v: &VersionName, these: &BTreeSet<Name>) -> BTreeSet<Name> {
-        let st = self.st();
-        let mut walk = Walk {
-            st: &st,
-            left: usize::MAX,
+    /// The heads of the objects of `p` that will stand otherwise once nothing the keys `lost`
+    /// signed counts, as they stand now.
+    pub async fn torn(
+        &self,
+        p: &PolicyId,
+        lost: &BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<Torn>, Refused> {
+        let theirs: BTreeSet<Name> = {
+            let st = self.st();
+            let members = st.members.get(p).into_iter().flatten();
+            let versions = members.filter_map(|n| st.vers.get(n));
+            versions
+                .filter(|v| v.kind >= KIND_DATA_MIN && lost.contains(&v.signer.key_digest))
+                .map(|v| v.v.pid())
+                .collect()
         };
-        let all = walk.beneath(v.name(), |_| true).unwrap_or_default();
-        these.iter().filter(|q| all.contains(*q)).cloned().collect()
+        let mut out = Vec::new();
+        for oid in theirs {
+            // Every version of it is judged by this.
+            let heads = self.heads(p, &oid).await?;
+            let mut again = HashMap::new();
+            for head in &heads.all {
+                if let Some((of, _)) = self.said_again(p, head).await? {
+                    again.insert(head.name().clone(), of);
+                }
+            }
+            let st = self.st();
+            let Some(set) = st.heads.get(&(p.clone(), oid)) else {
+                continue;
+            };
+            let by_lost = |n: &Name| {
+                let v = st.vers.get(n);
+                v.is_some_and(|v| lost.contains(&v.signer.key_digest))
+            };
+            let stays = || set.counting().filter(|(n, _)| !by_lost(n));
+            let named: HashSet<&Name> = stays().flat_map(|(_, parents)| parents).collect();
+            let then: BTreeSet<&Name> = stays()
+                .map(|(n, _)| n)
+                .filter(|n| !named.contains(n))
+                .collect();
+            for head in set.standing().filter_map(|n| st.vers.get(n)) {
+                let name = head.v.name();
+                let mut walk = Walk {
+                    st: &st,
+                    left: usize::MAX,
+                };
+                let below = walk.beneath(name, |_| true).unwrap_or_default();
+                let beneath: Vec<VersionName> = (then.iter())
+                    .filter(|n| below.contains(**n))
+                    .filter_map(|n| st.vers.get(*n))
+                    .map(|v| v.v.clone())
+                    .collect();
+                let lost = by_lost(name);
+                if lost || !beneath.is_empty() {
+                    out.push(Torn {
+                        head: head.v.clone(),
+                        lost,
+                        again: again.remove(name).filter(|of| !by_lost(of.name())),
+                        beneath,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Something other than a version came that an object of `p` may read differently by: whoever

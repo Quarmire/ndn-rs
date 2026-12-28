@@ -474,9 +474,16 @@ and ranked as any other. Its value is shown as `h`'s signer's only if all of thi
   versions that count alone. That is the only reason to say anything again; without one a writer
   could repeat another's value to have it win over a third's.
 
-`said_again(p, v)` answers with `h` and its signer for a `v` that stands. `beneath(v, these)` says
-which of some versions `v` was built on in this sense. A version between that never came proves
-nothing, so what is missing gives nobody another's name.
+`said_again(p, v)` answers with `h` and its signer for a `v` that stands. A version between that
+never came proves nothing, so what is missing gives nobody another's name.
+
+`torn(p, lost)` says before a revocation what it would undo: each head some of the keys `lost`
+signed, and each other one that was built, through whatever is held, on versions that would stand
+again. `Torn::anew` is what to sign in its place: over a lost head its value, by the signer as his
+own; over anybody else's, or one that says another again, that value said again; both naming the
+head and what lies beneath it, in a row of several versions when these are more than eight. Heads
+nobody is about to lose are never named, so a conflict stays one. Nothing is to be signed where a
+lost head only said again what stands by itself then.
 
 ## 8. API
 
