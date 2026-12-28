@@ -248,7 +248,7 @@ async fn jj2_a_guest_device_lets_nobody_in() {
         let answer = key.data(ndn_pair_code::intro_prefix(&key.device()).append("x"), &[]);
         let answer = Data::decode(answer).unwrap();
         let checked = check(&code, who, Role::Write, version, answer).await;
-        checked.map(|_| ())
+        checked.map(|let_in| assert!(let_in.is_some()))
     };
     let e = assert_reason(said("tv").await, AskInviter, 163);
     assert!(e.why.contains("guest or node device"), "{}", e.why);
@@ -368,12 +368,18 @@ async fn jj2_only_the_person_of_the_code_is_taken_in() {
             0 => *content.last_mut().unwrap() ^= 1,
             1 => content = encode_answer(&[0; 40]).to_vec(),
             2 => content.clear(),
+            // Only the signature is damaged.
+            3 => {
+                let mut wire = wire.to_vec();
+                *wire.last_mut().unwrap() ^= 1;
+                return Some(wire.into());
+            }
             _ => return Some(wire),
         }
         Some(ndn_packet::encode::DataBuilder::new(name.clone(), &content).sign_digest_sha256())
     });
     phone.joins.join(&made.text).await.unwrap();
-    assert_eq!(seen.load(Ordering::SeqCst), 4);
+    assert_eq!(seen.load(Ordering::SeqCst), 5);
     assert_eq!(records(&phone), 1);
 }
 

@@ -140,7 +140,9 @@ closed begins nothing.
   new one, 1, 2, 4, then 8 s apart. Then `RetryLater` 161, or 162 if the inviter said so.
 - **IJ6** An answer that doesn't open counts as nothing. One that lets in is taken whole or not
   at all: signed by a key of `D` that chains to the anchor whose fingerprint the code has,
-  admitting to a policy version of that person's. Else `AskInviter` 163, and nothing is adopted.
+  admitting to a policy version of that person's. Else `AskInviter` 163, and nothing is adopted;
+  but one whose packet alone isn't signed by `D` may be a true one changed on the way, so the
+  asking goes on, and 163 comes only if nothing better does.
   A refusal carries no credentials; it is believed because it opened.
 - **IJ7** The inviter's person is judged as in step 5 (`AskInviter` 164), adopted, and the
   answer's signature checked again by what is held then.

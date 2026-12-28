@@ -287,10 +287,7 @@ impl Inner {
                 };
                 match answer {
                     // Nothing, or something only a stranger on the way can have made.
-                    None => {
-                        pause_for(miss, until).await;
-                        miss = (miss * 2).min(ASK_FOR);
-                    }
+                    None => {}
                     Some((_, Err(typ))) => return Err(refusal::upgrade(typ)),
                     Some((data, Ok(answer))) => match answer {
                         Answer::No(refusal::LATER) => {
@@ -307,10 +304,18 @@ impl Inner {
                             lineage,
                         } => {
                             let who = Opened::open(&credentials, &lineage).await;
-                            return check(code, who, role, version, data).await;
+                            if let Some(let_in) = check(code, who, role, version, data).await? {
+                                return Ok(let_in);
+                            }
+                            said = refusal::not_the_inviter(format_args!(
+                                "its answer isn't signed by {}",
+                                code.device
+                            ));
                         }
                     },
                 }
+                pause_for(miss, until).await;
+                miss = (miss * 2).min(ASK_FOR);
             }
         }
     }
@@ -553,26 +558,27 @@ fn read(keys: &CodeKeys, name: &Name, data: Data) -> Option<(Data, Result<Answer
     }
 }
 
-/// Whether what lets this person in comes from a device of the person `code` names.
+/// What lets this person in, if it comes from a device of the person `code` names; `None` when
+/// its packet isn't signed by that device: what is sealed in it was made by who holds the code,
+/// and anybody on the way can have changed the rest.
 pub(crate) async fn check(
     code: &ShortCode,
     who: Option<Opened>,
     role: Role,
     version: Name,
     data: Data,
-) -> Result<LetIn, Refused> {
+) -> Result<Option<LetIn>, Refused> {
     let who = who.ok_or_else(|| refusal::not_the_inviter("its trust context doesn't hold"))?;
-    let by = who.signer(&data).await;
-    let by = by.filter(|b| b.device().as_ref() == Some(&code.device));
-    let by = by.ok_or_else(|| {
-        refusal::not_the_inviter(format_args!("its answer isn't signed by {}", code.device))
-    })?;
     if !code.device.has_prefix(who.person()) || !code.matches(&who.fingerprint()) {
         return Err(refusal::not_the_inviter(format_args!(
             "{} isn't the person of the code",
             who.person()
         )));
     }
+    let by = who.signer(&data).await;
+    let Some(by) = by.filter(|b| b.device().as_ref() == Some(&code.device)) else {
+        return Ok(None);
+    };
     if !who.may_sign(&who.ctx, &by) {
         return Err(refusal::not_the_inviter(format_args!(
             "{} is a guest or node device, which lets nobody in",
@@ -587,11 +593,11 @@ pub(crate) async fn check(
             who.person()
         )));
     }
-    Ok(LetIn {
+    Ok(Some(LetIn {
         role,
         version,
         who,
         by,
         data,
-    })
+    }))
 }
