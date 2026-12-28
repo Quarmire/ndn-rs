@@ -14,6 +14,9 @@ use parking_lot::Mutex;
 use crate::feed::Changes;
 use crate::refusal;
 
+/// How many collections are remembered; the one used longest ago goes first.
+const KEPT: usize = 32;
+
 /// What is to be read again.
 enum Due {
     Everything,
@@ -64,10 +67,16 @@ pub(crate) struct Place {
     pub(crate) signing: tokio::sync::Mutex<()>,
 }
 
+#[derive(Default)]
+struct Used {
+    of: BTreeMap<PolicyId, (u64, Arc<Place>)>,
+    last: u64,
+}
+
 pub(crate) struct Places {
     core: Arc<LocalCore>,
     changes: Changes,
-    of: Mutex<BTreeMap<PolicyId, Arc<Place>>>,
+    of: Mutex<Used>,
 }
 
 impl Places {
@@ -81,15 +90,38 @@ impl Places {
 
     pub(crate) fn of(&self, p: &PolicyId) -> Arc<Place> {
         let mut all = self.of.lock();
-        let new = || {
-            Arc::new(Place {
-                due: Mutex::new(Due::Everything),
-                index: tokio::sync::Mutex::default(),
-                turn: tokio::sync::Mutex::default(),
-                signing: tokio::sync::Mutex::default(),
-            })
-        };
-        Arc::clone(all.entry(p.clone()).or_insert_with(new))
+        all.last += 1;
+        let now = all.last;
+        if let Some((used, place)) = all.of.get_mut(p) {
+            *used = now;
+            return Arc::clone(place);
+        }
+        let place = Arc::new(Place {
+            due: Mutex::new(Due::Everything),
+            index: tokio::sync::Mutex::default(),
+            turn: tokio::sync::Mutex::default(),
+            signing: tokio::sync::Mutex::default(),
+        });
+        all.of.insert(p.clone(), (now, Arc::clone(&place)));
+        // Somebody who has one takes a turn there: another one would be another turn.
+        let idle = all
+            .of
+            .iter()
+            .filter(|(_, (_, at))| Arc::strong_count(at) == 1);
+        let oldest = idle
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(p, _)| p.clone());
+        if all.of.len() > KEPT
+            && let Some(oldest) = oldest
+        {
+            all.of.remove(&oldest);
+        }
+        place
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> BTreeSet<PolicyId> {
+        self.of.lock().of.keys().cloned().collect()
     }
 
     /// `oid` of `p` changed, and nobody was told yet.
@@ -102,13 +134,13 @@ impl Places {
         let all = self.of.lock();
         match self.changes.take() {
             Changed::All => {
-                for place in all.values() {
+                for (_, place) in all.of.values() {
                     *place.due.lock() = Due::Everything;
                 }
             }
             Changed::These(these) => {
                 for (p, oid) in these {
-                    if let Some(place) = all.get(&p) {
+                    if let Some((_, place)) = all.of.get(&p) {
                         // Another policy may let others' versions count.
                         let mut due = place.due.lock();
                         match oid == p.pid {

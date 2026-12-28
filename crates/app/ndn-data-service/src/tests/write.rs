@@ -352,6 +352,35 @@ async fn sw5_a_removal_asked_for_again_is_that_removal() {
     }
 }
 
+/// What is remembered of the collections written in has a bound, and a forgotten one is read
+/// anew.
+#[tokio::test(start_paused = true)]
+async fn only_so_many_collections_are_remembered() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let mut all = Vec::new();
+    for n in 0..40 {
+        let p = alice
+            .service
+            .create([n; 16], Sharing::Public)
+            .await
+            .unwrap();
+        put(&alice, &p, "/a", "x").await.unwrap();
+        // Those read again and again stay.
+        for p in all.iter().take(3) {
+            read(&alice, p, "/a").await.unwrap();
+        }
+        all.push(p);
+    }
+    let places = &alice.service.parts().places;
+    assert_eq!(places.kept().len(), 32);
+    assert!(all[..3].iter().all(|p| places.kept().contains(p)));
+    assert!(!places.kept().contains(&all[3]));
+    let first = put(&alice, &all[3], "/a", "y").await.unwrap();
+    assert_eq!(parents(&alice, &first).len(), 1);
+    assert_eq!(read(&alice, &all[3], "/a").await, Some(("y".into(), 1)));
+}
+
 /// sw5: killed before anything was signed, and then this device saved something else over the
 /// same: the save asked for again is saved, for what is there isn't its value.
 #[tokio::test(start_paused = true)]

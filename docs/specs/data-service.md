@@ -151,7 +151,7 @@ The service is the host of `Joins` (join.md §4):
   settling who is in, is answered, nothing is signed here that they could open.
 - **P5** The writes of one collection come one after the other, and each knows those before it.
   Answered is a write once it is on the disk; those that wait for that at the same time share a
-  sync.
+  sync. Of 32 collections it is remembered what lies where, the last ones used.
 - **P6 Asked again.** Each write has 16 random octets of its own. `put` keeps under them what is
   about to be signed. Asked again, with the same octets and value, the version of this device's
   with those parents and that value is the answer if there is one, else it is written now: so a
