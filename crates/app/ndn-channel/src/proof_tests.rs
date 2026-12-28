@@ -239,20 +239,29 @@ async fn a_frame_after_3_silent_seconds_ends_the_session_and_is_not_given() {
     assert_eq!(fx.told(), ["retracted 1-1", "ended 132"]);
 }
 
-/// A copy of a checkpoint that was read already is not the one a listener waits for.
+/// A checkpoint that was read already changes nothing when it comes again, as it was or sealed again
+/// at another sequence: it bars nobody, takes nothing back, and is not the one a listener waits for.
+/// The one that covers the new frames is.
 #[tokio::test(start_paused = true)]
-async fn a_checkpoint_sealed_again_lifts_no_hold() {
+async fn a_replayed_checkpoint_changes_nothing() {
     let mut fx = listener(ChannelMode::Latest).await;
     let f1 = fx.msg(1, b"1");
     let cp = fx.ch.checkpoint(2, 1, 2, &[&f1]);
-    fx.take(&[&f1, &cp, &fx.msg(3, b"3")]).await;
+    let (f3, f4) = (fx.msg(3, b"3"), fx.msg(4, b"4"));
+    fx.take(&[&f1, &cp, &f3]).await;
+    assert_eq!(fx.told(), ["/a=3@3"]);
+    let uncovered = fx.rx().uncovered();
     assert_eq!(fx.deliver_from(&cp, HOLDER).await, Delivery::Checkpoint);
+    assert_eq!(fx.rx().uncovered(), uncovered);
     after(200).await;
-    assert_eq!(fx.deliver(&fx.msg(4, b"4")).await, Delivery::Deferred);
+    assert_eq!(fx.deliver(&f4).await, Delivery::Deferred);
     let again = fx.ch.checkpoint(5, 1, 2, &[&f1]);
     assert_eq!(fx.deliver_from(&again, HOLDER).await, Delivery::Checkpoint);
     assert!(fx.rx().holding());
-    assert_eq!(fx.told(), ["/a=3@3"]);
+    assert!(fx.told().is_empty() && fx.world.bars.list().is_empty());
+    fx.take(&[&fx.ch.checkpoint(5, 2, 5, &[&f3, &f4])]).await;
+    assert!(!fx.rx().holding());
+    assert_eq!(fx.told(), ["/a=4@4"]);
 }
 
 /// Counts the warnings of the log.
@@ -740,6 +749,10 @@ async fn a_false_bind_takes_back_all_that_followed_and_the_names_come_right() {
                 want.extend(fx.and_lagged(s(&["retracted 1-1"]), 1));
             }
             want.extend(fx.and_lagged(s(&["retracted 3-4"]), 2));
+            if !fx.in_order() {
+                // The fourth took the place of the third.
+                want.insert(0, "lagged 1".into());
+            }
             assert_eq!(fx.told(), want, "{mode:?} {held_back}");
             assert_eq!(fx.asks(), [true], "asked from the beginning");
             let barred = if held_back { vec![] } else { vec![HOLDER] };
@@ -813,16 +826,16 @@ async fn a_message_that_waits_for_its_name_is_not_given_once_it_was_judged() {
     fx.take(&[&fx.ch.bind(7, 7, &letter(b'g'))]).await;
     assert!(fx.told().is_empty());
 
-    let mut fx = listener(ChannelMode::Latest).await;
+    let mut fx = listener(ChannelMode::Window).await;
     let replay = OutMessage {
         origin: Some(55),
         ..bare(7, b"false")
     };
-    let waits = fx.ch.data(D, 200, &[replay]);
+    let waits = fx.ch.data(S, 200, &[replay]);
     fx.deliver_from(&waits, HOLDER).await;
     let bind = fx.ch.bind(100, 7, &letter(b'g'));
     fx.take(&[&bind]).await;
-    assert_eq!(fx.told(), ["/g=false@55"]);
+    assert_eq!(fx.told(), ["lagged 199", "/g=false@55"]);
     fx.take(&[&fx.ch.checkpoint(101, 100, 101, &[&bind])]).await;
     assert!(fx.told().is_empty());
     fx.take(&[&fx.ch.checkpoint(201, 101, 201, &[])]).await;
@@ -1011,6 +1024,10 @@ async fn a_true_message_before_a_crash_is_taken_back() {
         after(3_000).await;
         fx.look();
         let mut want = fx.and_lagged(s(&["retracted 3-3"]), 1);
+        if !fx.in_order() {
+            // It took the place of the first.
+            want.insert(0, "lagged 1".into());
+        }
         want.push("ended 132".into());
         assert_eq!(fx.told(), want, "{mode:?}");
     }

@@ -2,6 +2,8 @@
 //! names, gaps, what waits for what, and what a frame costs. The clock is tokio's, paused: a case
 //! moves it.
 
+use std::sync::Arc;
+
 use futures::{FutureExt, StreamExt};
 use ndn_transport::side_header::{self, STREAM_FRAME_GRANT};
 
@@ -14,7 +16,9 @@ use crate::limits::STREAM_FRAME_MAX;
 use crate::limits::{FRAME_OVERHEAD, MESSAGE_DEFAULT, MIN_FRAME_LEN, STREAM_FRAME_DEFAULT};
 use crate::message::{MessageWriter, OutMessage, PAD};
 use crate::replay::SEQ_JUMP_MAX;
+use crate::rt::Instant;
 use crate::rx::{Delivery, Dropped, REASK_EVERY};
+use crate::sessions::RecvSession;
 use crate::wire::ChannelMode;
 use bytes::Bytes;
 use ndn_transport::{FramePool, SideClass, SideKind};
@@ -517,11 +521,22 @@ async fn a_steady_stream_of_frames_looks_no_session_up() {
     let before = sessions.lookups();
     fx.take(&[&fx.ch.data(D, 42, &[bare(1, b"y")])]).await;
     assert_eq!(sessions.lookups(), before + 1);
+    // Its own is installed again: the next frame goes to that one.
+    let held = sessions.get(fx.ch.id).unwrap();
+    sessions.remove(&held);
+    let (record, now) = (fx.ch.record(43, 3_600), Instant::now());
+    let session = Arc::new(RecvSession::new(fx.ch.answer(&fx.world, record), now).unwrap());
+    sessions.insert(session, &fx.ch.who.device).unwrap();
+    let before = sessions.lookups();
+    fx.take(&[&fx.ch.data(D, 43, &[named(1, &letter(b'a'), b"y")])])
+        .await;
+    assert_eq!(sessions.lookups(), before + 1);
+    assert_eq!(fx.rx().uncovered().0, 1, "the one held now heard it alone");
     // The session is gone: a stream frame waits for another, a datagram is lost.
     sessions.remove(&sessions.get(fx.ch.id).unwrap());
     let (stream, datagram) = (
-        fx.ch.data(S, 43, &[bare(1, b"z")]),
-        fx.ch.data(D, 44, &[bare(1, b"z")]),
+        fx.ch.data(S, 44, &[bare(1, b"z")]),
+        fx.ch.data(D, 45, &[bare(1, b"z")]),
     );
     assert_eq!(fx.deliver(&stream).await, Delivery::Held);
     let lost = dropped(Dropped::UnknownChannel);

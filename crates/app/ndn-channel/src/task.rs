@@ -332,6 +332,7 @@ impl Hub {
             task: Arc::clone(&self.wake),
             judged,
             until,
+            sender: self.me.clone(),
         };
         let key = self
             .channels

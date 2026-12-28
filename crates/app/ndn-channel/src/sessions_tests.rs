@@ -264,6 +264,33 @@ fn of_nine_programs_of_a_device_the_one_heard_from_longest_ago_gives_way() {
     assert!(store.insert(session, &phone.who.device).unwrap().is_empty());
 }
 
+/// One person's devices have sixteen programs heard between them in a collection and mode, and
+/// others have theirs.
+#[test]
+fn one_persons_devices_share_sixteen_programs() {
+    let t0 = Instant::now();
+    let store = RecvSessions::default();
+    let mut first = None;
+    for (n, device) in ["d1", "d2", "d3"].iter().enumerate() {
+        for (m, inst) in ["i1", "i2", "i3", "i4", "i5", "i6"].iter().enumerate() {
+            let mut ch = Forge::new(ChannelMode::Latest, &signer("/alice", device));
+            ch.inst = inst;
+            let at = t0 + secs((n * 6 + m) as u64);
+            let session = Arc::new(RecvSession::new(answer(&ch, 3_600), at).unwrap());
+            first.get_or_insert(session.id());
+            let left = store.insert(session, &ch.who.device).unwrap();
+            let left: Vec<_> = left.iter().map(|s| s.id()).collect();
+            assert_eq!(left.len(), usize::from(n * 6 + m >= 16), "{device} {inst}");
+            if n * 6 + m == 16 {
+                assert_eq!(left, [first.unwrap()], "heard from longest ago");
+            }
+        }
+    }
+    let bob = Forge::new(ChannelMode::Latest, &signer("/bob", "phone"));
+    let session = Arc::new(RecvSession::new(answer(&bob, 60), t0).unwrap());
+    assert!(store.insert(session, &bob.who.device).unwrap().is_empty());
+}
+
 /// A renewal keeps the checkpoint key: another one is refused and changes nothing. A session whose
 /// checkpoint key is no key is refused.
 #[test]

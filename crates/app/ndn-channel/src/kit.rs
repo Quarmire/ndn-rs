@@ -509,16 +509,15 @@ pub(crate) struct Forge {
     says: Option<([u8; 32], crate::tx::Terms)>,
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(0x1000);
-
 impl Forge {
     pub(crate) fn new(mode: ChannelMode, who: &Signer) -> Forge {
+        let ckpt = CheckpointKey::random();
         Forge {
-            id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+            id: u64::from_be_bytes(ckpt.public()[..8].try_into().unwrap()),
             mode,
             key: ChannelKey::random(),
             epoch: 0,
-            ckpt: CheckpointKey::random(),
+            ckpt,
             aead: Aead::Aes256Gcm,
             who: who.clone(),
             inst: "i1",
@@ -756,8 +755,11 @@ pub(crate) fn admit(
         judged: epoch(),
         epoch,
         until: far,
+        sender: hub.me.clone(),
     };
-    let given = hub.channels.admit(p, mode, &asker, opening, now).unwrap();
+    let at = opening.judged;
+    hub.channels.open(p, mode, opening, now).unwrap();
+    let given = hub.channels.admit(p, mode, &asker, at, now).unwrap();
     let terms = tx
         .welcome(given.fresh, given.claim, since, now)
         .expect("the welcome is not limited");

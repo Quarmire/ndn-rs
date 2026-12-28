@@ -31,7 +31,8 @@ use tokio::sync::Notify;
 use super::checkpoint::CheckpointKey;
 use super::core::Epoch;
 use super::key::{ChannelKey, FrameKey};
-use super::wire::{ChannelMode, LIFETIME_MAX, LIFETIME_MIN};
+use super::names;
+use super::wire::{ChannelMode, LIFETIME_MAX, LIFETIME_MIN, channel_id};
 use crate::rt::Instant;
 
 /// The most channels one process keeps, one a (collection, mode).
@@ -211,7 +212,7 @@ pub(crate) enum NotAdmitted {
     Person,
     /// Something moved since the asker, or the holders of the key, were judged: judge again.
     Moved,
-    /// The channels are closed.
+    /// There is no such channel, or the channels are closed.
     Closed,
 }
 
@@ -253,6 +254,8 @@ pub(crate) struct Opening {
     /// The epoch this device was judged at, and when its own right ends as far as is known.
     pub(crate) judged: u64,
     pub(crate) until: Instant,
+    /// The name this program sends under.
+    pub(crate) sender: Name,
 }
 
 /// A token bucket: how many tokens it held at `at`.
@@ -364,7 +367,7 @@ impl Table {
             .entry(policy.clone())
             .or_default()
             .entry(mode)
-            .or_insert_with(|| Channel::new(opening, now)))
+            .or_insert_with(|| Channel::new(policy, mode, opening, now)))
     }
 }
 
@@ -374,26 +377,21 @@ pub(crate) struct Channels {
     table: Mutex<Table>,
 }
 
-/// A fresh random channel id.
-pub(crate) fn random_id() -> u64 {
-    let mut id = [0u8; 8];
-    getrandom::getrandom(&mut id).expect("the operating system's randomness");
-    u64::from_be_bytes(id)
-}
-
 impl Channel {
-    fn new(opening: Opening, now: Instant) -> Channel {
+    fn new(policy: &PolicyId, mode: ChannelMode, opening: Opening, now: Instant) -> Channel {
         let Opening {
             epoch,
             task,
             judged,
             until,
+            sender,
         } = opening;
+        let ckpt = CheckpointKey::random();
         Channel {
-            id: random_id(),
+            id: channel_id(&sender, &names::collection(policy), mode, &ckpt.public()),
             key: ChannelKey::random(),
             key_epoch: 0,
-            ckpt: Arc::new(CheckpointKey::random()),
+            ckpt: Arc::new(ckpt),
             receivers: BTreeMap::new(),
             holders: BTreeMap::new(),
             until,
@@ -491,8 +489,13 @@ impl Channels {
             .is_some_and(|b| b.held(ASKS_PER_SEC, ASKS_BURST, now) < 1.0)
     }
 
-    /// Give `asker`, whom the caller judged at `opening.judged`, the key of the channel of
-    /// `(policy, mode)`, made if there is none. He is entered as a holder of the key and as a
+    /// Whether this process sends in `(policy, mode)`.
+    pub(crate) fn sends(&self, policy: &PolicyId, mode: ChannelMode) -> bool {
+        self.table.lock().get_mut(policy, mode).is_some()
+    }
+
+    /// Give `asker`, whom the caller judged at the epoch `at`, the key of the channel of
+    /// `(policy, mode)`; an ask makes none. He is entered as a holder of the key and as a
     /// receiver in one step, and only if nothing moved: the epoch he was judged at, the one the
     /// channel was judged at and the current one are the same ([`NotAdmitted::Moved`]).
     /// Otherwise somebody could be removed, and the holders judged, between his judgement and
@@ -502,12 +505,11 @@ impl Channels {
         policy: &PolicyId,
         mode: ChannelMode,
         asker: &Asker<'_>,
-        opening: Opening,
+        at: u64,
         now: Instant,
     ) -> Result<Admitted, NotAdmitted> {
-        let at = opening.judged;
         let mut table = self.table.lock();
-        let channel = table.open(policy, mode, opening, now)?;
+        let channel = table.get_mut(policy, mode).ok_or(NotAdmitted::Closed)?;
         let live = &channel.live;
         if live.judged.load(Ordering::Acquire) != at
             || live.undecided.load(Ordering::Acquire)

@@ -39,6 +39,7 @@ impl Rig {
             task: Arc::clone(&self.task),
             judged,
             until: self.t0 + LONG,
+            sender: "/alice/laptop/32=chan/i1".parse().unwrap(),
         }
     }
 
@@ -60,8 +61,9 @@ impl Rig {
             wanted: Duration::from_secs(secs),
             new: false,
         };
-        let opening = self.opening(self.epoch.load(Ordering::SeqCst));
-        self.table.admit(policy, LATEST, &asker, opening, now)
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        self.table.open(policy, LATEST, self.opening(epoch), now)?;
+        self.table.admit(policy, LATEST, &asker, epoch, now)
     }
 
     /// The channel is judged at the epoch now; `gone` may no longer listen.
@@ -116,12 +118,13 @@ fn a_listed_device_that_says_it_is_new_makes_a_claim() {
             wanted: HOUR,
             new,
         };
-        let given = rig
-            .table
-            .admit(&policy_of("/notes"), LATEST, &asker, rig.opening(0), at);
+        let given = rig.table.admit(&policy_of("/notes"), LATEST, &asker, 0, at);
         let given = given.unwrap();
         (given.fresh, given.claim)
     };
+    let opening = rig.opening(0);
+    let policy = policy_of("/notes");
+    rig.table.open(&policy, LATEST, opening, rig.t0).unwrap();
     assert_eq!(ask(&bob, true, rig.t0), (true, false));
     assert_eq!(ask(&bob, false, rig.at(1)), (false, false), "a renewal");
     assert_eq!(ask(&bob, true, rig.at(2)), (false, true));
@@ -212,10 +215,9 @@ fn an_asker_judged_at_another_epoch_than_the_channel_or_the_present_is_judged_ag
         new: false,
     };
     let asked = |judged| {
-        let opening = rig.opening(judged);
         let given = rig
             .table
-            .admit(&policy_of("/notes"), LATEST, &asker, opening, rig.t0);
+            .admit(&policy_of("/notes"), LATEST, &asker, judged, rig.t0);
         given.err()
     };
     // It moved: he was judged before it (0), or after it with the channel not yet judged (1).
@@ -284,7 +286,7 @@ fn a_lease_is_at_most_an_hour_and_never_past_the_end_of_the_askers_key() {
     };
     let given = rig
         .table
-        .admit(&policy_of("/notes"), LATEST, &asker, rig.opening(0), rig.t0)
+        .admit(&policy_of("/notes"), LATEST, &asker, 0, rig.t0)
         .unwrap();
     assert_eq!(given.lifetime, Duration::from_secs(600));
 }

@@ -16,8 +16,8 @@
 //!   older than `unchecked_max = max(4 x period, 100 ms)` is [`Silence::Hold`]; older than 3 s,
 //!   [`Silence::End`]. So is the **count**: more than [`UNCOVERED_FRAMES`] frames or
 //!   [`UNCOVERED_OCTETS`] accepted since then is `Hold`, more than twice that is `End`, whatever
-//!   the time (a consumer's pause restarts the clock, not the count). So no more than twice
-//!   [`UNCOVERED_FRAMES`] frames are ever remembered.
+//!   the time. So no more than twice [`UNCOVERED_FRAMES`] frames are ever remembered. The times are
+//!   those of the [`ReadClock`](super::read_clock::ReadClock).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -312,9 +312,6 @@ pub(crate) struct Kept {
     pub(crate) shifts: bool,
     /// It is a control frame: it gives nothing.
     pub(crate) control: bool,
-    /// The sequences under which its replayed messages were given (they keep the ones they were
-    /// first sent with).
-    pub(crate) replays: Option<(u64, u64)>,
 }
 
 impl Kept {
@@ -406,6 +403,11 @@ impl Verify {
         self.kept.get_mut(at)
     }
 
+    /// Whether the frame at `seq0` was given and no checkpoint judged it.
+    pub(crate) fn gave(&self, seq0: u64) -> bool {
+        self.at(seq0).is_ok_and(|at| self.kept[at].given)
+    }
+
     /// The frames that were read and that no checkpoint judged.
     pub(crate) fn applied_mut(&mut self) -> impl Iterator<Item = &mut Kept> {
         self.kept.iter_mut().filter(|k| k.applied)
@@ -415,15 +417,6 @@ impl Verify {
     pub(crate) fn first_shift(&self) -> Option<u64> {
         let shifts = self.kept.iter().filter(|k| k.applied && k.shifts);
         shifts.map(|k| k.nth).min()
-    }
-
-    /// The receiver did not read the stream for a while (it waited for room in an `Items`): the
-    /// frames waiting for a checkpoint start their wait again at `now`, since the sender's
-    /// checkpoints could not reach it meanwhile.
-    pub(crate) fn restart_clock(&mut self, now: Instant) {
-        if let Some(since) = &mut self.pending_since {
-            *since = now.max(*since);
-        }
     }
 
     /// When the session ends for what waits now, if no checkpoint verifies before.

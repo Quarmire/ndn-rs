@@ -33,7 +33,12 @@ pub(crate) fn ask() -> ChanAsk {
 
 pub(crate) fn session() -> SessionRecord {
     SessionRecord {
-        id: 0x0102_0304_0506_0708,
+        id: channel_id(
+            &sender(),
+            &n("/alice/32=pol/notes"),
+            ChannelMode::Window,
+            &[0xCC; 32],
+        ),
         sender: sender(),
         policy: n("/alice/32=pol/notes"),
         mode: ChannelMode::Window,
@@ -57,6 +62,32 @@ pub(crate) fn session() -> SessionRecord {
         frame_max: 1200,
         seq: 7,
         certs: vec![Bytes::from_static(&[0xC0, 0xDE, 0x02])],
+    }
+}
+
+/// The id in a session is that of its own sender, collection, mode and checkpoint key: one that names
+/// another channel's is refused.
+#[test]
+fn a_session_cannot_name_another_channels_id() {
+    let taken = |change: &dyn Fn(&mut SessionRecord)| {
+        let mut record = session();
+        change(&mut record);
+        SessionRecord::decode(record.encode().unwrap())
+    };
+    assert!(taken(&|_| {}).is_ok());
+    let changes: [&dyn Fn(&mut SessionRecord); 5] = [
+        &|r| r.id ^= 1,
+        &|r| r.sender = n("/mallory/phone/32=chan/a1a2a3a4"),
+        &|r| r.policy = n("/alice/32=pol/other"),
+        &|r| r.mode = ChannelMode::Reliable,
+        &|r| r.ckpt_key = [0xCD; 32],
+    ];
+    for change in changes {
+        let refused = taken(change);
+        assert!(
+            matches!(refused, Err(WireError::Malformed(_))),
+            "{refused:?}"
+        );
     }
 }
 

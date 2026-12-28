@@ -13,6 +13,7 @@
 use bytes::Bytes;
 use ndn_packet::Name;
 use ndn_tlv::{TlvReader, TlvWriter};
+use sha2::{Digest, Sha256};
 
 use super::aead::Aead;
 
@@ -37,7 +38,7 @@ pub(crate) const ASK_NEW: u64 = 0x0672;
 pub(crate) const ASKER_CERT: u64 = 0x063D;
 /// The Content of the answering Data.
 pub(crate) const CHAN_SESSION: u64 = 0x0673;
-/// 8 octets: the channel id.
+/// 8 octets: the channel id ([`channel_id`]).
 pub(crate) const S_ID: u64 = 0x0675;
 /// Name: the sender, `/<D>/32=chan/<inst>`.
 pub(crate) const S_SENDER: u64 = 0x0677;
@@ -557,6 +558,28 @@ pub(crate) struct SessionRecord {
     pub certs: Vec<Bytes>,
 }
 
+/// The id of the channel on which `sender` emits in the collection `policy` in `mode` and whose
+/// checkpoints are signed with `ckpt_key`: the first 8 octets of a hash of all four. So nobody can
+/// give a channel of his own the id of another sender's, which everyone reads in the frames, and
+/// keep that one from being heard.
+pub(crate) fn channel_id(
+    sender: &Name,
+    policy: &Name,
+    mode: ChannelMode,
+    ckpt_key: &[u8; 32],
+) -> u64 {
+    let mut hash = Sha256::new();
+    hash.update(b"ndn-channel/channel/1");
+    hash.update(sender.encode_to_tlv());
+    hash.update(policy.encode_to_tlv());
+    hash.update([mode.code() as u8]);
+    hash.update(ckpt_key);
+    let hash: [u8; 32] = hash.finalize().into();
+    let mut id = [0; 8];
+    id.copy_from_slice(&hash[..8]);
+    u64::from_be_bytes(id)
+}
+
 impl SessionRecord {
     /// The `CHAN_SESSION` TLV; refused if it is over [`SESSION_MAX`] octets.
     pub(crate) fn encode(&self) -> Result<Bytes, WireError> {
@@ -686,7 +709,7 @@ impl SessionRecord {
         if carriers.is_empty() {
             return Err(WireError::Missing("a session's carriers"));
         }
-        Ok(SessionRecord {
+        let record = SessionRecord {
             id: need(id, "a session's id")?,
             sender: need(sender, "a session's sender")?,
             policy: need(policy, "a session's collection")?,
@@ -704,7 +727,20 @@ impl SessionRecord {
             frame_max: need(frame_max, "a session's frame limit")?,
             seq: need(seq, "a session's sequence")?,
             certs,
-        })
+        };
+        let SessionRecord {
+            sender,
+            policy,
+            mode,
+            ckpt_key,
+            ..
+        } = &record;
+        if record.id != channel_id(sender, policy, *mode, ckpt_key) {
+            return Err(WireError::Malformed(
+                "a session's id is not that of its sender, collection, mode and checkpoint key",
+            ));
+        }
+        Ok(record)
     }
 }
 

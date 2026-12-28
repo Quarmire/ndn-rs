@@ -97,6 +97,8 @@ struct Queued<T> {
 struct Slot<T> {
     /// The newest sequence ever offered for the pair.
     seq: u64,
+    /// An older message was dropped because of it.
+    hides: bool,
     /// The queued message, if it was not taken yet.
     item: Option<Queued<T>>,
 }
@@ -147,9 +149,11 @@ impl<T> Coalescing<T> {
         let weight = pinned.saturating_add(ENTRY_OVERHEAD);
         if let Some(slot) = self.slots.get_mut(&pair) {
             if seq <= slot.seq {
+                slot.hides |= seq < slot.seq;
                 return Offer::Stale;
             }
             slot.seq = seq;
+            slot.hides = slot.item.is_some();
             // Written where it stays: the newer message replaces the older in place, or fills the
             // empty slot, with no queued message built aside and moved in.
             if let Some(queued) = slot.item.as_mut() {
@@ -178,6 +182,7 @@ impl<T> Coalescing<T> {
             pair,
             Slot {
                 seq,
+                hides: false,
                 item: Some(Queued { seq, weight, item }),
             },
         );
@@ -247,13 +252,15 @@ impl<T> Coalescing<T> {
     }
 
     /// The messages of a session's sequences `from` to `to` are not its sender's: those still
-    /// queued go, and none of them stands in the way of a message with a lower sequence.
-    pub(crate) fn take_back(&mut self, channel: u64, from: u64, to: u64) {
-        let mut freed = 0;
+    /// queued go, and none of them stands in the way of a message with a lower sequence. Returns at
+    /// how many pairs one of them stood in the place of an older message, which nobody gets now.
+    pub(crate) fn take_back(&mut self, channel: u64, from: u64, to: u64) -> u64 {
+        let (mut freed, mut hidden) = (0, 0);
         self.slots.retain(|pair, slot| {
             let keep = pair.local || pair.channel != channel || !(from..=to).contains(&slot.seq);
-            if !keep && let Some(queued) = &slot.item {
-                freed += queued.weight;
+            if !keep {
+                freed += slot.item.as_ref().map_or(0, |queued| queued.weight);
+                hidden += u64::from(slot.hides);
             }
             keep
         });
@@ -262,6 +269,7 @@ impl<T> Coalescing<T> {
             let slots = &self.slots;
             self.order.retain(|pair| slots.contains_key(pair));
         }
+        hidden
     }
 
     /// The messages evicted for want of room since the last call.

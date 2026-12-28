@@ -67,6 +67,7 @@ impl Keys {
             task: Arc::clone(&task),
             judged: 0,
             until: now + Duration::from_secs(1 << 30),
+            sender: "/alice/laptop/32=chan/i1".parse().unwrap(),
         };
         let key = channels.open(&policy(), mode, opening, now).unwrap();
         key.live.receivers.store(1, Ordering::SeqCst);
@@ -1584,6 +1585,37 @@ async fn an_isolated_message_asks_no_call_back_and_a_burst_does() {
     settle(&rig.tx).await;
     let later = at(&rig, 40);
     send(&rig, &name(3), b"hello", Mode::Latest, later).await;
+    assert_eq!(rig.link.queued_datagrams(), 1, "inline by its caller again");
+}
+
+/// An inline writer whose frame left nothing waiting lets the lane go under the lock that took the
+/// frame out of the queue: when `emit` returns the channel is idle, whatever the path, also in a loop
+/// of emissions, and the next one is written by its own caller again.
+#[tokio::test]
+async fn an_inline_writer_that_left_nothing_waiting_is_idle_when_emit_returns() {
+    let mut rig = rig(ChannelMode::Latest, roomy());
+    prebind(&mut rig, 0..13).await;
+    for i in 0..5u64 {
+        send(
+            &rig,
+            &name(i as usize),
+            b"x",
+            Mode::Latest,
+            at(&rig, 10 + i),
+        )
+        .await;
+        assert!(rig.tx.is_idle(), "the lane was released by the writer");
+        assert_eq!(rig.link.waiting_drains(), 0);
+        assert_eq!(datagrams(&mut rig).len(), 1, "left inline");
+    }
+    let t = at(&rig, 100);
+    send(&rig, &name(10), b"x", Mode::Latest, t).await;
+    send(&rig, &name(11), b"x", Mode::Latest, t + BURST_GAP / 2).await;
+    assert!(rig.tx.is_idle(), "idle, with one call back asked for");
+    assert_eq!(rig.link.waiting_drains(), 1);
+    assert_eq!(datagrams(&mut rig).len(), 2);
+    settle(&rig.tx).await;
+    send(&rig, &name(12), b"x", Mode::Latest, at(&rig, 200)).await;
     assert_eq!(rig.link.queued_datagrams(), 1, "inline by its caller again");
 }
 

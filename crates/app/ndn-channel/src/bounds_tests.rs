@@ -14,6 +14,7 @@ use crate::channels::IDLE_MAX;
 use crate::control::Control;
 use crate::fifo::QUEUE_BYTES;
 use crate::kit::*;
+use crate::message::OutMessage;
 use crate::rt::Instant;
 use crate::rx::Delivery;
 use crate::sessions::EndReason;
@@ -214,6 +215,164 @@ async fn a_slow_reader_of_one_sender_ends_no_other() {
     look();
     assert!(node.sessions.get(bobs.id).is_some());
     assert!(!fx.told().iter().any(|w| w == "retracted 1-1"));
+}
+
+/// While the reader of one collection is full the clocks of the others stop, and go on from there: a
+/// false message nobody proves stands 3 s of the time in which frames were read, however often that
+/// reader stops them.
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_is_always_full_keeps_no_false_message_standing_elsewhere() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    let bobs = another(&fx, ChannelMode::Latest, "tablet").await;
+    fill(&fx, 1).await;
+    fx.take(&[&bobs.data(D, 1, &[bare(1, b"false")])]).await;
+    let hub = Arc::clone(&fx.world.hub);
+    let half = vec![b'x'; QUEUE_BYTES / 2];
+    let mut ended = None;
+    let mut seq = 3;
+    for round in 0..30u64 {
+        let frame = fx.ch.data(S, seq, &[bare(1, &half)]);
+        let waits = hub.deliver(frame.clone(), 7, Instant::now());
+        let read = async {
+            after(900).await;
+            while fx.items.next().await.is_some() {}
+        };
+        futures::future::select(pin!(waits), pin!(read)).await;
+        // It is full again.
+        let more = fx.ch.data(S, seq + 1, &[bare(1, &half)]);
+        fx.take(&[&more]).await;
+        let proof = fx.ch.checkpoint(seq + 2, seq, seq + 2, &[&frame, &more]);
+        fx.take(&[&proof]).await;
+        seq += 3;
+        after(200).await;
+        hub.rx.look(&hub.rx_node(), Instant::now());
+        if hub.sessions.get(bobs.id).is_none() {
+            ended = Some(round);
+            break;
+        }
+    }
+    let ended = ended.expect("the false message stands for ever");
+    assert!((13..=16).contains(&ended), "after {ended} rounds");
+}
+
+/// A session came while a full reader held everything up, and the greeting that says its path works
+/// waits behind: that time does not count against the path.
+#[tokio::test(start_paused = true)]
+async fn a_full_reader_ends_no_session_that_was_not_greeted_yet() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    fill(&fx, 1).await;
+    let hub = Arc::clone(&fx.world.hub);
+    let frame = fx.ch.data(S, 3, &[bare(1, b"waits")]);
+    let mut waits = pin!(hub.deliver(frame, 7, Instant::now()));
+    assert!(waits.as_mut().now_or_never().is_none());
+    let bobs = another(&fx, ChannelMode::Latest, "tablet").await;
+    hub.route_tick(Instant::now());
+    after(2_500).await;
+    hub.route_tick(Instant::now());
+    assert!(hub.sessions.get(bobs.id).is_some(), "ended while it waits");
+    assert!(fx.items.next().await.is_some());
+    waits.await;
+    after(1_500).await;
+    hub.route_tick(Instant::now());
+    assert!(hub.sessions.get(bobs.id).is_some());
+    after(600).await;
+    hub.route_tick(Instant::now());
+    assert!(hub.sessions.get(bobs.id).is_none(), "no greeting in 2 s");
+}
+
+// -- What a false frame takes with it -------------------------------------------------------------------
+
+/// The sequences told as taken back.
+fn taken_back(told: &[String]) -> Vec<(u64, u64)> {
+    (told.iter())
+        .filter_map(|w| w.strip_prefix("retracted ")?.split_once('-'))
+        .map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))
+        .collect()
+}
+
+/// Somebody replays, in one frame, a sequence from long ago and a recent one, which were a
+/// checkpoint's: what lies between them was proven and is not taken back.
+#[tokio::test(start_paused = true)]
+async fn a_false_replay_takes_back_nothing_that_was_proven() {
+    let mut fx = listener(ChannelMode::Window).await;
+    let mut said = Vec::new();
+    let mut lo = 1;
+    for seq in (1..=17).step_by(4) {
+        let frames: Vec<Bytes> = (seq..seq + 3)
+            .map(|s| fx.ch.data(S, s, &[bare(1, b"true")]))
+            .collect();
+        fx.take(&frames.iter().collect::<Vec<_>>()).await;
+        let proof = fx
+            .ch
+            .checkpoint(seq + 3, lo, seq + 3, &frames.iter().collect::<Vec<_>>());
+        fx.take(&[&proof]).await;
+        lo = seq + 3;
+        said.extend(fx.told());
+    }
+    assert_eq!(said.len(), 15);
+    let old = |origin| OutMessage {
+        origin: Some(origin),
+        ..bare(1, b"false")
+    };
+    let forged = fx.ch.data(S, 21, &[old(4), old(20)]);
+    fx.deliver_from(&forged, HOLDER).await;
+    let honest = fx.ch.data(S, 21, &[bare(1, b"t"), bare(1, b"t")]);
+    let proof = fx.ch.checkpoint(23, lo, 23, &[&honest]);
+    fx.take(&[&proof]).await;
+    let back = taken_back(&fx.told());
+    for given in [4, 20] {
+        assert!(back.iter().any(|(a, b)| (*a..=*b).contains(&given)));
+    }
+    let kept = |seq: &u64| !back.iter().any(|(a, b)| (*a..=*b).contains(seq));
+    assert!((5..=19).all(|seq| kept(&seq)), "{back:?}");
+}
+
+/// Only a `Window` sender replays: elsewhere such a message is nobody's, and its link is barred.
+#[tokio::test(start_paused = true)]
+async fn a_replay_in_another_mode_is_not_the_senders() {
+    for mode in [ChannelMode::Latest, ChannelMode::Reliable] {
+        let mut fx = listener(mode).await;
+        let class = if mode == ChannelMode::Latest { D } else { S };
+        let old = OutMessage {
+            origin: Some(1),
+            ..bare(1, b"false")
+        };
+        let done = fx.deliver_from(&fx.ch.data(class, 5, &[old]), HOLDER).await;
+        assert!(matches!(done, Delivery::Ended(_)), "{mode:?}: {done:?}");
+        assert_eq!(fx.world.bars.list(), [HOLDER]);
+        assert!(!fx.told().iter().any(|w| w.contains("false")));
+    }
+}
+
+/// A false message hid true ones, or a false greeting hid that the first frames were lost: when it is
+/// taken back the reader is told that something is missing.
+#[tokio::test(start_paused = true)]
+async fn what_a_false_frame_hid_is_told_as_missing() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    fx.deliver_from(&fx.ch.data(D, 9, &[bare(1, b"false")]), HOLDER)
+        .await;
+    let hidden = fx.ch.data(D, 5, &[bare(1, b"true")]);
+    fx.take(&[&hidden]).await;
+    assert_eq!(fx.told(), ["/a=false@9"]);
+    let honest = fx.ch.data(D, 9, &[bare(2, b"other")]);
+    fx.take(&[&fx.ch.checkpoint(10, 1, 10, &[&hidden, &honest])])
+        .await;
+    assert_eq!(fx.told(), ["lagged 1", "retracted 9-9"]);
+
+    let mut fx = listener(ChannelMode::Reliable).await;
+    let truly = |ch: &Forge, seq| ch.data(S, seq, &[bare(1, b"true")]);
+    let hello = Control::Hello { seq: 4 };
+    fx.deliver_from(&fx.ch.control(4, hello), HOLDER).await;
+    let fifth = truly(&fx.ch, 5);
+    fx.take(&[&fifth]).await;
+    assert_eq!(fx.told(), ["/a=true@5"]);
+    let first: Vec<Bytes> = (1..=4).map(|s| truly(&fx.ch, s)).collect();
+    let listed: Vec<&Bytes> = first.iter().chain([&fifth]).collect();
+    fx.deliver(&fx.ch.checkpoint(6, 1, 6, &listed)).await;
+    let lagged: u64 = (fx.told().iter())
+        .filter_map(|w| w.strip_prefix("lagged ")?.parse::<u64>().ok())
+        .sum();
+    assert!(lagged >= 4, "{lagged}");
 }
 
 // -- Frames that wait for a key --------------------------------------------------------------------------

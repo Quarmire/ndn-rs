@@ -55,6 +55,8 @@ fn truth(seq: u64, id: u64) -> String {
 struct Reader {
     stands: BTreeMap<u64, (String, String)>,
     taken: Vec<(u64, u64)>,
+    /// What a checkpoint proved while nothing false was read and not judged: for good.
+    proven: Vec<u64>,
     ended: bool,
     log: Vec<String>,
 }
@@ -76,6 +78,12 @@ impl Reader {
                     self.stands.insert(m.seq, (m.path.to_string(), says));
                 }
                 Err(Notice::Retracted { from, to, .. }) => {
+                    let proven = self.proven.iter().find(|seq| (from..=to).contains(*seq));
+                    assert!(
+                        proven.is_none(),
+                        "seed {seed}: {proven:?} was proven and is taken back with {from}-{to}\n{}",
+                        self.log.join("\n")
+                    );
                     self.stands.retain(|seq, _| !(from..=to).contains(seq));
                     self.taken.push((from, to));
                 }
@@ -166,7 +174,9 @@ fn forged(ch: &Forge, dice: &mut Dice, seq: u64) -> Bytes {
         ChannelMode::Latest => SideClass::Datagram,
         _ => SideClass::Stream,
     };
-    let kinds = if seq > 1 { 8 } else { 7 };
+    // Only a sender in `Window` replays: elsewhere such a frame ends the session at once.
+    let replays = seq > 1 && ch.mode == ChannelMode::Window;
+    let kinds = if replays { 9 } else { 7 };
     match dice.below(kinds) {
         0 | 1 => ch.data(class, seq, &[bare(id, b"false")]),
         2 => ch.data(class, seq, &[named(id, &wrong, b"false")]),
@@ -180,11 +190,13 @@ fn forged(ch: &Forge, dice: &mut Dice, seq: u64) -> Bytes {
             ch.data(SideClass::Stream, seq, &[piece])
         }
         _ => {
-            let replay = OutMessage {
-                origin: Some(1 + dice.below(seq - 1)),
-                ..bare(id, b"false")
-            };
-            ch.data(class, seq, &[replay])
+            let replays: Vec<_> = (0..1 + dice.below(3))
+                .map(|_| OutMessage {
+                    origin: Some(1 + dice.below(seq - 1)),
+                    ..bare(id, b"false")
+                })
+                .collect();
+            ch.data(class, seq, &replays)
         }
     }
 }
@@ -206,6 +218,8 @@ async fn run(seed: u64, mode: ChannelMode) {
     };
     let mut reader = Reader::default();
     let mut old_checkpoint: Option<(Bytes, u64)> = None;
+    // The false frames no checkpoint reached.
+    let mut open: Vec<u64> = Vec::new();
     let calm = 2 + dice.below(12);
     for _ in 0..150 {
         let mut frames = Vec::new();
@@ -253,8 +267,21 @@ async fn run(seed: u64, mode: ChannelMode) {
             if of.kind == SideKind::Checkpoint && face == HONEST {
                 old_checkpoint = Some((frame.clone(), of.seq0));
             }
+            let verified = || fx.world.hub.stats.rx.checkpoints_verified.get();
+            let before = verified();
             let done = fx.deliver_from(&frame, face).await;
+            let proves = face == HONEST && verified() > before;
             reader.read(&mut fx, seed);
+            if face == HOLDER && of.kind != SideKind::Checkpoint {
+                open.push(of.seq0);
+            }
+            if proves {
+                if open.is_empty() {
+                    let below = reader.stands.keys().filter(|seq| **seq < of.seq0);
+                    reader.proven.extend(below);
+                }
+                open.retain(|seq| *seq >= of.seq0);
+            }
             if matches!(done, Delivery::Ended(_)) {
                 break;
             }

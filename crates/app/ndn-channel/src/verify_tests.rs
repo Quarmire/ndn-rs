@@ -26,7 +26,6 @@ fn kept(seq0: u64, sequences: u64, hash: u8, at: Instant) -> Kept {
         given: true,
         shifts: false,
         control: false,
-        replays: None,
     }
 }
 
@@ -122,8 +121,7 @@ fn silence_holds_after_100_ms_and_ends_at_3_s() {
     assert_eq!(slow.silence(t0 + ms(401)), Silence::Hold);
 }
 
-/// The count ends a session whatever the clock says, and a reader's pause starts the clock again
-/// and not the count.
+/// The count ends a session whatever the clock says.
 #[test]
 fn the_count_holds_at_an_honest_senders_bound_and_ends_at_twice_it() {
     let t0 = Instant::now();
@@ -133,7 +131,6 @@ fn the_count_holds_at_an_honest_senders_bound_and_ends_at_twice_it() {
     }
     assert_eq!(v.silence(t0), Silence::Ok);
     v.offer(kept(9_000, 1, 1, t0));
-    v.restart_clock(t0);
     assert_eq!(v.silence(t0), Silence::Hold);
     for seq in 9_001..9_001 + UNCOVERED_FRAMES as u64 - 1 {
         v.offer(kept(seq, 1, 1, t0));
@@ -156,19 +153,6 @@ fn the_count_holds_at_an_honest_senders_bound_and_ends_at_twice_it() {
         });
         assert_eq!(v.silence(t0), want, "{seq}");
     }
-}
-
-/// A reader that paused did not read the sender's checkpoints: what waits for one starts its wait
-/// again. With nothing waiting there is no clock to start.
-#[test]
-fn a_pause_starts_the_wait_again() {
-    let t0 = Instant::now();
-    let mut v = verifier(&[(1, 1, 1)], t0);
-    v.restart_clock(t0 + ms(2_900));
-    assert_eq!(v.silence(t0 + ms(3_000)), Silence::Ok);
-    v.judge(&record(1, 2, &[(1, 1)]));
-    v.restart_clock(t0 + ms(3_000));
-    assert_eq!(v.ends_at(), None);
 }
 
 /// Two checkpoints a period, a burst of 64, and what an honest sender earns by what it sends.

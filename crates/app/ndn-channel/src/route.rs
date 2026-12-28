@@ -100,6 +100,8 @@ struct Keeping {
     last: Option<Instant>,
     /// A `HELLO` came: the path works.
     path_settled: bool,
+    /// When the wait for it began, on the clock that stands still while no frame is read.
+    since: Option<Instant>,
 }
 
 /// What a process keeps of its forwarder routes.
@@ -456,6 +458,7 @@ impl Hub {
         {
             let mut keeping = self.route.keeping.lock();
             let entry = keeping.entry(session.id()).or_default();
+            entry.since.get_or_insert(self.rx.clock.at(now));
             if (entry.last.is_none() || new) && self.send_up(session.id(), UpOp::Keep).is_ok() {
                 entry.last = Some(now);
                 self.route.keeps.bump();
@@ -508,12 +511,13 @@ impl Hub {
             if entry.path_settled {
                 continue;
             }
-            let until = session.installed() + NO_PATH_AFTER;
+            let clock = &self.rx.clock;
+            let until = *entry.since.get_or_insert(clock.at(now)) + NO_PATH_AFTER;
             if self.rx.path_seen(id) {
                 entry.path_settled = true;
-            } else if now >= until {
+            } else if clock.at(now) >= until {
                 lost.push(Arc::clone(session));
-            } else {
+            } else if let Some(until) = clock.shows(until) {
                 due(until);
             }
         }

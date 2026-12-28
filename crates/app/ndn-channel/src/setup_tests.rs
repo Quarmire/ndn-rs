@@ -137,6 +137,10 @@ struct Alone {
     all: Signatures,
 }
 
+fn id_of(r: &SessionRecord) -> u64 {
+    crate::wire::channel_id(&r.sender, &r.policy, r.mode, &r.ckpt_key)
+}
+
 fn people() -> [Signer; 3] {
     [alice(), signer("/bob", "phone"), signer("/rita", "phone")]
 }
@@ -733,6 +737,7 @@ impl Asking {
         let (ephemeral, sealed) = wrap_secret_to(wrap_to, key, &aad.encode_to_tlv()).unwrap();
         record.wrap = [&ephemeral[..], &sealed.to_bytes()[..]].concat().into();
         record.policy = collection();
+        record.id = id_of(&record);
         assert_eq!(record.sender, self.sender);
         record
     }
@@ -767,6 +772,7 @@ async fn only_the_session_that_was_asked_for_is_taken() {
         let name = (*w.ask.name).clone();
         let mut record = w.session(&w.record.recipient, &name);
         bend(&mut record);
+        record.id = id_of(&record);
         assert!(
             !w.answer(&alice(), &name, &record.encode().unwrap()).await,
             "{what}"
@@ -1148,6 +1154,50 @@ async fn a_busy_sender_is_asked_again_and_an_absent_one_is_not() {
     }
 }
 
+/// An ask for a channel this program did not open gets the stranger's answer, whoever asks, and
+/// leaves nothing behind: nothing is looked up for it, and no channel is made that would take the
+/// place of one the program wants.
+#[tokio::test(start_paused = true)]
+async fn an_ask_opens_no_channel() {
+    let [me, bob, _] = people();
+    let all = Signatures::default();
+    let alice = Peer::open(&me, &[&me], &[&bob], &all).await;
+    let hand = Hand::new(&bob, &all);
+    alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
+    after(10).await;
+    let _ = alice.conn.take_packets();
+    let (looks, checks) = (&alice.core.looks, &alice.core.checks);
+    let before = (looks.load(Ordering::SeqCst), checks.load(Ordering::SeqCst));
+    let sender = alice.sender().unwrap();
+    let mut reliable = hand.record();
+    reliable.mode = ChannelMode::Reliable;
+    let mut elsewhere = hand.record();
+    elsewhere.policy = n("/alice").append_component(kw(b"pol")).append("other");
+    for record in [&reliable, &elsewhere] {
+        alice
+            .conn
+            .arrive(hand.ask_at(&sender, record, clock()).await, 7);
+        after(10).await;
+        let sent = alice.conn.take_packets();
+        assert!(
+            matches!(&sent[..], [Packet::Nack(NackReason::NoRoute, ..)]),
+            "{sent:?}"
+        );
+    }
+    assert_eq!(
+        (looks.load(Ordering::SeqCst), checks.load(Ordering::SeqCst)),
+        before
+    );
+    let channels = &alice.channels.hub.channels;
+    assert_eq!(channels.modes(&policy()), [ChannelMode::Latest]);
+    assert_eq!(channels.count(), 1);
+    // The one that is open answers.
+    alice.conn.arrive(hand.ask(&sender).await, 7);
+    after(10).await;
+    let sent = alice.conn.take_packets();
+    assert!(matches!(&sent[..], [Packet::Data(..)]), "{sent:?}");
+}
+
 /// Anybody can announce: programs nobody heard yet share one budget, eight at once and one a second,
 /// and one that answered before is not kept out by it.
 #[tokio::test(start_paused = true)]
@@ -1527,6 +1577,29 @@ async fn after_a_pause_the_listener_hears_the_sender_again() {
     emit().await.unwrap();
     let got = told(&mut items);
     assert!(got.len() == 1 && got[0].starts_with("/a=x@"), "{got:?}");
+}
+
+/// The answer to an ask made before the channel was let go comes while a newer ask is on its way: it
+/// installs no session, and gives up no route, for the newer answer lays the same one.
+#[tokio::test(start_paused = true)]
+async fn a_stale_answer_beside_a_newer_ask_installs_nothing_and_gives_up_no_route() {
+    let w = Asking::new().await;
+    let hub = &w.bob.channels.hub;
+    let sinks: Vec<_> = hub.rx.sink_set().lock().clone();
+    for sink in &sinks {
+        hub.let_go(sink);
+    }
+    let _again = w.bob.live.get(Select::Prefix(Name::root())).await.unwrap();
+    after(5_000).await;
+    let _ = w.bob.conn.take_packets();
+    let announced = announce(&sends(&w.sender, ChannelMode::Latest));
+    w.bob.conn.arrive(announced, 7);
+    after(20).await;
+    let unsubs = hub.route.unsubs.get();
+    let name = (*w.ask.name).clone();
+    let record = w.session(&w.record.recipient, &name).encode().unwrap();
+    assert!(!w.answer(&alice(), &name, &record).await);
+    assert_eq!(hub.route.unsubs.get(), unsubs);
 }
 
 /// A listener that let the session go while its ask was on the way installs nothing.

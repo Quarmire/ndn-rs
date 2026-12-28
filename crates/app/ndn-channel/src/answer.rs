@@ -36,7 +36,7 @@ use ndn_security::confidentiality::wrap_secret_to;
 use ndn_transport::{FaceId, SideClass};
 use tokio::sync::SemaphorePermit;
 
-use super::channels::{Admitted, Asker, CHANNELS_PER_SENDER, NotAdmitted, Opening};
+use super::channels::{Admitted, Asker, NotAdmitted};
 use super::channels::{RECEIVERS_PER_CHANNEL, RECEIVERS_PER_PERSON};
 use super::core::Parties;
 use super::names;
@@ -220,6 +220,10 @@ impl Hub {
             signed_at,
         } = claims;
         let stranger = NackReason::NoRoute;
+        // Nobody signed for anything yet: what is not open here is looked up nowhere.
+        if !self.channels.sends(policy, ask.mode) {
+            return Err(stranger.into());
+        }
         let parties = self.core.parties(policy).await.map_err(|_| stranger)?.0;
         if !parties
             .writers
@@ -282,7 +286,7 @@ impl Hub {
             judged.as_mut().enable();
             let (parties, epoch) = self.core.parties(policy).await.map_err(|_| stranger)?;
             let now = Instant::now();
-            let (me, mine) = self.may_send(&parties, now).map_err(|_| stranger)?;
+            let (me, _) = self.may_send(&parties, now).map_err(|_| stranger)?;
             let until = self.may_listen(&parties, signer, now).ok_or(stranger)?;
             // The first hop toward him is the face his ask came over.
             let streams = |face| self.conn.side_carries(face, SideClass::Stream);
@@ -294,34 +298,23 @@ impl Hub {
                     0,
                 ));
             }
-            self.joins(policy).await.map_err(|_| stranger)?;
             let asker = Asker {
                 signer,
                 until,
                 wanted: Duration::from_secs(ask.lifetime),
                 new: ask.new,
             };
-            let opening = Opening {
-                epoch: self.core.epoch_of(policy),
-                task: Arc::clone(&self.wake),
-                judged: epoch,
-                until: mine,
-            };
-            match self.channels.admit(policy, ask.mode, &asker, opening, now) {
+            match self.channels.admit(policy, ask.mode, &asker, epoch, now) {
                 Ok(admitted) => {
-                    self.opened(policy, parties);
+                    // The times his place is kept by are the task's.
+                    self.wake.notify_one();
                     let tx = self.tx_for(policy, ask.mode, &admitted.send, me);
                     return Ok((admitted, tx));
                 }
                 Err(NotAdmitted::Moved) => {
                     let _ = rt::timeout(UNDECIDED_EVERY, judged).await;
                 }
-                Err(NotAdmitted::Closed) => return Err(stranger.into()),
-                Err(NotAdmitted::Channels) => {
-                    return Err(full(format_args!(
-                        "this sender keeps {CHANNELS_PER_SENDER} channels, as many as it may"
-                    )));
-                }
+                Err(NotAdmitted::Closed | NotAdmitted::Channels) => return Err(stranger.into()),
                 Err(NotAdmitted::Receivers) => {
                     return Err(full(format_args!(
                         "this channel has {RECEIVERS_PER_CHANNEL} listeners, as many as it may"

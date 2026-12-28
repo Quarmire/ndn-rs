@@ -52,6 +52,11 @@ pub(crate) const UNKNOWN_EPOCH_ASK_EVERY: Duration = Duration::from_secs(1);
 /// sends. The one heard from longest ago gives way to another.
 pub(crate) const PER_DEVICE_MAX: usize = 8;
 
+/// The most sessions of one person's devices in one collection and mode; the one heard from longest
+/// ago gives way too. Without it one person's devices together take the checks the other senders'
+/// checkpoints need.
+pub(crate) const PER_PERSON_MAX: usize = 16;
+
 /// Why a session ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EndReason {
@@ -296,11 +301,6 @@ impl RecvSession {
         self.state.lock().ended.clone()
     }
 
-    /// When the session was installed (the answer was taken, or the last renewal).
-    pub(crate) fn installed(&self) -> Instant {
-        self.state.lock().installed
-    }
-
     /// End the session, once: the first reason stays.
     pub(crate) fn end(&self, why: EndReason) {
         self.state.lock().ended.get_or_insert(why);
@@ -543,7 +543,8 @@ impl RecvSessions {
 
     /// Hold `session`. Returns the sessions that give way, for the caller to end: another of the
     /// same sender, collection and mode (the sender began a new channel), and, when its device
-    /// has [`PER_DEVICE_MAX`] others in the collection and mode, the one heard from longest ago.
+    /// has [`PER_DEVICE_MAX`] others in the collection and mode, or its person [`PER_PERSON_MAX`],
+    /// the one of them heard from longest ago.
     ///
     /// A channel id belongs to the (collection, sender, mode) that holds it. It is in the clear in
     /// every frame header, so a session that names an id another channel holds is refused
@@ -566,22 +567,32 @@ impl RecvSessions {
             });
         }
         let mut leave = Vec::new();
-        let mut others = Vec::new();
+        let person = session.signer().person;
+        let (mut others, mut hers) = (Vec::new(), Vec::new());
         for held in store.by_id.values() {
             if held.policy != session.policy || held.mode != session.mode {
                 continue;
             }
             if held.sender == session.sender {
                 leave.push(held.id);
-            } else if held.signer().device == *device {
+                continue;
+            }
+            let signer = held.signer();
+            if signer.person == person {
+                hers.push((held.heard(), held.id));
+            }
+            if signer.device == *device {
                 others.push((held.heard(), held.id));
             }
         }
-        if others.len() >= PER_DEVICE_MAX
-            && let Some((_, oldest)) = others.iter().min()
-        {
-            leave.push(*oldest);
-        }
+        let gives_way = if others.len() >= PER_DEVICE_MAX {
+            others.iter().min()
+        } else if hers.len() >= PER_PERSON_MAX {
+            hers.iter().min()
+        } else {
+            None
+        };
+        leave.extend(gives_way.map(|(_, id)| *id));
         let leave = leave
             .into_iter()
             .filter_map(|id| store.by_id.remove(&id))
