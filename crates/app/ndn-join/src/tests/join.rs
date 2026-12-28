@@ -1,0 +1,651 @@
+//! jj1–jj8: joining, against the inviting side, over the simulated network in paused time.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_access::Admission;
+use ndn_packet::{Data, Name};
+use ndn_pair_code::{Contact, ShortCode};
+use ndn_policy::{PolicyId, Verdict};
+use ndn_refusal::NextStep::{
+    AskInviter, AskOwner, FixLocal, FixRequest, RetryLater, UseOtherDevice,
+};
+use ndn_refusal::{Reason, Refused};
+use tokio::time::Instant;
+
+use super::assert_reason;
+use super::invite::beside;
+use super::people::{Key, Person, n};
+use super::world::*;
+use crate::keys::CodeKeys;
+use crate::wire::{Answer, decode_answer, encode_answer};
+use crate::{Code, CodeState, Offer, Role};
+
+async fn code(dev: &Dev, p: &PolicyId) -> Code {
+    dev.joins.invite(p, Offer::default()).await.unwrap()
+}
+
+fn read() -> Offer {
+    Offer {
+        role: Role::Read,
+        ..Offer::default()
+    }
+}
+
+/// The records of joins of `dev`.
+fn records(dev: &Dev) -> usize {
+    dev.kept.disks[3].under(&n("/localhost/ndn-join/in")).len()
+}
+
+fn asks(dev: &Dev) -> usize {
+    dev.hub.introductions(&dev.name()).len()
+}
+
+fn busy() -> Refused {
+    Refused {
+        reason: Reason::new(RetryLater, 9),
+        why: "busy".into(),
+        retry_after_ms: None,
+    }
+}
+
+/// Bob joined sealed and plain collections, to write and to read, and each can do what his role
+/// says the moment `join` returns.
+#[tokio::test(start_paused = true)]
+async fn jj_whoever_joined_writes_or_reads_at_once() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let before = laptop.write(&p, "before").await.unwrap();
+    let phone = w.device("bob", "phone").await;
+    let made = code(&laptop, &p).await;
+    let j = phone.joins.join(&made.text).await.unwrap();
+    assert_eq!((j.collection.clone(), j.role), (p.clone(), Role::Write));
+    assert_eq!(j.inviter, n("/alice"));
+    let v = phone.write(&p, "hello").await.unwrap();
+    assert_eq!(phone.policy.judge(&v).await, Verdict::Valid);
+    until("Alice reads it", Duration::from_secs(30), async || {
+        laptop.access.open_value(&v).await == Ok(ndn_access::Opened::Value("hello".into()))
+    })
+    .await;
+    until(
+        "Bob reads what was there",
+        Duration::from_secs(30),
+        async || {
+            phone.access.open_value(&before).await == Ok(ndn_access::Opened::Value("before".into()))
+        },
+    )
+    .await;
+    let [entry] = &phone.joins.joined()[..] else {
+        panic!("one");
+    };
+    assert_eq!((&entry.joined, &entry.waiting), (&j, &None));
+    let laptop_key = laptop.kept.key.digest();
+    let g = phone.told(|t| t.grants.last().cloned()).unwrap();
+    assert_eq!((g.key, g.person, g.write), (laptop_key, n("/alice"), true));
+    assert_eq!(phone.told(|t| t.released.clone()), [laptop.name()]);
+
+    let carol = w.device("carol", "d").await;
+    let made = laptop.joins.invite(&p, read()).await.unwrap();
+    let j = carol.joins.join(&made.text).await.unwrap();
+    assert_eq!(j.role, Role::Read);
+    assert_eq!(carol.readers(&p).await, [n("/bob"), n("/carol")]);
+    until(
+        "what she writes doesn't count",
+        Duration::from_secs(30),
+        async || {
+            let Ok(v) = carol.write(&p, "no").await else {
+                return false;
+            };
+            matches!(carol.policy.judge(&v).await, Verdict::Refused(_))
+        },
+    )
+    .await;
+
+    let plain = laptop.plain("notes", &[]).await;
+    let erin = w.device("erin", "d").await;
+    // By a relay, which the ask names as its way.
+    let made = code(&laptop, &plain).await;
+    let mut relayed = ShortCode::parse(&made.text, true).unwrap();
+    relayed.contact = Some(Contact::Relay(n("/alice/node/relay")));
+    erin.joins.join(&relayed.encode().unwrap()).await.unwrap();
+    assert_eq!(erin.told(|t| t.reached.clone()), [(laptop.name(), None)]);
+    erin.write(&plain, "hi").await.unwrap();
+    assert_eq!(laptop.writers(&plain).await, [w.ns("erin")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj1_nothing_is_sent_for_a_code_that_can_t_be_joined_by() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    let quiet = |dev: &Dev| {
+        assert_eq!(asks(dev), 0);
+        assert!(dev.told(|t| t.reached.is_empty() && t.released.is_empty()));
+        assert!(dev.told(|t| t.adopted.is_empty()));
+    };
+    let half = &made.text[..made.text.len() - 8];
+    let swapped = made.text.replace("7:4433", "8:4433");
+    for bad in ["", "hello", half, &swapped] {
+        assert_reason(phone.joins.join(bad).await, FixRequest, 160);
+    }
+    let parsed = ShortCode::parse(&made.text, true).unwrap();
+    let of = |device: Name| {
+        let mut c = parsed.clone();
+        c.device = device;
+        c.encode().unwrap()
+    };
+    for host in ["/localhost/nfd", "/localhop/x"] {
+        assert_reason(phone.joins.join(&of(n(host))).await, FixRequest, 160);
+    }
+    for own in ["/bob/member/laptop", "/bob/member/phone"] {
+        assert_reason(phone.joins.join(&of(n(own))).await, FixRequest, 161);
+    }
+    // Somebody else's Alice is known here.
+    let other = Person::posing("/alice", &["admin/laptop"]).await;
+    phone.kept.keyring.adopt(other.ctx()).unwrap();
+    let e = assert_reason(phone.joins.join(&made.text).await, AskInviter, 164);
+    assert!(e.why.contains("/alice"), "{}", e.why);
+    quiet(&phone);
+
+    let tv = w.device("bob", "tv").await;
+    assert_reason(tv.joins.join(&made.text).await, UseOtherDevice, 160);
+    quiet(&tv);
+    // A device without its person's encryption key could be let in and never read.
+    let mut kept = w.keeps("carol", "d").await;
+    kept.forget_secrets();
+    let carol = Dev::open(&w.hub, kept, 1, config()).await.unwrap();
+    let cert = w.p("carol").enc[0].2.clone();
+    assert_reason(carol.joins.join(&made.text).await, RetryLater, 2);
+    carol.objects.store().insert(cert).unwrap();
+    assert_reason(carol.joins.join(&made.text).await, RetryLater, 2);
+    quiet(&carol);
+    let dave = w.device("dave", "d").await;
+    *dave.host.shows.lock() = None;
+    assert_reason(dave.joins.join(&made.text).await, FixLocal, 161);
+    quiet(&dave);
+    assert_eq!(laptop.joins.codes()[0].state, CodeState::Open);
+}
+
+/// Who holds the code answers in Alice's place: `make` turns her answer into theirs, signed by
+/// `by`.
+fn pose(w: &World, made: &Code, by: &Key, make: impl Fn(Answer) -> Answer + Send + 'static) {
+    let c = ShortCode::parse(&made.text, true).unwrap();
+    let keys = CodeKeys::new(&c.secret, &c.device);
+    let by = by.clone();
+    w.hub.bend(move |name, wire| {
+        let data = Data::decode(wire).unwrap();
+        let sealed = decode_answer(data.content().unwrap()).unwrap();
+        let hers = Answer::decode(keys.open_answer(&sealed, name).unwrap()).unwrap();
+        let sealed = keys.seal_answer(&make(hers).encode(), name);
+        Some(by.data(name.clone(), &encode_answer(&sealed)))
+    });
+}
+
+fn showing(p: &Person, d: &str) -> Vec<Bytes> {
+    let mut of = p.shows(d);
+    of.pop();
+    of
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj2_only_the_person_of_the_code_is_taken_in() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    let (alice, mallory) = (w.p("alice"), w.p("mallory"));
+    let false_alice = Person::posing("/alice", &["admin/laptop"]).await;
+
+    let shows = |of: Vec<Bytes>| {
+        move |a: Answer| match a {
+            Answer::In { role, version, .. } => Answer::In {
+                role,
+                version,
+                credentials: of.clone(),
+                lineage: Vec::new(),
+            },
+            no => no,
+        }
+    };
+    let names = |v: Name| {
+        move |a: Answer| match a {
+            Answer::In {
+                role,
+                credentials,
+                lineage,
+                ..
+            } => Answer::In {
+                role,
+                version: v.clone(),
+                credentials,
+                lineage,
+            },
+            no => no,
+        }
+    };
+    let laptop_key = alice.device("laptop");
+    let pol = laptop.heads(&p).await[0].name().clone();
+    let c = pol.components();
+    let of = |ns: &str, kw: &str| {
+        let mut x = n(&format!("{ns}/32={kw}"));
+        for c in &c[2..] {
+            x = x.append_component(c.clone());
+        }
+        x
+    };
+    type Make = Box<dyn Fn(Answer) -> Answer + Send>;
+    let cases: Vec<(&Key, Make)> = vec![
+        // Her credentials, another's signature; another device of hers.
+        (mallory.device("d"), Box::new(|a| a)),
+        (
+            alice.device("tablet"),
+            Box::new(shows(showing(alice, "tablet"))),
+        ),
+        // Another person, and another who took her name.
+        (mallory.device("d"), Box::new(shows(showing(mallory, "d")))),
+        (
+            false_alice.device("laptop"),
+            Box::new(shows(showing(&false_alice, "laptop"))),
+        ),
+        // Her context without the certificate, and none at all.
+        (
+            laptop_key,
+            Box::new(shows(showing(alice, "laptop")[..1].to_vec())),
+        ),
+        (
+            laptop_key,
+            Box::new(shows(showing(alice, "laptop")[1..].to_vec())),
+        ),
+        // A version of somebody else's, and one that is no policy version.
+        (laptop_key, Box::new(names(of("/bob", "pol")))),
+        (laptop_key, Box::new(names(of("/alice", "obj")))),
+        (laptop_key, Box::new(names(n("/alice/32=pol")))),
+    ];
+    for (i, (by, make)) in cases.into_iter().enumerate() {
+        pose(&w, &made, by, make);
+        let e = assert_reason(phone.joins.join(&made.text).await, AskInviter, 163);
+        assert!(
+            phone.kept.keyring.held(&n("/alice")).is_none(),
+            "{i}: {}",
+            e.why
+        );
+        assert!(phone.told(|t| t.adopted.is_empty()), "{i}");
+        assert_eq!(records(&phone), 0, "{i}");
+    }
+    let released = phone.told(|t| t.released.len());
+    assert_eq!(released, phone.told(|t| t.reached.len()));
+
+    // A field of newer software ends it; a damaged answer, or one nobody can open, doesn't.
+    let c = ShortCode::parse(&made.text, true).unwrap();
+    let keys = CodeKeys::new(&c.secret, &c.device);
+    let key = laptop_key.clone();
+    w.hub.bend(move |name, _| {
+        let sealed = keys.seal_answer(&[0xFD, 0x08, 0xF1, 0], name);
+        Some(key.data(name.clone(), &encode_answer(&sealed)))
+    });
+    let r = phone.joins.join(&made.text).await;
+    assert_reason(r, ndn_refusal::NextStep::Upgrade, 160);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&seen);
+    w.hub.bend(move |name, wire| {
+        let data = Data::decode(wire.clone()).unwrap();
+        let mut content = data.content().unwrap().to_vec();
+        match count.fetch_add(1, Ordering::SeqCst) {
+            0 => *content.last_mut().unwrap() ^= 1,
+            1 => content = encode_answer(&[0; 40]).to_vec(),
+            2 => content.clear(),
+            _ => return Some(wire),
+        }
+        Some(ndn_packet::encode::DataBuilder::new(name.clone(), &content).sign_digest_sha256())
+    });
+    phone.joins.join(&made.text).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 4);
+    assert_eq!(records(&phone), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj2_a_refusal_and_an_inviter_who_can_t_be_taken_in() {
+    let mut w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = w.device("bob", "phone").await;
+    let made = code(&laptop, &p).await;
+    laptop.joins.close_code(&made.id).await.unwrap();
+    let e = assert_reason(phone.joins.join(&made.text).await, AskInviter, 162);
+    assert!(e.why.contains("withdrawn"), "{}", e.why);
+    assert_eq!((records(&phone), phone.told(|t| t.released.len())), (0, 1));
+
+    // Somebody under her name is known here.
+    let made = code(&laptop, &p).await;
+    let under = Person::named("/alice/fan", &["member/d"]).await;
+    phone.kept.keyring.adopt(under.ctx()).unwrap();
+    assert_reason(phone.joins.join(&made.text).await, AskInviter, 164);
+    phone.kept.keyring.forget(&n("/alice/fan"));
+
+    // The host's word goes through; its silence ends.
+    let no = Refused {
+        reason: Reason::new(AskOwner, 9),
+        why: "a fork of her history is known".into(),
+        retry_after_ms: None,
+    };
+    phone.told(|t| t.refuses = Some(no.clone()));
+    assert_eq!(phone.joins.join(&made.text).await, Err(no));
+    phone.told(|t| t.refuses = None);
+    phone.told(|t| t.hangs = true);
+    let began = Instant::now();
+    assert_reason(phone.joins.join(&made.text).await, RetryLater, 163);
+    assert!(began.elapsed() < Duration::from_secs(6));
+    phone.told(|t| t.hangs = false);
+    assert_eq!(records(&phone), 0);
+
+    // Her laptop's key is revoked, which this device knows and the laptop doesn't say.
+    w.publish("alice", |a| a.revoked.push(n("/alice/admin/laptop/KEY/1")));
+    let carol = w.device("carol", "d").await;
+    carol.kept.keyring.adopt(w.p("alice").ctx()).unwrap();
+    let other = code(&laptop, &p).await;
+    assert_reason(carol.joins.join(&other.text).await, AskInviter, 163);
+    assert_eq!(records(&carol), 0);
+
+    phone.joins.join(&made.text).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj3_nobody_answers() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    w.hub.online(&laptop.name(), false);
+    let began = Instant::now();
+    let e = assert_reason(phone.joins.join(&made.text).await, RetryLater, 161);
+    assert_eq!(began.elapsed(), Duration::from_secs(30));
+    assert!(e.why.contains("a day ago"), "{}", e.why);
+    assert!(asks(&phone) > 3);
+    let names: std::collections::BTreeSet<Name> =
+        (phone.hub.introductions(&phone.name()).into_iter())
+            .map(|a| a.name)
+            .collect();
+    assert_eq!(names.len(), 1, "the same ask while nothing comes");
+    assert_eq!(phone.told(|t| t.released.clone()), [laptop.name()]);
+
+    // Given up midway.
+    let r = tokio::time::timeout(Duration::from_secs(7), phone.joins.join(&made.text)).await;
+    assert!(r.is_err());
+    assert_eq!(phone.told(|t| (t.reached.len(), t.released.len())), (2, 2));
+    let sent = asks(&phone);
+    secs(60).await;
+    assert_eq!(asks(&phone), sent);
+
+    // A dial that never succeeds, and one that does the third time.
+    phone.told(|t| t.unreachable = vec!["no route".into(); 100]);
+    let began = Instant::now();
+    assert_reason(phone.joins.join(&made.text).await, RetryLater, 161);
+    assert_eq!(began.elapsed(), Duration::from_secs(30));
+    assert_eq!(asks(&phone), sent);
+    w.hub.online(&laptop.name(), true);
+    phone.told(|t| t.unreachable.truncate(2));
+    phone.joins.join(&made.text).await.unwrap();
+    let last = phone.told(|t| t.reached.last().cloned()).unwrap();
+    assert_eq!(
+        last,
+        (laptop.name(), Some("192.0.2.7:4433".parse().unwrap()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj4_later_then_in() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    laptop.told(|t| t.refuses = Some(busy()));
+    let heals = async {
+        until(
+            "three were told later",
+            Duration::from_secs(20),
+            async || asks(&phone) >= 3,
+        )
+        .await;
+        laptop.told(|t| t.refuses = None);
+    };
+    let (r, ()) = tokio::join!(phone.joins.join(&made.text), heals);
+    r.unwrap();
+    let sent = phone.hub.introductions(&phone.name());
+    let at: Vec<u64> = sent
+        .windows(2)
+        .map(|w| (w[1].at - w[0].at).as_secs())
+        .collect();
+    assert_eq!(at, [1, 2, 4], "the pauses");
+    let mut names: Vec<Name> = sent.into_iter().map(|a| a.name).collect();
+    names.dedup();
+    assert_eq!(names.len(), 4);
+
+    // Later to the end: her word, and the code still works.
+    let carol = w.device("carol", "d").await;
+    let made = code(&laptop, &p).await;
+    laptop.told(|t| t.refuses = Some(busy()));
+    let began = Instant::now();
+    let e = assert_reason(carol.joins.join(&made.text).await, RetryLater, 162);
+    assert_eq!(began.elapsed(), Duration::from_secs(30));
+    assert!(!e.why.contains("busy"), "her own trouble stays with her");
+    laptop.told(|t| t.refuses = None);
+    carol.joins.join(&made.text).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj5_killed_once_it_was_let_in() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    w.hub.lose(&n("/alice/32=pol"));
+    w.hub.lose(&n("/alice/32=acl"));
+    let r = tokio::time::timeout(Duration::from_secs(10), phone.joins.join(&made.text)).await;
+    assert!(r.is_err());
+    assert_eq!(records(&phone), 1);
+    let phone = phone.restart().await;
+    let sent = asks(&phone);
+    let [entry] = &phone.joins.joined()[..] else {
+        panic!("one");
+    };
+    assert_eq!(entry.joined.collection, p);
+    assert_reason::<()>(Err(entry.waiting.clone().unwrap()), RetryLater, 163);
+    w.hub.find_all();
+    w.hub.online(&laptop.name(), true);
+    let j = phone.joins.join(&made.text).await.unwrap();
+    assert_eq!(j.collection, p);
+    assert_eq!(asks(&phone), sent, "nobody is asked again");
+    assert!(
+        phone.told(|t| t.grants.len()) >= 2,
+        "the link too is told again"
+    );
+    phone.write(&p, "hello").await.unwrap();
+    assert_eq!(phone.joins.joined()[0].waiting, None);
+}
+
+/// Join while `held_back` is, until the wait ends: what it says; then with everything there.
+async fn while_missing(w: &World, who: (&str, &str), made: &Code, names: &str) -> Dev {
+    let dev = w.device(who.0, who.1).await;
+    let began = Instant::now();
+    let e = assert_reason(dev.joins.join(&made.text).await, RetryLater, 163);
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_secs(60) && took < Duration::from_secs(64),
+        "{took:?}"
+    );
+    assert!(e.why.contains(names), "{} doesn't name {names}", e.why);
+    let waiting = dev.joins.joined()[0].waiting.clone().unwrap();
+    assert_eq!(waiting.reason, e.reason);
+    w.hub.find_all();
+    dev.joins.join(&made.text).await.unwrap();
+    assert_eq!(dev.joins.joined()[0].waiting, None);
+    dev
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj6_it_returns_only_when_one_can_write() {
+    // The policy version; the key packet; a co-reader's context.
+    for (what, says) in [
+        ("/alice/32=pol", "the policy version"),
+        ("/alice/32=key", "key packet"),
+        ("carol", "/carol"),
+    ] {
+        let w = World::new().await;
+        let laptop = w.device("alice", "laptop").await;
+        laptop.kept.keyring.adopt(w.p("carol").ctx()).unwrap();
+        let cert = w.p("carol").enc[0].2.clone();
+        laptop.objects.store().insert(cert).unwrap();
+        let p = laptop.sealed("photos", &[n("/carol")]).await;
+        let made = code(&laptop, &p).await;
+        match what {
+            "carol" => w.hub.hide(&n("/carol")),
+            prefix => w.hub.lose(&n(prefix)),
+        }
+        let phone = while_missing(&w, ("bob", "phone"), &made, says).await;
+        phone.write(&p, "hello").await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj6_not_while_two_lists_stand_or_a_head_removes_him() {
+    for removes in [false, true] {
+        let w = World::new().await;
+        let (laptop, p) = w.alice().await;
+        let tablet = w.device("alice", "tablet").await;
+        tablet.take(&laptop, &p).await;
+        // Apart from the laptop, which lets Bob in.
+        for person in ["carol", "bob"] {
+            tablet.kept.keyring.adopt(w.p(person).ctx()).unwrap();
+            let cert = w.p(person).enc[0].2.clone();
+            tablet.objects.store().insert(cert).unwrap();
+        }
+        if removes {
+            tablet.let_go(&p, &n("/bob")).await;
+        } else {
+            let one = vec![reader(&n("/carol"))];
+            tablet.access.change_list(&p, one).await.unwrap();
+        }
+        let made = code(&laptop, &p).await;
+        let phone = w.device("bob", "phone").await;
+        w.hub.lose(&n("/alice/32=pol"));
+        let told = async {
+            until("he is let in", Duration::from_secs(20), async || {
+                records(&phone) == 1
+            })
+            .await;
+            // Both heads are his to see, and nobody merges them.
+            phone.take_raw(&tablet, &p.owner).await;
+            w.hub.find_all();
+        };
+        let (r, ()) = tokio::join!(phone.joins.join(&made.text), told);
+        let e = assert_reason(r, RetryLater, 163);
+        let says = if removes { "let go" } else { "list" };
+        assert!(e.why.contains(says), "{}", e.why);
+        assert_eq!(phone.heads(&p).await.len(), 2);
+
+        // A minute of waiting leaves nothing written behind.
+        let written = |i: usize| phone.kept.disks[i].under(&n("/localhost/ndn-object")).len();
+        let before = [written(0), written(3)];
+        assert_reason(phone.joins.join(&made.text).await, RetryLater, 163);
+        assert_eq!([written(0), written(3)], before);
+        if !removes {
+            laptop.take(&tablet, &p).await;
+            let who = Admission {
+                person: n("/bob"),
+                write: true,
+                readmit: Vec::new(),
+            };
+            laptop.access.admit(&p, &who).await.unwrap();
+            phone.joins.join(&made.text).await.unwrap();
+            phone.write(&p, "hello").await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj7_another_device_of_his_with_the_same_code() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    phone.joins.join(&made.text).await.unwrap();
+    let other = w.device("bob", "laptop").await;
+    let e = assert_reason(other.joins.join(&made.text).await, AskInviter, 160);
+    assert!(e.why.contains("ask for a new one"), "{}", e.why);
+    assert_eq!(records(&other), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn jj8_let_go_and_in_again_by_a_new_code() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let first = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    phone.joins.join(&first.text).await.unwrap();
+    laptop.let_go(&p, &n("/bob")).await;
+    until("he knows", Duration::from_secs(30), async || {
+        phone.policy.removed(&p).await.unwrap().contains(&n("/bob"))
+    })
+    .await;
+    // The old code asks again, and is refused; its record is gone.
+    let sent = asks(&phone);
+    assert_reason(phone.joins.join(&first.text).await, AskInviter, 165);
+    assert!(asks(&phone) > sent);
+    assert_eq!(records(&phone), 0);
+
+    // Alice takes the removal back by hand, and makes a code.
+    let head = laptop.heads(&p).await.remove(0);
+    let rid = laptop.policy.body(&head).await.unwrap().removes[0].rid;
+    let back = Admission {
+        person: n("/bob"),
+        write: true,
+        readmit: vec![rid],
+    };
+    laptop.access.admit(&p, &back).await.unwrap();
+    let second = code(&laptop, &p).await;
+    phone.joins.join(&second.text).await.unwrap();
+    phone.write(&p, "back").await.unwrap();
+    assert_eq!(records(&phone), 1);
+}
+
+/// ji11 from the other side: this device joins, and somebody under the inviter's name asks it
+/// at the same moment.
+#[tokio::test(start_paused = true)]
+async fn jj_one_adoption_at_a_time_both_ways() {
+    let mut seen = [0; 2];
+    for k in 0..10 {
+        let w = World::new().await;
+        let (laptop, p) = w.alice().await;
+        let made = code(&laptop, &p).await;
+        let phone = w.device("bob", "phone").await;
+        phone.told(|t| t.yields = true);
+        let own = phone.plain("mine", &[]).await;
+        let mine = code(&phone, &own).await;
+        let under = Person::named("/alice/fan", &["member/d"]).await;
+        let asks = super::invite::ask(&under, "d", &mine);
+        // The join is far on its way when the ask comes.
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(52 + k)).await;
+            asks.to(&phone).await
+        };
+        let (joined, asked, _) = beside(0, phone.joins.join(&made.text), late).await;
+        let held = |ns: &str| phone.kept.keyring.held(&n(ns)).is_some();
+        assert!(
+            held("/alice") != held("/alice/fan"),
+            "{k}: both, or neither"
+        );
+        match joined {
+            Ok(_) => {
+                assert_eq!(asked, Some(Answer::No(crate::refusal::CONFLICT)));
+                seen[0] += 1;
+            }
+            r => {
+                assert_reason(r, AskInviter, 164);
+                seen[1] += 1;
+            }
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}

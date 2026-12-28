@@ -1,0 +1,525 @@
+//! The joining side: read a code, ask the device that made it, take in its person, and wait
+//! until the collection can really be used.
+//!
+//! Nothing is sent before the code and this device are judged, and nothing of the inviter's is
+//! taken in before the answer proves to come from the person the code names.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_access::Sealed;
+use ndn_object::ObjectRoot;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::{Data, Interest, Name};
+use ndn_pair_code::{Contact, ShortCode, intro_prefix};
+use ndn_policy::PolicyId;
+use ndn_refusal::Refused;
+use ndn_security::anchor_fingerprint;
+
+use crate::credentials::{Opened, Shown, SignedBy, overlaps, unreached};
+use crate::invite::{ADOPT_WITHIN, LOOK};
+use crate::keys::CodeKeys;
+use crate::records::JoinedRecord;
+use crate::refusal;
+use crate::rt::{self, Instant};
+use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, binding, decode_answer, proof_name};
+use crate::{Grant, HeldJoin, Host, Inner, Joined, JoinedEntry, Role};
+
+/// The lifetime of one ask.
+const ASK_FOR: Duration = Duration::from_secs(4);
+/// The longest pause between asks after "later".
+const PAUSE_MAX: Duration = Duration::from_secs(8);
+/// How long a dial that failed is left alone.
+const REDIAL: Duration = Duration::from_secs(1);
+/// How often what is still missing is asked of the host again.
+const WANT_AGAIN: Duration = Duration::from_secs(5);
+
+/// What is left until `until`.
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
+}
+
+/// Sleep for `d`, and not past `until`.
+async fn pause_for(d: Duration, until: Instant) {
+    rt::sleep(d.min(left(until))).await;
+}
+
+/// Ends what `Host::reach` began, however the join ends.
+struct Reached<'a> {
+    host: &'a dyn Host,
+    inviter: &'a Name,
+}
+
+impl Drop for Reached<'_> {
+    fn drop(&mut self) {
+        self.host.release(self.inviter);
+    }
+}
+
+/// An answer that lets this person in, checked against the code.
+struct LetIn {
+    role: Role,
+    version: Name,
+    who: Opened,
+    by: SignedBy,
+    data: Data,
+}
+
+/// What a collection still lacks to be used here.
+pub(crate) struct Missing {
+    pub(crate) why: String,
+    pub(crate) want: Vec<Name>,
+}
+
+impl Missing {
+    fn of(why: impl Into<String>, want: Vec<Name>) -> Missing {
+        Missing {
+            why: why.into(),
+            want,
+        }
+    }
+}
+
+impl From<Refused> for Missing {
+    fn from(e: Refused) -> Missing {
+        Missing::of(e.why, Vec::new())
+    }
+}
+
+impl Inner {
+    pub(crate) async fn join(&self, text: &str) -> Result<Joined, Refused> {
+        let code = ShortCode::parse(text, self.cfg.local_addresses).map_err(refusal::unread)?;
+        if code.device.is_host_scoped() {
+            return Err(refusal::unread(format_args!(
+                "the code names the device {}, and a name under /localhost or /localhop is no \
+                 other device's; ask for a new code",
+                code.device
+            )));
+        }
+        let keys = CodeKeys::new(&code.secret, &code.device);
+        let known = {
+            let joined = self.joined.lock();
+            let by = |j: &&HeldJoin| j.rec.token == keys.token;
+            joined.values().find(by).map(|j| j.rec.clone())
+        };
+        if let Some(rec) = known {
+            let removed = self.parts.policy.removed(&rec.collection).await?;
+            if !removed.contains(&self.person) {
+                return self.until_usable(rec).await;
+            }
+            self.records.drop_joined(&rec.collection).await?;
+            self.joined.lock().remove(&rec.collection);
+        }
+
+        self.judge_code(&code)?;
+        self.writing_device()?;
+        let shown = Shown::new(&self.parts).await?;
+        let enc = self.own_enc_certificate(&shown).await?;
+        let body = self.ask_body(&code, &keys, shown, enc).await?;
+
+        let until = Instant::now() + self.cfg.reach;
+        let (at, relay) = match &code.contact {
+            Some(Contact::Address(at)) => (Some(*at), None),
+            Some(Contact::Relay(r)) => (None, Some(r.clone())),
+            None => (None, None),
+        };
+        let _reached = Reached {
+            host: &*self.parts.host,
+            inviter: &code.device,
+        };
+        self.reach(&code.device, at, until).await?;
+        let let_in = self.ask(&code, &keys, &body, relay, until).await?;
+        let rec = self.take_in(&code, &keys, let_in).await?;
+        self.until_usable(rec).await
+    }
+
+    /// Whether `code` may be another person's, and one known here if its device is.
+    fn judge_code(&self, code: &ShortCode) -> Result<(), Refused> {
+        if code.device.has_prefix(&self.person) {
+            return Err(refusal::own_code(&code.device));
+        }
+        for ctx in self.parts.validator.keyring().contexts() {
+            let named = |a: &ndn_security::Certificate| code.matches(&anchor_fingerprint(a));
+            if code.device.has_prefix(ctx.namespace())
+                && !ctx.anchors().iter().any(|a| named(a.value()))
+            {
+                return Err(refusal::inviter_conflicts(format_args!(
+                    "{} is trusted here under another key than the code names",
+                    ctx.namespace()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The certificate of this person's encryption key, which this device holds: without the
+    /// first the inviter can't wrap a key for it, without the second nobody here opens one.
+    async fn own_enc_certificate(&self, shown: &Shown) -> Result<Bytes, Refused> {
+        let key = self.parts.access.own_current().await?;
+        let cert = self.parts.objects.store().fetch(&key.cert)?;
+        let cert = cert.ok_or_else(|| {
+            refusal::setup(format_args!("the certificate {} isn't held", key.cert))
+        })?;
+        let now = (self.parts.clock)();
+        let good = shown.opened.check_enc(&cert, now).await;
+        good.map_err(refusal::setup)?;
+        Ok(cert)
+    }
+
+    async fn ask_body(
+        &self,
+        code: &ShortCode,
+        keys: &CodeKeys,
+        shown: Shown,
+        enc: Bytes,
+    ) -> Result<Bytes, Refused> {
+        let mut credentials = shown.packets;
+        credentials.push(enc);
+        let bound = binding(&code.device, &keys.token, &credentials, &shown.lineage);
+        let proof = DataBuilder::new(proof_name(&self.parts.device, &bound), &[]);
+        let body = AskBody {
+            credentials,
+            lineage: shown.lineage,
+            proof: self.parts.signer.sign(proof).await?,
+        };
+        Ok(body.encode())
+    }
+
+    async fn reach(
+        &self,
+        device: &Name,
+        at: Option<SocketAddr>,
+        until: Instant,
+    ) -> Result<(), Refused> {
+        loop {
+            let within = left(until);
+            if within.is_zero() {
+                return Err(refusal::no_answer(device));
+            }
+            match rt::timeout(within, self.parts.host.reach(device, at, within)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(why)) => {
+                    tracing::debug!(%device, why, "the inviter was not reached");
+                    pause_for(REDIAL, until).await;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Ask until `until`: the same ask while nothing comes, a new one after each "later", so
+    /// that no cache answers it.
+    async fn ask(
+        &self,
+        code: &ShortCode,
+        keys: &CodeKeys,
+        body: &[u8],
+        relay: Option<Name>,
+        until: Instant,
+    ) -> Result<LetIn, Refused> {
+        let mut pause = Duration::from_secs(1);
+        let mut said = refusal::no_answer(&code.device);
+        let mut consumer = ndn_app::Consumer::new(self.parts.app.connection());
+        loop {
+            let params = Ask {
+                token: keys.token,
+                sealed: keys.seal_ask(body),
+            };
+            let params = params.encode();
+            let interest = || {
+                let b = InterestBuilder::new(intro_prefix(&code.device))
+                    .lifetime(ASK_FOR)
+                    .must_be_fresh()
+                    .app_parameters(params.to_vec());
+                match &relay {
+                    Some(r) => b.forwarding_hint(vec![r.clone()]),
+                    None => b,
+                }
+            };
+            let wire = interest().build();
+            if wire.len() > PACKET_MAX {
+                return Err(refusal::setup(format_args!(
+                    "its certificates and its person's history take {} octets, and an ask has \
+                     room for {PACKET_MAX}; renew a shorter certificate chain",
+                    wire.len()
+                )));
+            }
+            let name = Interest::decode(wire).map_err(refusal::setup)?.name;
+            let mut miss = LOOK;
+            loop {
+                let within = left(until);
+                if within.is_zero() {
+                    return Err(said);
+                }
+                let got = rt::timeout(within, consumer.fetch_with(interest())).await;
+                let answer = match got {
+                    Ok(Ok(data)) if data.name == name => read(keys, &name, data),
+                    _ => None,
+                };
+                match answer {
+                    // Nothing, or something only a stranger on the way can have made.
+                    None => {
+                        pause_for(miss, until).await;
+                        miss = (miss * 2).min(ASK_FOR);
+                    }
+                    Some((_, Err(typ))) => return Err(refusal::upgrade(typ)),
+                    Some((data, Ok(answer))) => match answer {
+                        Answer::No(refusal::LATER) => {
+                            said = refusal::from_wire(&code.device, refusal::LATER);
+                            pause_for(pause, until).await;
+                            pause = (pause * 2).min(PAUSE_MAX);
+                            break;
+                        }
+                        Answer::No(r) => return Err(refusal::from_wire(&code.device, r)),
+                        Answer::In {
+                            role,
+                            version,
+                            credentials,
+                            lineage,
+                        } => {
+                            let who = Opened::open(&credentials, &lineage).await;
+                            return check(code, who, role, version, data).await;
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    /// Take in the inviter's person, and write down that this one is let in.
+    async fn take_in(
+        &self,
+        code: &ShortCode,
+        keys: &CodeKeys,
+        a: LetIn,
+    ) -> Result<JoinedRecord, Refused> {
+        let parts = &self.parts;
+        let keyring = parts.validator.keyring();
+        let person = a.who.person().clone();
+        let _turn = self.turn.lock().await;
+        if let Some(why) = overlaps(parts, &person, &a.who.fingerprint()) {
+            return Err(refusal::inviter_conflicts(format_args!("{person} {why}")));
+        }
+        let adoption = (a.who.adoption())
+            .ok_or_else(|| refusal::not_the_inviter("its history isn't whole"))?;
+        if let Some(why) = unreached(keyring, &adoption).await {
+            return Err(refusal::inviter_conflicts(format_args!(
+                "{person} comes with a history that doesn't prove it ({why})"
+            )));
+        }
+        rt::timeout(ADOPT_WITHIN, parts.host.adopt(&adoption))
+            .await
+            .map_err(|_| refusal::not_taken_in(&person))??;
+        // By what is held now: a key revoked since, shown with an older context, fails here.
+        let known = match keyring.held(&person) {
+            Some(held) => {
+                a.who.anchored_in(&held)
+                    && a.who.signer_held(keyring, &a.data).await.as_ref() == Some(&a.by)
+            }
+            None => false,
+        };
+        if !known {
+            return Err(refusal::not_the_inviter(format_args!(
+                "{} is not a key of {person}'s as this device knows them",
+                a.by.key
+            )));
+        }
+        for cert in a.who.chain(&a.by.key) {
+            parts.validator.cert_cache().insert(cert);
+        }
+        let version = ndn_object::VersionName::parse(a.version.clone())
+            .map_err(|e| refusal::not_the_inviter(e.why))?;
+        let rec = JoinedRecord {
+            token: keys.token,
+            collection: PolicyId::of(&version),
+            role: a.role,
+            inviter: code.device.clone(),
+            inviter_key: a.by.digest,
+            version: a.version,
+        };
+        self.records.put_joined(&rec).await?;
+        let held = HeldJoin {
+            rec: rec.clone(),
+            waiting: Some(refusal::not_usable("nothing of it has come yet")),
+        };
+        self.joined.lock().insert(rec.collection.clone(), held);
+        Ok(rec)
+    }
+
+    /// Follow the collection of `rec`, and return once this person can use it as its role says.
+    async fn until_usable(&self, rec: JoinedRecord) -> Result<Joined, Refused> {
+        let p = &rec.collection;
+        self.grant_inviter(&rec, rec.role == Role::Write);
+        let mut changes = self.parts.notices.changes();
+        let until = Instant::now() + self.cfg.ready;
+        let mut want = vec![rec.version.clone()];
+        let mut asked: Option<(Vec<Name>, Instant)> = None;
+        loop {
+            changes.borrow_and_update();
+            let again =
+                (asked.as_ref()).is_none_or(|(of, at)| *of != want || at.elapsed() >= WANT_AGAIN);
+            let mut unfollowed = None;
+            if again {
+                unfollowed = self.parts.host.follow(p, &want).await.err();
+                asked = Some((want.clone(), Instant::now()));
+            }
+            let Some(mut missing) = self.look_at(&rec).await else {
+                return Ok(joined(&rec));
+            };
+            if left(until).is_zero() {
+                if let Some(e) = unfollowed {
+                    missing.why = e.why;
+                }
+                return Err(refusal::not_usable(missing.why));
+            }
+            want = missing.want;
+            tokio::select! {
+                Ok(()) = changes.changed() => {}
+                () = pause_for(LOOK, until) => {}
+            }
+        }
+    }
+
+    /// What the collection of `rec` lacks, kept for [`Joins::joined`](crate::Joins::joined) too.
+    pub(crate) async fn look_at(&self, rec: &JoinedRecord) -> Option<Missing> {
+        let missing = self.usable(&rec.collection, rec.role).await.err();
+        if let Some(j) = self.joined.lock().get_mut(&rec.collection) {
+            j.waiting = missing.as_ref().map(|m| refusal::not_usable(&m.why));
+        }
+        missing
+    }
+
+    /// Whether this person can use `p` as `role`: every head that says who is in counts them,
+    /// and with a list a value seals, or the list opens, here and now.
+    async fn usable(&self, p: &PolicyId, role: Role) -> Result<(), Missing> {
+        let (policy, access) = (&self.parts.policy, &self.parts.access);
+        let heads = policy.policy_heads(p).await?;
+        if policy.on_hold(p).await? {
+            return Err(Missing::of(
+                "it is on hold until its owner's devices restate what a revoked one had changed",
+                Vec::new(),
+            ));
+        }
+        if policy.removed(p).await?.contains(&self.person) {
+            return Err(Missing::of(
+                format!("what is held of it still says {} was let go", self.person),
+                Vec::new(),
+            ));
+        }
+        let version = || {
+            let joined = self.joined.lock();
+            let want = joined.get(p).map(|j| j.rec.version.clone());
+            Missing::of(
+                format!(
+                    "the policy version that lets {} in hasn't come",
+                    self.person
+                ),
+                want.into_iter().collect(),
+            )
+        };
+        if role == Role::Read {
+            let r = access.readers(p).await?;
+            let listed = r.agreed.iter().any(|x| x.person == self.person);
+            return if listed { Ok(()) } else { Err(version()) };
+        }
+        let mut listing = None;
+        for h in &heads {
+            if policy.body(h).await?.writers.contains(&self.person) {
+                listing = Some(h);
+                break;
+            }
+        }
+        let listing = listing.ok_or_else(version)?;
+        if heads.iter().all(|h| policy.acl_of(h).is_none()) {
+            return Ok(());
+        }
+        // Not a reserved root, which would write a record at every look.
+        match access.seal(listing, ObjectRoot::random()?, &[]).await? {
+            Sealed::Value(_) => Ok(()),
+            Sealed::Unproven { want } => {
+                let names: Vec<String> = want.iter().map(Name::to_string).collect();
+                Err(Missing::of(
+                    format!("still to be fetched: {}", names.join(", ")),
+                    want,
+                ))
+            }
+        }
+    }
+
+    /// Tell the links that the inviter's device may link back.
+    pub(crate) fn grant_inviter(&self, rec: &JoinedRecord, write: bool) {
+        self.parts.host.grant(&Grant {
+            key: rec.inviter_key,
+            person: rec.collection.owner.clone(),
+            collection: rec.collection.clone(),
+            write,
+        });
+    }
+
+    pub(crate) fn joined(&self) -> Vec<JoinedEntry> {
+        let all = self.joined.lock();
+        (all.values())
+            .map(|j| JoinedEntry {
+                joined: joined(&j.rec),
+                waiting: j.waiting.clone(),
+            })
+            .collect()
+    }
+}
+
+fn joined(rec: &JoinedRecord) -> Joined {
+    Joined {
+        collection: rec.collection.clone(),
+        role: rec.role,
+        inviter: rec.collection.owner.clone(),
+    }
+}
+
+/// What `data` answers the ask `name` with, or the critical field it has that this software
+/// doesn't know; `None` when it doesn't open, or is broken.
+fn read(keys: &CodeKeys, name: &Name, data: Data) -> Option<(Data, Result<Answer, u64>)> {
+    let sealed = decode_answer(data.content()?).ok()?;
+    match Answer::decode(keys.open_answer(&sealed, name)?) {
+        Ok(a) => Some((data, Ok(a))),
+        Err(Fault::Unknown(typ)) => Some((data, Err(typ))),
+        Err(Fault::Broken(_)) => None,
+    }
+}
+
+/// Whether what lets this person in comes from a device of the person `code` names.
+async fn check(
+    code: &ShortCode,
+    who: Option<Opened>,
+    role: Role,
+    version: Name,
+    data: Data,
+) -> Result<LetIn, Refused> {
+    let who = who.ok_or_else(|| refusal::not_the_inviter("its trust context doesn't hold"))?;
+    let by = who.signer(&data).await;
+    let by = by.filter(|b| b.device().as_ref() == Some(&code.device));
+    let by = by.ok_or_else(|| {
+        refusal::not_the_inviter(format_args!("its answer isn't signed by {}", code.device))
+    })?;
+    if !code.device.has_prefix(who.person()) || !code.matches(&who.fingerprint()) {
+        return Err(refusal::not_the_inviter(format_args!(
+            "{} isn't the person of the code",
+            who.person()
+        )));
+    }
+    let admits = ndn_object::VersionName::parse(version.clone())
+        .is_ok_and(|v| *who.person() == v.writer() && v.keyword() == b"pol");
+    if !admits {
+        return Err(refusal::not_the_inviter(format_args!(
+            "{version} is no policy version of {}",
+            who.person()
+        )));
+    }
+    Ok(LetIn {
+        role,
+        version,
+        who,
+        by,
+        data,
+    })
+}

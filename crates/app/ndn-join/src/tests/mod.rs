@@ -1,6 +1,7 @@
 //! Unit tests (`docs/specs/join.md`, Tests).
 
 mod invite;
+mod join;
 mod people;
 mod records;
 mod wire;

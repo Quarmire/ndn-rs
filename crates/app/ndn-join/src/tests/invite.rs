@@ -64,12 +64,12 @@ fn ask_with(p: &Person, d: &str, code: &Code, shows: &[Bytes], lineage: &[Bytes]
     }
 }
 
-fn ask(p: &Person, d: &str, code: &Code) -> Scripted {
+pub(crate) fn ask(p: &Person, d: &str, code: &Code) -> Scripted {
     ask_with(p, d, code, &p.shows(d), &p.lineage())
 }
 
 impl Scripted {
-    async fn to(&self, dev: &Dev) -> Option<Answer> {
+    pub(crate) async fn to(&self, dev: &Dev) -> Option<Answer> {
         let wire = dev.joins.inner.answer(&self.ask).await?;
         let data = Data::decode(wire).unwrap();
         assert_eq!(data.name, self.ask.name);

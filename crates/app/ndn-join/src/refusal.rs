@@ -114,6 +114,18 @@ pub(crate) fn not_usable(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `RetryLater` 163: let in, and the host has not taken the inviter in.
+pub(crate) fn not_taken_in(person: &Name) -> Refused {
+    of(
+        NextStep::RetryLater,
+        163,
+        format!(
+            "you are let in, but this device didn't take in {person} within 5 seconds; try the \
+             same code again"
+        ),
+    )
+}
+
 /// `AskOwner` 160: the collection is another person's.
 pub(crate) fn not_owner(owner: &Name) -> Refused {
     of(

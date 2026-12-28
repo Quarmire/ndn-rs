@@ -32,7 +32,7 @@ use ndn_security::self_certifying::Genesis;
 use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
 use ndn_security::{
     CertCache, Ed25519Signer, EncKeys, FilePib, KeyStore, Keyring, MemorySuspectStore,
-    SuspectMarks, SuspectStore, Validator,
+    SuspectMarks, SuspectStore, Validator, anchor_fingerprint,
 };
 use ndn_signer::{BoxFuture, Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sync::{DataStore, StoreOp, SvsConfig};
@@ -517,13 +517,20 @@ struct Fetching {
 
 impl Contexts for Fetching {
     fn want(&self, name: &Name, _: Vec<Name>) {
-        let Some(of) = person_of(name).and_then(|p| self.hub.context(&p)) else {
+        let Some(person) = person_of(name) else {
             return;
         };
-        let keyring = Arc::clone(&self.keyring);
+        let (hub, keyring) = (Arc::downgrade(&self.hub), Arc::downgrade(&self.keyring));
+        // Asked for until somebody gives it.
         tokio::spawn(async move {
             sleep(Duration::from_millis(20)).await;
-            take_in(&keyring, &of).await;
+            while let (Some(hub), Some(keyring)) = (hub.upgrade(), keyring.upgrade()) {
+                if let Some(of) = hub.context(&person) {
+                    return take_in(&keyring, &of).await;
+                }
+                drop((hub, keyring));
+                sleep(Duration::from_secs(2)).await;
+            }
         });
     }
     fn held(&self, _: &Name) -> Vec<Bytes> {
@@ -559,7 +566,17 @@ impl Host for TestHost {
             if let Some(e) = refuses {
                 return Err(e);
             }
-            let r = ndn_cert::adopt_introduced(&self.keyring, a.link(), a.lineage(), |_| Ok(()));
+            // Known at that version or a newer one, under that anchor: nothing to take in.
+            let link = a.link();
+            let known = self.keyring.held(&link.namespace).is_some_and(|h| {
+                Some(h.version()) >= link.min_version
+                    && (h.anchors().iter())
+                        .any(|x| anchor_fingerprint(x.value()) == link.expected_fingerprint)
+            });
+            if known {
+                return Ok(());
+            }
+            let r = ndn_cert::adopt_introduced(&self.keyring, link, a.lineage(), |_| Ok(()));
             if let Err(e) = r.await {
                 return Err(Refused {
                     reason: Reason::new(NextStep::AskOwner, 9),
@@ -804,6 +821,16 @@ impl World {
         let laptop = self.device("alice", "laptop").await;
         let p = laptop.sealed("photos", &[]).await;
         (laptop, p)
+    }
+}
+
+impl Kept {
+    /// This device holds none of its person's encryption keys.
+    pub(crate) fn forget_secrets(&mut self) {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let pib = FilePib::create(dir.path().join("pib"), None, KeyStore::File).unwrap();
+        self.pib = Arc::new(pib);
+        self._dir = dir;
     }
 }
 
@@ -1115,7 +1142,9 @@ impl Dev {
             false => Value::Plain(Bytes::from(id.to_string())),
             true => match self.access.seal(&head, root, id.as_bytes()).await? {
                 ndn_access::Sealed::Value(v) => v,
-                ndn_access::Sealed::Unproven { want } => panic!("wants {want:?}"),
+                ndn_access::Sealed::Unproven { want } => {
+                    return Err(unwilling(&format!("wants {want:?}")));
+                }
             },
         };
         let draft = Draft {

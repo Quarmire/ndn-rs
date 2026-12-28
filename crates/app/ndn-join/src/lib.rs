@@ -7,6 +7,7 @@
 
 mod credentials;
 mod invite;
+mod join;
 mod keys;
 mod records;
 mod refusal;
@@ -31,7 +32,7 @@ use ndn_signer::{BoxFuture, PacketSigner};
 use ndn_sync::DataStore;
 use parking_lot::Mutex;
 
-use crate::records::{CodeRecord, Records};
+use crate::records::{CodeRecord, JoinedRecord, Records};
 
 /// What this crate works on, all of one device.
 pub struct Parts {
@@ -237,6 +238,29 @@ pub struct CodeEntry {
     pub waiting: Option<Refused>,
 }
 
+/// A collection this device was let into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Joined {
+    pub collection: PolicyId,
+    pub role: Role,
+    /// The person who made the code.
+    pub inviter: Name,
+}
+
+/// One of them, as [`Joins::joined`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinedEntry {
+    pub joined: Joined,
+    /// What it lacks to be used here (`RetryLater` 163); `None` once nothing.
+    pub waiting: Option<Refused>,
+}
+
+/// A join and what it waits for.
+struct HeldJoin {
+    rec: JoinedRecord,
+    waiting: Option<Refused>,
+}
+
 /// A code and what it waits for.
 struct HeldCode {
     rec: CodeRecord,
@@ -259,6 +283,7 @@ struct Inner {
     codes: Mutex<BTreeMap<[u8; 16], HeldCode>>,
     /// The codes whose records are damaged, and what to say of them.
     bad_codes: HashMap<[u8; 16], Refused>,
+    joined: Mutex<BTreeMap<PolicyId, HeldJoin>>,
     /// One ask, one closing, one adoption at a time: what one of them read is still so when it
     /// writes, and no two persons are taken in without knowing of each other.
     turn: tokio::sync::Mutex<()>,
@@ -285,6 +310,8 @@ impl Joins {
             tracing::warn!(why = %e, "a record is left out");
         }
         let held = |rec: CodeRecord| (rec.token, HeldCode { rec, waiting: None });
+        let recs = loaded.joined.clone();
+        let joined = |rec: JoinedRecord| (rec.collection.clone(), HeldJoin { rec, waiting: None });
         let inner = Arc::new(Inner {
             person: parts.objects.writer().clone(),
             parts,
@@ -292,12 +319,16 @@ impl Joins {
             records,
             codes: Mutex::new(loaded.codes.into_iter().map(held).collect()),
             bad_codes: loaded.bad_codes.into_iter().collect(),
+            joined: Mutex::new(loaded.joined.into_iter().map(joined).collect()),
             turn: tokio::sync::Mutex::default(),
         });
         inner.forget();
         // What this device stored just before it stopped may not be indexed yet: without it an
         // ask would be answered with one more admission.
         inner.parts.policy.refresh().await?;
+        for rec in &recs {
+            inner.look_at(rec).await;
+        }
         let weak = Arc::downgrade(&inner);
         let prefix = intro_prefix(&inner.parts.device);
         let serving = (inner.parts.app)
@@ -345,6 +376,25 @@ impl Joins {
     /// The codes of this device whose holders are still told of them.
     pub fn codes(&self) -> Vec<CodeEntry> {
         self.inner.codes()
+    }
+
+    /// Join by the code another person gave: ask their device, take in their person, follow the
+    /// collection, and return once this person can really read it, or read and write it.
+    ///
+    /// A join that ended early goes on when the same code is given again; once this device is
+    /// let in it asks nobody any more. Refused: a code that doesn't read or is one's own
+    /// (`FixRequest` 160, 161), a device that can't join (`FixLocal` 161, `UseOtherDevice`
+    /// 160), an inviter who doesn't answer, can't let anyone in now, or let this one in while
+    /// something is still missing here (`RetryLater` 161–163), and what only a new code or a
+    /// word with the inviter mends (`AskInviter` 160–165).
+    pub async fn join(&self, code: &str) -> Result<Joined, Refused> {
+        self.inner.join(code).await
+    }
+
+    /// The collections this device was let into: what to follow again after a restart, and what
+    /// each still lacks.
+    pub fn joined(&self) -> Vec<JoinedEntry> {
+        self.inner.joined()
     }
 
     /// Stop answering, once what is under way has ended.
