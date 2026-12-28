@@ -335,6 +335,23 @@ async fn sw5_a_save_asked_for_again_is_one_save() {
     assert!(is(&e.unwrap_err(), NextStep::RetryLater, 196));
 }
 
+/// sw5: a removal whose answer got lost is answered with the version that it was.
+#[tokio::test(start_paused = true)]
+async fn sw5_a_removal_asked_for_again_is_that_removal() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    for (n, sharing) in [(1, Sharing::Shared), (2, Sharing::Public)] {
+        let p = alice.service.create([n; 16], sharing).await.unwrap();
+        put(&alice, &p, "/a", "x").await.unwrap();
+        let (path, nothing, id) = ("/a".parse().unwrap(), Bytes::new(), id());
+        let gone = alice.service.put(&p, &path, &nothing, &id, false).await;
+        let gone = gone.unwrap();
+        assert!(gone.is_some());
+        let again = alice.service.put(&p, &path, &nothing, &id, true).await;
+        assert_eq!(again.unwrap(), gone);
+    }
+}
+
 /// sw5: killed before anything was signed, and then this device saved something else over the
 /// same: the save asked for again is saved, for what is there isn't its value.
 #[tokio::test(start_paused = true)]
