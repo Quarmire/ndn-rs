@@ -1,6 +1,7 @@
 //! A world of real persons and devices on one forwarder: each device has a scripted agent that
 //! holds its keys, and a disk that loses what was not synced.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -39,15 +40,17 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::service::Timing;
 use crate::{Agent, Event, Me, Service, Serving};
 
-/// The clock of marks and policies (ms).
-static NOW: AtomicU64 = AtomicU64::new(1_000_000);
+thread_local! {
+    /// The clock of marks and policies (ms). Every case runs in a thread of its own.
+    static NOW: Cell<u64> = const { Cell::new(1_000_000) };
+}
 
 pub(crate) fn clock() -> u64 {
-    NOW.load(Ordering::SeqCst)
+    NOW.get()
 }
 
 pub(crate) fn hours_pass(n: u64) {
-    NOW.fetch_add(n * 3_600_000, Ordering::SeqCst);
+    NOW.set(NOW.get() + n * 3_600_000);
 }
 
 #[derive(Clone)]
@@ -202,11 +205,11 @@ pub(crate) struct TestAgent {
     pub(crate) marks: Mutex<Vec<(Name, u64)>>,
     pub(crate) carried: Mutex<(Vec<Name>, Vec<Name>)>,
     pub(crate) no_carry: Mutex<Option<Refused>>,
+    /// It carries nothing with this group in it.
+    pub(crate) never: Mutex<Option<Name>>,
     /// How often it was asked to carry something.
     pub(crate) asked: AtomicU64,
     /// Which version of a person's context the network gives: the agent's own answer if nothing
-    /// It carries nothing with this group in it.
-    pub(crate) never: Mutex<Option<Name>>,
     /// is said here, and none at all with `offline`.
     pub(crate) fresh: Mutex<BTreeMap<Name, u64>>,
     pub(crate) offline: AtomicBool,
@@ -243,9 +246,6 @@ fn no(n: u8, why: &str) -> Refused {
     }
 }
 
-impl Agent for TestAgent {
-    fn me(&self) -> Me {
-        self.me.clone()
 /// What asking again doesn't mend.
 fn unfit(why: &str) -> Refused {
     Refused {
@@ -254,6 +254,9 @@ fn unfit(why: &str) -> Refused {
     }
 }
 
+impl Agent for TestAgent {
+    fn me(&self) -> Me {
+        self.me.clone()
     }
     fn signer(&self) -> Arc<dyn PacketSigner> {
         Arc::new(LocalSigner::new(Arc::new(self.key.signer())))
@@ -413,14 +416,6 @@ fn unfit(why: &str) -> Refused {
             if let Some(e) = self.no_carry.lock().clone() {
                 return Err(e);
             }
-            // As the links do.
-            let octets: usize = groups.iter().map(|g| g.encode_to_tlv().len()).sum();
-            if groups.len() > ndn_security::FOLLOWED_GROUPS_MAX
-                || octets > ndn_security::FOLLOWED_OCTETS_MAX
-            {
-                return Err(unfit("too many groups"));
-            }
-            for g in groups {
             if self
                 .never
                 .lock()
@@ -429,6 +424,14 @@ fn unfit(why: &str) -> Refused {
             {
                 return Err(unfit("not this group"));
             }
+            // As the links do.
+            let octets: usize = groups.iter().map(|g| g.encode_to_tlv().len()).sum();
+            if groups.len() > ndn_security::FOLLOWED_GROUPS_MAX
+                || octets > ndn_security::FOLLOWED_OCTETS_MAX
+            {
+                return Err(unfit("too many groups"));
+            }
+            for g in groups {
                 let all = Arc::new(MulticastStrategy::new()) as Arc<dyn ErasedStrategy>;
                 self.engine.strategy_table().insert(g, all);
             }
@@ -539,10 +542,10 @@ impl World {
             marks: Mutex::default(),
             carried: Mutex::default(),
             no_carry: Mutex::default(),
+            never: Mutex::default(),
             asked: AtomicU64::new(0),
             fresh: Mutex::default(),
             offline: AtomicBool::new(false),
-            never: Mutex::default(),
             refreshed: Mutex::default(),
             keeps: Arc::new(Mutex::new(keeps)),
             table,
@@ -677,9 +680,6 @@ impl Dev {
         Ok(())
     }
 
-    /// The lists of `p` in force, by name.
-    pub(crate) async fn lists(&self, p: &PolicyId) -> BTreeSet<Name> {
-        let me = self.service.parts();
     /// `person` is in `p` no more, and nothing of theirs stays.
     pub(crate) async fn lets_go(&self, p: &PolicyId, person: &Name) {
         let none = ndn_signer::StreamKey {
@@ -695,6 +695,9 @@ impl Dev {
         me.access.let_go(p, person, bound, &[]).await.unwrap();
     }
 
+    /// The lists of `p` in force, by name.
+    pub(crate) async fn lists(&self, p: &PolicyId) -> BTreeSet<Name> {
+        let me = self.service.parts();
         let heads = me.policy.policy_heads(p).await.unwrap();
         heads.iter().filter_map(|v| me.policy.acl_of(v)).collect()
     }

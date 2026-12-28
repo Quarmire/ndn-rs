@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ndn_access::{KeyAnswer, Opening, REFRESH, Reader, lid_of};
 use ndn_object::Oid;
-use ndn_packet::Name;
+use ndn_packet::{Name, NameComponent};
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use tokio::sync::watch;
@@ -17,6 +17,7 @@ use tokio::time::Instant;
 
 use crate::refusal;
 use crate::service::Parts;
+use crate::store::{self, record};
 
 /// How often everyone's trust context is fetched anew.
 const ROUND: Duration = Duration::from_millis(REFRESH);
@@ -58,7 +59,7 @@ struct Wanting {
 }
 
 /// When something may be done next, and how long after that.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Pace {
     next: Instant,
     pause: Duration,
@@ -71,6 +72,39 @@ impl Pace {
             pause: (self.pause * 2).min(max),
         }
     }
+}
+
+/// `/localhost/ndn-data/heeded/<collection>/<person>`: when that person's revocations count
+/// again (ms), and how long the wait after that is (ms).
+fn heeded(p: &PolicyId, person: &Name) -> Name {
+    let part = |n: &Name| NameComponent::generic(n.encode_to_tlv());
+    record("heeded")
+        .append_component(part(&p.prefix()))
+        .append_component(part(person))
+}
+
+/// What [`heeded`] keeps at `at`, at `now_ms`; `None` when it is long over.
+fn paced(at: &Name, kept: &[u8], now_ms: u64) -> Option<((PolicyId, Name), Pace)> {
+    let [.., p, person] = at.components() else {
+        return None;
+    };
+    let name = |c: &NameComponent| Name::decode_from_tlv(c.value.clone()).ok();
+    let (times, []) = kept.as_chunks::<8>() else {
+        return None;
+    };
+    let [next, pause] = *times else { return None };
+    let pause = u64::from_be_bytes(pause).min(AGAIN_MAX.as_millis() as u64);
+    let next = u64::from_be_bytes(next);
+    if now_ms >= next.saturating_add(pause) {
+        return None;
+    }
+    // However far the clock was set back: no longer than the wait after it.
+    let left = next.saturating_sub(now_ms).min(pause);
+    let pace = Pace {
+        next: Instant::now() + Duration::from_millis(left),
+        pause: Duration::from_millis(pause),
+    };
+    Some(((PolicyId::of_prefix(&name(p)?)?, name(person)?), pace))
 }
 
 /// What one run of the service remembers of its duties.
@@ -139,6 +173,9 @@ impl Parts {
     /// See to the lists of this person's own collections, at each change; for ever.
     pub(crate) async fn attend(me: Weak<Parts>) {
         let mut duties = Duties::default();
+        if let Some(me) = me.upgrade() {
+            duties.limits = me.limits();
+        }
         let (mut ticks, mut moved, mut rounds) = {
             let Some(me) = me.upgrade() else { return };
             duties.meet(&me);
@@ -172,6 +209,30 @@ impl Parts {
                 () = due => {}
             }
         }
+    }
+
+    /// Whose revocations have to wait since an earlier run.
+    fn limits(&self) -> BTreeMap<(PolicyId, Name), Pace> {
+        let now_ms = (self.clock)();
+        let mut out = BTreeMap::new();
+        for (at, kept) in self.ds.scan_under(&record("heeded"), 0) {
+            match paced(&at, &kept, now_ms) {
+                Some((of, pace)) => {
+                    out.insert(of, pace);
+                }
+                None => self.ds.remove(&at),
+            }
+        }
+        out
+    }
+
+    /// Keep what [`limits`](Self::limits) reads.
+    async fn keep_limit(&self, p: &PolicyId, person: &Name, pace: &Pace) -> Result<(), Refused> {
+        let ms = |d: Duration| d.as_millis() as u64;
+        let next = (self.clock)().saturating_add(ms(pace.next - Instant::now()));
+        let kept = [next.to_be_bytes(), ms(pace.pause).to_be_bytes()].concat();
+        self.ds.insert(heeded(p, person), kept.into());
+        store::sync(&self.ds).await
     }
 
     async fn lists(&self, p: &PolicyId) -> Result<Lists, Refused> {
@@ -437,8 +498,11 @@ impl Duties {
             let last = self.limits.get(&(p.clone(), person.clone())).copied();
             // Quiet for as long as it would have to wait next: it begins anew.
             let last = last.filter(|l| now < l.next + l.pause).unwrap_or(first);
-            self.limits
-                .insert((p.clone(), person), last.later(AGAIN_MAX));
+            let pace = last.later(AGAIN_MAX);
+            self.limits.insert((p.clone(), person.clone()), pace);
+            if person != me.me.person {
+                me.keep_limit(p, &person, &pace).await?;
+            }
         }
         Ok(Some(next.next))
     }

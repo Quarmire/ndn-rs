@@ -97,10 +97,10 @@ pub struct Service {
 pub(crate) struct Parts {
     pub(crate) me: Me,
     pub(crate) agent: Arc<dyn Agent>,
-    ds: Arc<dyn DataStore>,
+    pub(crate) ds: Arc<dyn DataStore>,
     pub(crate) validator: Arc<Validator>,
     marks: Arc<SuspectMarks>,
-    clock: fn() -> u64,
+    pub(crate) clock: fn() -> u64,
     pub(crate) persons: Arc<Persons>,
     /// The encryption keys of everybody whose context is held.
     pub(crate) keys: Arc<dyn PersonKeys>,

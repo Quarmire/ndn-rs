@@ -75,6 +75,20 @@ impl PolicyId {
         let c = c.chain([word]).chain(self.pid.components().iter().cloned());
         Name::from_components(c)
     }
+
+    /// The policy whose [`prefix`](Self::prefix) is `name`.
+    pub fn of_prefix(name: &Name) -> Option<PolicyId> {
+        let word = NameComponent::keyword(Bytes::from_static(b"pol"));
+        let c = name.components();
+        let at = c.iter().position(|x| *x == word)?;
+        let part = |of: &[NameComponent]| {
+            (!of.is_empty()).then(|| Name::from_components(of.iter().cloned()))
+        };
+        Some(PolicyId {
+            owner: part(&c[..at])?,
+            pid: part(&c[at + 1..])?,
+        })
+    }
 }
 
 /// A cut tip: the version at `wseq` of the cut's stream, by Name and signed-region digest.

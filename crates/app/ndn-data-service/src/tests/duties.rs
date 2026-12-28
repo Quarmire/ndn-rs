@@ -275,43 +275,6 @@ async fn sd7_a_collection_too_many_is_not_joined() {
     assert_eq!(alice.service.codes().unwrap()[0].state, CodeState::Open);
 }
 
-/// sd8: a private collection invites nobody.
-#[tokio::test(start_paused = true)]
-async fn sd8_a_private_collection_invites_nobody() {
-    let w = World::new().await;
-    let alice = w.device("alice", "admin/laptop", &["alice"]).await;
-    let p = PolicyId {
-        owner: w.ns("alice"),
-        pid: Name::root().append([1; 16]).append("private"),
-    };
-    let e = alice
-        .service
-        .invite(&p, Offer::default())
-        .await
-        .unwrap_err();
-    assert!(is(&e, NextStep::FixRequest, 193), "{e}");
-    assert!(alice.service.codes().unwrap().is_empty());
-}
-
-const EVERYBODY: &[&str] = &["alice", "bob", "carol", "dora"];
-
-/// `who` has another encryption key from now on, and revokes the last one if `revokes`; `knows`
-/// are told by their agents.
-async fn changes_key(w: &mut World, who: &'static str, n: u64, revokes: bool, knows: &[&Dev]) {
-    let person = w.people.get_mut(who).unwrap();
-    if revokes {
-        person.revoked.push(person.enc_key());
-    }
-    person.change_key(n).await;
-    person.publish();
-    for d in knows {
-        let now = w.contexts(EVERYBODY);
-        d.kept.agent().contexts.send_replace(now);
-    }
-}
-
-fn minutes(n: u64) -> Duration {
-    Duration::from_secs(60 * n)
 /// sd7: also one whose name the links have no room left for. Started again with such a one held,
 /// that one says why it waits, and no other does.
 #[tokio::test(start_paused = true)]
@@ -385,6 +348,43 @@ async fn sd7_one_the_agent_refuses_keeps_no_other_waiting() {
     assert_eq!((all.len(), waiting), (3, vec![&of(1)]));
 }
 
+/// sd8: a private collection invites nobody.
+#[tokio::test(start_paused = true)]
+async fn sd8_a_private_collection_invites_nobody() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", &["alice"]).await;
+    let p = PolicyId {
+        owner: w.ns("alice"),
+        pid: Name::root().append([1; 16]).append("private"),
+    };
+    let e = alice
+        .service
+        .invite(&p, Offer::default())
+        .await
+        .unwrap_err();
+    assert!(is(&e, NextStep::FixRequest, 193), "{e}");
+    assert!(alice.service.codes().unwrap().is_empty());
+}
+
+const EVERYBODY: &[&str] = &["alice", "bob", "carol", "dora"];
+
+/// `who` has another encryption key from now on, and revokes the last one if `revokes`; `knows`
+/// are told by their agents.
+async fn changes_key(w: &mut World, who: &'static str, n: u64, revokes: bool, knows: &[&Dev]) {
+    let person = w.people.get_mut(who).unwrap();
+    if revokes {
+        person.revoked.push(person.enc_key());
+    }
+    person.change_key(n).await;
+    person.publish();
+    for d in knows {
+        let now = w.contexts(EVERYBODY);
+        d.kept.agent().contexts.send_replace(now);
+    }
+}
+
+fn minutes(n: u64) -> Duration {
+    Duration::from_secs(60 * n)
 }
 
 /// sd3: everyone's context is fetched anew every ten minutes, and a collection the agent did not
@@ -550,6 +550,37 @@ async fn sd5_one_reader_is_heeded_once_an_hour() {
     }
 }
 
+/// sd5: also when the service is started again in between; not longer when the clock went back,
+/// and at once when it was off for long.
+#[tokio::test(start_paused = true)]
+async fn sd5_the_hour_outlives_the_service() {
+    let mut w = World::new().await;
+    let mut laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let mut online = w.publishes("bob").await;
+    laptop.service.parts().refresh(&w.ns("bob")).await.unwrap();
+    laptop.list(&p, &[w.ns("bob")]).await.unwrap();
+    // How long the service is off (h), and how long it waits then at least (min).
+    for (key, (off, wait)) in (2..).zip([(0, 0), (0, 55), (9, 0)]) {
+        let before = laptop.lists(&p).await;
+        let kept = laptop.kept.clone();
+        laptop.service.close().await.unwrap();
+        drop(laptop);
+        super::world::hours_pass(off);
+        drop(online);
+        changes_key(&mut w, "bob", key, true, &[]).await;
+        kept.agent().contexts.send_replace(w.contexts(EVERYBODY));
+        online = w.publishes("bob").await;
+        laptop = kept.open().await.unwrap();
+        if wait > 0 {
+            tokio::time::sleep(minutes(wait)).await;
+            assert_eq!(laptop.lists(&p).await, before, "started again");
+        }
+        until(10 * 60, async || laptop.lists(&p).await != before).await;
+        tokio::time::sleep(minutes(2)).await;
+    }
+}
+
 /// Two devices of the owner's make a list for the same people at the same moment: one of them
 /// makes one of the two, and nobody is asked.
 #[tokio::test(start_paused = true)]
@@ -606,6 +637,7 @@ async fn sd6_a_split_is_settled_once() {
         until(60, async || {
             let split = d.service.split(&p).await.unwrap();
             split.is_some_and(|s| s.everywhere == [bob.clone()] && s.apart.len() == 2)
+                && d.lists(&p).await.len() == 3
         })
         .await;
     }
@@ -624,4 +656,3 @@ async fn sd6_a_split_is_settled_once() {
     let e = laptop.service.settle(&p, &with(&dora)).await.unwrap_err();
     assert!(is(&e, NextStep::RetryLater, 198), "{e}");
 }
-                && d.lists(&p).await.len() == 3

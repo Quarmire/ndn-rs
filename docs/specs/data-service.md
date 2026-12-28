@@ -134,7 +134,10 @@ The service is the host of `Joins` (join.md §4):
   minutes if it is still to be done. Before it signs, it fetches the own context anew.
 - **One person** other than the owner makes the owner sign at most once an hour in one
   collection; each time after that the wait doubles, to a day. It begins anew after a quiet time
-  as long as the next wait. Until the list is made nobody seals (`RetryLater` 66). A try that
+  as long as the next wait. When it ends is kept in the store
+  (`/localhost/ndn-data/heeded/<collection>/<person>`: the time and the next wait, in ms), so a
+  restart doesn't shorten it; a clock that was set back makes it no longer than the next wait.
+  Until the list is made nobody seals (`RetryLater` 66). A try that
   fails is made again after 5 s, doubling to 10 minutes.
 - **H9 A split.** Current lists that don't name the same people, those let go left out, are for a
   person to settle: `splits()` names the collections, `split(p)` who is in everywhere and who only
@@ -181,7 +184,7 @@ The service is the host of `Joins` (join.md §4):
 | `sd1` | H2: a cache and the agent are behind the network, or nobody answers |
 | `sd2` | H4: too late, never, the answer lost |
 | `sd3`, `sd9` | H7, H8's readers without a key |
-| `sd4`, `sd5` | H8: two devices, a key only replaced, one person again and again |
+| `sd4`, `sd5` | H8: two devices, a key only replaced, one person again and again, a restart in between |
 | `lists_made_apart_for_the_same_people_become_one` | H8 |
 | `sd6` | H9 |
 | `sd7`, `sd8` | the limit, H6 |
