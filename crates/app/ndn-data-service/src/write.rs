@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::places::Place;
 use crate::refusal;
 use crate::service::Parts;
 use crate::store::record;
@@ -124,6 +125,8 @@ enum Not {
     Refused(Refused),
     /// What it needs may come: this is why, if it doesn't.
     Yet(Refused),
+    /// The collection's rules are other ones by now: it is to be made anew under those.
+    Moved,
 }
 
 impl From<Refused> for Not {
@@ -176,9 +179,9 @@ impl Parts {
             match again {
                 true => match self.written(p, id, value).await? {
                     Some(v) => Some(v),
-                    None => self.write(p, path, value, id).await?,
+                    None => self.write(p, &place, path, value, id).await?,
                 },
-                false => self.write(p, path, value, id).await?,
+                false => self.write(p, &place, path, value, id).await?,
             }
         };
         if written.is_some() {
@@ -220,9 +223,16 @@ impl Parts {
         Ok(None)
     }
 
+    /// Return once nothing more is signed under rules of `p` that were in force before.
+    pub(crate) async fn signed_so_far(&self, p: &PolicyId) {
+        let place = self.places.of(p);
+        drop(place.signing.lock().await);
+    }
+
     async fn write(
         &self,
         p: &PolicyId,
+        place: &Place,
         path: &Name,
         value: &Bytes,
         id: &[u8; 16],
@@ -231,8 +241,9 @@ impl Parts {
         let mut ticks = self.ticks();
         loop {
             ticks.borrow_and_update();
-            let why = match self.try_write(p, path, value, id).await {
+            let why = match self.try_write(p, place, path, value, id).await {
                 Ok(written) => return Ok(written),
+                Err(Not::Moved) => continue,
                 Err(Not::Refused(e)) => return Err(e),
                 Err(Not::Yet(e)) => e,
             };
@@ -246,11 +257,12 @@ impl Parts {
     async fn try_write(
         &self,
         p: &PolicyId,
+        place: &Place,
         path: &Name,
         value: &Bytes,
         id: &[u8; 16],
     ) -> Result<Option<VersionName>, Not> {
-        let head = self.may_write(p).await?;
+        let (head, heads) = self.may_write(p).await?;
         let sealed = self.policy.acl_of(&head).is_some();
         let there = self.places.at(p, path).await?;
         let removes = value.is_empty();
@@ -289,6 +301,12 @@ impl Parts {
             drafts.push(draft.await?);
         }
 
+        // It took a while: by now the owner may have let somebody go, whose list this must not
+        // be sealed under. Whoever does so here waits for `signing` before they say it is done.
+        let _signing = place.signing.lock().await;
+        if self.heads(p).await? != heads {
+            return Err(Not::Moved);
+        }
         let first = &drafts[0];
         let oid = first.oid.as_ref().ok_or_else(refusal::not_a_collection)?;
         let intent = Intent {
@@ -312,9 +330,15 @@ impl Parts {
         Ok(made.into_iter().next())
     }
 
-    /// The policy version to write under, if this person may write in `p`: `AskOwner` 128 if
-    /// not, `RetryLater` 128 while that isn't known.
-    async fn may_write(&self, p: &PolicyId) -> Result<VersionName, Refused> {
+    async fn heads(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
+        let mut heads = self.policy.policy_heads(p).await?;
+        heads.sort();
+        Ok(heads)
+    }
+
+    /// The policy version to write under, and all that are in force, if this person may write in
+    /// `p`: `AskOwner` 128 if not, `RetryLater` 128 while that isn't known.
+    async fn may_write(&self, p: &PolicyId) -> Result<(VersionName, Vec<VersionName>), Refused> {
         // Of the rules alone: somebody let go can't open the list any more, and is to hear why.
         let writers = self.policy.members(p).await?.writers;
         if writers.is_empty() {
@@ -327,12 +351,11 @@ impl Parts {
         if self.is_unfinished(p) {
             return Err(refusal::key_not_here());
         }
-        let mut heads = self.policy.policy_heads(p).await?;
-        heads.sort();
-        for head in heads {
-            let body = self.policy.body(&head).await?;
+        let heads = self.heads(p).await?;
+        for head in &heads {
+            let body = self.policy.body(head).await?;
             if p.owner == self.me.person || body.writers.contains(&self.me.person) {
-                return Ok(head);
+                return Ok((head.clone(), heads));
             }
         }
         Err(refusal::on_hold())

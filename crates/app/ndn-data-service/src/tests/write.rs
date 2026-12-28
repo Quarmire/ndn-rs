@@ -442,6 +442,68 @@ async fn sw6_sealing_waits_for_what_it_needs() {
     assert_eq!(e.reason.next(), NextStep::AskOwner, "{e}");
 }
 
+/// P4: who was let go opens nothing that is signed after that was done: not what was being sealed
+/// meanwhile, and not what another of the owner's devices let them go from.
+#[tokio::test(start_paused = true)]
+async fn sw6_a_put_under_way_is_not_sealed_for_somebody_let_go() {
+    let w = World::new().await;
+    let (alice, bob, p) = shared(&w, Sharing::Shared).await;
+    let agent = Arc::clone(alice.kept.agent());
+    let list_of = |v: &VersionName| {
+        let store = alice.service.parts().objects.store();
+        let wire = store.fetch(v.name()).unwrap().unwrap();
+        ndn_object::envelope(&wire).unwrap().acl.unwrap()
+    };
+    let large = "x".repeat(3 << 20);
+    let path: Name = "/large".parse().unwrap();
+    let value = Bytes::from(large.into_bytes());
+
+    // What is being sealed: the agent is slow to open the list, which is new.
+    let _online = w.publishes("carol").await;
+    let carol = w.ns("carol");
+    alice.service.parts().refresh(&carol).await.unwrap();
+    alice.list(&p, &[w.ns("bob"), carol]).await.unwrap();
+    until(60, async || {
+        !alice.service.parts().notices.status(&p).unproven > 0
+    })
+    .await;
+    let go_on = agent.opens.holds_the_next();
+    let write = id();
+    let put_large = alice.service.put(&p, &path, &value, &write, false);
+    let let_go = async {
+        until(10, async || agent.opens.holds()).await;
+        let done = alice.service.let_go(&p, &w.ns("bob"), None, None).await;
+        assert_eq!(done.unwrap(), LetGo::Done);
+        go_on.notify_one();
+    };
+    let (put_large, ()) = tokio::join!(put_large, let_go);
+    let now = alice.lists(&p).await;
+    assert_eq!(now, [list_of(&put_large.unwrap().unwrap())].into());
+
+    // What is being signed: letting go is done once that is there.
+    let go_on = agent.signs.holds_the_next();
+    let write = id();
+    let small = Bytes::from_static(b"small");
+    let before = alice.lists(&p).await;
+    let put_small = alice.service.put(&p, &path, &small, &write, false);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let let_go = async {
+        until(10, async || agent.signs.holds()).await;
+        let gone = alice.service.let_go(&p, &w.ns("carol"), None, None).await;
+        assert_eq!(gone.unwrap(), LetGo::Done);
+        done.store(true, Ordering::SeqCst);
+    };
+    let signs = async {
+        until(10, async || alice.lists(&p).await != before).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!done.load(Ordering::SeqCst), "it is not signed yet");
+        go_on.notify_one();
+    };
+    let (put_small, (), ()) = tokio::join!(put_small, let_go, signs);
+    assert_eq!(before, [list_of(&put_small.unwrap().unwrap())].into());
+    drop(bob);
+}
+
 /// sw7: the agent is asked once for a key, and what it said is good for no longer than the right
 /// it was asked under.
 #[tokio::test(start_paused = true)]

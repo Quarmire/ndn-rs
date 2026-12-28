@@ -59,6 +59,9 @@ pub(crate) struct Place {
     index: tokio::sync::Mutex<Index>,
     /// Held by whoever writes: one after the other.
     pub(crate) turn: tokio::sync::Mutex<()>,
+    /// Held from the last look at the collection's rules until what is written under them is
+    /// signed.
+    pub(crate) signing: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct Places {
@@ -83,6 +86,7 @@ impl Places {
                 due: Mutex::new(Due::Everything),
                 index: tokio::sync::Mutex::default(),
                 turn: tokio::sync::Mutex::default(),
+                signing: tokio::sync::Mutex::default(),
             })
         };
         Arc::clone(all.entry(p.clone()).or_insert_with(new))

@@ -146,7 +146,9 @@ The service is the host of `Joins` (join.md §4):
   signed.
 - **P4** What sealing needs and lacks (`Sealed::Unproven`) is asked for and awaited, 10 s at most
   (`RetryLater` 67). A stale list is refused `RetryLater` 66; on the owner's devices, that make it
-  anew by themselves (§7), it is awaited like the rest.
+  anew by themselves (§7), it is awaited like the rest. Right before a version is signed the rules
+  must be those it was sealed under, else it is made anew: from the moment letting somebody go, or
+  settling who is in, is answered, nothing is signed here that they could open.
 - **P5** The writes of one collection come one after the other, and each knows those before it.
   Answered is a write once it is on the disk; those that wait for that at the same time share a
   sync.

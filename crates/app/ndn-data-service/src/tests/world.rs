@@ -34,6 +34,7 @@ use ndn_sync::test_kit::{Disk, Life};
 use ndn_sync::{DataStore, SvsConfig};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -173,6 +174,60 @@ pub(crate) struct World {
     pub(crate) people: BTreeMap<&'static str, Person>,
 }
 
+/// Holds up the next call that comes to it, once, until it is told to let it go on.
+#[derive(Default)]
+pub(crate) struct Gate(Mutex<Option<Arc<Notify>>>);
+
+impl Gate {
+    pub(crate) fn holds_the_next(&self) -> Arc<Notify> {
+        let held = Arc::new(Notify::new());
+        *self.0.lock() = Some(Arc::clone(&held));
+        held
+    }
+
+    /// Whether the call came.
+    pub(crate) fn holds(&self) -> bool {
+        self.0.lock().is_none()
+    }
+
+    async fn pass(&self) {
+        let held = self.0.lock().take();
+        if let Some(held) = held {
+            held.notified().await;
+        }
+    }
+}
+
+/// The agent's signatures, at a gate.
+struct Signs(LocalSigner<Ed25519Signer>, Arc<Gate>);
+
+impl PacketSigner for Signs {
+    fn key(&self) -> &Name {
+        self.0.key()
+    }
+    fn sign<'a>(&'a self, data: DataBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        Box::pin(async move {
+            self.1.pass().await;
+            self.0.sign(data).await
+        })
+    }
+    fn sign_many<'a>(
+        &'a self,
+        data: Vec<DataBuilder>,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
+        Box::pin(async move {
+            self.1.pass().await;
+            self.0.sign_many(data).await
+        })
+    }
+    fn sign_interest<'a>(
+        &'a self,
+        interest: ndn_packet::encode::InterestBuilder,
+    ) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        self.0.sign_interest(interest)
+    }
+}
+
 /// What of a device outlives its programs.
 #[derive(Clone)]
 pub(crate) struct Kept {
@@ -236,6 +291,8 @@ pub(crate) struct TestAgent {
     pub(crate) entries: Mutex<Vec<Entry>>,
     /// It has the person's keys and can't use them now.
     pub(crate) locked: AtomicBool,
+    pub(crate) opens: Gate,
+    pub(crate) signs: Arc<Gate>,
     /// How often it was asked for a content key.
     pub(crate) opened: AtomicU64,
     /// How many commands it took.
@@ -287,7 +344,8 @@ impl Agent for TestAgent {
         })
     }
     fn signer(&self) -> Arc<dyn PacketSigner> {
-        Arc::new(LocalSigner::new(Arc::new(self.key.signer())))
+        let signer = LocalSigner::new(Arc::new(self.key.signer()));
+        Arc::new(Signs(signer, Arc::clone(&self.signs)))
     }
     fn serve(&self) -> BoxFuture<'_, Result<Serving, Refused>> {
         Box::pin(async move {
@@ -337,7 +395,10 @@ impl Agent for TestAgent {
         wrapped: &'a [u8; WRAPPED_LEN],
     ) -> BoxFuture<'a, Result<ContentKey, Refused>> {
         self.opened.fetch_add(1, Ordering::SeqCst);
-        self.held.unwrap(t_pub, name, wrapped)
+        Box::pin(async move {
+            self.opens.pass().await;
+            self.held.unwrap(t_pub, name, wrapped).await
+        })
     }
     fn anchor(&self) -> BoxFuture<'_, Result<Anchor, Refused>> {
         Box::pin(async move {
@@ -606,6 +667,8 @@ impl World {
             no_links: AtomicU64::new(0),
             entries: Mutex::default(),
             locked: AtomicBool::new(false),
+            opens: Gate::default(),
+            signs: Arc::default(),
             opened: AtomicU64::new(0),
             commands: AtomicU64::new(0),
             passes: Mutex::default(),

@@ -284,7 +284,9 @@ impl Parts {
         {
             return Err(refusal::in_no_list(who));
         }
-        self.make_list(p, readers).await
+        self.make_list(p, readers).await?;
+        self.signed_so_far(p).await;
+        Ok(())
     }
 
     /// A list of `p` with these readers in place of all there are.

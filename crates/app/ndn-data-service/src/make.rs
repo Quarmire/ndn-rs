@@ -286,7 +286,10 @@ impl Parts {
         }
         let gone = self.access.let_go(p, person, bound.clone(), &now.left_out);
         match gone.await {
-            Ok(_) => Ok(LetGo::Done),
+            Ok(_) => {
+                self.signed_so_far(p).await;
+                Ok(LetGo::Done)
+            }
             // Something came in between.
             Err(e) if is(&e, NextStep::RetryLater, 69) => {
                 let (lost, count) = lost(&cut().await?, self.notices.status(p).owed);
