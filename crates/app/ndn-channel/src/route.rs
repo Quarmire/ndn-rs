@@ -20,10 +20,10 @@
 //!   the last one. When the session ends, is replaced or is removed, and when the last `Items`
 //!   that takes it is dropped (which ends the session), an `UP Unsub` goes and no
 //!   `Keep` follows.
-//! * **No path.** A session whose `HELLO` has not come [`NO_PATH_AFTER`]
-//!   (2 s) after it was installed ends, and its readers are told why: a
+//! * **No path.** A session that got no frame of the sender's stream, its `HELLO` or another,
+//!   [`NO_PATH_AFTER`] (2 s) after it was installed ends, and its readers are told why: a
 //!   forwarder between the two does not carry channel frames, or the first `Keep` or the session
-//!   was lost or held up and the sender dropped its `HELLO`.
+//!   was lost or held up and the sender, which then said nothing more, dropped its `HELLO`.
 //! * **The bar.** [`ConnectionBar`] asks the forwarder to bar a face
 //!   (`Connection::side_quarantine`) when a frame that came over it was shown to be forged.
 
@@ -53,8 +53,8 @@ pub(crate) const KEEP_EVERY: Duration = Duration::from_secs(10);
 /// How long a `Keep` or `Unsub` the connection had no room for waits before it is tried again.
 const UP_RETRY: Duration = Duration::from_secs(1);
 
-/// How long after a session was installed its `HELLO` may take before the path is declared
-/// missing.
+/// How long after a session was installed the first frame of its stream may take before the path is
+/// declared missing.
 pub(crate) const NO_PATH_AFTER: Duration = Duration::from_secs(2);
 
 /// How long the stream frames of a channel wait for the `Keep` of a receiver just judged in
@@ -98,7 +98,7 @@ struct Upstream {
 struct Keeping {
     /// When the last `Keep` was sent; `None`: none yet.
     last: Option<Instant>,
-    /// A `HELLO` came: the path works.
+    /// A frame of the stream came: the path works.
     path_settled: bool,
     /// When the wait for it began, on the clock that stands still while no frame is read.
     since: Option<Instant>,
@@ -162,7 +162,8 @@ impl Routes {
     /// once), for [`ROUTE_WAIT`] at most.
     pub(crate) fn receiver_added(&self, id: u64) {
         if let Some(count) = self.up.lock().chans.get_mut(&id) {
-            count.owed = count.owed.max(count.seen + 1);
+            // One more than those already waited for: two may be judged in before either's comes.
+            count.owed = count.owed.max(count.seen) + 1;
         }
     }
 

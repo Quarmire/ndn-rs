@@ -470,8 +470,8 @@ impl Pipe {
 struct RxState {
     replay: ReplayWindow,
     pipe: Pipe,
-    /// A `HELLO` came: the path works.
-    hello: bool,
+    /// A frame of the stream came: the path works.
+    streamed: bool,
     /// Prepared ciphers by frame key: the key held and the one before it.
     ciphers: Vec<(FrameKey, FrameCipher)>,
     /// The messages of the frame being taken (a buffer kept between frames).
@@ -638,7 +638,7 @@ impl ChannelRx {
             state: Mutex::new(RxState {
                 replay: ReplayWindow::new(),
                 pipe: Pipe::new(&terms.table),
-                hello: false,
+                streamed: false,
                 ciphers: Vec::with_capacity(2),
                 parsed: Parsed::default(),
                 ended: false,
@@ -1042,6 +1042,7 @@ impl ChannelRx {
         self.session
             .opened(taken.epoch, header.class, taken.closes, taken.now);
         stats.accepted.bump();
+        st.streamed |= header.class == SideClass::Stream;
         let (body, shifts) = match header.kind {
             SideKind::Data => {
                 let mut messages = match opened.messages(self.message_limit) {
@@ -1632,10 +1633,7 @@ impl ChannelRx {
                         }
                     }
                     Control::Unbind { id } => pipe.names.unbind(*id),
-                    Control::Hello { .. } => {
-                        st.hello = true;
-                        stats.hellos.bump();
-                    }
+                    Control::Hello { .. } => stats.hellos.bump(),
                     // An `END` is a claim until the sender's signature lists
                     // it: any receiver can seal one, so it ends nothing by itself.
                     Control::End => st.pending_end = Some(header.seq0),
@@ -2075,9 +2073,9 @@ impl Receivers {
         self.sinks.lock().iter().any(|s| s.takes(policy))
     }
 
-    /// Whether a `HELLO` came on channel `id`: the sender says the path works.
+    /// Whether a frame of the stream of channel `id` came: the path carries both kinds of frames.
     pub(crate) fn path_seen(&self, id: u64) -> bool {
-        self.channel(id).is_some_and(|ch| ch.state.lock().hello)
+        self.channel(id).is_some_and(|ch| ch.state.lock().streamed)
     }
 
     /// The channel `session` is received through, made at its first frame.

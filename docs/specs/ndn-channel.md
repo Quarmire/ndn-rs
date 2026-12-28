@@ -206,7 +206,8 @@ checkpoint is the sender's signed list of what it sent (channel.md §15.2).
 - **F6 The clock of F5 stands still while a frame waits for room in a stream's queue,** for every
   sender of the process, and goes on from there: no frame of any channel is read meanwhile, also when
   the one that waits had waited for a key, so no proof can come. It does not start again. The 2 s in
-  which a new session's greeting must come (`RetryLater` 131) are read off the same clock.
+  which the first frame of a new session's stream must come (`RetryLater` 131) are read off the same
+  clock.
 - **F7** A frame that opens and cannot be read, and a checkpoint that is not signed with `S_CKPT_KEY`,
   end the session. The face either came over is barred, as is the face of a frame a checkpoint
   contradicts. A frame that is only unproven says nothing against its link.
@@ -283,7 +284,7 @@ too.
 | `RetryLater` 128 | it is not decided who may take part: on hold, no policy version in force here, or the list does not open here |
 | `RetryLater` 129 | the sender is busy, or 256 MiB of large messages wait |
 | `RetryLater` 130 | the sender did not answer, or this device does not know it yet |
-| `RetryLater` 131 | nothing came over the path within 2 s of the session |
+| `RetryLater` 131 | nothing of the sender's stream came over the path within 2 s of the session |
 | `RetryLater` 132 | the sender's proofs stopped, or one was not its own |
 | `RetryLater` 133 | the sender closed, or its answer made no sense |
 | `RetryLater` 134 | the connection to the forwarder ended |

@@ -71,6 +71,27 @@ async fn a_later_listeners_keep_is_waited_for_and_does_not_stop_the_others() {
     assert!(began.elapsed() < ROUTE_WAIT + Duration::from_millis(10));
 }
 
+/// Two listeners judged in at once are each waited for: the first one's `Keep` says nothing of the
+/// other's way, and what greets the other would be lost on it.
+#[tokio::test(start_paused = true)]
+async fn each_listener_judged_in_at_once_is_waited_for() {
+    let (conn, routes, carrier) = rig();
+    routes.opened(7);
+    carrier.receiver_added(7);
+    carrier.receiver_added(7);
+    routes.note_keep(7);
+    let greets = tokio::spawn({
+        let carrier = Arc::clone(&carrier);
+        async move { carrier.send_stream(frame_of(7)).await }
+    });
+    after(100).await;
+    assert!(conn.take().is_empty(), "sent before the second has a way");
+    routes.note_keep(7);
+    after(1).await;
+    assert_eq!(conn.take().len(), 1);
+    greets.await.unwrap().unwrap();
+}
+
 /// A datagram is as large as the smallest link of the route takes now, no larger than this
 /// process's own connection, and a link that says it takes next to nothing makes nobody else's
 /// frames small.

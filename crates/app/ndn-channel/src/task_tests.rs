@@ -418,6 +418,24 @@ async fn a_session_over_a_path_without_channel_frames_ends_after_2_s() {
     assert_eq!(fx.told(), ["ended 131"]);
 }
 
+/// The greeting was lost and what the sender says comes: there is a way, and the session stays.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_hears_its_sender_needs_no_greeting() {
+    for mode in [ChannelMode::Latest, ChannelMode::Reliable] {
+        let mut fx = Fx::new(mode).await;
+        let one = fx.ch.data(
+            ndn_transport::SideClass::Stream,
+            5,
+            &[named(1, &letter(b'a'), b"x")],
+        );
+        fx.take(&[&one, &fx.ch.checkpoint(6, 1, 6, &[&one])]).await;
+        after(2_500).await;
+        fx.world.pass().await;
+        let told = fx.told();
+        assert!(!told.iter().any(|w| w.starts_with("ended")), "{told:?}");
+    }
+}
+
 /// A forged frame's link is barred at the forwarder.
 #[tokio::test(start_paused = true)]
 async fn the_bar_asks_the_forwarder() {
