@@ -437,7 +437,10 @@ with `oid` = `ObjectRoot` ‖ readable components.
 impl Policy {
     // Replays the ledger's recorded own versions the store lost through `admit` (L7); a
     // record clears only once its version is stored, so a refused or pending one is retried
-    // at the next open (its reason in `evidence`).
+    // at the next open (its reason in `evidence`). Before that, versions stored and not indexed when
+    // the process ended are indexed: when it returns the device knows what it signed, and no
+    // call signs it again. The certificates of its own key must be found by `trust` by then; a
+    // version not authenticated yet waits for `refresh`.
     pub async fn open(objects, records, trust, revocations) -> Result<Self, Refused>;
     pub async fn admit(&self, wire: Bytes) -> Result<Admitted, Refused>;  // the only entry
     pub async fn admit_from(&self, wire: Bytes, face: Option<u64>) -> Result<Admitted, Refused>;

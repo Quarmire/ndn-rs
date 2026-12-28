@@ -197,8 +197,10 @@ Rules:
    - One `apply`: records first, then removals.
    - Inserting the **same digest** again clears the record; other bytes never do.
 6. `insert_many` is one `DataStore::apply`, and one refused Data refuses all. Ops are ordered
-   pieces, then envelopes (as given), then index records, then the caller's records. On a
-   store without an atomic `apply`, a prefix of the batch is still a consistent state.
+   the admission sequence, pieces, then envelopes (as given), then index records, then the
+   caller's records. On a store without an atomic `apply`, a prefix of the batch is still a
+   consistent state: a number of the sequence whose version isn't held is passed over, and no
+   version is held that the sequence doesn't tell of.
 7. A record under `at/`, `forgot/`, `ledger/`, `clean` or `keep` that cannot be read is
    never taken for absent: it is `FixLocal` 1, naming the key. A store holding stage 2's
    `reserve/` or `last/` records is refused at open (`FixLocal` 1, "stage-2 layout").

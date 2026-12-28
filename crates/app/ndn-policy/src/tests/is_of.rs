@@ -51,7 +51,7 @@ async fn jp1_a_name_is_a_policy_s_by_the_index_alone() {
     let shared = s.bob.data(&s.pv, &o, &both).await;
     let foreign = s.bob.data(&qv, &o, &other).await;
     let shared_q = s.bob.data(&qv, &o, &both).await;
-    // Stored, and never admitted.
+    // Stored, and indexed only when the store is opened again.
     let stray = s.bob.data(&s.pv, &o, b"stray").await;
     d.take(&[s.pv_wire(), s.owner.wire(qv.name())]).await;
     for v in [&small, &large, &shared, &foreign, &shared_q] {
@@ -59,6 +59,7 @@ async fn jp1_a_name_is_a_policy_s_by_the_index_alone() {
     }
     d.objects.store().insert(stray.1.clone()).unwrap();
 
+    let opened_again = std::cell::Cell::new(false);
     let check = |d: &Device| {
         let is = |p: &PolicyId, n: &Name| {
             let got = d.policy.is_of(p, n);
@@ -82,8 +83,8 @@ async fn jp1_a_name_is_a_policy_s_by_the_index_alone() {
         for x in pieces(&shared.0, &both) {
             assert!(is(p, &x) && is(&q, &x), "{x}");
         }
-        // A packet the index lacks, a name nobody made, a piece of no value.
-        assert!(!is(p, stray.0.name()));
+        // A packet the index may lack, a name nobody made, a piece of no value.
+        assert_eq!(is(p, stray.0.name()), opened_again.get());
         let c = small.0.name().components();
         let made_up = Name::from_components(c[..c.len() - 1].iter().cloned())
             .append_component(NameComponent::new(162, Bytes::from_static(&[8; 32])));
@@ -111,6 +112,7 @@ async fn jp1_a_name_is_a_policy_s_by_the_index_alone() {
     check(&d);
     let certs = Arc::clone(&d.certs);
     let d = d.restart(certs).await;
+    opened_again.set(true);
     check(&d);
     let at = key("idx", Some(large.0.name()));
     let old = d.records.get(&at).unwrap();

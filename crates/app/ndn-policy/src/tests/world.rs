@@ -219,6 +219,8 @@ impl TestSigner {
 /// operations of a batch, as a backend without atomic batches does when killed.
 pub(crate) struct Counting {
     inner: MemoryStore,
+    /// The store the same process writes, with which its writes here end.
+    with: parking_lot::Mutex<Option<Arc<Crash>>>,
     pub writes: AtomicU64,
     pub reads: AtomicU64,
     pub tear: AtomicU64,
@@ -228,6 +230,7 @@ impl Default for Counting {
     fn default() -> Self {
         Counting {
             inner: MemoryStore::new(),
+            with: parking_lot::Mutex::default(),
             writes: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             tear: AtomicU64::new(u64::MAX),
@@ -239,12 +242,22 @@ impl Counting {
     pub(crate) fn writes(&self) -> u64 {
         self.writes.load(Ordering::SeqCst)
     }
+
+    pub(crate) fn dies_with(&self, crash: &Arc<Crash>) {
+        *self.with.lock() = Some(Arc::clone(crash));
+    }
+
+    fn live(&self) -> bool {
+        self.with.lock().as_ref().is_none_or(|c| c.live())
+    }
 }
 
 impl DataStore for Counting {
     fn insert(&self, name: Name, wire: Bytes) {
         self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.insert(name, wire)
+        if self.live() {
+            self.inner.insert(name, wire)
+        }
     }
     fn get(&self, name: &Name) -> Option<Bytes> {
         self.reads.fetch_add(1, Ordering::SeqCst);
@@ -255,12 +268,16 @@ impl DataStore for Counting {
     }
     fn remove(&self, name: &Name) {
         self.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.remove(name)
+        if self.live() {
+            self.inner.remove(name)
+        }
     }
     fn apply(&self, ops: Vec<StoreOp>) {
         self.writes.fetch_add(ops.len() as u64, Ordering::SeqCst);
         let whole = usize::try_from(self.tear.load(Ordering::SeqCst)).unwrap();
-        self.inner.apply(ops.into_iter().take(whole).collect())
+        if self.live() {
+            self.inner.apply(ops.into_iter().take(whole).collect())
+        }
     }
     fn sync(&self) -> std::io::Result<()> {
         self.inner.sync()

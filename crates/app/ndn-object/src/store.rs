@@ -402,14 +402,10 @@ impl Store {
         for wire in own {
             out.push(Self::plan_insert(ds, &mut plan, wire, true)?);
         }
-        let mut ops = plan.data;
-        for (key, (read, list)) in plan.at.into_values() {
-            if list != read {
-                ops.push(StoreOp::Insert(key, Bytes::from(list.concat())));
-            }
-        }
-        ops.extend(plan.records);
-        // The admission sequence: every version newly stored here, in order.
+        // The admission sequence: every version newly stored here, in order. Before the versions:
+        // a number whose version isn't there is passed over, while a version held without one
+        // would never be told of.
+        let mut ops = Vec::with_capacity(plan.data.len() + 2 * plan.admitted.len() + 2);
         let mut adm = self.inner.adm.lock();
         let mut next = *adm;
         for name in plan.admitted {
@@ -425,6 +421,13 @@ impl Store {
                 Bytes::copy_from_slice(&next.to_be_bytes()),
             ));
         }
+        ops.extend(plan.data);
+        for (key, (read, list)) in plan.at.into_values() {
+            if list != read {
+                ops.push(StoreOp::Insert(key, Bytes::from(list.concat())));
+            }
+        }
+        ops.extend(plan.records);
         ops.extend(extra);
         if !ops.is_empty() {
             ds.apply(ops);

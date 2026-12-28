@@ -1010,16 +1010,25 @@ impl KeyOpener for Stopping<Arc<dyn KeyOpener>> {
 /// An objects store that drops every write from the `die_at`-th on (a process killed).
 pub(crate) struct Crash {
     inner: MemoryStore,
-    writes: AtomicU64,
-    die_at: AtomicU64,
+    writes: Arc<AtomicU64>,
+    die_at: Arc<AtomicU64>,
 }
 
 impl Crash {
     pub(crate) fn new() -> Crash {
         Crash {
             inner: MemoryStore::new(),
-            writes: AtomicU64::new(0),
-            die_at: AtomicU64::new(u64::MAX),
+            writes: Arc::new(AtomicU64::new(0)),
+            die_at: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    /// Another store the same process writes.
+    fn beside(&self) -> Crash {
+        Crash {
+            inner: MemoryStore::new(),
+            writes: Arc::clone(&self.writes),
+            die_at: Arc::clone(&self.die_at),
         }
     }
 
@@ -1065,11 +1074,12 @@ impl DataStore for Crash {
 }
 
 impl World {
-    /// A device over the objects store `ds` (a `Crash`, kept for restarts).
-    pub(crate) async fn device_on(&self, p: &str, d: &str, ds: Arc<dyn DataStore>) -> Dev {
+    /// A device over the objects store `ds` and records that die with it (kept for restarts).
+    pub(crate) async fn device_on(&self, p: &str, d: &str, ds: Arc<Crash>) -> Dev {
         let dev = self.device(p, d).await;
         let mut spec = dev.spec.clone();
         drop(dev);
+        spec.records = Arc::new(ds.beside());
         spec.ds = ds;
         let dev = Dev::build(spec).await;
         for person in self.persons.values() {

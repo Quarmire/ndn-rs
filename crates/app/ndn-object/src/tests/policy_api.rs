@@ -53,6 +53,48 @@ async fn oa2_admitted_since_tails_every_stored_version_durably() {
     assert_eq!(b.admitted_since(start).0.len(), 2, "durable across reopen");
 }
 
+/// A store without an atomic `apply`, killed anywhere in the batch that stores a version, and
+/// told of it again: whoever tails the sequence hears of every version held.
+#[tokio::test]
+async fn oa2_a_batch_torn_anywhere_loses_no_version_of_the_sequence() {
+    /// Keeps the first `whole` changes of a batch.
+    struct Torn(MemoryStore, AtomicU64);
+    impl DataStore for Torn {
+        fn insert(&self, name: Name, wire: Bytes) {
+            self.0.insert(name, wire);
+        }
+        fn get(&self, name: &Name) -> Option<Bytes> {
+            self.0.get(name)
+        }
+        fn scan_under(&self, prefix: &Name, limit: usize) -> Vec<(Name, Bytes)> {
+            self.0.scan_under(prefix, limit)
+        }
+        fn remove(&self, name: &Name) {
+            self.0.remove(name);
+        }
+        fn apply(&self, ops: Vec<StoreOp>) {
+            let whole = self.1.load(Ordering::SeqCst) as usize;
+            self.0.apply(ops.into_iter().take(whole).collect());
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.0.sync()
+        }
+    }
+    let (_ts, s) = test_store();
+    let a = alice(&s);
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let wire = s.fetch(p.name()).unwrap().unwrap();
+    for whole in 0..8 {
+        let ds = Arc::new(Torn(MemoryStore::new(), AtomicU64::new(whole)));
+        let _ = Store::open(ds.clone()).unwrap().insert(wire.clone());
+        ds.1.store(u64::MAX, Ordering::SeqCst);
+        let s = Store::open(ds).unwrap();
+        s.insert(wire.clone()).unwrap();
+        let (names, _) = s.admitted_since(0);
+        assert!(names.contains(p.name()), "torn after {whole}");
+    }
+}
+
 #[tokio::test]
 async fn oa3_open_unreplayed_leaves_the_pend_records_to_the_caller() {
     let (_ts, s) = test_store();

@@ -692,7 +692,9 @@ impl Policy {
     /// Open the policy layer over `objects` (opened with `Objects::open_unreplayed`), its
     /// local `records`, step 2's `trust` and the revocation sources. Every version the
     /// ledger recorded and the store lost is admitted again here, through [`admit`]
-    /// (L7).
+    /// (L7), and every one stored but not indexed yet is indexed: once this returns the
+    /// device knows what it signed, however it ended. So `trust` must find the
+    /// certificates of its own key by now; what can't be authenticated waits for `refresh`.
     ///
     /// [`admit`]: Policy::admit
     pub async fn open(
@@ -874,6 +876,9 @@ impl Policy {
                 pre_bound: Mutex::default(),
             }),
         };
+        // What was stored and not indexed before the process ended: this device would sign again
+        // what it doesn't know it signed.
+        p.index_new().await;
         // L7: the ledger's records, through admission. Only a stored (or kept) version clears
         // its record; one pending or refused stays recorded, retried at the next open, so the
         // lane's last Name is never forgotten (B6.5); `admit` put the reason in the evidence.
@@ -1997,12 +2002,9 @@ impl Policy {
         }
     }
 
-    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set, judge
-    /// what can have changed since the last call (C2; [`take_changed`](Self::take_changed)
-    /// tells which objects did), and return the root report's undismissed entries
-    /// (elsewhere empty). It judges only: a head another device signed joins
-    /// [`merge_base`](Self::merge_base) once [`refreshed`](Self::refreshed) says so.
-    pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused> {
+    /// Index what was stored since the last call. A version whose signer can't be told yet
+    /// waits in `unindexed`, and the next open looks at it again.
+    async fn index_new(&self) {
         let cursor = self.st().cursor;
         let (names, next) = self.inner.objects.admitted_since(cursor);
         // A hole in the sequence: no Name's own number is known.
@@ -2023,7 +2025,6 @@ impl Policy {
         let save = {
             let mut st = self.st();
             st.cursor = next;
-            // The next open looks again at what is not indexed.
             let oldest = st.unindexed.values().map(|u| u.seq).chain(st.unread).min();
             let save = oldest.map_or(next, |o| o.min(next));
             (std::mem::replace(&mut st.saved, save) != save).then_some(save)
@@ -2034,6 +2035,15 @@ impl Policy {
                 Bytes::copy_from_slice(&save.to_be_bytes()),
             );
         }
+    }
+
+    /// Index what was stored meanwhile (own puts, L7 replays), retry the pending set, judge
+    /// what can have changed since the last call (C2; [`take_changed`](Self::take_changed)
+    /// tells which objects did), and return the root report's undismissed entries
+    /// (elsewhere empty). It judges only: a head another device signed joins
+    /// [`merge_base`](Self::merge_base) once [`refreshed`](Self::refreshed) says so.
+    pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused> {
+        self.index_new().await;
         let on_hold: BTreeSet<PolicyId> = (self.st().pending.iter())
             .filter(|p| p.held)
             .filter_map(|p| p.policy.clone())

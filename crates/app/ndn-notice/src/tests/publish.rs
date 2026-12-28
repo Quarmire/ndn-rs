@@ -113,6 +113,13 @@ async fn other_store_version(w: &World, pv: &VersionName) -> bytes::Bytes {
 
 #[tokio::test(start_paused = true)]
 async fn np1_a_kill_at_every_write_loses_no_version() {
+    for while_it_puts in [false, true] {
+        killed_at_every_write(while_it_puts).await;
+    }
+}
+
+/// The kills come while versions are put, or once they are and wait to be announced.
+async fn killed_at_every_write(while_it_puts: bool) {
     let w = World::new().await;
     let mut step = 0;
     loop {
@@ -120,14 +127,22 @@ async fn np1_a_kill_at_every_write_loses_no_version() {
         let (p, pv) = o.create("photos", &[]).await;
         o.notices.announced(&p).await.unwrap();
         let mut vs = vec![pv.clone()];
+        // The process dies after `step` more writes, to whichever disk.
+        if while_it_puts {
+            o.die_after(step);
+        }
         for i in 0..3u8 {
             vs.push(o.put(&pv, &format!("d{i}"), &[i]).await);
         }
-        // The process dies after `step` more writes, to whichever disk.
-        o.die_after(step);
+        if !while_it_puts {
+            o.die_after(step);
+        }
         secs(2).await;
         let died = o.died();
         let o = o.restart(None, false).await;
+        // What it holds: a put the kill came before was never made.
+        vs.retain(|v| o.has(v.name()));
+        assert!(while_it_puts || vs.len() == 4);
         o.notices.join(&p).await.unwrap();
         vs.push(o.put(&pv, "after", b"x").await);
         o.notices.announced(&p).await.unwrap();

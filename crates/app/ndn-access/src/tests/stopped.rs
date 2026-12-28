@@ -1,6 +1,8 @@
 //! What a call that signs leaves behind when it is stopped at any of its signatures, and what it
 //! makes of a removal that arrives while it runs.
 
+use std::sync::Arc;
+
 use ndn_packet::Name;
 use ndn_policy::{PolicyBody, PolicyId, Removal};
 use ndn_refusal::NextStep::RetryLater;
@@ -92,6 +94,50 @@ async fn whoever_is_not_in_yet_opens_nothing() {
             }
         }
         assert!(between > 0, "{from:?} was never stopped before the history");
+    }
+}
+
+/// A device killed at any write of `admit` lets in once: what it had signed it knows when it is
+/// up again, and nobody has to call `refresh` first.
+#[tokio::test]
+async fn a_device_killed_at_any_write_lets_in_once() {
+    let w = World::new().await;
+    let bob = writer(&w.ns("bob"));
+    for sealed in [false, true] {
+        let mut signed_before = 0;
+        for k in 0.. {
+            let crash = Arc::new(Crash::new());
+            let laptop = w.device_on("alice", "laptop", crash.clone()).await;
+            let (p, pv) = laptop.create("photos", &[]).await;
+            let mut before = 1;
+            if sealed {
+                let one = readers(&w.all(&["carol"]));
+                laptop.access.create_list(&p, one).await.unwrap();
+                before += 1;
+            }
+            laptop.policy.refresh().await.unwrap();
+            let end = crash.writes() + k;
+            crash.die_at(end);
+            let _ = laptop.access.admit(&p, &bob).await;
+            let through = crash.writes() <= end;
+            crash.die_at(u64::MAX);
+            let laptop = laptop.restart().await;
+            let pols = || laptop.versions(&pv.object_prefix()).len();
+            let lists = || laptop.versions(&list_prefix(&p.owner, &lid_of(&p)));
+            let had = pols() == before + 1;
+            signed_before += usize::from(had);
+            let held = lists();
+            for v in &held {
+                assert!(laptop.policy.is_of(&p, v), "sealed {sealed}, at {k}: {v}");
+            }
+            laptop.access.admit(&p, &bob).await.unwrap();
+            assert_eq!(pols(), before + 1, "sealed {sealed}, killed at {k}");
+            assert!(!had || lists() == held, "nothing more is signed");
+            if through {
+                break;
+            }
+        }
+        assert!(signed_before > 1, "sealed {sealed}");
     }
 }
 

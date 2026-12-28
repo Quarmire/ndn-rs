@@ -1327,6 +1327,84 @@ async fn pa43_open_replays_own_versions_through_admission() {
     );
 }
 
+/// A device killed at any write of a put knows, when `Policy::open` returns, every version its
+/// store holds: a call that asks who is in must not sign it a second time.
+#[tokio::test]
+async fn pa43_open_knows_what_the_store_holds_after_a_kill_at_any_write() {
+    #[derive(Clone, Copy, Debug)]
+    enum Put {
+        Policy,
+        List,
+        Data,
+        Theirs,
+    }
+    let s = super::judge::setup().await;
+    for put in [Put::Policy, Put::List, Put::Data, Put::Theirs] {
+        let mut stored = 0;
+        for k in 0.. {
+            let crash = Arc::new(Crash::new());
+            let d = Device::on_store(&s.pp, &s.pp.k1, crash.clone()).await;
+            d.records.dies_with(&crash);
+            let o = oid(&n("/o"), "mine");
+            let (p, pv) = d.create(&o, body(&[&s.pp.bob])).await;
+            d.policy.refresh().await.unwrap();
+            let claim = d.claim(&p.pid).await;
+            let mine = |oid: ndn_object::Oid, kind: u64| ndn_object::Draft {
+                oid: Some(oid),
+                kind,
+                parents: vec![],
+                policy: Some(pv.clone()),
+                claim: claim.clone(),
+                value: ndn_object::Value::Plain(Bytes::from_static(b"x")),
+                path: None,
+            };
+            let end = crash.writes() + k;
+            crash.die_at(end);
+            match put {
+                Put::Policy => {
+                    let next = body(&[&s.pp.bob, &s.pp.carol]);
+                    let _ = d.policy.change(&claim, &p, next).await;
+                }
+                Put::List => {
+                    let draft = mine(super::sealed::lid(&p), ndn_object::KIND_ACL);
+                    let _ = d.objects.put(draft).await;
+                }
+                Put::Data => {
+                    let draft = mine(oid(&n("/o"), "x"), ndn_object::KIND_DATA_MIN);
+                    let _ = d.objects.put(draft).await;
+                }
+                Put::Theirs => {
+                    let bob = Pen::new(&s.pp.bob);
+                    let (_, w) = bob.data(&pv, &oid(&n("/bob"), "b"), b"b").await;
+                    let _ = d.policy.admit(w).await;
+                }
+            }
+            let through = crash.writes() <= end;
+            crash.die_at(u64::MAX);
+            let certs = d.certs.clone();
+            let d = d.restart(certs).await;
+            let mut held = 0;
+            for full in d.objects.store().held(&Name::root()) {
+                let Ok(v) = VersionName::parse(crate::policy::bare(&full)) else {
+                    continue;
+                };
+                held += 1;
+                assert!(d.policy.known(&v), "{put:?}, killed at {k}: {}", v.name());
+                if v.keyword() == b"pol" && v != pv {
+                    let heads = d.policy.policy_heads(&p).await.unwrap();
+                    assert_eq!(heads, vec![v], "{put:?}, killed at {k}");
+                }
+            }
+            stored += usize::from(held == 2);
+            if through {
+                assert_eq!(held, 2);
+                break;
+            }
+        }
+        assert!(stored > 1, "{put:?} was never killed once it was stored");
+    }
+}
+
 /// L3 (A5): policy authority reads the clock: a `pol` version whose key's role is listed in
 /// `DataRequiresCut` leaves force once its certificate lapses, with no generation moved.
 /// The validator lapses keys by the system clock, so the certificate ends 1.5 s from now
