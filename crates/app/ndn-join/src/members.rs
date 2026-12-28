@@ -30,6 +30,9 @@ impl Now {
         if self.writers.contains(person) {
             return Some(true);
         }
+        if self.doubtful.contains(person) {
+            return None;
+        }
         self.readers.as_ref().map(|r| r.contains(person))
     }
 

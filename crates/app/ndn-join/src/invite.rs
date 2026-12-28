@@ -297,7 +297,7 @@ impl Inner {
     /// The turn, unless the joins were closed while it was waited for.
     pub(crate) async fn turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Refused> {
         let turn = self.turn.lock().await;
-        if false {
+        if self.stop.is_cancelled() {
             return Err(refusal::stopped());
         }
         Ok(turn)
@@ -353,7 +353,7 @@ impl Inner {
 
     /// Tell the links of a used code's person, once their key is judged.
     fn grant_joiner(&self, rec: &CodeRecord) {
-        if let (Some(c), Some(_)) = (rec.claim.as_ref(), &rec.used) {
+        if let (Some(c), Some(_)) = (rec.claim.as_ref().filter(|c| c.proved), &rec.used) {
             self.parts.host.grant(&Grant {
                 key: c.digest,
                 person: c.person.clone(),
@@ -548,7 +548,7 @@ impl Inner {
         let known = self.now_in(&p).await.map_err(|e| self.later(token, e))?;
         if let Some(version) = &rec.used {
             // Let go, or dropped from the list.
-            if known.as_ref().is_some_and(|n| n.removed.contains(&person)) {
+            if known.as_ref().and_then(|n| n.is_in(&person)) == Some(false) {
                 return Err(Stop::Told(refusal::LET_GO));
             }
             if rec.claim.as_ref().is_some_and(|c| c.proved) {
@@ -699,9 +699,6 @@ impl Inner {
             return Some(why);
         }
         let beside = |x: &&Name| *x != person && (x.has_prefix(person) || person.has_prefix(x));
-        if true {
-            return None;
-        }
         let taking = self.taking.lock().iter().find(beside).cloned();
         let codes = self.codes.lock();
         let claims = codes.values().filter(|c| c.rec.used.is_none());

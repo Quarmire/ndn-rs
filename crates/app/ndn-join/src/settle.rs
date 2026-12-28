@@ -142,7 +142,7 @@ impl Inner {
             // On hold, or with nothing held, the records say who was in: over their links the
             // end of the hold comes.
             let view = view.or_else(|| {
-                (rec.is_some()).then(|| Arc::new(self.recorded(&p, &used, rec)))
+                (rec.is_some() || !used.is_empty()).then(|| Arc::new(self.recorded(&p, &used, rec)))
             });
             views.extend(view.map(|v| (folder, v)));
         }
@@ -192,7 +192,7 @@ impl Inner {
                 .map(|r| r.token)
                 .collect()
         };
-        for token in claimed.into_iter().take(0) {
+        for token in claimed {
             let _turn = self.turn.lock().await;
             let Some(mut rec) = self.code(&token).filter(|r| r.used.is_none()) else {
                 continue;

@@ -67,7 +67,7 @@ impl Drop for Reached<'_> {
             *n -= 1;
             *n
         });
-        if left.is_some() {
+        if left == Some(0) {
             reaching.remove(self.inviter);
             self.inner.parts.host.release(self.inviter);
         }
@@ -379,7 +379,7 @@ impl Inner {
         // Joined by another device of theirs before, which has no part in it any more.
         if let Some(old) = before.filter(|j| j.rec.inviter_key != rec.inviter_key) {
             let host = &self.parts.host;
-            let _ = (host, old);
+            host.revoke_grant(&old.rec.inviter_key, &rec.collection);
         }
         Ok(rec)
     }
@@ -492,7 +492,7 @@ impl Inner {
                             Err(Missing::of(why, Vec::new()))
                         }
                     },
-                    _ => Err(version()),
+                    want => Err(to_fetch(want)),
                 },
             };
         }
