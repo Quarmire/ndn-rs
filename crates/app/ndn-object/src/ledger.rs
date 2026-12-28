@@ -65,6 +65,15 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    /// What the next version names as its `WPREV`.
+    fn wprev(&self) -> Option<Name> {
+        if self.gap {
+            None
+        } else {
+            self.last.name.clone()
+        }
+    }
+
     fn from_records(rec: Option<(u64, Last)>, gap: bool) -> Stream {
         match rec {
             Some((r, last)) => Stream {
@@ -365,6 +374,13 @@ impl LocalLedger {
         Ok(self.stream(&mut st, s)?.last.wseq)
     }
 
+    /// What the next reservation of `s` begins at, and the `WPREV` it gives.
+    pub(crate) fn next_of(&self, s: &StreamKey) -> Result<(u64, Option<Name>), Refused> {
+        let mut st = self.st.lock();
+        let s = self.stream(&mut st, s)?;
+        Ok((s.next, s.wprev()))
+    }
+
     /// Test hook: lanes per (key, `pid`).
     #[cfg(test)]
     pub(crate) fn set_lanes(&self, n: u32) {
@@ -581,7 +597,7 @@ impl LocalLedger {
                 }
                 need = Some(s.r_written);
             }
-            let wprev = if s.gap { None } else { s.last.name.clone() };
+            let wprev = s.wprev();
             if self.clean_on_disk.load(Ordering::SeqCst) {
                 ops.push(StoreOp::Remove(clean_key()));
                 need = need.or(Some(0));
@@ -690,8 +706,7 @@ impl LocalLedger {
                 ));
             }
             let s = self.stream(&mut st, &c.stream)?;
-            let (mut prev, mut lastw) =
-                (if s.gap { None } else { s.last.name.clone() }, s.last.wseq);
+            let (mut prev, mut lastw) = (s.wprev(), s.last.wseq);
             let open = self
                 .claim_rec(&mut st, &c.stream)?
                 .map(|r| r.open.clone())

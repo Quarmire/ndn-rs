@@ -309,7 +309,8 @@ impl Objects {
   oid (or, for `pol`, another writer), or parents without an `oid`, are `FixRequest` 5.
 - A `pol` draft names its `oid` (its stream is its own `pid`) and no `policy`.
 - `path` with a plain value, or of a length no sealed path has, is `FixRequest` 5 before anything
-  is signed; so is a version that with its path would be over 8,800 octets.
+  is signed; so is a version that with its path would be over 8,800 octets: no position is
+  reserved for it, and a root of `reserve_sealed_root` it named may be named again.
 - `claim` is a live claim (`LocalLedger`, `StreamLedger::claim`) on the draft's stream: this
   key's digest, the `pid` of its `O_POLICY` (its own for `pol`), a lane. Any other stream is
   `FixRequest` 32, before the signer is called (L1).

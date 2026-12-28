@@ -504,9 +504,32 @@ async fn no4_an_envelope_too_long_with_its_path() {
     d.path = Some(Bytes::from(vec![5u8; 60]));
     assert!(size(&a.put(d.clone()).await.unwrap()) <= crate::REPLY_MAX);
     d.path = Some(Bytes::from(vec![5u8; 316]));
-    let e = a.put(d).await.unwrap_err();
+    // Before a position is reserved: as often as it is asked, the next version is put.
+    for _ in 0..6 {
+        let e = a.put(d.clone()).await.unwrap_err();
+        assert!(is(&e, NextStep::FixRequest, 5), "{e}");
+        assert!(e.why.contains("8800"), "{e}");
+    }
+    let state = a.ledger().state(&d.claim.stream).unwrap();
+    assert_eq!(state.next, state.last.wseq + 1);
+    d.path = Some(Bytes::from(vec![5u8; 60]));
+    a.put(d.clone()).await.unwrap();
+    // A new object's reserved root is as good as before.
+    let root = a.reserve_sealed_root().unwrap();
+    d.oid = Some(Oid {
+        root,
+        readable: Vec::new(),
+    });
+    d.parents = Vec::new();
+    d.value = Value::Sealed {
+        acl: n(&format!("/{}", "l".repeat(6_000))),
+        ct: Bytes::from_static(b"ct"),
+    };
+    d.path = Some(Bytes::from(vec![5u8; 316]));
+    let e = a.put(d.clone()).await.unwrap_err();
     assert!(is(&e, NextStep::FixRequest, 5), "{e}");
-    assert!(e.why.contains("8800"), "{e}");
+    d.path = None;
+    a.put(d).await.unwrap();
 }
 
 /// A version Name of `writer` under keyword `kw` for root `[3; 16]` and `readable`.

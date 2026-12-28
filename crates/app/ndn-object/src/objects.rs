@@ -7,7 +7,7 @@ use std::task::Poll;
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
-use ndn_packet::{Name, NameComponent};
+use ndn_packet::{Name, NameComponent, SignatureType};
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::{Claim, PacketSigner, Signed, StreamKey, StreamLedger};
 use ndn_sync::StoreOp;
@@ -159,6 +159,15 @@ fn roots_key(root: &ObjectRoot) -> Name {
         "roots",
         [NameComponent::generic(Bytes::copy_from_slice(&root.0))],
     )
+}
+
+/// The octets of the Data `name` with `content` once a device key named `key` signed it.
+fn signed_len(name: &Name, content: &[u8], key: &Name) -> usize {
+    DataBuilder::new(name.clone(), content)
+        .sign_sync(SignatureType::SignatureEd25519, Some(key), |_| {
+            Bytes::from_static(&[0; 64])
+        })
+        .len()
 }
 
 /// Run `fs` to completion together.
@@ -563,6 +572,15 @@ impl Objects {
         })
     }
 
+    /// Give back the reserved roots `ready` used up: no version of it was put. (A root drawn
+    /// here has no record yet.)
+    fn unused_roots(&self, ready: &[Ready]) {
+        for root in ready.iter().filter_map(|r| r.new_root) {
+            let store = &self.inner.store;
+            store.swap_record(&roots_key(&root), Some(ROOT_USED), ROOT_RESERVED);
+        }
+    }
+
     async fn put_inner(&self, ds: Vec<Draft>, many: bool) -> Result<Vec<VersionName>, Refused> {
         let ledger = &self.inner.ledger;
         ledger.check_failed()?;
@@ -597,15 +615,12 @@ impl Objects {
             order.push(l.lock().await);
         }
         loop {
-            // Positions, durable before anything is signed (L3).
-            let mut res = Vec::with_capacity(claims.len());
-            for c in &claims {
-                let n = ready.iter().filter(|r| r.claim.stream == c.stream).count();
-                res.push(ledger.reserve(c, n as u8).await?);
-            }
-            // The envelopes, WPREV chained through the batch (L5).
-            let mut next: Vec<u64> = res.iter().map(|r| r.first).collect();
-            let mut prev: Vec<Option<Name>> = res.iter().map(|r| r.wprev.clone()).collect();
+            // The envelopes, at the positions a reservation will give, WPREV chained through the
+            // batch (L5).
+            let from = (claims.iter())
+                .map(|c| ledger.next_of(&c.stream))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (mut next, mut prev): (Vec<u64>, Vec<Option<Name>>) = from.iter().cloned().unzip();
             let mut builders = Vec::with_capacity(ready.len());
             let mut names = Vec::with_capacity(ready.len());
             let mut pos = Vec::with_capacity(ready.len());
@@ -623,11 +638,32 @@ impl Objects {
                 };
                 let content = encode_object(&o);
                 let name = version_name(r.prefix.clone(), &content);
+                // Only a path is held to one packet: it is what a version can do without.
+                if matches!(r.value, Carried::Sealed { path: Some(_), .. }) {
+                    let key = self.inner.signer.key();
+                    let len = signed_len(&name, &content, key);
+                    if len > REPLY_MAX {
+                        self.unused_roots(&ready);
+                        return Err(refusal::path_too_long(len, REPLY_MAX));
+                    }
+                }
                 pos.push(next[i]);
                 next[i] += 1;
                 prev[i] = Some(name.clone());
                 builders.push(DataBuilder::new(name.clone(), &content));
                 names.push(VersionName::parse(name)?);
+            }
+            // Positions, durable before anything is signed (L3).
+            let mut res = Vec::with_capacity(claims.len());
+            for c in &claims {
+                let n = ready.iter().filter(|r| r.claim.stream == c.stream).count();
+                res.push(ledger.reserve(c, n as u8).await?);
+            }
+            // An own version admitted meanwhile moved a stream (L8).
+            if (res.iter().zip(&from))
+                .any(|(r, (first, wprev))| r.first != *first || r.wprev != *wprev)
+            {
+                continue;
             }
             let signed = if many {
                 self.inner.signer.sign_many(builders).await?
@@ -635,13 +671,6 @@ impl Objects {
                 let b = builders.pop().unwrap_or_else(|| unreachable!());
                 vec![self.inner.signer.sign(b).await?]
             };
-            // Only a path is held to one packet: it is what a version can do without.
-            let sealed_at = |r: &Ready| matches!(&r.value, Carried::Sealed { path: Some(_), .. });
-            if let Some((_, w)) =
-                (ready.iter().zip(&signed)).find(|(r, w)| sealed_at(r) && w.len() > REPLY_MAX)
-            {
-                return Err(refusal::path_too_long(w.len(), REPLY_MAX));
-            }
             // Pieces first: content-addressed, so a kill before the versions leaves a
             // recorded version's value whole (L7).
             let pieces: Vec<Piece> = ready
