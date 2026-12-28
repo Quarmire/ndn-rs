@@ -1124,6 +1124,10 @@ pub(super) fn own_certificate(data: &Data, key_name: &Name) -> Option<Certificat
 
 pub(crate) fn now_ns() -> u64 {
     use web_time::{SystemTime, UNIX_EPOCH};
+    #[cfg(feature = "test-kit")]
+    if let Some(now) = crate::test_kit::now_ns() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)

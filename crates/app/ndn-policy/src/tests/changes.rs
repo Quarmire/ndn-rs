@@ -754,13 +754,8 @@ async fn pc7_a_stored_version_is_indexed_once_its_certificate_comes() {
 async fn pc7_the_clock_tells_a_certificate_s_start_and_end() {
     let s = setup().await;
     let d = &s.d;
-    let real = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-    };
-    let t0 = real();
+    let t0 = 1_000_000;
+    let certificates = ndn_security::test_kit::Clock::at(t0);
     set_clock(t0);
     let bob = &s.pp.roots["bob"];
     d.adopt(context(bob, 2).with_data_requires_cut("member"));
@@ -780,11 +775,11 @@ async fn pc7_the_clock_tells_a_certificate_s_start_and_end() {
     for _ in 0..2 {
         let edge = d.policy.next_edge().unwrap();
         seen.push(edge);
-        let now = real();
-        std::thread::sleep(std::time::Duration::from_millis(
-            edge.saturating_sub(now) + 2,
-        ));
-        set_clock(real());
+        for at in [edge - 1, edge] {
+            assert_eq!(told(d).await, these(&[]), "before {edge}");
+            certificates.set(at);
+            set_clock(at);
+        }
         assert_eq!(told(d).await, these(&[(&s.p, bo.pid())]), "at {edge}");
         assert_eq!(told(d).await, these(&[]));
     }

@@ -1,4 +1,5 @@
 use crate::TrustError;
+use crate::validator::now_ns;
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
 use ndn_packet::tlv_type;
@@ -104,13 +105,6 @@ impl Certificate {
         }
         self
     }
-}
-
-fn now_ns() -> u64 {
-    web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
 }
 
 /// The newest of `certs` valid at `now`, else the newest of all.

@@ -61,6 +61,10 @@ pub mod sqlite_pib;
 pub mod suspect;
 #[cfg(test)]
 mod suspect_tests;
+/// For tests: a clock to set. Feature `test-kit`.
+#[cfg(feature = "test-kit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-kit")))]
+pub mod test_kit;
 pub mod trust_context;
 pub mod trust_schema;
 pub mod unverified;

@@ -98,6 +98,9 @@ custodian   = ["dep:async-trait"]
 # `keeper::MemoryKeeper`: an in-process `SecretKeeper` test double (lockable,
 # emptiable) for downstream crates' tests. Never enabled by a shipped build.
 memory-keeper = []
+# `test_kit::Clock`: the time certificates begin and end by, set by downstream crates' tests.
+# Never enabled by a shipped build.
+test-kit = []
 
 [dev-dependencies]
 tokio      = { workspace = true, features = ["rt", "macros", "sync", "time"] }

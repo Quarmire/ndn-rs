@@ -1618,16 +1618,13 @@ async fn pa43_open_knows_what_the_store_holds_after_a_kill_at_any_write() {
 
 /// L3 (A5): policy authority reads the clock: a `pol` version whose key's role is listed in
 /// `DataRequiresCut` leaves force once its certificate lapses, with no generation moved.
-/// The validator lapses keys by the system clock, so the certificate ends 1.5 s from now
-/// (certificate validity is in ns, the policy clock in ms).
+/// Certificate validity is in ns, the policy clock in ms.
 #[tokio::test]
 async fn pa44_authority_follows_the_clock() {
     let s = super::judge::setup().await;
     let d = &s.d;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now = 1_000_000;
+    let certificates = ndn_security::test_kit::Clock::at(now);
     set_clock(now);
     d.adopt(context(&s.pp.o_root, 2).with_data_requires_cut("admin"));
     d.certs.insert(
@@ -1639,7 +1636,7 @@ async fn pa44_authority_follows_the_clock() {
         d.policy.policy_heads(&s.p).await.unwrap(),
         vec![s.pv.clone()]
     );
-    std::thread::sleep(std::time::Duration::from_millis(2_000));
+    certificates.set(now + 2_000);
     set_clock(now + 2_000);
     assert!(
         d.policy.policy_heads(&s.p).await.unwrap().is_empty(),
@@ -1653,10 +1650,8 @@ async fn pa44_authority_follows_the_clock() {
 async fn pa52_an_edge_crossed_during_re_authentication_still_lapses() {
     let s = super::judge::setup().await;
     let d = &s.d;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now = 1_000_000;
+    let certificates = ndn_security::test_kit::Clock::at(now);
     set_clock(now);
     d.adopt(context(&s.pp.o_root, 2).with_data_requires_cut("admin"));
     d.certs.insert(
@@ -1674,7 +1669,7 @@ async fn pa52_an_edge_crossed_during_re_authentication_still_lapses() {
     set_clock_on_auth(now + 2_000);
     d.policy.policy_heads(&s.p).await.unwrap();
     set_clock_on_auth(0);
-    std::thread::sleep(std::time::Duration::from_millis(2_000));
+    certificates.set(now + 2_000);
     set_clock(now + 2_000);
     assert!(
         d.policy.policy_heads(&s.p).await.unwrap().is_empty(),

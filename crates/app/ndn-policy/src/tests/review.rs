@@ -20,18 +20,6 @@ use super::world::*;
 use super::{is, n};
 use crate::{Admitted, CutBound, PolicyId};
 
-/// Real time (ms), which the validator reads.
-fn real() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn sleep_until(ms: u64) {
-    std::thread::sleep(std::time::Duration::from_millis(ms.saturating_sub(real())));
-}
-
 fn wants(d: &Device, p: &PolicyId, name: &Name) -> bool {
     d.policy.wanted(p).iter().any(|(n, _)| n == name)
 }
@@ -206,7 +194,8 @@ async fn pc9_a_link_stored_directly_wakes_the_copy_below_it() {
 async fn pc9_an_end_passed_during_refresh_is_told() {
     let s = setup().await;
     let d = &s.d;
-    let t0 = real();
+    let t0 = 1_000_000;
+    let certificates = ndn_security::test_kit::Clock::at(t0);
     set_clock(t0);
     let bob = &s.pp.roots["bob"];
     d.adopt(context(bob, 2).with_data_requires_cut("member"));
@@ -220,7 +209,7 @@ async fn pc9_an_end_passed_during_refresh_is_told() {
     assert!(valid(&d.judge(&v).await));
     // The owner's key alone moves, so its versions pass step 2 again, and the clock passes
     // the end of Bob's certificate meanwhile.
-    sleep_until(end + 5);
+    certificates.set(end + 5);
     d.certs
         .insert(s.pp.k2.certified_at(&s.pp.o_root, 2, 0, u64::MAX));
     set_clock_on_auth(end + 5);

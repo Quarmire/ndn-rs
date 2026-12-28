@@ -32,6 +32,7 @@ ndn-packet = { workspace = true, features = ["std-wasm"] }
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 ed25519-dalek = { version = "2" }
 ndn-sync      = { workspace = true, features = ["test-kit"] }
+ndn-security  = { workspace = true, features = ["test-kit"] }
 proptest      = { workspace = true }
 
 [lints]
