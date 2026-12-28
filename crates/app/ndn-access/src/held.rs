@@ -15,7 +15,9 @@ use ndn_refusal::{NextStep, Refused};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-use crate::wire::{AskName, NONCE_LEN, decode_held, encode_held, held_answer};
+use crate::wire::{
+    AskName, NONCE_LEN, decode_held, encode_held, held_answer, key_list_prefix, lid_of, list_prefix,
+};
 use crate::{Access, is, refusal};
 
 /// Asks answered per incoming face per minute (HP3).
@@ -85,7 +87,19 @@ type Proofs = HashMap<(Name, [u8; 32]), Vec<(HoldProof, Bytes)>>;
 /// the same and every list they name is still authentic (re-checked on each use).
 struct Agreed {
     heads: Vec<Name>,
-    persons: Vec<Name>,
+    /// Else a list doesn't open here, and won't while this stays the same.
+    persons: Result<Vec<Name>, Opening>,
+}
+
+/// What decides whether the lists of a policy open here: while it is the same, one that didn't
+/// open doesn't now either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    heads: Vec<Name>,
+    /// How many lists and key packets of it are held.
+    held: usize,
+    /// The versions of its owner's trust context and of this person's.
+    contexts: [Option<u64>; 2],
 }
 
 /// A payload read whole and verified, and the full Names of its pieces held then: the
@@ -309,7 +323,8 @@ impl Access {
     /// `Policy::removed`), memoised per the in-force heads' Names: reused
     /// while the heads are the same and every list they name still authenticates as its
     /// owner's (U3, judged now), else the lists are opened again. Empty when a list does not
-    /// open here (fail closed; never memoised): [`Access::readers`] says why.
+    /// open here (fail closed; [`Access::readers`] says why), which is asked again only once
+    /// something came that may open it ([`Access::opening`]).
     pub async fn agreed(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
         let heads = self.heads(p).await?;
         let names: Vec<Name> = heads.iter().map(|(h, _)| h.name().clone()).collect();
@@ -320,17 +335,30 @@ impl Access {
             .get(p)
             .filter(|a| a.heads == names)
             .map(|a| a.persons.clone());
-        if let Some(persons) = memo
-            && self.lists_authentic(&heads).await
-        {
-            return Ok(persons);
+        match memo {
+            Some(Ok(persons)) if self.lists_authentic(&heads).await => return Ok(persons),
+            Some(Err(before)) if before == self.opening_at(p, &names) => return Ok(Vec::new()),
+            _ => {}
         }
+        let before = self.opening_at(p, &names);
         #[cfg(test)]
         self.held
             .evaluations
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let Ok(r) = self.readers(p).await else {
-            return Ok(Vec::new());
+        let r = match self.readers(p).await {
+            Ok(r) => r,
+            Err(e) => {
+                // What is not held, and what isn't for this person: not a keeper of keys that
+                // doesn't answer just now.
+                if e.reason.next() != NextStep::RetryLater || is(&e, NextStep::RetryLater, 67) {
+                    let shut = Agreed {
+                        heads: names,
+                        persons: Err(before),
+                    };
+                    self.held.agreed.lock().insert(p.clone(), shut);
+                }
+                return Ok(Vec::new());
+            }
         };
         let persons: Vec<Name> = r.agreed.into_iter().map(|r| r.person).collect();
         // Kept only when the heads did not move while the lists were read.
@@ -346,11 +374,30 @@ impl Access {
                 p.clone(),
                 Agreed {
                     heads: names,
-                    persons: persons.clone(),
+                    persons: Ok(persons.clone()),
                 },
             );
         }
         Ok(persons)
+    }
+
+    /// What decides now whether `p`'s lists open here.
+    pub async fn opening(&self, p: &PolicyId) -> Result<Opening, Refused> {
+        let heads = self.policy.policy_heads(p).await?;
+        let names: Vec<Name> = heads.iter().map(|h| h.name().clone()).collect();
+        Ok(self.opening_at(p, &names))
+    }
+
+    fn opening_at(&self, p: &PolicyId, heads: &[Name]) -> Opening {
+        let lid = lid_of(p);
+        let store = self.objects.store();
+        let of = [key_list_prefix(&p.owner, &lid), list_prefix(&p.owner, &lid)];
+        let version = |x: &Name| self.keys.held(x).map(|c| c.version());
+        Opening {
+            heads: heads.to_vec(),
+            held: of.iter().map(|prefix| store.held(prefix).len()).sum(),
+            contexts: [version(&p.owner), version(self.person())],
+        }
     }
 
     /// Whether every list the heads name authenticates now as its owner's (U3).

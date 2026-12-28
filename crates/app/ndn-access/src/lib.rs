@@ -28,7 +28,7 @@ use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::{Claim, KeyOpener, OpenedKey, PacketSigner, StreamLedger, Unwrapped};
 use parking_lot::Mutex;
 
-pub use held::{HoldProof, Pending};
+pub use held::{HoldProof, Opening, Pending};
 pub use keys::{KeyAnswer, PersonKeys, Reader, ValidatorPersonKeys};
 pub use lists::REFRESH;
 pub use lists::{Admission, Admitted, Changed, LetGo, Readers};

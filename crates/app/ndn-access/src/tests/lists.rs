@@ -573,6 +573,10 @@ async fn al5_stale_lists_and_let_go() {
         carol.access.stale(&p).await.unwrap(),
         "from A_READERS alone"
     );
+    assert_eq!(
+        carol.access.stale_by(&p).await.unwrap(),
+        [w.ns("bob")].into()
+    );
     assert_reason(carol.access.seal(&pv, root, b"x").await, RetryLater, 66);
     laptop.adopt(&ctx);
     laptop.insert(&[w.p("bob").certs.last().unwrap().clone()]);
@@ -1219,8 +1223,8 @@ async fn al5_a_lagging_laptop_s_list_is_re_versioned_and_rk5_s_are_not() {
         let l = ListName::parse(a.name()).unwrap();
         let phone = &phone;
         async move {
-            match phone.access.stale_list(&l).await.unwrap() {
-                crate::Got::Yes(b) => b,
+            match phone.access.list_stale_by(&l).await.unwrap() {
+                crate::Got::Yes(by) => !by.is_empty(),
                 crate::Got::Want(w) => panic!("{w:?}"),
             }
         }
@@ -1267,8 +1271,8 @@ async fn al5_a_revoked_signer_s_list_is_stale() {
     phone.take(&tablet, &w.ns("alice")).await;
     let l = ListName::parse(by_tablet.version.name()).unwrap();
     let stale = || async {
-        match phone.access.stale_list(&l).await.unwrap() {
-            crate::Got::Yes(b) => b,
+        match phone.access.list_stale_by(&l).await.unwrap() {
+            crate::Got::Yes(by) => !by.is_empty(),
             crate::Got::Want(w) => panic!("{w:?}"),
         }
     };

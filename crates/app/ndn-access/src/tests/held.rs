@@ -598,6 +598,37 @@ async fn ah5_key_budget_per_face() {
     assert!(bl.access.answer(&ask, 2).await.unwrap().is_some());
 }
 
+/// A list that doesn't open here is tried again only once something came that may open it.
+#[tokio::test]
+async fn ah6_a_list_that_does_not_open_is_not_tried_at_each_look() {
+    let w = World::new().await;
+    let al = w.device("alice", "laptop").await;
+    let (p, _) = al.create("photos", &[]).await;
+    let list = |of: &[Name]| readers(of);
+    al.access
+        .create_list(&p, list(&[w.ns("bob")]))
+        .await
+        .unwrap();
+    let cd = w.device("carol", "d").await;
+    cd.take(&al, &w.ns("alice")).await;
+    let opens = || {
+        let n = &cd.access.held.evaluations;
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert!(cd.access.agreed(&p).await.unwrap().is_empty());
+    let tried = opens();
+    for _ in 0..3 {
+        assert!(cd.access.agreed(&p).await.unwrap().is_empty());
+    }
+    assert_eq!(opens(), tried, "nothing came");
+    al.access
+        .change_list(&p, list(&[w.ns("bob"), w.ns("carol")]))
+        .await
+        .unwrap();
+    cd.take(&al, &w.ns("alice")).await;
+    assert_eq!(cd.access.agreed(&p).await.unwrap().len(), 2);
+}
+
 /// HP1/HP3 over F6: the holder persons are memoised per policy heads and the payload held
 /// whole per (prefix, digest); a list change and a forget invalidate them.
 #[tokio::test]

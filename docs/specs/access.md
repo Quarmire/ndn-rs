@@ -149,7 +149,10 @@ that is gone would be keys for somebody not let in.
   answers for a list shows that its person reads it.
 - **L7 `stale(p)`**: a list version is stale when its signer is revoked (`judge` gives
   `AskOwner` 38) or a key Name its `A_READERS` records is revoked in that person's newest held
-  context: Name comparisons only. `refresh_targets()` lists the persons whose contexts must be
+  context: Name comparisons only. `stale_by(p)` names whose revocations these are, a revoked
+  signer's being `O`'s. What decides whether a list opens here (`opening(p)`: the heads, the lists
+  and key packets held, `O`'s and the own trust context) is kept with a list that didn't open, so
+  that it isn't tried again at each look. `refresh_targets()` lists the persons whose contexts must be
   refreshed at least once per `REFRESH` (600 s), off the seal path; the pin-7 service runs it.
 - **`let_go(p, person, bound, leave_out)`**: one policy change carrying `person`'s `P_REMOVE`
   entry (from `removal_cut`) and `P_ACL` = a new list version without them. A standing entry is

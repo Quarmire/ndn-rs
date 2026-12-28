@@ -177,7 +177,7 @@ impl Access {
             self.policy.judge(&VersionName::parse(a.clone())?).await,
             Verdict::Refused(e) if crate::is(&e, ndn_refusal::NextStep::AskOwner, 38)
         );
-        if signer_revoked || self.stale_names(&list.owner, &rl) {
+        if signer_revoked || self.stale_names(&list.owner, &rl).next().is_some() {
             return Err(refusal::stale(format_args!("{a} is stale")));
         }
         drop(rl);

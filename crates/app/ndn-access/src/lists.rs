@@ -1285,45 +1285,62 @@ impl Access {
 
     /// L7: whether `p`'s current list is stale (any current list, when heads disagree).
     pub async fn stale(&self, p: &PolicyId) -> Result<bool, Refused> {
+        Ok(!self.stale_by(p).await?.is_empty())
+    }
+
+    /// L7: whose revocations made `p`'s current lists stale; nobody's while none is.
+    pub async fn stale_by(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
         let heads = self.heads(p).await?;
+        let mut by = BTreeSet::new();
         for acl in Access::acls(&heads).into_iter().flatten() {
             let a = ListName::parse(&acl)?;
-            match self.stale_list(&a).await? {
-                Got::Yes(true) => return Ok(true),
-                Got::Yes(false) => {}
+            match self.list_stale_by(&a).await? {
+                Got::Yes(some) => by.extend(some),
                 Got::Want(w) => return Err(refusal::not_held(&w)),
             }
         }
-        Ok(false)
+        Ok(by)
     }
 
-    /// L7 for one list version: its signer is revoked (by any source), or a key Name its
-    /// `A_READERS` records (`O`'s or a reader's) is revoked in that person's newest held
-    /// context. Name comparisons only.
-    pub(crate) async fn stale_list(&self, a: &ListName) -> Result<Got<bool>, Refused> {
+    /// L7 for one list version: its signer is revoked (by any source; that is `O`'s doing), or
+    /// a key Name its `A_READERS` records (`O`'s or a reader's) is revoked in that person's
+    /// newest held context. Name comparisons only.
+    pub(crate) async fn list_stale_by(&self, a: &ListName) -> Result<Got<BTreeSet<Name>>, Refused> {
         let v = VersionName::parse(a.name())?;
-        match self.policy.judge(&v).await {
-            Verdict::Refused(e) if is(&e, NextStep::AskOwner, 38) => return Ok(Got::Yes(true)),
-            _ => {}
+        let mut by = BTreeSet::new();
+        if let Verdict::Refused(e) = self.policy.judge(&v).await
+            && is(&e, NextStep::AskOwner, 38)
+        {
+            by.insert(a.owner.clone());
         }
-        let rl = match self
+        let opened = self
             .open_list(a, |_| {
                 refusal::seal_not_a_reader(format_args!("no packet of yours under {}", a.name()))
             })
-            .await?
-        {
-            Got::Yes((_, _, rl)) => rl,
-            Got::Want(w) => return Ok(Got::Want(w)),
+            .await;
+        let rl = match opened {
+            Ok(Got::Yes((_, _, rl))) => rl,
+            // A revoked signer's list is stale, whether it opens here or not.
+            _ if !by.is_empty() => return Ok(Got::Yes(by)),
+            Ok(Got::Want(w)) => return Ok(Got::Want(w)),
+            Err(e) => return Err(e),
         };
-        Ok(Got::Yes(self.stale_names(&a.owner, &rl)))
+        by.extend(self.stale_names(&a.owner, &rl).cloned());
+        Ok(Got::Yes(by))
     }
 
-    /// Whether a key Name `rl` records is revoked in its person's newest held context.
-    pub(crate) fn stale_names(&self, owner: &Name, rl: &ReaderList) -> bool {
-        let revoked = |person: &Name, key: &Name| {
+    /// Whose key Names, as `rl` records them, are revoked in their newest held contexts.
+    pub(crate) fn stale_names<'a>(
+        &'a self,
+        owner: &'a Name,
+        rl: &'a ReaderList,
+    ) -> impl Iterator<Item = &'a Name> {
+        let own = std::iter::once((owner, &rl.own_key));
+        let of = own.chain(rl.readers.iter().map(|e| (&e.person, &e.key)));
+        of.filter(|(person, key)| {
             !key.is_empty() && self.keys.held(person).is_some_and(|c| c.is_revoked(key))
-        };
-        revoked(owner, &rl.own_key) || rl.readers.iter().any(|e| revoked(&e.person, &e.key))
+        })
+        .map(|(person, _)| person)
     }
 
     /// The persons whose contexts L7's bounded freshness refreshes at least once per
