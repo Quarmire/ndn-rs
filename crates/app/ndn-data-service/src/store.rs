@@ -1,0 +1,93 @@
+//! The one store on disk, and what the service itself keeps in it under
+//! `/localhost/ndn-data`. The objects, the policies and the notices keep theirs under names of
+//! their own.
+
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ndn_packet::Name;
+use ndn_refusal::Refused;
+use ndn_security::secure_fs;
+use ndn_sync::{BackendStore, DataStore, StoreOp};
+
+use crate::refusal;
+
+/// `/localhost/ndn-data/<kind>`.
+pub(crate) fn record(kind: &str) -> Name {
+    Name::root()
+        .append("localhost")
+        .append("ndn-data")
+        .append(kind)
+}
+
+/// A store and the lock of its directory, held for as long as anybody holds the store.
+struct Locked {
+    inner: Arc<dyn DataStore>,
+    _lock: File,
+}
+
+impl DataStore for Locked {
+    fn insert(&self, name: Name, wire: Bytes) {
+        self.inner.insert(name, wire);
+    }
+    fn get(&self, name: &Name) -> Option<Bytes> {
+        self.inner.get(name)
+    }
+    fn contains(&self, name: &Name) -> bool {
+        self.inner.contains(name)
+    }
+    fn find_under(&self, prefix: &Name) -> Option<Bytes> {
+        self.inner.find_under(prefix)
+    }
+    fn scan_under(&self, prefix: &Name, limit: usize) -> Vec<(Name, Bytes)> {
+        self.inner.scan_under(prefix, limit)
+    }
+    fn remove(&self, name: &Name) {
+        self.inner.remove(name);
+    }
+    fn apply(&self, ops: Vec<StoreOp>) {
+        self.inner.apply(ops);
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+    fn sync_is_immediate(&self) -> bool {
+        self.inner.sync_is_immediate()
+    }
+}
+
+/// Open the store in `dir`, made when it isn't there. `FixLocal` 192 while another program has
+/// it.
+pub(crate) fn open(dir: &Path) -> Result<Arc<dyn DataStore>, Refused> {
+    let failed = |what: &str, e: std::io::Error| {
+        refusal::store_failed(format_args!("{what} {}", dir.display()), e)
+    };
+    secure_fs::create_private_dir_all(dir).map_err(|e| failed("cannot make the directory", e))?;
+    let lock = File::create(dir.join("lock")).map_err(|e| failed("cannot lock", e))?;
+    let mine = secure_fs::try_lock_file(&lock).map_err(|e| failed("cannot lock", e))?;
+    if !mine {
+        return Err(refusal::store_taken(dir));
+    }
+    let inner = BackendStore::open_fjall(dir.join("store"))
+        .map_err(|e| failed("cannot open the store in", e))?;
+    Ok(Arc::new(Locked {
+        inner: Arc::new(inner),
+        _lock: lock,
+    }))
+}
+
+/// Make what was written so far durable.
+pub(crate) async fn sync(store: &Arc<dyn DataStore>) -> Result<(), Refused> {
+    let done = if store.sync_is_immediate() {
+        store.sync()
+    } else {
+        let store = Arc::clone(store);
+        let on_disk = tokio::task::spawn_blocking(move || store.sync());
+        on_disk
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    };
+    done.map_err(|e| refusal::store_failed("the store cannot be written to the disk", e))
+}

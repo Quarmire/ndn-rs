@@ -1,0 +1,41 @@
+[package]
+name = "ndn-data-service"
+description = "Keeps one person's shared collections on a device: one store, one feed of changes, and what the person's agent must do for it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-policy    = { path = "../ndn-policy" }
+ndn-access    = { path = "../ndn-access" }
+ndn-object    = { path = "../ndn-object" }
+ndn-notice    = { path = "../ndn-notice" }
+ndn-channel   = { path = "../ndn-channel" }
+ndn-signer    = { path = "../../security/ndn-signer" }
+ndn-refusal   = { path = "../../core/ndn-refusal" }
+ndn-security  = { workspace = true }
+ndn-cert      = { workspace = true }
+ndn-app       = { workspace = true }
+ndn-packet    = { workspace = true, features = ["std"] }
+ndn-sync      = { workspace = true, features = ["store-fjall"] }
+bytes         = { workspace = true, features = ["std"] }
+getrandom     = { workspace = true }
+parking_lot   = { workspace = true }
+tokio         = { workspace = true, features = ["sync", "macros", "time", "rt"] }
+tokio-util    = { workspace = true }
+tracing       = { workspace = true }
+
+[dev-dependencies]
+ndn-engine   = { workspace = true }
+ndn-strategy = { workspace = true }
+ndn-sync     = { workspace = true, features = ["store-fjall", "test-kit"] }
+sha2         = { workspace = true }
+tempfile     = "3.20"
+tokio        = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true

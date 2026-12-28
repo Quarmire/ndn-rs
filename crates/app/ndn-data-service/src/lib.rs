@@ -1,0 +1,19 @@
+//! The program part that keeps a person's shared collections on one device
+//! (`docs/specs/data-service.md`): one [`Service`] for each person and device, over one store,
+//! signing in the name of the device through the person's [`Agent`].
+
+mod agent;
+mod alerts;
+mod contexts;
+mod feed;
+mod refusal;
+mod service;
+mod store;
+mod suspects;
+#[cfg(test)]
+mod tests;
+
+pub use agent::{Agent, Event, Me, Serving};
+pub use alerts::{Alert, What};
+pub use feed::{Changes, FeedCore};
+pub use service::{Collection, Config, Ended, Service};

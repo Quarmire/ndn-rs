@@ -214,6 +214,11 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-join` | `AskInviter` 166 | the code brings back somebody else |
 | `ndn-join` | `UseOtherDevice` 160 | a guest or node device |
 | `ndn-join` | `Upgrade` 160 | an unknown critical field in an answer |
+| `ndn-data-service` | `RetryLater` 192 | the program that keeps the collections is ending, or the forwarder takes no name: ask again |
+| `ndn-data-service` | `FixLocal` 192 | another program of this person has the store: use it, or close it |
+| `ndn-data-service` | `FixLocal` 193 | 32 collections of other people are followed: leave one |
+| `ndn-data-service` | `FixLocal` 194 | the store can't be opened, read or synced |
+| `ndn-data-service` | `FixLocal` 195 | the agent lacks its person's trust context or this device's certificate: restart it, else pair again |
 | `ndn-surface` | `FixRequest` 224 | the links' table lacks a command before this one: tell it everything anew |
 | `ndn-surface` | `FixRequest` 225 | a command to the links' table is malformed |
 | `ndn-surface` | `RetryLater` 224 | no program on this device keeps that collection just now |
@@ -224,7 +229,7 @@ layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
 [policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); **96–127** to
 `ndn-notice` ([notice.md](notice.md)); **128–159** to `ndn-channel`
 ([ndn-channel.md](ndn-channel.md)); **160–191** to `ndn-join` ([join.md](join.md)); **192–223** to
-the data service and its client; **224–239** to `ndn-surface` ([join.md](join.md) §6a); other
+the data service and its client ([data-service.md](data-service.md)); **224–239** to `ndn-surface` ([join.md](join.md) §6a); other
 modules take numbers below 32 or from 240 that no other has.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.

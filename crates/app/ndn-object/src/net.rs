@@ -73,6 +73,12 @@ impl Net {
         }
     }
 
+    /// The node it asks over, for what else is to be answered on the same connection: a name
+    /// answered for on another one would be asked of that, and never of the network.
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
     /// This `Net` with `holders` (device names) as further sources: `fetch`, and so
     /// `Objects::fetch` and `Objects::value`, asks the name itself, then each holder for its
     /// held copy, one after another until one brings it.
@@ -212,7 +218,8 @@ impl Net {
     }
 
     /// Send `interest` (an encoded Interest, signed or not) as it is and take the first
-    /// reply whose Name is the Interest's whole Name and that is at most [`REPLY_MAX`]
+    /// reply whose Name is the Interest's whole Name, or lies under it when the Interest says
+    /// `CanBePrefix`, and that is at most [`REPLY_MAX`]
     /// octets, waiting at most the Interest's lifetime (else, or on a Nack, `RetryLater` 2).
     /// Nothing is stored.
     pub async fn express(&self, interest: Bytes) -> Result<Bytes, Refused> {
@@ -222,8 +229,9 @@ impl Net {
         let name = (*i.name).clone();
         of_the_network(&name)?;
         let wait = i.lifetime().unwrap_or(self.lifetime);
+        let longer = i.selectors().can_be_prefix;
         self.send(interest, &i, wait, |d| {
-            (*d.name == name).then(|| d.raw().clone())
+            (*d.name == name || (longer && d.name.has_prefix(&name))).then(|| d.raw().clone())
         })
         .await
     }

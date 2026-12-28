@@ -59,6 +59,7 @@ pub mod spki;
 #[cfg_attr(docsrs, doc(cfg(feature = "ndnsec-compat")))]
 pub mod sqlite_pib;
 pub mod suspect;
+pub mod suspect_codec;
 #[cfg(test)]
 mod suspect_tests;
 /// For tests: a clock to set. Feature `test-kit`.

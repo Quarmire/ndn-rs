@@ -125,27 +125,15 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 /// `flock(2)` through libc on every unix (`EINTR` retried), because std's
 /// `File::lock` always answers `Unsupported` on Android; on Linux and the
 /// BSDs it is this same `flock`. Where there is no unix, std's lock.
-#[allow(unsafe_code)]
 pub fn lock_file(file: &std::fs::File, exclusive: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         let op = if exclusive {
             libc::LOCK_EX
         } else {
             libc::LOCK_SH
         };
-        loop {
-            // SAFETY: `file` is an open descriptor for the whole call; flock
-            // touches no memory.
-            if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
-                return Ok(());
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
-        }
+        flock(file, op)
     }
     #[cfg(not(unix))]
     #[allow(clippy::disallowed_methods)] // no phone builds this arm
@@ -153,6 +141,44 @@ pub fn lock_file(file: &std::fs::File, exclusive: bool) -> io::Result<()> {
         file.lock()
     } else {
         file.lock_shared()
+    }
+}
+
+/// [`lock_file`], exclusive and without waiting: whether `file` is locked
+/// now. `false` while another opener holds a lock of it.
+pub fn try_lock_file(file: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        match flock(file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::disallowed_methods)] // no phone builds this arm
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// `flock(2)`, begun again when a signal interrupts it.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn flock(file: &std::fs::File, op: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: `file` is an open descriptor for the whole call; flock
+        // touches no memory.
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
 }
 
@@ -341,7 +367,6 @@ mod tests {
     /// out every other flocker, shared holders admit each other and keep out
     /// an exclusive one, and a dropped file releases its lock.
     #[test]
-    #[allow(unsafe_code)]
     fn a_file_lock_is_a_flock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock");
@@ -354,13 +379,14 @@ mod tests {
                 .open(&path)
                 .unwrap()
         };
-        let try_flock = |file: &std::fs::File, op: libc::c_int| {
-            use std::os::fd::AsRawFd;
-            // SAFETY: a valid open descriptor; LOCK_NB never blocks.
-            unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
-        };
+        let try_flock =
+            |file: &std::fs::File, op: libc::c_int| flock(file, op | libc::LOCK_NB).is_ok();
         let held = open();
-        lock_file(&held, true).unwrap();
+        assert!(try_lock_file(&held).unwrap());
+        assert!(
+            !try_lock_file(&open()).unwrap(),
+            "exclusive keeps out a writer"
+        );
         assert!(
             !try_flock(&open(), libc::LOCK_SH),
             "exclusive keeps out a reader"

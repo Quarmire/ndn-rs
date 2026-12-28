@@ -213,7 +213,9 @@ impl Net {
     pub async fn serve(&self, store: Store, prefix: &Name, cancel: CancellationToken) -> Result<(), Refused>;
     pub async fn fetch(&self, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused>;
     pub async fn fetch_where(&self, name: &Name, digest: Option<[u8; 32]>, accept: impl Fn(&Bytes) -> bool) -> Result<Bytes, Refused>;
-    // An encoded (e.g. signed) Interest sent as is; the reply named its whole Name, within its lifetime.
+    // The node it asks over, to answer for other names on the same connection.
+    pub fn node(&self) -> &Node;
+    // An encoded (e.g. signed) Interest sent as is; the reply named its whole Name (or under it, with CanBePrefix), within its lifetime.
     pub async fn express(&self, interest: Bytes) -> Result<Bytes, Refused>;
     // `holder`'s held copy of `name` (§5.1).
     pub async fn fetch_held(&self, holder: &Name, name: &Name, digest: Option<[u8; 32]>) -> Result<Bytes, Refused>;

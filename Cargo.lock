@@ -1682,6 +1682,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-data-service"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.2.17",
+ "ndn-access",
+ "ndn-app",
+ "ndn-cert",
+ "ndn-channel",
+ "ndn-engine",
+ "ndn-notice",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-strategy",
+ "ndn-sync",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "ndn-discovery-core"
 version = "0.1.0"
 dependencies = [

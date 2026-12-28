@@ -1,0 +1,339 @@
+//! The cases of `docs/specs/data-service.md`.
+
+mod world;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ndn_channel::Core as _;
+use ndn_notice::Changed;
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::{NextStep, Reason, Refused};
+use ndn_sync::test_kit::Life;
+
+use world::{Dev, World, oid, until};
+
+use crate::{Agent, Config, Ended, Event, Service, What};
+
+fn is(e: &Refused, class: NextStep, n: u8) -> bool {
+    e.reason == Reason::new(class, n)
+}
+
+fn count(changed: &Changed, p: &PolicyId, path: &str) -> usize {
+    let at = (p.clone(), oid(p, path).pid());
+    match changed {
+        Changed::All => 1,
+        Changed::These(these) => these.iter().filter(|c| **c == at).count(),
+    }
+}
+
+/// so1: two services for one device number the same versions. One store has one lock, and one
+/// device one role, whatever the store.
+#[tokio::test]
+async fn so1_one_service_for_one_store_and_one_device() {
+    let w = World::new().await;
+    let kept = w.kept("alice", "admin/laptop", &["alice"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let open = |at: &tempfile::TempDir| {
+        let cfg = Config {
+            dir: at.path().join("data"),
+        };
+        Service::open(cfg, Arc::clone(kept.agent()) as Arc<dyn Agent>)
+    };
+    let first = open(&dir).await.unwrap();
+    let e = open(&dir).await.err().unwrap();
+    assert!(is(&e, NextStep::FixLocal, 192), "{e}");
+    let e = open(&other).await.err().unwrap();
+    assert!(is(&e, NextStep::RetryLater, 7), "{e}");
+    first.close().await.unwrap();
+    assert_eq!(first.ended().await, Ended::Closed);
+    drop(first);
+    open(&dir).await.unwrap().close().await.unwrap();
+}
+
+/// so2: what this device wrote in a former run stands at once, with nobody else there. Without
+/// its own certificate it would not, so the service doesn't open.
+#[tokio::test(start_paused = true)]
+async fn so2_own_versions_stand_at_once() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", &["alice"]).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    laptop.put(&p, "/a", &[], "one").await.unwrap();
+    laptop.service.close().await.unwrap();
+    let kept = laptop.kept.clone();
+    drop(laptop);
+
+    let chain = std::mem::take(&mut *kept.agent().chain.lock());
+    let e = kept.open().await.err().unwrap();
+    assert!(is(&e, NextStep::FixLocal, 195), "{e}");
+    assert!(e.why.contains("pair this device again"), "{e}");
+
+    *kept.agent().chain.lock() = chain;
+    let again = kept.open().await.unwrap();
+    let all = again.service.collections();
+    assert_eq!(all.len(), 1);
+    assert_eq!((&all[0].id, &all[0].waiting), (&p, &None));
+    let by = w.ns("alice");
+    assert_eq!(again.stands(&p, "/a").await, [(by, "one".to_owned())]);
+}
+
+/// so3: killed at each write of opening, creating and putting, it opens again, and what was
+/// answered is there.
+#[tokio::test(start_paused = true)]
+async fn so3_killed_at_every_write_it_opens_and_keeps_what_it_answered() {
+    let w = World::new().await;
+    let mut finished = false;
+    for n in 0.. {
+        assert!(n < 1_000, "it never finishes");
+        let kept = w.kept("alice", "admin/laptop", &["alice"]).await;
+        let life = Arc::<Life>::default();
+        life.die_after(n);
+        let mut answered: (Option<PolicyId>, Vec<&str>) = Default::default();
+        if let Ok(dev) = kept.open_as(&life).await {
+            // What a dead process says, nobody hears.
+            if let Ok(p) = dev.create("notes", &[]).await
+                && !life.is_dead()
+            {
+                answered.0 = Some(p.clone());
+                for value in ["/a", "/b"] {
+                    if dev.put(&p, value, &[], value).await.is_ok() && !life.is_dead() {
+                        answered.1.push(value);
+                    }
+                }
+            }
+            finished = !life.is_dead();
+            dev.killed().await;
+        }
+        let again = kept
+            .open()
+            .await
+            .unwrap_or_else(|e| panic!("after {n} writes: {e}"));
+        if let Some(p) = answered.0 {
+            assert!(again.service.collections().iter().any(|c| c.id == p), "{n}");
+            for path in answered.1 {
+                let stands = again.stands(&p, path).await;
+                assert_eq!(stands, [(w.ns("alice"), path.to_owned())], "{n}");
+            }
+        }
+        again.service.close().await.unwrap();
+        if finished {
+            break;
+        }
+    }
+}
+
+async fn heads(d: &Dev, p: &PolicyId) -> Vec<Name> {
+    let all = d.service.parts().policy.policy_heads(p).await.unwrap();
+    all.iter().map(|v| v.name().clone()).collect()
+}
+
+/// so4: the trust context of somebody who only writes in a collection comes from whoever gave
+/// their notice, though nobody serves it by name; it is kept, so a restart needs no network, and
+/// an older one never takes its place.
+#[tokio::test(start_paused = true)]
+async fn so4_a_co_writers_context_comes_from_who_gave_the_notice() {
+    let mut w = World::new().await;
+    w.people.get_mut("bob").unwrap().publish();
+    let alice = w.device("alice", "admin/laptop", &["alice", "bob"]).await;
+    let bob = w.device("bob", "member/phone", &["bob", "alice"]).await;
+    let carol = w.device("carol", "member/phone", &["carol", "alice"]).await;
+    let writers = [w.ns("bob"), w.ns("carol")];
+    let p = alice.create("notes", &writers).await.unwrap();
+    let want = heads(&alice, &p).await;
+    for d in [&bob, &carol] {
+        d.service.follow(&p, &want, &alice.device()).await.unwrap();
+    }
+    until(30, async || bob.put(&p, "/a", &[], "hello").await.is_ok()).await;
+    until(30, async || !carol.stands(&p, "/a").await.is_empty()).await;
+    let by = w.ns("bob");
+    let hello = [(by.clone(), "hello".to_owned())];
+    assert_eq!(carol.stands(&p, "/a").await, hello);
+    // The agent lets through whoever is in the collection.
+    let (_, persons) = carol.kept.agent().carried.lock().clone();
+    assert!(persons.contains(&by) && persons.contains(&w.ns("alice")));
+
+    for d in [alice, bob] {
+        d.killed().await;
+    }
+    carol.service.close().await.unwrap();
+    let kept = carol.kept.clone();
+    drop(carol);
+    let again = kept.open().await.unwrap();
+    assert_eq!(again.stands(&p, "/a").await, hello);
+    let version = || {
+        let parts = again.service.parts();
+        parts.validator().keyring().held(&by).unwrap().version()
+    };
+    assert_eq!(version(), 2);
+    // The agent keeps bob now, and is behind.
+    let mut known = (*w.contexts(&["carol", "alice"])).clone();
+    known.push(w.people["bob"].contexts[0].clone());
+    kept.agent().contexts.send_replace(Arc::new(known));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(version(), 2);
+}
+
+/// so5: the agent ends while a value is put: the service ends in order, and started again it has
+/// one version of it.
+#[tokio::test(start_paused = true)]
+async fn so5_the_agent_ends_during_a_put() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", &["alice"]).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let (put, ()) = tokio::join!(laptop.put(&p, "/a", &[], "one"), async {
+        laptop.kept.agent().dies();
+    });
+    let ended = tokio::time::timeout(Duration::from_secs(30), laptop.service.ended()).await;
+    assert_eq!(ended, Ok(Ended::AgentGone));
+    let e = laptop.service.follow(&p, &[], &laptop.device()).await;
+    assert!(is(&e.unwrap_err(), NextStep::RetryLater, 192));
+    let kept = laptop.kept.clone();
+    drop(laptop);
+
+    let again = kept.open().await.unwrap();
+    if put.is_err() {
+        again.put(&p, "/a", &[], "one").await.unwrap();
+    }
+    let one = [(w.ns("alice"), "one".to_owned())];
+    until(10, async || again.stands(&p, "/a").await == one).await;
+}
+
+/// so6: every reader sees each change once, whoever looks first: the notices' own queue is
+/// emptied by the service alone.
+#[tokio::test(start_paused = true)]
+async fn so6_each_reader_sees_each_change_once() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", &["alice"]).await;
+    let phone = w.device("alice", "admin/phone", &["alice"]).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let want = heads(&laptop, &p).await;
+    phone
+        .service
+        .follow(&p, &want, &laptop.device())
+        .await
+        .unwrap();
+    until(30, async || !heads(&phone, &p).await.is_empty()).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let (one, two) = (phone.service.changes(), phone.service.changes());
+    let core = phone.service.core();
+    for first in [one.take(), two.take(), core.take_changed()] {
+        assert_eq!(first, Changed::All);
+    }
+    let mut ticks = two.ticks();
+    ticks.borrow_and_update();
+    laptop.put(&p, "/a", &[], "one").await.unwrap();
+    until(30, async || !phone.stands(&p, "/a").await.is_empty()).await;
+    assert!(ticks.has_changed().unwrap(), "who waits is woken");
+    for seen in [one.take(), two.take(), core.take_changed()] {
+        assert_eq!(count(&seen, &p, "/a"), 1, "{seen:?}");
+        assert_ne!(seen, Changed::All);
+    }
+    for later in [one.take(), two.take(), core.take_changed()] {
+        assert_eq!(later, Changed::These(Vec::new()));
+    }
+}
+
+/// so7: a device put back from a backup meets what it signed since then. Its person hears of it,
+/// once.
+#[tokio::test(start_paused = true)]
+async fn so7_a_restored_device_says_so_once() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", &["alice"]).await;
+    let phone = w.device("alice", "admin/phone", &["alice"]).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let want = heads(&laptop, &p).await;
+    phone
+        .service
+        .follow(&p, &want, &laptop.device())
+        .await
+        .unwrap();
+    // Whom the laptop can ask later: it knows only devices that wrote.
+    until(30, async || {
+        phone.put(&p, "/phone", &[], "hi").await.is_ok()
+    })
+    .await;
+    until(30, async || !laptop.stands(&p, "/phone").await.is_empty()).await;
+    let backup = laptop.kept.backup();
+    // More than the numbers it had reserved.
+    for i in 0..200 {
+        laptop.put(&p, &format!("/n{i}"), &[], "new").await.unwrap();
+    }
+    until(120, async || !phone.stands(&p, "/n199").await.is_empty()).await;
+    let kept = laptop.kept.with_disk(backup);
+    laptop.service.close().await.unwrap();
+    drop(laptop);
+
+    let restored = kept.open().await.unwrap();
+    until(120, async || !restored.stands(&p, "/n199").await.is_empty()).await;
+    until(30, async || !restored.service.alerts().0.is_empty()).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let (told, _) = restored.service.alerts();
+    let mine = told.iter().filter(|a| a.what == What::Restored).count();
+    assert_eq!((mine, told.len()), (1, 1), "{told:?}");
+    assert!(told[0].why.contains("backup"), "{told:?}");
+}
+
+/// The keys the agent calls suspected are the service's own marks, from the beginning and
+/// whenever they change.
+#[tokio::test(start_paused = true)]
+async fn the_agents_marks_are_in_force_here() {
+    let w = World::new().await;
+    let kept = w.kept("alice", "admin/laptop", &["alice"]).await;
+    let key: Name = format!("{}/admin/phone/KEY/1", w.ns("alice"))
+        .parse()
+        .unwrap();
+    let marks = &kept.agent().marks;
+    marks.lock().push((key.clone(), 500));
+    let dev = kept.open().await.unwrap();
+    let since = || {
+        dev.service
+            .parts()
+            .validator()
+            .suspect_marks()
+            .unwrap()
+            .suspected(&key)
+    };
+    assert_eq!(since(), Some(500));
+    let tx = kept.agent().events.lock().clone().unwrap();
+    tx.send(Event::Marks(Vec::new())).await.unwrap();
+    until(5, async || since().is_none()).await;
+    // A clock ahead of this one's: from now on, not refused.
+    tx.send(Event::Marks(vec![(key.clone(), u64::MAX)]))
+        .await
+        .unwrap();
+    until(5, async || since() == Some(world::clock())).await;
+}
+
+/// Nothing is joined that the agent does not carry, and why is said; at most 32 collections of
+/// other people are followed.
+#[tokio::test(start_paused = true)]
+async fn a_collection_the_agent_does_not_carry_is_not_joined() {
+    let w = World::new().await;
+    let dev = w.device("bob", "member/phone", &["bob"]).await;
+    let theirs = |i: u8| PolicyId {
+        owner: w.ns("alice"),
+        pid: Name::root().append([i; 16]),
+    };
+    let me = dev.device();
+    let refused = Refused {
+        reason: Reason::new(NextStep::FixLocal, 9),
+        why: "no".into(),
+        retry_after_ms: None,
+    };
+    *dev.kept.agent().no_carry.lock() = Some(refused.clone());
+    let e = dev.service.follow(&theirs(0), &[], &me).await.unwrap_err();
+    assert_eq!(e, refused);
+    assert!(dev.service.collections().is_empty());
+    *dev.kept.agent().no_carry.lock() = None;
+    for i in 0..32 {
+        dev.service.follow(&theirs(i), &[], &me).await.unwrap();
+    }
+    let e = dev.service.follow(&theirs(32), &[], &me).await.unwrap_err();
+    assert!(is(&e, NextStep::FixLocal, 193), "{e}");
+    // One's own are not counted, and one followed already is no other one.
+    dev.create("mine", &[]).await.unwrap();
+    dev.service.follow(&theirs(3), &[], &me).await.unwrap();
+}
