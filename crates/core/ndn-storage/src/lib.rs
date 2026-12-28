@@ -1130,7 +1130,7 @@ mod fjall_backend {
     /// crash leaves either all or none (e.g. NDF's ≥5-partition block `put`: headers,
     /// payloads, idx_by_name/kind/parent). This surfaces fjall's native
     /// `Database::batch()` cross-partition atomicity, bringing fjall to parity with
-    /// [`RedbDb`](super::RedbDb)'s cross-table transaction — the engine choice stays a
+    /// `RedbDb`'s cross-table transaction (feature `redb`) — the engine choice stays a
     /// pure perf/feature tradeoff, never "pick fjall ⇒ lose atomicity".
     ///
     /// (Partitions opened via [`FjallBackend::open_keyspace`] each get their *own*
