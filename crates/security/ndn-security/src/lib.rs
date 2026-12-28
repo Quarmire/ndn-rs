@@ -121,8 +121,8 @@ pub use suspect::{
 };
 pub use trust_context::{
     AdvertisedRelay, ContextExplanation, CutRange, CutTip, EnrollmentHint, FOLLOWED_GROUPS_MAX,
-    KeyRole, LinkPolicy, OpenContextError, RevocationCut, SchemaBlob, SchemaFormat,
-    SignedTrustContext, SignedTrustContextError, SigningPair, anchor_fingerprint,
+    FOLLOWED_OCTETS_MAX, KeyRole, LinkPolicy, OpenContextError, RevocationCut, SchemaBlob,
+    SchemaFormat, SignedTrustContext, SignedTrustContextError, SigningPair, anchor_fingerprint,
     context_namespace_of, dryrun_orphans, public_key_digest, signed_region_digest, sync_group,
 };
 pub use trust_schema::{

@@ -8,8 +8,8 @@ use ndn_access::KeyAnswer;
 use ndn_join::{CodeState, Offer};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
-use ndn_refusal::NextStep;
-use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_refusal::{NextStep, Refused};
+use ndn_security::{FOLLOWED_GROUPS_MAX, FOLLOWED_OCTETS_MAX};
 use ndn_surface::{Entry, Surfaced as _};
 use tokio::sync::oneshot;
 
@@ -275,6 +275,79 @@ async fn changes_key(w: &mut World, who: &'static str, n: u64, revokes: bool, kn
 
 fn minutes(n: u64) -> Duration {
     Duration::from_secs(60 * n)
+/// sd7: also one whose name the links have no room left for. Started again with such a one held,
+/// that one says why it waits, and no other does.
+#[tokio::test(start_paused = true)]
+async fn sd7_a_collection_with_too_long_a_name_is_not_joined() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", &["alice"]).await;
+    let bob = w.device("bob", "member/phone", &["bob"]).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    let code = alice.service.invite(&p, Offer::default()).await.unwrap();
+    let mine = bob.create("mine", &[]).await.unwrap();
+    // Of others, whose names are long: seven take nearly all the room.
+    let long = |i: u8, octets: usize| PolicyId {
+        owner: Name::root().append(vec![b'x'; octets]),
+        pid: Name::root().append([i; 16]),
+    };
+    let me = bob.device();
+    let follow = async |p: &PolicyId| bob.service.follow(p, &[], &me).await;
+    for i in 0..6 {
+        follow(&long(i, 5_000)).await.unwrap();
+    }
+    let used: usize = {
+        let carried = bob.kept.agent().carried.lock();
+        carried.0.iter().map(|g| g.encode_to_tlv().len()).sum()
+    };
+    follow(&long(6, FOLLOWED_OCTETS_MAX - used - 60))
+        .await
+        .unwrap();
+    let e = follow(&long(7, 5_000)).await.unwrap_err();
+    assert!(is(&e, NextStep::FixLocal, 193), "{e}");
+    assert!(e.why.contains("names"), "{e}");
+    let e = bob.service.join(&code.text).await.unwrap_err();
+    assert!(is(&e, NextStep::FixLocal, 193), "{e}");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(bob.kept.agent().keeps.lock().by_id.is_empty());
+    assert_eq!(alice.service.codes().unwrap()[0].state, CodeState::Open);
+
+    // As at a start: one's own first, though all are more than the room.
+    let parts = bob.service.parts();
+    *parts.carried.lock().await = Default::default();
+    let mut all: Vec<PolicyId> = (0..8).map(|i| long(i, 5_000)).collect();
+    all.push(mine.clone());
+    parts.follow_all(all).await;
+    let of = bob.service.collections();
+    let waits = |p: &PolicyId| of.iter().find(|c| c.id == *p).unwrap().waiting.clone();
+    assert_eq!(waits(&mine), None);
+    let waiting: Vec<Refused> = (0..8).filter_map(|i| waits(&long(i, 5_000))).collect();
+    assert!(
+        waiting.len() == 2 && waiting.iter().all(|e| is(e, NextStep::FixLocal, 193)),
+        "{waiting:?}"
+    );
+}
+
+/// sd7: what the agent carries of none is no reason to keep all others from being carried.
+#[tokio::test(start_paused = true)]
+async fn sd7_one_the_agent_refuses_keeps_no_other_waiting() {
+    let w = World::new().await;
+    let bob = w.device("bob", "member/phone", &["bob"]).await;
+    let of = |i: u8| PolicyId {
+        owner: w.ns("carol"),
+        pid: Name::root().append([i; 16]),
+    };
+    *bob.kept.agent().never.lock() = Some(ndn_notice::group_of(&of(1)));
+    bob.service
+        .parts()
+        .follow_all((0..3).map(of).collect())
+        .await;
+    let all = bob.service.collections();
+    let waiting: Vec<&PolicyId> = (all.iter().filter(|c| c.waiting.is_some()))
+        .map(|c| &c.id)
+        .collect();
+    assert_eq!((all.len(), waiting), (3, vec![&of(1)]));
+}
+
 }
 
 /// sd3: everyone's context is fetched anew every ten minutes, and a collection the agent did not
@@ -514,3 +587,4 @@ async fn sd6_a_split_is_settled_once() {
     let e = laptop.service.settle(&p, &with(&dora)).await.unwrap_err();
     assert!(is(&e, NextStep::RetryLater, 198), "{e}");
 }
+                && d.lists(&p).await.len() == 3

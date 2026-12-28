@@ -98,9 +98,12 @@ in words, each thing once in a run:
   writers and readers, whoever signed what is held), then joins. **If the agent refuses, nothing is
   joined** and the refusal is given. The set the agent carries is replaced whole; it changes when
   who is in the collections does.
-- At most `ndn_security::FOLLOWED_GROUPS_MAX` = 256 collections, one's own among them: a link's
-  greeting can't name more. One more is refused `FixLocal` 193 before the agent is asked, and a
-  join before the inviter is. Held already at a start, it waits with that reason, one's own last.
+- At most `ndn_security::FOLLOWED_GROUPS_MAX` = 256 collections, one's own among them, whose
+  groups' names take at most `FOLLOWED_OCTETS_MAX` = 32 KiB together: a link's greeting can't name
+  more. One more is refused `FixLocal` 193 before the agent is asked, and a join before the
+  inviter is. Held already at a start, it waits with that reason, one's own last. If the agent
+  carries them together for a reason that asking again doesn't mend, each is asked for alone, so
+  that one bad name keeps no other from being followed.
 
 ### 6a. Joining
 
@@ -156,7 +159,7 @@ The service is the host of `Joins` (join.md §4):
 | `RetryLater` 198 | the split was settled otherwise; look who is in |
 | `FixRequest` 193 | a private collection invites nobody |
 | `FixRequest` 195 | a split is settled among whom its lists name |
-| `FixLocal` 193 | this device follows 256 collections; leave one, or use another device |
+| `FixLocal` 193 | this device follows 256 collections, or their names are too long together; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
 

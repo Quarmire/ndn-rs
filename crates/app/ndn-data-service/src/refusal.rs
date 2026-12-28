@@ -35,6 +35,14 @@ pub(crate) fn too_many() -> Refused {
     of(NextStep::FixLocal, 193, why)
 }
 
+/// `FixLocal` 193: the names are too long together.
+pub(crate) fn too_long() -> Refused {
+    let why = "the names of the collections this device keeps up to date are too long together \
+               for its links to name one more; leave one of them first, or use another device \
+               for this one";
+    of(NextStep::FixLocal, 193, why.into())
+}
+
 /// `FixLocal` 194: the store fails.
 pub(crate) fn store_failed(what: impl Display, e: impl Display) -> Refused {
     let why = format!(

@@ -205,6 +205,8 @@ pub(crate) struct TestAgent {
     /// How often it was asked to carry something.
     pub(crate) asked: AtomicU64,
     /// Which version of a person's context the network gives: the agent's own answer if nothing
+    /// It carries nothing with this group in it.
+    pub(crate) never: Mutex<Option<Name>>,
     /// is said here, and none at all with `offline`.
     pub(crate) fresh: Mutex<BTreeMap<Name, u64>>,
     pub(crate) offline: AtomicBool,
@@ -244,6 +246,14 @@ fn no(n: u8, why: &str) -> Refused {
 impl Agent for TestAgent {
     fn me(&self) -> Me {
         self.me.clone()
+/// What asking again doesn't mend.
+fn unfit(why: &str) -> Refused {
+    Refused {
+        reason: Reason::new(NextStep::FixLocal, 9),
+        ..no(9, why)
+    }
+}
+
     }
     fn signer(&self) -> Arc<dyn PacketSigner> {
         Arc::new(LocalSigner::new(Arc::new(self.key.signer())))
@@ -404,8 +414,21 @@ impl Agent for TestAgent {
                 return Err(e);
             }
             // As the links do.
-            assert!(groups.len() <= ndn_security::FOLLOWED_GROUPS_MAX);
+            let octets: usize = groups.iter().map(|g| g.encode_to_tlv().len()).sum();
+            if groups.len() > ndn_security::FOLLOWED_GROUPS_MAX
+                || octets > ndn_security::FOLLOWED_OCTETS_MAX
+            {
+                return Err(unfit("too many groups"));
+            }
             for g in groups {
+            if self
+                .never
+                .lock()
+                .as_ref()
+                .is_some_and(|g| groups.contains(g))
+            {
+                return Err(unfit("not this group"));
+            }
                 let all = Arc::new(MulticastStrategy::new()) as Arc<dyn ErasedStrategy>;
                 self.engine.strategy_table().insert(g, all);
             }
@@ -519,6 +542,7 @@ impl World {
             asked: AtomicU64::new(0),
             fresh: Mutex::default(),
             offline: AtomicBool::new(false),
+            never: Mutex::default(),
             refreshed: Mutex::default(),
             keeps: Arc::new(Mutex::new(keeps)),
             table,

@@ -431,6 +431,12 @@ impl Joins {
         self.inner.join(code).await
     }
 
+    /// The person whose device made `code`: who owns the collection it lets in to. Refused is a
+    /// code that doesn't read.
+    pub fn inviter_of(&self, code: &str) -> Result<Name, Refused> {
+        self.inner.inviter_of(code)
+    }
+
     /// The collections this device was let into: what to follow again after a restart, and what
     /// each still lacks.
     pub fn joined(&self) -> Vec<JoinedEntry> {

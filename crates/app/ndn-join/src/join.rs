@@ -117,16 +117,8 @@ impl From<Refused> for Missing {
 
 impl Inner {
     pub(crate) async fn join(&self, text: &str) -> Result<Joined, Refused> {
-        let code = ShortCode::parse(text, self.cfg.local_addresses).map_err(refusal::unread)?;
-        let code = Read(code);
+        let code = self.read(text)?;
         let code = &code.0;
-        if code.device.is_host_scoped() {
-            return Err(refusal::unread(format_args!(
-                "the code names the device {}, and a name under /localhost or /localhop is no \
-                 other device's; ask for a new code",
-                code.device
-            )));
-        }
         let keys = CodeKeys::new(&code.secret, &code.device);
         let known = {
             let joined = self.joined.lock();
@@ -159,6 +151,26 @@ impl Inner {
         let let_in = self.ask(code, &keys, &body, relay, until).await?;
         let rec = self.take_in(code, &keys, let_in).await?;
         self.until_usable(rec).await
+    }
+
+    fn read(&self, text: &str) -> Result<Read, Refused> {
+        let code = ShortCode::parse(text, self.cfg.local_addresses).map_err(refusal::unread)?;
+        if code.device.is_host_scoped() {
+            return Err(refusal::unread(format_args!(
+                "the code names the device {}, and a name under /localhost or /localhop is no \
+                 other device's; ask for a new code",
+                code.device
+            )));
+        }
+        Ok(Read(code))
+    }
+
+    pub(crate) fn inviter_of(&self, text: &str) -> Result<Name, Refused> {
+        let code = self.read(text)?;
+        let of = code.0.device.components();
+        Ok(Name::from_components(
+            of[..of.len().saturating_sub(2)].iter().cloned(),
+        ))
     }
 
     /// Whether `code` may be another person's, and one known here if its device is.

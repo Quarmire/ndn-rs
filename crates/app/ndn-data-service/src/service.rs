@@ -14,8 +14,11 @@ use ndn_notice::{Contexts, Notices, group_of};
 use ndn_object::{HeldAsk, LocalLedger, Net, Objects, Store, held_ask};
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_policy::{ContextRevocations, MarkRevocations, Policy, PolicyId, ValidatorTrust};
-use ndn_refusal::Refused;
-use ndn_security::{CertCache, Certificate, FOLLOWED_GROUPS_MAX, Keyring, SuspectMarks, Validator};
+use ndn_refusal::{NextStep, Refused};
+use ndn_security::{
+    CertCache, Certificate, FOLLOWED_GROUPS_MAX, FOLLOWED_OCTETS_MAX, Keyring, SuspectMarks,
+    Validator,
+};
 use ndn_signer::PacketSigner;
 use ndn_surface::Surfaced;
 use ndn_sync::{DataStore, SvsConfig};
@@ -117,7 +120,7 @@ pub(crate) struct Parts {
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// What the agent carries, held while that and the followed collections change.
-    carried: tokio::sync::Mutex<(BTreeSet<Name>, BTreeSet<Name>)>,
+    pub(crate) carried: tokio::sync::Mutex<(BTreeSet<Name>, BTreeSet<Name>)>,
     /// The prefixes of lists answered for.
     serving: Mutex<BTreeSet<Name>>,
     guards: Mutex<Vec<ServeGuard>>,
@@ -125,6 +128,23 @@ pub(crate) struct Parts {
     closing: tokio::sync::Mutex<()>,
     stop: CancellationToken,
     pub(crate) tasks: TaskTracker,
+}
+
+/// Whether the links can name `more` beside `groups`; what they name already they can.
+/// `FixLocal` 193.
+fn room(groups: &BTreeSet<Name>, more: &Name) -> Result<(), Refused> {
+    if groups.contains(more) {
+        return Ok(());
+    }
+    if groups.len() >= FOLLOWED_GROUPS_MAX {
+        return Err(refusal::too_many());
+    }
+    let all = groups.iter().chain([more]);
+    let octets: usize = all.map(|g| g.encode_to_tlv().len()).sum();
+    match octets <= FOLLOWED_OCTETS_MAX {
+        true => Ok(()),
+        false => Err(refusal::too_long()),
+    }
 }
 
 fn keyword(word: &'static str) -> NameComponent {
@@ -359,12 +379,16 @@ impl Service {
     }
 
     /// Join by the code another person gave, as [`Joins::join`] does. `FixLocal` 193, before
-    /// anybody is asked, when this device follows as many collections as it can.
+    /// anybody is asked, when this device's links can't name one collection more.
     pub async fn join(&self, code: &str) -> Result<Joined, Refused> {
-        if self.parts.carried.lock().await.0.len() >= FOLLOWED_GROUPS_MAX {
-            return Err(refusal::too_many());
-        }
-        self.parts.joins()?.join(code).await
+        let joins = self.parts.joins()?;
+        // Which collection it is only the answer says; the groups of one owner are of one length.
+        let one = PolicyId {
+            owner: joins.inviter_of(code)?,
+            pid: Name::root(),
+        };
+        room(&self.parts.carried.lock().await.0, &group_of(&one))?;
+        joins.join(code).await
     }
 
     /// The codes of this device whose holders are still told of them.
@@ -592,22 +616,24 @@ impl Parts {
         }
     }
 
-    /// Follow all of these, asking the agent once. Those that can't be are kept with the reason;
-    /// if there are too many, another person's before one's own.
-    async fn follow_all(&self, mut all: Vec<PolicyId>) {
+    /// Follow all of these, asking the agent once; one by one if it carries them all for no
+    /// asking again. Those that can't be are kept with the reason; if the links can't name them
+    /// all, another person's before one's own.
+    pub(crate) async fn follow_all(&self, mut all: Vec<PolicyId>) {
         all.sort_by_key(|p| p.owner != self.me.person);
         let refused = {
             let mut carried = self.carried.lock().await;
             let (mut groups, mut persons) = carried.clone();
             for p in &all {
                 let group = group_of(p);
-                if groups.len() < FOLLOWED_GROUPS_MAX || groups.contains(&group) {
+                if room(&groups, &group).is_ok() {
                     groups.insert(group);
                     persons.extend(self.people(p).await);
                 }
             }
             let done = self.carry(&mut carried, groups, persons).await;
             done.err()
+                .filter(|e| e.reason.next() == NextStep::RetryLater)
         };
         for p in all {
             let done = match &refused {
@@ -644,10 +670,9 @@ impl Parts {
         }
         let mut carried = self.carried.lock().await;
         let (mut groups, mut persons) = carried.clone();
-        if groups.insert(group_of(p)) {
-            if groups.len() > FOLLOWED_GROUPS_MAX {
-                return Err(refusal::too_many());
-            }
+        let group = group_of(p);
+        room(&groups, &group)?;
+        if groups.insert(group) {
             persons.extend(self.people(p).await);
             self.carry(&mut carried, groups, persons).await?;
         }

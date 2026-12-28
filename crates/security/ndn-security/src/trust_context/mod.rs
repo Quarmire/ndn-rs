@@ -84,6 +84,10 @@ pub fn sync_group(namespace: &Name) -> Name {
 /// about a Sync Interest in four minutes.
 pub const FOLLOWED_GROUPS_MAX: usize = 256;
 
+/// The most octets the Name TLVs of these groups take together: a device tells a relay all of
+/// them in one message.
+pub const FOLLOWED_OCTETS_MAX: usize = 32 * 1024;
+
 /// Which encoding the schema bytes use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaFormat {
