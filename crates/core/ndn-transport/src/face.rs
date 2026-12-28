@@ -1,6 +1,5 @@
 use bytes::Bytes;
 use std::sync::Arc;
-use std::time::Duration;
 use thiserror::Error;
 
 use crate::link_service::{LinkService, default_link_service_for_kind};
@@ -437,31 +436,6 @@ fn host_is_loopback(uri: &str) -> bool {
     host.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
-}
-
-/// Per-face policy for handling a full outbound send queue.
-///
-/// `Drop` matches NFD's `GenericLinkService`: drop under congestion and let
-/// transport-layer recovery handle it (network faces).
-///
-/// `Backpressure` blocks engine dispatch for up to `deadline`, then falls
-/// back to Drop. Correct for App faces where there is no upstream transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CongestionPolicy {
-    Drop,
-    Backpressure { deadline: Duration },
-}
-
-impl CongestionPolicy {
-    /// Local faces → `Backpressure { 100ms }`; non-local → `Drop`.
-    pub fn default_for_scope(scope: FaceScope) -> Self {
-        match scope {
-            FaceScope::Local => CongestionPolicy::Backpressure {
-                deadline: Duration::from_millis(100),
-            },
-            FaceScope::NonLocal => CongestionPolicy::Drop,
-        }
-    }
 }
 
 /// Face persistence level (NFD semantics):

@@ -15,7 +15,7 @@ use ndn_discovery_core::{
     NeighborUpdate, ProtocolId, RoutingTableContext,
 };
 use ndn_packet::Name;
-use ndn_transport::{CongestionPolicy, Face, FaceId, FacePersistency};
+use ndn_transport::{Face, FaceId, FacePersistency};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -82,7 +82,6 @@ impl FaceLifecycleContext for EngineDiscoveryContext {
 
         let face_id = face.id();
         let kind = face.kind();
-        let congestion_policy = CongestionPolicy::default_for_scope(face.scope());
         let (send_tx, send_rx) = mpsc::channel(DEFAULT_SEND_QUEUE_CAP);
         let cancel = self.cancel.child_token();
 
@@ -90,7 +89,6 @@ impl FaceLifecycleContext for EngineDiscoveryContext {
             cancel.clone(),
             FacePersistency::OnDemand,
             send_tx,
-            congestion_policy,
             self.unix_nanos(),
         );
         // Discovery UDP links use NDNLPv2 reliability. Enable the per-face

@@ -1,7 +1,7 @@
 //! G4 — pluggable forwarding-plane QoS / egress scheduling.
 //!
-//! Today a face's egress is a single FIFO `mpsc` with only `CongestionPolicy::{Drop,
-//! Backpressure}` — no classes, no priority. NDN QoS is research-active with no
+//! A face's egress is a single FIFO `mpsc` that drops what it has no room for — no classes,
+//! no priority. NDN QoS is research-active with no
 //! agreed-optimal answer (DiffServ-by-name, LP traffic-class, WFQ/DRR, NDN-DPDK traffic
 //! classes…), so this picks no winner: it defines the *seam* — a [`EgressScheduler`] that
 //! decides transmit **order** (orthogonal to G1 congestion control, which decides

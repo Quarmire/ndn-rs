@@ -65,6 +65,9 @@ impl PacketDispatcher {
                 }
             }
 
+            // More waits: the faces' senders have their turn between two batches, or a burst would
+            // fill a face's queue before its sender ran once.
+            let more = batch.len() == Self::BATCH_SIZE;
             let parallel = self.pipeline_threads > 1;
             for pkt in batch.drain(..) {
                 let InboundPacket {
@@ -114,6 +117,9 @@ impl PacketDispatcher {
                     }
                 }
             }
+            if more {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -156,8 +162,7 @@ impl PacketDispatcher {
                     // carries it back to the prober. (Distance-only probes are unmarked
                     // and still drop below.)
                     let reply = crate::traceroute::identity_reply(&interest.name, &resp.node_name);
-                    self.enqueue_send(face_id, reply, crate::engine::EgressIntent::default())
-                        .await;
+                    self.enqueue_send(face_id, reply, crate::engine::EgressIntent::default());
                     return;
                 }
                 debug!(target: t::FWD_PIPELINE, face=%pkt.face_id, "drop at decode (hop limit exceeded)");
@@ -253,8 +258,7 @@ impl PacketDispatcher {
                         face,
                         ctx.raw_bytes.clone(),
                         crate::engine::EgressIntent::default(),
-                    )
-                    .await;
+                    );
                 }
             }
             return;
@@ -708,8 +712,7 @@ impl PacketDispatcher {
                             ask.face,
                             intent,
                             self.classify(Some(&name), true),
-                        )
-                        .await;
+                        );
                     }
                 }
             }

@@ -34,8 +34,8 @@ use ndn_store::{ErasedContentStore, Pit, PitToken, StrategyTable};
 use ndn_strategy::{MeasurementsTable, SignalsTable};
 use ndn_transport::FaceKind;
 use ndn_transport::{
-    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, CongestionPolicy, FACE_FLAG_BITS,
-    FaceId, FacePersistency, FaceTable,
+    BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FACE_FLAG_BITS, FaceId,
+    FacePersistency, FaceTable,
 };
 
 use crate::discovery_context::EngineDiscoveryContext;
@@ -48,9 +48,10 @@ use crate::dispatcher::InboundPacket;
 use crate::rib::Rib;
 use crate::routing::RoutingManager;
 
-/// Default outbound send queue capacity per face. Must absorb bursts from
+/// Outbound send queue capacity per face. Must absorb bursts from
 /// parallel pipeline tasks dispatching to the same face simultaneously. When
-/// full, outbound packets are dropped. With NDNLPv2 fragmentation a single
+/// full, the packet is dropped, whatever the face: nothing waits for one that
+/// does not take its packets. With NDNLPv2 fragmentation a single
 /// Data packet may expand to ~6 fragments; 2048 slots ≈ ~340 Data packets.
 pub const DEFAULT_SEND_QUEUE_CAP: usize = 2048;
 
@@ -62,8 +63,7 @@ pub struct FaceCounters {
     pub out_data: AtomicU64,
     pub in_bytes: AtomicU64,
     pub out_bytes: AtomicU64,
-    /// Packets dropped because the outbound queue was full (Drop policy or
-    /// Backpressure deadline exceeded).
+    /// Packets dropped because the outbound queue was full.
     pub out_drops: AtomicU64,
     /// Inbound packets dropped because the forwarding pipeline's channel was
     /// full. The counterpart to `out_drops`, which existed while this did
@@ -72,9 +72,6 @@ pub struct FaceCounters {
     /// loss. NFD has no analogue because it forwards inline with no inbound
     /// queue — the queue is ours, so the accounting has to be too.
     pub in_drops: AtomicU64,
-    /// Total nanoseconds the engine spent blocked on `send().await` for this
-    /// face (Backpressure policy only). High values indicate slow consumers.
-    pub out_blocked_ns: AtomicU64,
     /// NFD `NSatisfiedInterests`: Interests on this face that returned Data.
     pub in_satisfied_interests: AtomicU64,
     /// NFD `NUnsatisfiedInterests`: Interests on this face whose PIT entry
@@ -208,16 +205,10 @@ pub struct FaceState {
     /// Updated on recv and send; used for idle-timeout of on-demand faces.
     pub last_activity: AtomicU64,
     pub counters: FaceCounters,
-    /// Outbound send queue. Decouples pipeline processing from I/O, preserves
-    /// per-face ordering (critical for TCP framing), and provides bounded
-    /// backpressure.
+    /// Outbound send queue. Decouples pipeline processing from I/O and preserves
+    /// per-face ordering (critical for TCP framing). Nobody waits for room in it:
+    /// a packet it has none for is lost, counted `out_drops`.
     pub send_tx: mpsc::Sender<EgressItem>,
-    /// Policy applied when the outbound `send_tx` queue is full —
-    /// drop, nack, or block.  Distinct from CoDel egress
-    /// congestion-marking (a Tier 3 feature that observes the same
-    /// queue's depth to emit LP `CongestionMark` TLVs); this is the
-    /// **queue-full** fallback, not the queue-depth signal.
-    pub congestion_policy: CongestionPolicy,
     /// G4 egress scheduler (opt-in QoS). `None` ⇒ the FIFO default: enqueue goes straight
     /// to `send_tx` and the send loop drains it, today's behavior. `Some` ⇒ enqueue
     /// classifies into the scheduler and the send loop drains *it* in priority order.
@@ -257,7 +248,6 @@ impl FaceState {
         cancel: CancellationToken,
         persistency: FacePersistency,
         send_tx: mpsc::Sender<EgressItem>,
-        congestion_policy: CongestionPolicy,
         now_ns: u64,
     ) -> Self {
         Self {
@@ -266,7 +256,6 @@ impl FaceState {
             last_activity: AtomicU64::new(now_ns),
             counters: FaceCounters::default(),
             send_tx,
-            congestion_policy,
             scheduler: None,
             uses_lp: AtomicBool::new(false),
             require_data_validation: AtomicBool::new(false),
@@ -977,15 +966,12 @@ impl ForwarderEngine {
         // face's tasks only, never a token the caller shares with other faces
         // or tasks; cancelling the caller's token still stops the face.
         let cancel = cancel.child_token();
-        let scope = erased.scope();
         let trust = erased.trust();
-        let congestion_policy = CongestionPolicy::default_for_scope(scope);
         let (send_tx, send_rx) = mpsc::channel(DEFAULT_SEND_QUEUE_CAP);
         let mut state = FaceState::new(
             cancel.clone(),
             persistency,
             send_tx.clone(),
-            congestion_policy,
             self.inner.runtime.unix_nanos(),
         );
         // Set before the reader task starts, so no Data of this face is ever
@@ -1103,13 +1089,11 @@ impl ForwarderEngine {
         let kind = face.kind();
         // Its own token, a child of the caller's (see `wire_face`).
         let cancel = cancel.child_token();
-        let congestion_policy = CongestionPolicy::default_for_scope(face.scope());
         let (send_tx, send_rx) = mpsc::channel(DEFAULT_SEND_QUEUE_CAP);
         let state = FaceState::new(
             cancel.clone(),
             FacePersistency::OnDemand,
             send_tx,
-            congestion_policy,
             self.inner.runtime.unix_nanos(),
         );
         self.inner.face_states.insert(face_id, state);

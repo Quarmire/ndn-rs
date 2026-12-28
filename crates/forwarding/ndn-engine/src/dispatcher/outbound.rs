@@ -1,5 +1,4 @@
 use std::sync::atomic::Ordering;
-use web_time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -15,7 +14,7 @@ use ndn_packet::Name;
 use ndn_packet::SideRoute;
 use ndn_packet::lp::LpHeaders;
 use ndn_store::CsEntry;
-use ndn_transport::{CongestionPolicy, FaceId, FaceScope, FaceTrust, LinkType};
+use ndn_transport::{FaceId, FaceScope, FaceTrust, LinkType};
 
 use super::PacketDispatcher;
 
@@ -117,7 +116,7 @@ impl PacketDispatcher {
         if let Some(state) = self.face_states.get(&face) {
             state.counters.out_nacks.fetch_add(1, Ordering::Relaxed);
         }
-        self.enqueue_send(face, interest, intent).await;
+        self.enqueue_send(face, interest, intent);
     }
 
     /// Classify an outbound packet into a [`TrafficClass`](crate::egress::TrafficClass).
@@ -134,15 +133,14 @@ impl PacketDispatcher {
             .unwrap_or_default()
     }
 
-    pub(super) async fn enqueue_send(&self, face_id: FaceId, payload: Bytes, intent: EgressIntent) {
+    pub(super) fn enqueue_send(&self, face_id: FaceId, payload: Bytes, intent: EgressIntent) {
         self.enqueue_send_with_source(
             face_id,
             payload,
             FaceId::INVALID,
             intent,
             crate::egress::TrafficClass::DEFAULT,
-        )
-        .await;
+        );
     }
 
     /// Push a **bare** `payload` + framing `intent` onto `face_id`'s outbound
@@ -150,7 +148,11 @@ impl PacketDispatcher {
     /// (`FaceId::INVALID` = none). Framing happens once, in the send loop
     /// ([`crate::engine::frame_with_intent`]); in-process consumers read the
     /// `source` tag via `InProcHandle::recv_tagged`.
-    pub(super) async fn enqueue_send_with_source(
+    ///
+    /// Never waits: a face whose queue is full loses the packet, a program of
+    /// this device as a link does. One that does not read would hold up
+    /// everybody's packets otherwise.
+    pub(super) fn enqueue_send_with_source(
         &self,
         face_id: FaceId,
         payload: Bytes,
@@ -162,9 +164,8 @@ impl PacketDispatcher {
             return;
         };
         let item = (payload, source, intent);
-        // G4: with a scheduler installed, admit into it (priority order); the congestion
-        // policy's queue-full handling is the scheduler's tail-drop. Otherwise the FIFO
-        // default below (the raw mpsc + Drop/Backpressure).
+        // G4: with a scheduler installed, admit into it (priority order, its own tail-drop).
+        // Otherwise the FIFO default below.
         if let Some(scheduler) = &state.scheduler {
             if !scheduler.enqueue(item, class) {
                 state.counters.out_drops.fetch_add(1, Ordering::Relaxed);
@@ -173,48 +174,14 @@ impl PacketDispatcher {
             }
             return;
         }
-        match state.congestion_policy {
-            CongestionPolicy::Drop => match state.send_tx.try_send(item) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    state.counters.out_drops.fetch_add(1, Ordering::Relaxed);
-                    debug!(target: t::FACE_SYSTEM, face=%face_id,
-                               "send queue full, dropping packet (policy=Drop)");
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    trace!(target: t::FACE_SYSTEM, face=%face_id, "send queue closed");
-                }
-            },
-            CongestionPolicy::Backpressure { deadline } => {
-                let start = Instant::now();
-                let send_fut = state.send_tx.send(item);
-                let sleep = self.runtime.sleep(deadline);
-                let outcome = tokio::select! {
-                    biased;
-                    res = send_fut => Some(res),
-                    _ = sleep => None,
-                };
-                match outcome {
-                    Some(Ok(())) => {
-                        let blocked = start.elapsed().as_nanos() as u64;
-                        if blocked > 0 {
-                            state
-                                .counters
-                                .out_blocked_ns
-                                .fetch_add(blocked, Ordering::Relaxed);
-                        }
-                    }
-                    Some(Err(_closed)) => {
-                        trace!(target: t::FACE_SYSTEM, face=%face_id, "send queue closed");
-                    }
-                    None => {
-                        state.counters.out_drops.fetch_add(1, Ordering::Relaxed);
-                        debug!(target: t::FACE_SYSTEM, face=%face_id,
-                               deadline_ms = deadline.as_millis(),
-                               "send blocked past deadline, dropping packet \
-                                (policy=Backpressure)");
-                    }
-                }
+        match state.send_tx.try_send(item) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                state.counters.out_drops.fetch_add(1, Ordering::Relaxed);
+                debug!(target: t::FACE_SYSTEM, face=%face_id, "send queue full, dropping packet");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                trace!(target: t::FACE_SYSTEM, face=%face_id, "send queue closed");
             }
         }
     }
@@ -279,8 +246,7 @@ impl PacketDispatcher {
                         ctx.face_id,
                         intent,
                         self.classify(name_for_rl, true),
-                    )
-                    .await;
+                    );
                 }
             }
             Action::Satisfy(ctx) => {
@@ -317,8 +283,7 @@ impl PacketDispatcher {
                 if let Some(state) = self.face_states.get(&ctx.face_id) {
                     state.counters.out_nacks.fetch_add(1, Ordering::Relaxed);
                 }
-                self.enqueue_send(ctx.face_id, ctx.raw_bytes.clone(), intent)
-                    .await;
+                self.enqueue_send(ctx.face_id, ctx.raw_bytes.clone(), intent);
             }
             Action::Continue(_) => {}
         }
@@ -505,8 +470,7 @@ impl PacketDispatcher {
                 FaceId::INVALID,
                 intent,
                 self.classify(name_for_rl, false),
-            )
-            .await;
+            );
         }
     }
 }
@@ -515,106 +479,4 @@ fn is_localhost_name(name: &Name) -> bool {
     name.components()
         .first()
         .is_some_and(|c| c.value.as_ref() == b"localhost")
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::engine::FaceState;
-    use bytes::Bytes;
-    use ndn_transport::{CongestionPolicy, FaceId, FacePersistency};
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-    use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
-
-    fn make_state(
-        policy: CongestionPolicy,
-        cap: usize,
-    ) -> (FaceState, mpsc::Receiver<crate::engine::EgressItem>) {
-        let (tx, rx) = mpsc::channel(cap);
-        let state = FaceState::new(
-            CancellationToken::new(),
-            FacePersistency::OnDemand,
-            tx,
-            policy,
-            0, // test helper: activity stamp is irrelevant here
-        );
-        (state, rx)
-    }
-
-    async fn enqueue_with_state(state: &FaceState, data: Bytes) {
-        use web_time::Instant;
-        let item = (
-            data,
-            FaceId::INVALID,
-            crate::engine::EgressIntent::default(),
-        );
-        match state.congestion_policy {
-            CongestionPolicy::Drop => match state.send_tx.try_send(item) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    state.counters.out_drops.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-            },
-            CongestionPolicy::Backpressure { deadline } => {
-                let start = Instant::now();
-                match tokio::time::timeout(deadline, state.send_tx.send(item)).await {
-                    Ok(Ok(())) => {
-                        let blocked = start.elapsed().as_nanos() as u64;
-                        if blocked > 0 {
-                            state
-                                .counters
-                                .out_blocked_ns
-                                .fetch_add(blocked, Ordering::Relaxed);
-                        }
-                    }
-                    Ok(Err(_)) => {}
-                    Err(_timeout) => {
-                        state.counters.out_drops.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn app_face_backpressure_no_drops_with_fast_consumer() {
-        let policy = CongestionPolicy::Backpressure {
-            deadline: Duration::from_millis(100),
-        };
-        let (state, mut rx) = make_state(policy, 4);
-
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-        for i in 0..50u64 {
-            enqueue_with_state(&state, Bytes::from(format!("pkt{i}"))).await;
-        }
-
-        assert_eq!(state.counters.out_drops.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn app_face_backpressure_drops_after_deadline_stuck_consumer() {
-        let policy = CongestionPolicy::Backpressure {
-            deadline: Duration::from_millis(10),
-        };
-        let (state, _rx) = make_state(policy, 1);
-
-        enqueue_with_state(&state, Bytes::from("fill")).await;
-        enqueue_with_state(&state, Bytes::from("overflow")).await;
-
-        assert_eq!(state.counters.out_drops.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn network_face_drop_policy_increments_out_drops() {
-        let policy = CongestionPolicy::Drop;
-        let (state, _rx) = make_state(policy, 1);
-
-        enqueue_with_state(&state, Bytes::from("fill")).await;
-        enqueue_with_state(&state, Bytes::from("overflow")).await;
-
-        assert_eq!(state.counters.out_drops.load(Ordering::Relaxed), 1);
-    }
 }
