@@ -51,6 +51,10 @@ TLV ‖ `pid`'s Name TLV)[..16].
   `group_of(p)` on its forwarder and keeps the mark until after `leave`; if the mark is refused
   it shows the refusal and does not join, as a group nobody relays looks followed and stays
   silent.
+- **A path that comes up.** When the forwarder gains a route that covers a joined group
+  (`Connection::routes`), the group's vector is sent at once, not at the next period: what either
+  side said while there was no path is lost, and whoever has more answers. At most once a second
+  per group and 32 groups a second. A connection that can't tell its routes waits for the period.
 - The vector holds this device and at most 64 others. Devices with an accepted notice that may
   announce keep their places: at most 8 per person, those heard last, and 48 in all, the
   owner's first, then persons in turn. A number is sent only once its notice is held and
@@ -89,7 +93,9 @@ TLV ‖ `pid`'s Name TLV)[..16].
 
 - **A claim is a reason to look.** An entry of a vector is taken only for a device one to three
   components below a person who may announce (while no version of `p` is held: `O` alone), at
-  most 100 octets, not host-scoped, without a keyword.
+  most 100 octets, not host-scoped, without a keyword. A device is of the nearest such person
+  above it, as one may be named under another. One heard before the policy says who writes is
+  looked at once it does.
 - **A look** at a device whose highest held number is `t` asks for `t + 1` by name and, at once,
   as a held copy: of another announcing device, the next one at each look, and at every second
   look of the device itself. The first look also asks for the claimed number, and so does every
@@ -97,8 +103,8 @@ TLV ‖ `pid`'s Name TLV)[..16].
   the old one's (`t` is then the last held without a hole).
   `t + 1` is asked whatever is claimed, so a false number hides nothing. If what the name brings
   is not accepted, the device's own held copy is asked. A miss pauses the device 1 s, doubling
-  to 16 s; only an accepted notice ends the pause. Devices not vouched for share 4 looks per
-  group, the one not looked at for longest first.
+  to 16 s; only an accepted notice, or a trust context of its person adopted, ends the pause.
+  Devices not vouched for share 4 looks per group, the one not looked at for longest first.
 - **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
   then its Names; only then is it kept. A second genuine notice at one number is kept too, at
   most 4 of keys not revoked, and raises `NoticeAlert::Forked`. The one `N_PREV` names is fetched by its digest, so
@@ -122,7 +128,9 @@ TLV ‖ `pid`'s Name TLV)[..16].
   that must wait doesn't end the round: the next source may hold another. A version of a lapsed key
   is asked again only once a better certificate, a new context or a change of the policy came.
 - **Sources** in turn: the name, the announcer's held copy, then those of up to 8 other
-  announcing devices, `O`'s first. The one that last served that announcer goes first.
+  announcing devices, `O`'s first. The one that last served that announcer goes first. What the
+  host wants because a device told of it (`want_from`: who let this person in, or let them go) is
+  asked of that device before all others, heard in the group or not.
 - **Limits** over all groups: 64 looks, of at most 5 asks each, and 64 asks for owed names, at
   most 32 of these for one person's notices, persons in turn. No name under `/localhost` or `/localhop` is ever asked.
 
@@ -151,6 +159,12 @@ on it, and several changes may share one tick.
 `records` keeps when each device was last heard and how far own versions were announced: neither
 is evidence, and losing them costs asks, never a version.
 
+**Left open: a restored backup.** A device put back to an older state numbers its next notices
+again. Members that hold others of these numbers raise `NoticeAlert::Forked` and keep both, but
+only once one of the new ones reaches them; until then neither it nor they know. It learns of its
+own lost notices only from a member that names a higher number (§4, 6). An owner put back to
+before they first let somebody in has nobody to ask.
+
 ## 8. Reasons
 
 `ndn-notice` takes 96–127 in each class ([next-step.md](next-step.md) §6).
@@ -168,4 +182,4 @@ is evidence, and losing them costs asks, never a version.
 `src/tests/wire.rs`: nw1 (round trip, bounds, order, unknown fields, the notice's Name), nw2 (who
 may list what; group ids). `tests/corpus.rs`: c1, one frozen notice and the `gid` of a fixed
 policy, made without this crate. `src/tests/publish.rs`: np1–np7, nw3 (`changes`); `follow.rs`:
-nf1–nf10; `limits.rs`: nb1–nb3, nb5, over a simulated network in paused time.
+nf1–nf12; `limits.rs`: nb1–nb3, nb5, over a simulated network in paused time.

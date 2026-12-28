@@ -182,6 +182,158 @@ async fn nf2_a_device_that_may_not_announce_moves_nothing() {
     assert!(c.host.wants.lock().is_empty(), "no context of a stranger");
 }
 
+/// A writer heard before the policy that names them is here is looked at once it is, with no
+/// further word from anybody.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_writer_heard_too_early_is_looked_at_once_known() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let policy = o.objects.store().fetch(pv.name()).unwrap().unwrap();
+    w.hub.online(&o.device(), false);
+    let c = w.device(&w.pp.carol).await;
+    c.notices.join(&p).await.unwrap();
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    let mut stranger = Hand::new(&w.hub, &w.pp.mallory, &p);
+    stranger.say(absent(&w.pp.mallory, 0..1));
+    bob.say(absent(&w.pp.bob, 0..1));
+    secs(20).await;
+    assert_eq!(c.asked_for(&w.pp.bob.device()), 0, "nobody known yet");
+    c.policy.admit(policy).await.unwrap();
+    let me = w.pp.bob.device();
+    let most = Duration::from_secs(1);
+    until("his notice", most, async || held(&c, &me, &p) == 1).await;
+    assert_eq!(c.asked_for(&w.pp.mallory.device()), 0);
+}
+
+/// A writer whose trust context was missing is looked at as soon as it is here, however long
+/// the pause after the looks in vain.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_writer_is_looked_at_once_their_context_is_here() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let o = Opts {
+        strangers: vec!["bob"],
+        ..Opts::default()
+    };
+    let c = w.device_with(&w.pp.carol, o).await;
+    follows(&c, &p, &pv).await;
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    let me = w.pp.bob.device();
+    bob.say(absent(&w.pp.bob, 0..1));
+    secs(60).await;
+    assert_eq!(held(&c, &me, &p), 0);
+    // A look has just ended, so the next is 16 s away.
+    w.hub.clear();
+    let looks = || c.asked_for(&me.clone().append_component(ntc())) > 0;
+    until("a look", LONG, async || looks()).await;
+    secs(5).await;
+    w.hub.clear();
+    c.keyring.adopt(Arc::new(w.pp.context("bob", 1))).unwrap();
+    let most = Duration::from_secs(1);
+    until("his notice", most, async || held(&c, &me, &p) == 1).await;
+}
+
+/// Of two persons one of whom is named under the other, a device is the nearer one's.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_device_is_of_the_nearest_person_above_it() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.carol, &w.pp.under_carol]).await;
+    let far = w.device(&w.pp.under_carol).await;
+    follows(&far, &p, &pv).await;
+    let v = far.put(&pv, "mine", b"x").await;
+    until("her version", LONG, async || o.has(v.name())).await;
+    assert!(o.valid(&v).await);
+    assert!(o.notices.devices(&p).contains(&far.device()));
+    let near = w.device(&w.pp.carol).await;
+    follows(&near, &p, &pv).await;
+    let v = near.put(&pv, "mine", b"y").await;
+    until("the other's", LONG, async || o.has(v.name())).await;
+}
+
+/// What a device was told of by another is asked of that one at once, though nobody was heard
+/// in the group yet and the names themselves lead nowhere.
+#[tokio::test(start_paused = true)]
+async fn nf12_what_a_device_told_of_is_asked_of_it() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let pol = NameComponent::keyword(Bytes::from_static(b"pol"));
+    w.hub.lose(&n("/o").append_component(pol));
+    // Its notices are not to be had: nothing else says that it is there.
+    w.hub.lose(&o.device().append_component(ntc()));
+    let c = w.device(&w.pp.carol).await;
+    c.notices.join(&p).await.unwrap();
+    w.hub.clear();
+    c.notices.want_from(&p, &[pv.name().clone()], &o.device());
+    let most = Duration::from_millis(500);
+    until("the version", most, async || c.has(pv.name())).await;
+    until("in force", most, async || {
+        !c.policy.policy_heads(&p).await.unwrap().is_empty()
+    })
+    .await;
+    let asked = c.asked();
+    let first = &asked[0];
+    assert_eq!((&first.of, &first.name), (&Some(o.device()), pv.name()));
+    // A context likewise, also when it was wanted before anybody told of it.
+    let context = [
+        NameComponent::keyword("trust-context".into()),
+        NameComponent::new(ndn_packet::tlv_type::VERSION, vec![9].into()),
+    ];
+    let context = context.into_iter().fold(n("/dave"), Name::append_component);
+    c.notices.want(&p, std::slice::from_ref(&context));
+    secs(1).await;
+    c.notices
+        .want_from(&p, std::slice::from_ref(&context), &o.device());
+    until("the host is asked", most, async || {
+        let wants = c.host.wants.lock();
+        (wants.iter()).any(|(x, of)| *x == context && of.first() == Some(&o.device()))
+    })
+    .await;
+}
+
+/// A device tells what it has when a path to the group comes up, and so hears what it missed
+/// at once; however often one comes and goes, once a second at most.
+#[tokio::test(start_paused = true)]
+async fn nf11_a_path_that_comes_up_is_told_at_once() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    secs(60).await;
+    let me = c.device();
+    w.hub.online(&me, false);
+    let v = o.put(&pv, "a", b"1").await;
+    o.notices.announced(&p).await.unwrap();
+    // Right after one of hers, so that the next is a whole period away.
+    w.hub.clear();
+    w.hub.online(&me, true);
+    until("her own", LONG, async || !w.hub.vectors(&me).is_empty()).await;
+    w.hub.online(&me, false);
+    let v2 = o.put(&pv, "b", b"2").await;
+    o.notices.announced(&p).await.unwrap();
+    w.hub.clear();
+    w.hub.online(&me, true);
+    w.hub.route_up(&me, &n("/elsewhere"));
+    secs(1).await;
+    assert!(w.hub.vectors(&me).is_empty(), "no path to the group");
+    w.hub.route_up(&me, &p.owner);
+    let most = Duration::from_millis(500);
+    until("what she missed", most, async || {
+        c.has(v.name()) && c.has(v2.name())
+    })
+    .await;
+    secs(2).await;
+    w.hub.clear();
+    // More than the stream holds: any path may have come up.
+    for _ in 0..30 {
+        for _ in 0..10 {
+            w.hub.route_up(&me, &crate::group_of(&p));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let told = w.hub.vectors(&me).len();
+    assert!((3..=5).contains(&told), "{told} times in 3 s");
+}
+
 fn ntc() -> NameComponent {
     NameComponent::keyword(Bytes::from_static(b"ntc"))
 }
@@ -1083,9 +1235,8 @@ async fn nf9_no_name_outside_its_place_is_asked_for() {
     h.say(absent(&w.pp.bob, 0..1));
     secs(30).await;
     assert_eq!(c.asked(), Vec::new());
-    let (_, pv) = o.create("photos", &[&w.pp.bob]).await;
-    until("the policy", LONG, async || c.has(pv.name())).await;
-    // A KeyLocator outside the device, and an issuer outside its person's namespace.
+    // A KeyLocator outside the device, and an issuer outside its person's namespace: what is
+    // looked at once Bob is known.
     let me = w.pp.bob.device();
     let outside = Key {
         name: w.pp.mallory.name.clone(),
@@ -1105,7 +1256,8 @@ async fn nf9_no_name_outside_its_place_is_asked_for() {
     }
     let issued = w.pp.bob.certified(&w.pp.mallory, 5, FAR).await;
     w.hub.lie(&me, &w.pp.bob.name, issued.data_wire().unwrap());
-    w.hub.clear();
+    let (_, pv) = o.create("photos", &[&w.pp.bob]).await;
+    until("the policy", LONG, async || c.has(pv.name())).await;
     h.tell();
     secs(30).await;
     assert!(c.asked_for(&me.clone().append_component(ntc())) > 0);

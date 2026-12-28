@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_app::Connection;
+use ndn_app::{Connection, RouteNews};
 use ndn_object::{Net, Objects};
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{MayAnnounce, Policy, PolicyId, Signer};
@@ -50,6 +50,10 @@ const VOUCHED_PER_PERSON: usize = 8;
 const ALERTS_MAX: usize = 64;
 /// The objects `take_changed` lists; past it, everything.
 const CHANGED_MAX: usize = 4_096;
+
+/// A path that comes up has its groups told at most this often, and so many groups at once.
+const PATHS_EVERY: Duration = Duration::from_secs(1);
+const PATHS_AT_ONCE: usize = 32;
 
 /// What the host does with trust contexts, which have their own sync group.
 pub trait Contexts: Send + Sync {
@@ -144,8 +148,8 @@ struct Group {
     claims: BTreeMap<Name, Claim>,
     /// Per (person charged, device or writer): what is owed.
     owed: BTreeMap<(Name, Name), Queue>,
-    /// Version Names the host wants ([`Notices::want`]).
-    asked: BTreeSet<Name>,
+    /// Names the host wants ([`Notices::want`]), and the device that told it of each.
+    asked: BTreeMap<Name, Option<Name>>,
     /// Copies, by implicit digest, taken or refused for good in this run.
     settled: HashSet<[u8; 32]>,
     /// The contexts the host was asked for since the last adoption, and how many devices
@@ -180,12 +184,23 @@ impl Group {
         person == device || self.heard(device)
     }
 
-    /// The announcing person `device` is of.
+    /// The announcing person `device` is of: the nearest above it, as one person may be named
+    /// under another.
     fn person_of(&self, device: &Name) -> Option<Name> {
-        self.announcers
-            .iter()
-            .find(|w| device.has_prefix(w))
+        (self.announcers.iter())
+            .filter(|w| device.has_prefix(w))
+            .max_by_key(|w| w.len())
             .cloned()
+    }
+
+    /// The devices the vectors heard name above what is held of them and nobody claimed: whom
+    /// this device didn't know to be a writer's when it heard them.
+    fn unclaimed(&self) -> Vec<(Name, u64)> {
+        let seen = self.observed.as_ref().map(|o| o.snapshot());
+        (seen.into_iter().flatten())
+            .filter(|(d, _, seq)| !self.claims.contains_key(d) && *seq > self.highest(d))
+            .map(|(d, _, seq)| (d, seq))
+            .collect()
     }
 
     /// Accepted devices that may announce, the latest heard first.
@@ -455,7 +470,7 @@ impl Notices {
         inner.load_certificates()?;
         inner.pump(out_rx, in_tx);
         let weak = Arc::downgrade(&inner);
-        inner.validator.keyring().on_adoption(move |_| {
+        inner.validator.keyring().on_adoption(move |context| {
             if let Some(i) = weak.upgrade() {
                 {
                     let mut st = i.st.lock();
@@ -464,6 +479,9 @@ impl Notices {
                     for g in st.groups.values_mut() {
                         g.contexts.clear();
                         g.owed.values_mut().for_each(Queue::unpark);
+                        let theirs = |d: &Name| d.has_prefix(context.namespace());
+                        (g.claims.iter_mut().filter(|(d, _)| theirs(d)))
+                            .for_each(|(_, c)| c.again());
                     }
                 }
                 i.wake.notify_one();
@@ -510,7 +528,7 @@ impl Notices {
             publish: publish::State::from(announced_to),
             claims: BTreeMap::new(),
             owed: BTreeMap::new(),
-            asked: BTreeSet::new(),
+            asked: BTreeMap::new(),
             settled: HashSet::new(),
             contexts: HashMap::new(),
             best: HashMap::new(),
@@ -622,11 +640,24 @@ impl Notices {
     /// trust context among them goes to the host's [`Contexts`]. A key packet's prefix is
     /// ignored: every key packet its group names is fetched anyway.
     pub fn want(&self, p: &PolicyId, names: &[Name]) {
+        self.wanted(p, names, None);
+    }
+
+    /// As [`want`](Self::want), when the device `by` told of `names`: each is asked of it first,
+    /// as a held copy, though it was not heard in the group yet.
+    pub fn want_from(&self, p: &PolicyId, names: &[Name], by: &Name) {
+        self.wanted(p, names, Some(by));
+    }
+
+    fn wanted(&self, p: &PolicyId, names: &[Name], by: Option<&Name>) {
         let i = &self.inner;
         {
             let mut st = i.st.lock();
             if let Some(g) = st.groups.get_mut(p) {
-                g.asked.extend(names.iter().cloned());
+                for n in names {
+                    let of = g.asked.entry(n.clone()).or_default();
+                    *of = by.cloned().or_else(|| of.take());
+                }
             }
             st.judge = true;
         }
@@ -750,6 +781,41 @@ impl Inner {
                 i.wake.notify_one();
             }
         });
+        rt::spawn(Arc::clone(self).tell_new_paths());
+    }
+
+    /// Tell a group what this device has as soon as a path to it comes up, not at the next
+    /// period: what either side told meanwhile was lost, and whoever has more answers.
+    async fn tell_new_paths(self: Arc<Self>) {
+        let Some(mut routes) = self.sync.routes() else {
+            return;
+        };
+        while let Some(first) = tokio::select! {
+            r = routes.next() => r,
+            () = self.stop.cancelled() => None,
+        } {
+            let mut news = vec![first];
+            while let Some(more) = routes.next_ready() {
+                news.push(more);
+            }
+            let mut groups: Vec<Name> = self.st.lock().groups.keys().map(group_of).collect();
+            groups.retain(|g| {
+                news.iter().any(|n| match n {
+                    RouteNews::Up(prefix) => g.has_prefix(prefix),
+                    RouteNews::Missed => true,
+                })
+            });
+            for some in groups.chunks(PATHS_AT_ONCE) {
+                for g in some {
+                    self.svs.announce(g.clone()).await;
+                }
+                // What comes up meanwhile waits in the stream.
+                tokio::select! {
+                    () = rt::sleep(PATHS_EVERY) => {}
+                    () = self.stop.cancelled() => return,
+                }
+            }
+        }
     }
 
     /// Ask the forwarder for `<O>/32=sync`, once per owner.
@@ -974,11 +1040,16 @@ impl Inner {
             };
             if let Some(signed) = signed {
                 let s = self.weigh(p, signed).await;
+                let mut unclaimed = Vec::new();
                 if let Some(g) = self.st.lock().groups.get_mut(p)
                     && (g.stand(s) || policy)
                 {
                     g.publish.check_all = true;
                     g.owed.values_mut().for_each(Queue::unpark);
+                    unclaimed = g.unclaimed();
+                }
+                for (device, high) in unclaimed {
+                    self.claimed(p, &device, high);
                 }
             }
             self.requeue(p).await;

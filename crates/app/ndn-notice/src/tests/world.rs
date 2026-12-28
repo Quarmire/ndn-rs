@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use ed25519_dalek::{Signer as _, SigningKey};
-use ndn_app::{AppError, Connection, InProcConnection, Node};
+use ndn_app::{AppError, Connection, InProcConnection, Node, RouteEvents, RouteUp};
 use ndn_face_local::InProcFace;
 use ndn_object::{
     Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value, VersionName,
@@ -34,7 +34,7 @@ use ndn_sync::{DataStore, StateEntry, StoreOp, SvsConfig, WireDialect};
 use ndn_transport::{FaceId, Transport};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, sleep};
 
 use crate::wire::Notice;
@@ -125,14 +125,19 @@ impl Key {
         key_digest(&self.raw())
     }
 
-    /// `/<p>`.
+    /// What stands before the role.
     pub(crate) fn person(&self) -> Name {
-        Name::from_components(self.name.components()[..1].iter().cloned())
+        let c = self.name.components();
+        let role =
+            |c: &NameComponent| matches!(&c.value[..], b"admin" | b"member" | b"guest" | b"KEY");
+        let at = c.iter().position(role).unwrap();
+        Name::from_components(c[..at].iter().cloned())
     }
 
     /// `/<p>/<role>/<d>`.
     pub(crate) fn device(&self) -> Name {
-        Name::from_components(self.name.components()[..3].iter().cloned())
+        let c = self.name.components();
+        Name::from_components(c[..self.person().len() + 2].iter().cloned())
     }
 
     fn anchor(&self) -> Certificate {
@@ -175,7 +180,8 @@ impl Key {
     }
 }
 
-/// The persons: `/o` owns the collections; its laptop is its root device.
+/// The persons: `/o` owns the collections; its laptop is its root device. One is named under
+/// another, who is no kin.
 pub(crate) struct People {
     roots: BTreeMap<String, Key>,
     pub laptop: Key,
@@ -185,10 +191,11 @@ pub(crate) struct People {
     pub guest: Key,
     pub carol: Key,
     pub mallory: Key,
+    pub under_carol: Key,
 }
 
 pub(crate) fn people() -> People {
-    let roots = ["o", "bob", "carol", "mallory"];
+    let roots = ["o", "bob", "carol", "mallory", "carol/k"];
     People {
         roots: (roots.iter().zip(1u8..))
             .map(|(p, s)| (p.to_string(), Key::new(&format!("/{p}/KEY/0"), s)))
@@ -200,6 +207,7 @@ pub(crate) fn people() -> People {
         guest: Key::new("/bob/guest/g/KEY/9", 29),
         carol: Key::new("/carol/member/d/KEY/1", 31),
         mallory: Key::new("/mallory/member/d/KEY/1", 41),
+        under_carol: Key::new("/carol/k/member/d/KEY/1", 51),
     }
 }
 
@@ -209,11 +217,10 @@ impl People {
     }
 
     pub(crate) fn root_of(&self, k: &Key) -> &Key {
-        let c = k.name.components()[0].value.clone();
-        self.root(std::str::from_utf8(&c).unwrap())
+        self.root(&k.person().to_string()[1..])
     }
 
-    fn devices(&self) -> [&Key; 7] {
+    fn devices(&self) -> [&Key; 8] {
         [
             &self.laptop,
             &self.phone,
@@ -222,6 +229,7 @@ impl People {
             &self.guest,
             &self.carol,
             &self.mallory,
+            &self.under_carol,
         ]
     }
 
@@ -238,9 +246,10 @@ impl People {
             );
         assert!(ctx.add_anchor(root.anchor()));
         let mut s = TrustSchema::new();
-        s.add_rule(SchemaRule::parse("/<p>/<**r> => /<p>/KEY/<k>").unwrap());
+        let of = if p.contains('/') { "/<u>/<p>" } else { "/<p>" };
+        s.add_rule(SchemaRule::parse(&format!("{of}/<**r> => {of}/KEY/<k>")).unwrap());
         for role in ["admin", "member"] {
-            let rule = format!("/<p>/<**r> => /<p>/{role}/<d>/KEY/<k>");
+            let rule = format!("{of}/<**r> => {of}/{role}/<d>/KEY/<k>");
             s.add_rule(SchemaRule::parse(&rule).unwrap());
         }
         ctx.set_schema(s);
@@ -428,6 +437,7 @@ struct Port {
     store: Store,
     notices: Weak<Notices>,
     sync: mpsc::Sender<Bytes>,
+    routes: broadcast::Sender<RouteUp>,
     groups: BTreeSet<Name>,
     online: bool,
 }
@@ -533,6 +543,14 @@ impl Hub {
     /// What is lost under `prefix` answers again.
     pub(crate) fn find(&self, prefix: &Name) {
         self.st.lock().lost.retain(|p| p != prefix);
+    }
+
+    /// A route toward `prefix` comes up at `device`'s forwarder.
+    pub(crate) fn route_up(&self, device: &Name, prefix: &Name) {
+        let _ = self.st.lock().ports[device].routes.send(RouteUp {
+            prefix: prefix.clone(),
+            face: FaceId(9),
+        });
     }
 
     pub(crate) fn online(&self, device: &Name, on: bool) {
@@ -642,6 +660,11 @@ impl Connection for SyncFace {
         p.groups.insert(prefix.clone());
         Ok(())
     }
+
+    fn routes(&self) -> Option<RouteEvents> {
+        let rx = self.hub.st.lock().ports[&self.device].routes.subscribe();
+        Some(RouteEvents::new(rx, |_| true))
+    }
 }
 
 /// The host's part with contexts: what it was asked for, and what it gives.
@@ -671,6 +694,8 @@ pub(crate) struct World {
 pub(crate) struct Opts {
     /// The keys whose certificates it lacks.
     pub without: Vec<Name>,
+    /// The persons whose context it doesn't hold.
+    pub strangers: Vec<&'static str>,
     pub hold: bool,
 }
 
@@ -724,7 +749,9 @@ impl World {
     pub(crate) async fn device_with(&self, key: &Key, o: Opts) -> Dev {
         let keyring = Arc::new(Keyring::new());
         for p in self.pp.roots.keys() {
-            keyring.adopt(Arc::new(self.pp.context(p, 1))).unwrap();
+            if !o.strangers.contains(&&**p) {
+                keyring.adopt(Arc::new(self.pp.context(p, 1))).unwrap();
+            }
         }
         let certs = Arc::new(CertCache::new());
         for c in &self.certs {
@@ -756,7 +783,7 @@ impl Dev {
             5,
         ));
         let life = Life::default();
-        let persons = ["/o", "/bob", "/carol", "/mallory"].map(n);
+        let persons = ["/o", "/bob", "/carol", "/mallory", "/carol/k"].map(n);
         let marks = SuspectMarks::open(
             Arc::new(MemorySuspectStore::new()) as Arc<dyn SuspectStore>,
             persons.to_vec(),
@@ -801,6 +828,7 @@ impl Dev {
                 store,
                 notices: Weak::new(),
                 sync: sync_tx,
+                routes: broadcast::channel(8).0,
                 groups: BTreeSet::new(),
                 online: true,
             },

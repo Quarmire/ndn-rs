@@ -52,6 +52,14 @@ pub(crate) struct Claim {
     turn: u64,
 }
 
+impl Claim {
+    /// What the looks in vain lacked is here: the next one waits for nothing.
+    pub(crate) fn again(&mut self) {
+        self.tries = 0;
+        self.until = None;
+    }
+}
+
 /// The asks in flight and whose turn is next.
 #[derive(Debug, Default)]
 pub(crate) struct Asks {
@@ -136,7 +144,7 @@ impl Group {
         out.extend(announcer.filter(|d| *d != me).map(|d| Some(d.clone())));
         let (mut owners, mut others): (Vec<Name>, Vec<Name>) = (self.devices().into_iter())
             .filter(|d| d != me && Some(d) != announcer)
-            .partition(|d| d.has_prefix(&self.p.owner));
+            .partition(|d| self.person_of(d).as_ref() == Some(&self.p.owner));
         fastrand::shuffle(&mut others);
         owners.append(&mut others);
         owners.truncate(OTHERS_MAX);
@@ -199,7 +207,7 @@ impl Inner {
             let Some(g) = st.groups.get(p) else {
                 return;
             };
-            g.asked.iter().cloned().collect()
+            g.asked.keys().cloned().collect()
         };
         wanted.extend(asked.iter().cloned().map(|n| (n, None)));
         let mut by: BTreeMap<Name, Vec<(Owe, Rank)>> = BTreeMap::new();
@@ -241,7 +249,11 @@ impl Inner {
         let Some(g) = st.groups.get_mut(p) else {
             return;
         };
-        g.asked.retain(|n| !had.contains(n));
+        // Told of by a device: it is asked too, and first.
+        let told: HashMap<Name, Name> = (contexts.iter())
+            .filter_map(|c| Some((c.clone(), g.asked.get(c)?.clone()?)))
+            .collect();
+        g.asked.retain(|n, _| !had.contains(n));
         // Each queue once: what is still wanted keeps its pause, or the ask in flight.
         for ((w, _), q) in g.owed.iter_mut().filter(|((w, d), _)| w == d) {
             q.reset(|_| true, by.remove(w).unwrap_or_default());
@@ -269,11 +281,16 @@ impl Inner {
         // Once, and again when there are other devices to ask.
         let n = g.devices().len();
         let news: Vec<Name> = (contexts.into_iter())
-            .filter(|c| g.contexts.insert(c.clone(), n) != Some(n))
+            .filter(|c| g.contexts.insert(c.clone(), n) != Some(n) || told.contains_key(c))
             .collect();
         drop(st);
         for n in news {
-            self.contexts.want(&n, sources.clone());
+            let mut of = sources.clone();
+            if let Some(d) = told.get(&n) {
+                of.retain(|x| x != d);
+                of.insert(0, d.clone());
+            }
+            self.contexts.want(&n, of);
         }
     }
 
@@ -692,8 +709,7 @@ impl Inner {
             let _ = g.acks.send((device.clone(), top));
         }
         if let Some(c) = g.claims.get_mut(device) {
-            c.tries = 0;
-            c.until = None;
+            c.again();
         }
         if *device == self.device {
             // This device's own, lost and given back: the count goes on above it.
@@ -770,7 +786,7 @@ impl Inner {
 
 impl Group {
     /// The highest number held of a notice of `device` that may count.
-    fn highest(&self, device: &Name) -> u64 {
+    pub(crate) fn highest(&self, device: &Name) -> u64 {
         self.logs
             .get(device)
             .and_then(|l| l.highest(|k| self.may(k)))
@@ -861,6 +877,20 @@ impl Inner {
         (st.groups.get(p)).map_or_else(Vec::new, |g| g.sources(announcer, &self.device))
     }
 
+    /// Where the owed `name` is asked: of the device that told the host of it first.
+    fn sources_for(&self, p: &PolicyId, announcer: Option<&Name>, name: &Name) -> Vec<Source> {
+        let st = self.st.lock();
+        let Some(g) = st.groups.get(p) else {
+            return Vec::new();
+        };
+        let mut out = g.sources(announcer, &self.device);
+        if let Some(by @ Some(_)) = g.asked.get(name) {
+            out.retain(|s| s != by);
+            out.insert(0, by.clone());
+        }
+        out
+    }
+
     /// `from` served something of `announcer`: it goes first next time.
     fn served(&self, p: &PolicyId, announcer: &Name, from: Source) {
         if let Some(g) = self.st.lock().groups.get_mut(p) {
@@ -916,7 +946,7 @@ impl Inner {
         // What a held version waits for is charged to its writer, who is no device.
         let from = Some(announcer).filter(|d| *d != person);
         let mut round = Round::Again;
-        for source in self.sources_of(p, from) {
+        for source in self.sources_for(p, from, name) {
             let Some(wire) = self.brought(p, &source, &at, digest).await else {
                 continue;
             };
@@ -998,7 +1028,7 @@ impl Inner {
         let Some(left) = self.st.lock().groups.get(p).map(|g| g.left.clone()) else {
             return Round::Done;
         };
-        let holders = (self.sources_of(p, None).into_iter().flatten()).collect();
+        let holders = (self.sources_for(p, None, name).into_iter().flatten()).collect();
         let net = self.net.with_sources(holders);
         let value = tokio::select! {
             v = self.objects.value(&v, Some(&net)) => v,
@@ -1028,7 +1058,7 @@ impl Inner {
             Arc::clone(st.asks.searches.entry(key.clone()).or_default())
         };
         let one = search.lock().await;
-        for from in self.sources_of(p, Some(&device_of(key))) {
+        for from in self.sources_for(p, Some(&device_of(key)), key) {
             // What a good one cannot mend no other one can.
             if self.has_good(key) {
                 break;
