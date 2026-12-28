@@ -214,13 +214,18 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-join` | `AskInviter` 166 | the code brings back somebody else |
 | `ndn-join` | `UseOtherDevice` 160 | a guest or node device |
 | `ndn-join` | `Upgrade` 160 | an unknown critical field in an answer |
+| `ndn-surface` | `FixRequest` 224 | the links' table lacks a command before this one: tell it everything anew |
+| `ndn-surface` | `FixRequest` 225 | a command to the links' table is malformed |
+| `ndn-surface` | `RetryLater` 224 | no program on this device keeps that collection just now |
+| `ndn-surface` | `Upgrade` 224 | the links' table was told something of a newer version |
 
 Numbers are global per class. **32–63 in each class** belong to the refounding's object
 layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
 [policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); **96–127** to
 `ndn-notice` ([notice.md](notice.md)); **128–159** to `ndn-channel`
-([ndn-channel.md](ndn-channel.md)); **160–191** to `ndn-join` ([join.md](join.md)); other
-modules take numbers below 32 or from 192 that no other has.
+([ndn-channel.md](ndn-channel.md)); **160–191** to `ndn-join` ([join.md](join.md)); **192–223** to
+the data service and its client; **224–239** to `ndn-surface` ([join.md](join.md) §6a); other
+modules take numbers below 32 or from 240 that no other has.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.
 

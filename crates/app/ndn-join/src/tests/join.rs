@@ -14,6 +14,7 @@ use ndn_refusal::NextStep::{
     AskInviter, AskOwner, FixLocal, FixRequest, RetryLater, UseOtherDevice,
 };
 use ndn_refusal::{Reason, Refused};
+use ndn_surface::Surfaced;
 use tokio::time::Instant;
 
 use super::assert_reason;
@@ -24,7 +25,7 @@ use crate::credentials::Opened;
 use crate::join::{check, read as opens};
 use crate::keys::CodeKeys;
 use crate::wire::{Answer, decode_answer, encode_answer};
-use crate::{Code, CodeState, Offer, Role, folder_of};
+use crate::{Code, CodeState, Offer, Role};
 
 async fn code(dev: &Dev, p: &PolicyId) -> Code {
     dev.joins.invite(p, Offer::default()).await.unwrap()
@@ -60,7 +61,7 @@ fn busy() -> Refused {
 async fn jj9_the_links_know_whoever_joined_at_once() {
     let w = World::new().await;
     let (laptop, p) = w.alice().await;
-    let folder = folder_of(&p);
+    let folder = p.prefix();
     for (person, device, role, inviter_is_slow) in [
         ("bob", "phone", Offer::default(), false),
         ("carol", "d", read(), true),
@@ -778,7 +779,7 @@ async fn jj5_joined_again_by_another_device() {
     let made = code(&tablet, &p).await;
     phone.joins.join(&made.text).await.unwrap();
     let keys = [&laptop, &tablet].map(|d| d.kept.key.digest());
-    assert_eq!(phone.told(|t| t.revoked.clone()), [(keys[0], p.clone())]);
+    assert_eq!(phone.told(|t| t.revoked.clone()), [(keys[0], p.prefix())]);
     assert_eq!(phone.told(|t| t.grants.last().unwrap().key), keys[1]);
 }
 

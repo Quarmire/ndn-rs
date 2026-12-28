@@ -1944,6 +1944,7 @@ dependencies = [
  "ndn-refusal",
  "ndn-security",
  "ndn-signer",
+ "ndn-surface",
  "ndn-sync",
  "ndn-tlv",
  "ndn-transport",
@@ -2336,6 +2337,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "web-time",
+]
+
+[[package]]
+name = "ndn-surface"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "ndn-cert",
+ "ndn-packet",
+ "ndn-pair-code",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-tlv",
+ "parking_lot",
+ "tokio",
 ]
 
 [[package]]

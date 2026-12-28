@@ -152,7 +152,7 @@ impl Hub {
         // Without a session the sender must begin anew, whatever it remembers of this device.
         let new = anew || held.is_none();
         let ask = ChanAsk {
-            policy: names::collection(&wanted.policy),
+            policy: wanted.policy.prefix(),
             mode: wanted.mode,
             recipient: self.recipient.public(),
             carriers: vec![carrier::DATAGRAM, carrier::STREAM],

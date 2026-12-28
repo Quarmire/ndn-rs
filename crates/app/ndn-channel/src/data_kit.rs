@@ -10,9 +10,10 @@ use ndn_access::{Access, From, LocalOpener, PersonKeys, Reader, Sealed, Validato
 use ndn_app::Node;
 use ndn_notice::{Config, Contexts, Notices};
 use ndn_object::{
-    Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, VERSION_DIGEST, Value,
-    VersionName, envelope,
+    Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value, VersionName,
+    envelope,
 };
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Data, Name, NameComponent, SignatureType};
 use ndn_policy::{
     Admitted, ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource,

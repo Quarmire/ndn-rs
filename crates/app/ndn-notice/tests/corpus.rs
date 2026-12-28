@@ -41,7 +41,7 @@ fn c1_notice() {
             .append([0x22; 16])
             .append("holiday")
             .append_component(ndn_packet::NameComponent::new(
-                ndn_object::VERSION_DIGEST,
+                ndn_packet::tlv_type::VERSION_DIGEST,
                 Bytes::copy_from_slice(&[i; 32]),
             ))
             .append_implicit_digest([i + 1; 32])

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_object::{
-    Draft, KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Objects, Oid, VERSION_DIGEST,
-    Value, VersionName, envelope, pieces_base,
+    Draft, KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Objects, Oid, Value,
+    VersionName, envelope, pieces_base,
 };
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
@@ -2670,13 +2670,7 @@ impl Policy {
     /// held with their value, tombstoned or verified; once all are, a durable record ends it for
     /// good.
     fn hold_of(&self, p: &PolicyId) -> Option<Vec<Name>> {
-        let mut prefix = p
-            .owner
-            .clone()
-            .append_component(NameComponent::keyword(Bytes::from_static(b"pol")));
-        for c in p.pid.components() {
-            prefix = prefix.append_component(c.clone());
-        }
+        let prefix = p.prefix();
         let mut want = Vec::new();
         for (d, names) in self.manifests(&p.owner) {
             let listed: Vec<Name> = names
@@ -3810,7 +3804,10 @@ fn packet_list(v: &VersionName) -> Option<Name> {
         v.writer()
             .append_component(NameComponent::keyword(Bytes::from_static(b"acl")))
             .append_component(NameComponent::generic(Bytes::copy_from_slice(&v.root().0)))
-            .append_component(NameComponent::new(VERSION_DIGEST, vd.value.clone())),
+            .append_component(NameComponent::new(
+                tlv_type::VERSION_DIGEST,
+                vd.value.clone(),
+            )),
     )
 }
 

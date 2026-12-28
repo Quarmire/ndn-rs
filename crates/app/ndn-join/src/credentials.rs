@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::AnchorLink;
-use ndn_object::VERSION_DIGEST;
 use ndn_packet::encode::DataBuilder;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::cert_name::key_name_of;

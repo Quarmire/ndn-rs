@@ -269,7 +269,7 @@ async fn m4_forget_value_is_not_pinned_by_other_copies() {
     s.insert(Bytes::from(other_sig)).unwrap();
     let content = Data::decode(wire).unwrap().content().unwrap().clone();
     let pin = v.object_prefix().append_component(NameComponent::new(
-        crate::VERSION_DIGEST,
+        ndn_packet::tlv_type::VERSION_DIGEST,
         Bytes::from(vec![7u8; 32]),
     ));
     s.insert(DataBuilder::new(pin, &content).sign_digest_sha256())

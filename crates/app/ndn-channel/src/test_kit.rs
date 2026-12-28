@@ -13,7 +13,6 @@ use crate::frame::{Header, seal};
 use crate::key::{ChannelKey, FrameKey};
 use crate::limits::{MESSAGE_DEFAULT, STREAM_FRAME_DEFAULT};
 use crate::message::{MessageWriter, OutMessage};
-use crate::names;
 use crate::ring::frame_hash;
 use crate::rt::Instant;
 use crate::sessions::KeyFor;
@@ -115,7 +114,7 @@ impl Holder {
     /// The content of an answer to `ask` in the sender's name, with a key of the forger's own.
     pub fn session(&self, _ask: &Interest) -> Bytes {
         let (key, ckpt) = (ChannelKey::random(), CheckpointKey::random().public());
-        let policy = names::collection(&self.policy);
+        let policy = self.policy.prefix();
         let mode = self.mode.channel();
         let record = SessionRecord {
             id: channel_id(&self.sender, &policy, mode, &ckpt),

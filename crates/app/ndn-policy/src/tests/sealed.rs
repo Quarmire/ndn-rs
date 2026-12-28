@@ -4,9 +4,10 @@
 
 use bytes::Bytes;
 use ndn_object::{
-    Draft, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Oid, VERSION_DIGEST,
-    Value, VersionName,
+    Draft, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Oid, Value,
+    VersionName,
 };
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::NextStep::{AskOwner, FixRequest};
 use ndn_security::RecordBound;

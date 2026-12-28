@@ -10,14 +10,16 @@ use ndn_object::ObjectRoot;
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::PolicyId;
 use ndn_refusal::NextStep::FixRequest;
+use ndn_surface::{
+    Collection, Departure, Entry, LinkChange, Row, Sink, Surfaced, Table, encode, mark_of,
+};
 
 use super::assert_reason;
 use super::invite::hold;
 use super::people::n;
 use super::world::*;
-use crate::invite::pol_prefix;
-use crate::surface::{ROWS, Row, View};
-use crate::{Code, CodeState, Collection, Offer, Role, Surface};
+use crate::surface::collection_of;
+use crate::{Code, CodeState, Offer, Role, Surface};
 
 const DAY: u64 = 24 * HOUR;
 
@@ -69,11 +71,11 @@ fn beside(row: Row, p: &PolicyId, q: &PolicyId) -> (Vec<Name>, Vec<Name>) {
     let known = object("/bob", 1);
     match row {
         Row::Policy => {
-            let deeper = pol_prefix(p).append("more");
-            let piece = pol_prefix(p).append_component(kw("piece")).append([1; 32]);
+            let deeper = p.prefix().append("more");
+            let piece = p.prefix().append_component(kw("piece")).append([1; 32]);
             (
-                vec![version(&pol_prefix(p)), piece.append_segment(0)],
-                vec![version(&pol_prefix(q)), version(&deeper), pol_prefix(p)],
+                vec![version(&p.prefix()), piece.append_segment(0)],
+                vec![version(&q.prefix()), version(&deeper), p.prefix()],
             )
         }
         Row::List => (
@@ -101,20 +103,20 @@ fn beside(row: Row, p: &PolicyId, q: &PolicyId) -> (Vec<Name>, Vec<Name>) {
         Row::HeldCopy => (
             vec![
                 copy("/x/y", &known),
-                copy("/x/y", &version(&pol_prefix(p))),
+                copy("/x/y", &version(&p.prefix())),
                 copy("/x/y", &n("/carol/KEY/1/self/v=1")),
             ],
             vec![
                 copy("/x/y", &copy("/x/y", &known)),
                 copy("/x/y", &object("/bob", 2)),
-                copy("/x/y", &version(&pol_prefix(q))),
+                copy("/x/y", &version(&q.prefix())),
                 copy("/x/y", &n("/erin/KEY/1/self/v=1")),
                 copy("/x/y", &proof(&known)),
             ],
         ),
         Row::HoldProof => (
             vec![proof(&known)],
-            vec![proof(&object("/bob", 2)), proof(&version(&pol_prefix(q)))],
+            vec![proof(&object("/bob", 2)), proof(&version(&q.prefix()))],
         ),
         Row::Sync => (
             vec![group_of(p).append_version(2).append("x")],
@@ -188,18 +190,18 @@ fn js1_a_link_carries_this_and_nothing_more() {
     };
     let (p, q) = (named(1), named(2));
     let set = |of: &[&str]| of.iter().map(|x| n(x)).collect::<BTreeSet<Name>>();
-    let view = View::new(Collection {
-        id: p.clone(),
+    let view = Collection {
         writers: set(&["/alice", "/bob"]),
         removed: set(&["/dave"]),
         readers: set(&["/carol"]),
         write: true,
         inviter: Some((n("/alice/member/tablet"), [0; 32])),
-    });
+        ..collection_of(&p)
+    };
     // Objects with the first id are this collection's, as far as the policy's index knows.
     let index = |x: &Name| x.components().iter().any(|c| c.value.as_ref() == [1; 16]);
     let this = n("/alice/admin/laptop");
-    for row in ROWS {
+    for row in Row::ALL {
         let (crosses, not) = beside(row, &p, &q);
         assert!(!crosses.is_empty() && !not.is_empty(), "{row:?}");
         for x in &crosses {
@@ -240,7 +242,7 @@ async fn js1_a_peer_gets_what_the_policy_s_index_knows() {
     laptop.policy.judge(&mine).await;
     laptop.policy.judge(&other).await;
     let s = laptop.joins.surface();
-    let folder = pol_prefix(&p);
+    let folder = p.prefix();
     until("the view names him", Duration::from_secs(5), async || {
         writers(&s, &p).contains(&n("/bob"))
     })
@@ -272,7 +274,7 @@ async fn js1_what_a_peer_answers_and_where_it_is_asked() {
         phone.joins.surface(),
         carol.joins.surface(),
     );
-    let folder = pol_prefix(&p);
+    let folder = p.prefix();
     // Bob takes Carol's person in when he writes, and she his when she reads it.
     until("all know all", Duration::from_secs(60), async || {
         if phone.write(&p, "hello").await.is_err() || carols.routes().joined[0].persons.is_empty() {
@@ -384,8 +386,116 @@ async fn js1_what_a_peer_answers_and_where_it_is_asked() {
     .await;
 }
 
+/// The table of another process, told what `dev`'s codes and joins say now, and `gone`.
+fn table_of(dev: &Dev, gone: &[Departure]) -> Table {
+    let s = dev.joins.surface();
+    let mut all = vec![LinkChange::Reset];
+    for (p, of) in s.collections() {
+        let versions = dev.policy.versions(&p, None);
+        let marks = (versions.iter()).flat_map(|(v, _)| {
+            let payload = dev.joins.inner.payload_of(v.name());
+            let payload = payload.map(|x| *x.first_chunk().unwrap());
+            mark_of(v.name()).into_iter().chain(payload)
+        });
+        all.push(LinkChange::Collection((*of).clone()));
+        all.push(LinkChange::Known {
+            folder: of.folder.clone(),
+            marks: marks.collect(),
+        });
+    }
+    all.push(LinkChange::Routes(s.routes()));
+    all.push(LinkChange::OpenUntil(s.open_until()));
+    let gone = gone.iter().cloned().map(Entry::Departure);
+    all.extend(gone.map(LinkChange::Entry));
+    let sink: Sink = Box::new(|_, _, _| unreachable!("no peer tells anything here"));
+    let table = Table::new(dev.name(), s.person().unwrap(), clock, sink);
+    for c in encode(1, &all) {
+        table.apply(&c).unwrap();
+    }
+    table
+}
+
+/// Beside every row and its nearest neighbours, what is really held: the links are answered
+/// alike by the codes and joins and by a table told of them.
+#[tokio::test(start_paused = true)]
+async fn ta1_a_table_says_what_the_codes_and_joins_say() {
+    set_clock(START);
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let _carol = let_in(&w, &laptop, &p, "carol", "d", Role::Read).await;
+    let q = laptop.plain("notes", &[]).await;
+    let long = "x".repeat(3_000);
+    let mut names = Vec::new();
+    for of in [&p, &q] {
+        for text in ["in", long.as_str()] {
+            let v = laptop.write(of, text).await.unwrap();
+            laptop.policy.judge(&v).await;
+            let payload = laptop.joins.inner.payload_of(v.name());
+            assert_eq!(payload.is_some(), text.len() > 1_024);
+            if let Some(x) = payload {
+                let base = ndn_object::pieces_base(&v.object_prefix(), &x);
+                names.push(base.clone().append_segment(0));
+                names.push(base);
+            }
+            names.push(v.object_prefix());
+            names.push(v.name().clone());
+        }
+    }
+    until("he has it", Duration::from_secs(30), async || {
+        phone.policy.versions(&p, None).len() == laptop.policy.versions(&p, None).len()
+    })
+    .await;
+    laptop.let_go(&p, &n("/carol")).await;
+    until("she is told", Duration::from_secs(5), async || {
+        laptop.told(|t| t.departures.len()) == 1
+    })
+    .await;
+    for row in Row::ALL {
+        for (a, b) in [(&p, &q), (&q, &p)] {
+            let (yes, no) = beside(row, a, b);
+            names.extend(yes.into_iter().chain(no));
+        }
+    }
+    let ask = |d: &Dev| digest(&d.name().append_component(kw("intro")));
+    names.extend([ask(&laptop), ask(&phone)]);
+    let whole = |x: &Name| x.clone().append_implicit_digest([1; 32]);
+    names.extend(names.clone().iter().map(whole));
+
+    for d in [&laptop, &phone] {
+        let gone = d.told(|t| t.departures.clone());
+        let (s, t) = (d.joins.surface(), table_of(d, &gone));
+        assert_eq!((s.open(), s.routes()), (t.open(), t.routes()));
+        assert_eq!(s.person(), t.person());
+        let mut told = [0; 5];
+        for x in &names {
+            let mut same = |i: usize, a: bool, b: bool| {
+                assert_eq!(a, b, "{} at {i}: {x}", d.name());
+                told[i] += usize::from(a);
+            };
+            same(0, s.carries(x), t.carries(x));
+            for g in &gone {
+                let v = &g.version;
+                same(1, s.departure_carries(v, x), t.departure_carries(v, x));
+            }
+            for f in [&p.prefix(), &q.prefix()] {
+                assert_eq!(s.collection(f), t.collection(f));
+                same(2, s.grant_carries(f, x), t.grant_carries(f, x));
+                same(3, s.peer_may_ask(f, x), t.peer_may_ask(f, x));
+                for who in ["/alice", "/bob", "/carol", "/erin"].map(n) {
+                    let of = |s: &dyn Surfaced| s.peer_may_answer(f, &who, x);
+                    same(4, of(&s), of(&t));
+                }
+            }
+        }
+        let laptops = d.name() == laptop.name();
+        assert!(told.iter().skip(2).all(|x| *x > 0), "{told:?}");
+        assert!(told[..2].iter().all(|x| (*x > 0) == laptops), "{told:?}");
+    }
+}
+
 fn writers(s: &Surface, p: &PolicyId) -> BTreeSet<Name> {
-    let c = s.collection(&pol_prefix(p));
+    let c = s.collection(&p.prefix());
     c.map(|c| c.writers).unwrap_or_default()
 }
 
@@ -416,13 +526,15 @@ async fn js2_strangers_only_while_a_code_tells_them_something() {
         valid_for: Duration::from_secs(3_600),
         ..Offer::default()
     };
+    let ticks = s.changes();
     let code = laptop.joins.invite(&p, hour.clone()).await.unwrap();
     assert!(s.open() && s.carries(&ask));
+    assert!(ticks.has_changed().unwrap(), "links elsewhere are told");
     for x in [
         laptop.name().append_component(kw("intro")),
         ask.clone().append("more"),
         digest(&n("/alice/member/tablet/32=intro")),
-        pol_prefix(&p).append("x"),
+        p.prefix().append("x"),
     ] {
         assert!(!s.carries(&x), "{x}");
     }
@@ -559,7 +671,7 @@ async fn js4_granted_while_in_and_told_when_let_go() {
     laptop.let_go(&p, &n("/bob")).await;
     let version = laptop.heads(&p).await.remove(0).name().clone();
     until("told", Duration::from_secs(5), async || {
-        laptop.told(|t| t.revoked == [(key, p.clone())])
+        laptop.told(|t| t.revoked == [(key, p.prefix())])
     })
     .await;
     laptop.told(|t| {
@@ -570,7 +682,7 @@ async fn js4_granted_while_in_and_told_when_let_go() {
     });
     // Only the link back ends at his side, and what he holds stays.
     until("he knows", Duration::from_secs(30), async || {
-        phone.told(|t| t.revoked == [(laptop.kept.key.digest(), p.clone())])
+        phone.told(|t| t.revoked == [(laptop.kept.key.digest(), p.prefix())])
     })
     .await;
     phone.told(|t| assert!(t.departures.is_empty()));
@@ -986,7 +1098,7 @@ async fn js5_a_reader_dropped_on_purpose_stays_out() {
     let version = tablet.heads(&p).await.remove(0).name().clone();
     let key = carol.kept.key.digest();
     until("she is out", Duration::from_secs(60), async || {
-        laptop.told(|t| t.revoked == [(key, p.clone())])
+        laptop.told(|t| t.revoked == [(key, p.prefix())])
     })
     .await;
     secs(600).await;
@@ -1082,14 +1194,14 @@ async fn js6_who_may_say_that_one_is_let_go() {
     let elsewhere = laptop.heads(&q).await.remove(0).name().clone();
     let list = laptop.policy.acl_of(&laptop.heads(&p).await[0]).unwrap();
     let s = phone.joins.surface();
-    let folder = pol_prefix(&p);
+    let folder = p.prefix();
     let followed = phone.told(|t| t.followed.len());
     let (tablet, carol) = (n("/alice/member/tablet"), n("/carol/member/d"));
     for (from, folder, v) in [
         (&carol, &folder, &version),
         (&p.owner, &folder, &version),
         (&tablet, &folder, &elsewhere),
-        (&tablet, &pol_prefix(&q), &elsewhere),
+        (&tablet, &q.prefix(), &elsewhere),
         (&tablet, &folder, &list),
         (&tablet, &folder, &folder),
     ] {
@@ -1118,7 +1230,7 @@ async fn js6_who_may_say_that_one_is_let_go() {
         elsewhere,
         list.clone(),
         n("/bob/KEY/1"),
-        pol_prefix(&p),
+        p.prefix(),
         object("/alice", 1),
     ] {
         assert!(!l.departure_carries(&version, &x), "{x}");

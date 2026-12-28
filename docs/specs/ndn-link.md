@@ -866,23 +866,23 @@ ndn-rs `ndn-invite` (`grants_tests`, `mirror_tests`, `surface_tests` in `crates/
 
 ### 8.10 Links of collections
 
-A device whose collections are policies ([join.md](join.md)) gives its links `ndn_join::Joins` in the place of the invitations: `LinkHints::serve_joins(&joins)`. Sections 8.6–8.8 hold, with these differences. The folder of a collection is `/<O>/32=pol/<pid>`; an entry for a `/<O>/32=data/…` folder is judged as before.
+A device whose collections are policies ([join.md](join.md)) gives its links what those let them carry in the place of the invitations: `LinkHints::serve_collections`, of an `ndn_surface::Surfaced`. That is the `ndn_join::Surface` of its codes and joins or, where they run in another process, a `Table` told by them ([join.md](join.md) §6a). Their grants, revocations and departures go to `LinkHints::collection_entry`. Sections 8.6–8.8 hold, with these differences. The folder of a collection is `/<O>/32=pol/<pid>`; an entry for a `/<O>/32=data/…` folder is judged as before.
 
-1. **The surface.** `ndn_join::Surface` is the device's introduction surface and its departure sink. The surface is asked at every packet for what holds then, also over links made before it was set.
+1. **The surface.** It is the device's introduction surface and its departure sink. The surface is asked at every packet for what holds then, also over links made before it was set.
 2. **Four questions in the place of one.** What a grant's link carries is `grant_carries(folder, name)`, the key and trust-context names of the granted person, and the names under the peer's device, with no sync group of the person's. Of that, the peer may **ask** only for what `peer_may_ask(folder, name)` allows, and for names under its own devices. Data and announces are **taken** from it only under its own devices and where `peer_may_answer(folder, person, name)` allows. A departure's names cross as in §8.8. What is not allowed is answered at the link, by the same Nack whatever the reason.
    This holds at both ends. The joiner's link is one it dialled by the code (§13.3) or dials again from its memory (§17C), which no grant admitted. A link to another person's device that this one dialled is judged by the entries of that key in the same way **from its first packet**: with none it carries only the names of that device itself, under which the ask goes, and no channel frames. So an inviter who keeps saying "later", a join that fails, and a device that let this person go read nothing. A configured peer's link is never narrowed, and a device that serves invitations (`Introductions::narrows_dialled` is false) narrows none.
 
-   A host whose joins are opened after its links calls `LinkHints::expect_joins` before `Links::remember`, which dials at once.
+   A host that serves its collections after its links are up calls `LinkHints::expect_joins` before `Links::remember`, which dials at once.
 
    When the key's last entry ends, or the join that dialled it fails, the dialled link ends and its record is forgotten (§17C); a remembered device of another person whose key has no entry is not dialled.
 
    While a key has an entry for a collection beside one for a `/<O>/32=data/…` folder, the folder's entry carries no sync group of the person's, and of the pointers to a context's newest version only the person's own is taken.
 3. **Routes of a grant link**, beside its own (§8.7 rules 19 and 20): `/<P>/32=enc/KEY` of each granted person, and of a writer `/<P>/32=obj`, at `JOINED_ROUTE_COST`. They follow the entry: a reader made a writer gets the second on the link that is up.
-4. **Routes of the device's own collections** (`Links::set_collection_paths`, replaced whole at each tick of `Surface::changes`): to the device that let this one in, the owner's namespace and the names of the list, its key packets and the owner's groups, which count toward no bound, and the other persons, within the bounds and shares of §8.7 rule 18 (6); to each other admin or member device of this person (never a guest's or node's, which could answer in a writer's place), the other writers of any collection of theirs, at most `JOINED_ROUTES_MAX`. Each only over a full link admitted by an identity that validates in the owner's namespace, or in this person's.
+4. **Routes of the device's own collections** (`Links::set_collection_paths`, replaced whole at each tick of `Surfaced::changes`): to the device that let this one in, the owner's namespace and the names of the list, its key packets and the owner's groups, which count toward no bound, and the other persons, within the bounds and shares of §8.7 rule 18 (6); to each other admin or member device of this person (never a guest's or node's, which could answer in a writer's place), the other writers of any collection of theirs, at most `JOINED_ROUTES_MAX`. Each only over a full link admitted by an identity that validates in the owner's namespace, or in this person's.
 5. **Who is let go** (`Host::departure`) is told by §8.8; the record is the policy version that says so, and what the link carries is that version, its pieces, and its owner's trust context and certificates.
 6. **The host's part.** A forwarder that validates drops what a person signs whom it doesn't hold: the host has it carry in transit the persons `Host::carry` names, and, from `Host::reach` until `Host::release`, the inviter's `introduction_prefixes`.
 
-Tests: ndn-ext `crates/faces/ndn-link/tests/collections` (jl1–jl7, jl10–jl12), real QUIC links between devices that each run policies, lists, notices and joins.
+Tests: ndn-ext `crates/faces/ndn-link/tests/collections` (jl1–jl12), real QUIC links between devices that each run policies, lists, notices and joins.
 
 ## 9. NDN packets: datagram framing
 

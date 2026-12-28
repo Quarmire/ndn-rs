@@ -21,6 +21,7 @@ ndn-security  = { workspace = true }
 # only add features, and the default one does not build for wasm32.
 ndn-cert      = { path = "../../security/ndn-cert", default-features = false }
 ndn-pair-code = { workspace = true }
+ndn-surface   = { path = "../ndn-surface" }
 ndn-app       = { workspace = true }
 ndn-sync      = { workspace = true }
 ndn-tlv       = { workspace = true, features = ["std"] }

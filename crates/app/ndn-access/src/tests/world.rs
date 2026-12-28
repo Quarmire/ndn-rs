@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use ndn_object::{
-    Draft, KIND_DATA_MIN, LocalLedger, ObjectRoot, Objects, Oid, Store, VERSION_DIGEST, Value,
-    VersionName, envelope, key_digest,
+    Draft, KIND_DATA_MIN, LocalLedger, ObjectRoot, Objects, Oid, Store, Value, VersionName,
+    envelope, key_digest,
 };
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{
     ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource, Trust,

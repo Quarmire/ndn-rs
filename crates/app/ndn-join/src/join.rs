@@ -16,6 +16,7 @@ use ndn_pair_code::{Contact, ShortCode, intro_prefix};
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Refused};
 use ndn_security::anchor_fingerprint;
+use ndn_surface::Grant;
 use zeroize::Zeroize;
 
 use crate::credentials::{Opened, Shown, SignedBy, unreached};
@@ -25,7 +26,7 @@ use crate::records::JoinedRecord;
 use crate::refusal;
 use crate::rt::{self, Instant};
 use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, binding, decode_answer, proof_name};
-use crate::{Grant, HeldJoin, Inner, Joined, JoinedEntry, Role};
+use crate::{HeldJoin, Inner, Joined, JoinedEntry, Role};
 
 /// The lifetime of one ask.
 const ASK_FOR: Duration = Duration::from_secs(4);
@@ -385,7 +386,7 @@ impl Inner {
         // Joined by another device of theirs before, which has no part in it any more.
         if let Some(old) = before.filter(|j| j.rec.inviter_key != rec.inviter_key) {
             let host = &self.parts.host;
-            host.revoke_grant(&old.rec.inviter_key, &rec.collection);
+            host.revoke_grant(&old.rec.inviter_key, &rec.collection.prefix());
         }
         Ok(rec)
     }
@@ -523,7 +524,7 @@ impl Inner {
         self.parts.host.grant(&Grant {
             key: rec.inviter_key,
             person: rec.collection.owner.clone(),
-            collection: rec.collection.clone(),
+            folder: rec.collection.prefix(),
             write,
         });
     }

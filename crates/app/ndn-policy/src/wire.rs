@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use ndn_object::VersionName;
-use ndn_packet::{Name, tlv_type};
+use ndn_packet::{Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
 use ndn_signer::StreamKey;
 use ndn_tlv::writer::tlv_size;
@@ -66,6 +66,14 @@ impl PolicyId {
             owner: v.writer(),
             pid: v.pid(),
         }
+    }
+
+    /// `/<O>/32=pol/<pid>`: the name of what it governs, a collection's.
+    pub fn prefix(&self) -> Name {
+        let word = NameComponent::keyword(Bytes::from_static(b"pol"));
+        let c = self.owner.components().iter().cloned();
+        let c = c.chain([word]).chain(self.pid.components().iter().cloned());
+        Name::from_components(c)
     }
 }
 

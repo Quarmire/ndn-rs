@@ -127,7 +127,8 @@ fn recorded(dev: &Dev) -> usize {
 
 /// Alice's laptop or phone holds a revocation that names a version it lacks.
 pub(crate) fn hold(w: &mut World, p: &PolicyId) {
-    let missing = crate::invite::pol_prefix(p)
+    let missing = p
+        .prefix()
         .append_component(NameComponent::new(162, Bytes::from_static(&[9; 32])))
         .append_implicit_digest([9; 32]);
     w.publish("alice", |a| {

@@ -26,15 +26,14 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use ndn_access::{Access, PersonKeys};
 use ndn_notice::Notices;
-pub use ndn_notice::group_of;
 use ndn_object::Objects;
 use ndn_packet::{Data, NackReason, Name};
 use ndn_pair_code::{LinkHint, intro_prefix};
-use ndn_policy::Policy;
-pub use ndn_policy::PolicyId;
-pub use ndn_refusal::{NextStep, Refused};
+use ndn_policy::{Policy, PolicyId};
+use ndn_refusal::Refused;
 use ndn_security::Validator;
 use ndn_signer::{BoxFuture, PacketSigner};
+use ndn_surface::{Departure, Grant, Routes};
 use ndn_sync::DataStore;
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -43,8 +42,8 @@ use zeroize::Zeroize;
 
 use crate::records::{CodeRecord, JoinedRecord, Records};
 use crate::settle::Settled;
+pub use crate::surface::Surface;
 use crate::surface::Views;
-pub use crate::surface::{Collection, InviterRoutes, Routes, Surface, folder_of};
 
 /// What this crate works on, all of one device.
 pub struct Parts {
@@ -106,28 +105,6 @@ impl Adoption {
     }
 }
 
-/// A person let in, or the inviter of this one: the device that holds the key of digest `key`
-/// may link with this one for the collection. A path, never a right.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grant {
-    pub key: [u8; 32],
-    pub person: Name,
-    pub collection: PolicyId,
-    /// Whether the one let in writes in the collection.
-    pub write: bool,
-}
-
-/// A person let go: their device may be told of `version`, and of nothing else, until
-/// `until_ms`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Departure {
-    pub key: [u8; 32],
-    pub person: Name,
-    pub collection: PolicyId,
-    pub version: Name,
-    pub until_ms: u64,
-}
-
 /// What the host does for codes and joins.
 pub trait Host: Send + Sync {
     /// This device's person, to show; `None` while the device is not enrolled.
@@ -167,7 +144,7 @@ pub trait Host: Send + Sync {
     fn release(&self, inviter: &Name);
     /// In memory only, and never blocks; so are the next two.
     fn grant(&self, g: &Grant);
-    fn revoke_grant(&self, key: &[u8; 32], p: &PolicyId);
+    fn revoke_grant(&self, key: &[u8; 32], folder: &Name);
     /// Comes just before the `revoke_grant` of the same key.
     fn departure(&self, d: &Departure);
 }
@@ -327,7 +304,7 @@ struct Inner {
     /// What the filters of the links read, at each packet.
     views: ArcSwap<Views>,
     routes: ArcSwap<Routes>,
-    /// Ticks when either changed.
+    /// Ticks when either changed, or a code.
     view_changes: watch::Sender<u64>,
     /// Itself, for what it leaves running.
     me: Weak<Inner>,

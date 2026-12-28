@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use ndn_object::{KIND_DATA_MIN, VERSION_DIGEST, envelope};
+use ndn_object::{KIND_DATA_MIN, envelope};
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Data, Interest, Name, NameComponent, SignatureType};
 use ndn_refusal::Refused;
 use ndn_security::cert_name::key_name_of;

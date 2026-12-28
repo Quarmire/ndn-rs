@@ -4,7 +4,8 @@
 //! heap's `wire/prim.rs`; the names follow object.md.
 
 use bytes::Bytes;
-use ndn_packet::{Name, NameComponent, tlv_type};
+use ndn_packet::tlv_type::{self, VERSION_DIGEST};
+use ndn_packet::{Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_tlv::{TlvReader, TlvWriter};
 use sha2::{Digest, Sha256};
@@ -33,9 +34,6 @@ pub const O_SEALED: u64 = 0x0875;
 pub const O_PATH: u64 = 0x0876;
 /// `O_BATCH`: registered for the agent face's `put_many` (stage 7); never encoded here.
 pub const O_BATCH: u64 = 0x0877;
-
-/// Name component type of the `VersionDigest`.
-pub const VERSION_DIGEST: u64 = 162;
 
 /// The most octets carried inline.
 pub const INLINE_MAX: usize = 1024;

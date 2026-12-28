@@ -14,13 +14,14 @@ use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use ndn_security::self_certifying::self_certifying_digest;
+use ndn_surface::{Collection, Departure, Grant};
 
 use crate::invite::DEPARTED_MS;
 use crate::members::Now;
 use crate::records::{CodeRecord, JoinedRecord};
 use crate::rt::{self, Instant};
-use crate::surface::{View, Views};
-use crate::{Collection, Departure, Grant, Inner, Role, refusal};
+use crate::surface::{Views, collection_of};
+use crate::{Inner, Role, refusal};
 
 /// How long a device leaves a merge to the one whose head has the lowest name; doubled after
 /// each try.
@@ -130,8 +131,8 @@ impl Inner {
         let before = self.views.load_full();
         let mut views = Views::new();
         for p in all {
-            let folder = crate::invite::pol_prefix(&p);
-            let old = before.get(&folder);
+            let folder = p.prefix();
+            let old = before.get(&folder).map(|(_, c)| c);
             let used = codes.remove(&p).unwrap_or_default();
             let rec = joined.get(&p);
             let view = match self.settle_one(&p, &used, rec, old).await {
@@ -146,12 +147,12 @@ impl Inner {
             let view = view.or_else(|| {
                 (rec.is_some() || !used.is_empty()).then(|| Arc::new(self.recorded(&p, &used, rec)))
             });
-            views.extend(view.map(|v| (folder, v)));
+            views.extend(view.map(|v| (folder, (p, v))));
         }
         // Only one person's own names: a policy may list `/`, which covers everybody's.
         let one = |x: &&Name| matches!(self_certifying_digest(x), Ok(Some(_)));
         let persons: BTreeSet<Name> = (views.values())
-            .flat_map(|v| v.persons())
+            .flat_map(|(_, c)| c.persons())
             .filter(|x| **x != self.person)
             .filter(one)
             .cloned()
@@ -218,8 +219,8 @@ impl Inner {
         p: &PolicyId,
         used: &[CodeRecord],
         joined: Option<&JoinedRecord>,
-        old: Option<&Arc<View>>,
-    ) -> Result<Option<Arc<View>>, Refused> {
+        old: Option<&Arc<Collection>>,
+    ) -> Result<Option<Arc<Collection>>, Refused> {
         let policy = &self.parts.policy;
         let at = (
             policy
@@ -266,32 +267,37 @@ impl Inner {
         &self,
         p: &PolicyId,
         now: Option<&Now>,
-        old: Option<&Arc<View>>,
+        old: Option<&Arc<Collection>>,
         joined: Option<&JoinedRecord>,
-    ) -> View {
+    ) -> Collection {
         let readers = now.and_then(|n| {
             let named = n.readers.as_ref()?;
             Some(named.union(&n.doubtful).cloned().collect())
         });
         let mut writers = now.map(|n| n.writers.clone()).unwrap_or_default();
         writers.insert(p.owner.clone());
-        View::new(Collection {
+        Collection {
             write: writers.contains(&self.person),
             writers,
             removed: now.map(|n| n.removed.clone()).unwrap_or_default(),
             // A list that doesn't open just now names whom it named.
             readers: match readers {
                 Some(r) => r,
-                None => old.map(|v| v.of.readers.clone()).unwrap_or_default(),
+                None => old.map(|v| v.readers.clone()).unwrap_or_default(),
             },
             inviter: joined.map(|r| (r.inviter.clone(), r.inviter_key)),
-            id: p.clone(),
-        })
+            ..collection_of(p)
+        }
     }
 
     /// The view of `p` that the records alone give.
-    fn recorded(&self, p: &PolicyId, used: &[CodeRecord], joined: Option<&JoinedRecord>) -> View {
-        let mut of = self.view(p, None, None, joined).of;
+    fn recorded(
+        &self,
+        p: &PolicyId,
+        used: &[CodeRecord],
+        joined: Option<&JoinedRecord>,
+    ) -> Collection {
+        let mut of = self.view(p, None, None, joined);
         for rec in used.iter().filter(|r| r.let_go_ms.is_none()) {
             if let Some(c) = &rec.claim {
                 match rec.role {
@@ -300,7 +306,7 @@ impl Inner {
                 };
             }
         }
-        View::new(of)
+        of
     }
 
     /// Whom a code of this device let in may link while they are in; let go, they are told by
@@ -335,7 +341,7 @@ impl Inner {
             Told::Granted { write } => host.grant(&Grant {
                 key: c.digest,
                 person: c.person.clone(),
-                collection: rec.collection.clone(),
+                folder: rec.collection.prefix(),
                 write,
             }),
             Told::Gone => {
@@ -344,12 +350,13 @@ impl Inner {
                     host.departure(&Departure {
                         key: c.digest,
                         person: c.person.clone(),
-                        collection: rec.collection.clone(),
+                        folder: rec.collection.prefix(),
+                        payload: self.payload_of(&version),
                         version,
                         until_ms: at.saturating_add(DEPARTED_MS),
                     });
                 }
-                host.revoke_grant(&c.digest, &rec.collection);
+                host.revoke_grant(&c.digest, &rec.collection.prefix());
             }
         }
         if let_go_ms != rec.let_go_ms {
@@ -387,7 +394,7 @@ impl Inner {
         }
         match next {
             Told::Granted { write } => self.grant_inviter(rec, write),
-            Told::Gone => self.parts.host.revoke_grant(&rec.inviter_key, p),
+            Told::Gone => (self.parts.host).revoke_grant(&rec.inviter_key, &p.prefix()),
         }
         self.settled.lock().joined.insert(p.clone(), next);
     }

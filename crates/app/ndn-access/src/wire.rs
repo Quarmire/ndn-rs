@@ -6,7 +6,8 @@
 //! tag key that is not `t`'s public half) is `FixRequest` 66.
 
 use bytes::Bytes;
-use ndn_object::{ObjectRoot, VERSION_DIGEST, VersionName};
+use ndn_object::{ObjectRoot, VersionName};
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Name, NameComponent, tlv_type};
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;

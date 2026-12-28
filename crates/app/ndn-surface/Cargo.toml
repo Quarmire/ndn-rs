@@ -1,0 +1,35 @@
+[package]
+name = "ndn-surface"
+description = "What the links of a device with collections may carry, by names alone: the rows of the filter, the table another process answers from, and the commands that keep the table"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-refusal   = { path = "../../core/ndn-refusal" }
+ndn-security  = { workspace = true }
+# The words of a device's role. A path, so that `default-features = false` holds: the workspace
+# entry can only add features, and the default one does not build for wasm32.
+ndn-cert      = { path = "../../security/ndn-cert", default-features = false }
+ndn-pair-code = { workspace = true }
+ndn-tlv       = { workspace = true, features = ["std"] }
+arc-swap      = { workspace = true }
+bytes         = { workspace = true, features = ["std"] }
+parking_lot   = { workspace = true }
+tokio         = { workspace = true, features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

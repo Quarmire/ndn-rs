@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::{Admission, Admitted};
-use ndn_object::VERSION_DIGEST;
 use ndn_packet::encode::DataBuilder;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Interest, Name, NameComponent, tlv_type};
 use ndn_pair_code::{Contact, ShortCode, intro_prefix, keyed_fingerprint};
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::self_certifying::self_certifying_digest;
+use ndn_surface::Grant;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::credentials::{Opened, Shown, SignedBy, overlaps, signs_versions, unreached};
@@ -23,7 +24,7 @@ use crate::records::{Back, Claim, CodeRecord};
 use crate::refusal::{self, is};
 use crate::rt::{self, Instant};
 use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, encode_answer};
-use crate::{Code, CodeEntry, CodeState, Grant, HeldCode, Inner, Offer, Role};
+use crate::{Code, CodeEntry, CodeState, HeldCode, Inner, Offer, Role};
 
 const DAY_MS: u64 = 24 * 3_600_000;
 /// How long the holder of a code that ended unused is told why.
@@ -63,15 +64,14 @@ impl CodeRecord {
     pub(crate) fn forgotten(&self, now: u64) -> bool {
         match self.used {
             Some(_) => (self.let_go_ms).is_some_and(|at| now >= at.saturating_add(DEPARTED_MS)),
-            None => !self.tells(now),
+            None => now >= self.told_until(),
         }
     }
 
-    /// Whether it is open or ended less than 24 h ago, so that whoever has it is told how it
-    /// stands.
-    pub(crate) fn tells(&self, now: u64) -> bool {
+    /// Until when whoever has it is told how it stands: 24 h after its end.
+    pub(crate) fn told_until(&self) -> u64 {
         let ended = self.until_ms.min(self.closed_ms.unwrap_or(u64::MAX));
-        now < ended.saturating_add(TOLD_MS)
+        ended.saturating_add(TOLD_MS)
     }
 
     /// Whether the claim is `by`'s; `None` while there is none.
@@ -124,6 +124,8 @@ impl Inner {
         let waiting = codes.remove(&rec.token).and_then(|c| c.waiting);
         let rec = rec.clone();
         codes.insert(rec.token, HeldCode { rec, waiting });
+        // Strangers may be told something for longer, or no more.
+        self.view_changes.send_modify(|n| *n += 1);
         self.wake.notify_one();
         Ok(())
     }
@@ -184,7 +186,7 @@ impl Inner {
             vec![0; 32].into(),
         ));
         let version = NameComponent::new(VERSION_DIGEST, vec![0; 32].into());
-        let version = pol_prefix(p).append_component(version);
+        let version = p.prefix().append_component(version);
         self.let_in_answer(&keys, &ask, &shown, offer.role, version)
             .await?;
 
@@ -370,7 +372,7 @@ impl Inner {
             self.parts.host.grant(&Grant {
                 key: c.digest,
                 person: c.person.clone(),
-                collection: rec.collection.clone(),
+                folder: rec.collection.prefix(),
                 write: rec.role == Role::Write,
             });
         }
@@ -772,14 +774,4 @@ impl Inner {
         }
         Ok(())
     }
-}
-
-/// `/<O>/32=pol/<pid>`.
-pub(crate) fn pol_prefix(p: &PolicyId) -> Name {
-    let mut n =
-        (p.owner.clone()).append_component(NameComponent::keyword(Bytes::from_static(b"pol")));
-    for c in p.pid.components() {
-        n = n.append_component(c.clone());
-    }
-    n
 }

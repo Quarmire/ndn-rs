@@ -34,6 +34,7 @@ use ndn_security::{
     SuspectMarks, SuspectStore, Validator, anchor_fingerprint,
 };
 use ndn_signer::{BoxFuture, Claim, LocalSigner, PacketSigner, StreamLedger};
+use ndn_surface::{Departure, Grant};
 use ndn_sync::SvsConfig;
 use ndn_sync::test_kit::{Disk, Life};
 use ndn_transport::{FaceId, Transport};
@@ -42,7 +43,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
 use super::people::{Key, Person, cert, open};
-use crate::{Adoption, Anchor, Config, Departure, Grant, Host, Joins, Parts};
+use crate::{Adoption, Anchor, Config, Host, Joins, Parts};
 
 thread_local! {
     static NOW: Cell<u64> = const { Cell::new(0) };
@@ -313,7 +314,7 @@ impl Connection for SyncFace {
 pub(crate) struct Told {
     pub(crate) adopted: Vec<Name>,
     pub(crate) grants: Vec<Grant>,
-    pub(crate) revoked: Vec<([u8; 32], PolicyId)>,
+    pub(crate) revoked: Vec<([u8; 32], Name)>,
     pub(crate) departures: Vec<Departure>,
     pub(crate) carried: Vec<BTreeSet<Name>>,
     pub(crate) reached: Vec<(Name, Option<SocketAddr>)>,
@@ -599,8 +600,8 @@ impl Host for TestHost {
     fn grant(&self, g: &Grant) {
         self.told.lock().grants.push(g.clone());
     }
-    fn revoke_grant(&self, key: &[u8; 32], p: &PolicyId) {
-        self.told.lock().revoked.push((*key, p.clone()));
+    fn revoke_grant(&self, key: &[u8; 32], folder: &Name) {
+        self.told.lock().revoked.push((*key, folder.clone()));
     }
     fn departure(&self, d: &Departure) {
         self.told.lock().departures.push(d.clone());

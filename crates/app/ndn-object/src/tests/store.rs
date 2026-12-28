@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::meta_info::ContentType;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::NextStep;
 use ndn_sync::{DataStore, StoreOp};
@@ -13,7 +14,7 @@ use super::*;
 use crate::ledger::{Last, stream_ops};
 use crate::store::key;
 use crate::wire::sha256;
-use crate::{Forget, Inserted, VERSION_DIGEST, pieces_base};
+use crate::{Forget, Inserted, pieces_base};
 
 fn digest_data(name: &str, content: &[u8]) -> Bytes {
     DataBuilder::new(n(name), content).sign_digest_sha256()

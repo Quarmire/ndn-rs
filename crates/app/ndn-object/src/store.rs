@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use ndn_packet::meta_info::ContentType;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
 use ndn_sync::{DataStore, StoreOp};
@@ -18,7 +19,7 @@ use tokio::sync::watch;
 
 use crate::pieces::{Piece, Shape, piece_name, pieces_base};
 use crate::refusal;
-use crate::wire::{Body, VERSION_DIGEST, VersionName, decode_object, sha256, version_digest};
+use crate::wire::{Body, VersionName, decode_object, sha256, version_digest};
 
 /// The most copies kept at one version Name.
 pub const VERSION_COPIES_MAX: usize = 4;

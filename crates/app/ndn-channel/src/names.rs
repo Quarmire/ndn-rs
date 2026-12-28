@@ -35,15 +35,6 @@ fn first(name: &Name, n: usize) -> Name {
     Name::from_components(name.components()[..n].iter().cloned())
 }
 
-/// `p` as the records name it.
-pub(crate) fn collection(p: &PolicyId) -> Name {
-    let owner = p.owner.clone().append_component(kw(KW_POL));
-    p.pid
-        .components()
-        .iter()
-        .fold(owner, |name, c| name.append_component(c.clone()))
-}
-
 /// The policy `name` names, if it is a collection's.
 pub(crate) fn policy_of(name: &Name) -> Option<PolicyId> {
     let parts = name.components();
@@ -129,8 +120,8 @@ mod tests {
             owner: n("/alice/home"),
             pid: n("/notes/2024"),
         };
-        assert_eq!(policy_of(&collection(&p)), Some(p.clone()));
-        for bad in [n("/alice/notes"), first(&collection(&p), 3)] {
+        assert_eq!(policy_of(&p.prefix()), Some(p.clone()));
+        for bad in [n("/alice/notes"), first(&p.prefix(), 3)] {
             assert_eq!(policy_of(&bad), None);
         }
         let below = Name::root().append_component(kw(KW_POL)).append("notes");

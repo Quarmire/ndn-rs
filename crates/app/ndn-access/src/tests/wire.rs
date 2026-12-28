@@ -1,7 +1,8 @@
 //! aw1 (the wire and its bounds) and aw2 (the Names).
 
 use bytes::Bytes;
-use ndn_object::{ObjectRoot, VERSION_DIGEST};
+use ndn_object::ObjectRoot;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Name, NameComponent, tlv_type};
 use ndn_policy::PolicyId;
 use ndn_refusal::NextStep;

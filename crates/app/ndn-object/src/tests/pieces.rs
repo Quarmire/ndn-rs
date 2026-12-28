@@ -5,11 +5,12 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Data, Name};
 
 use super::n;
 use crate::pieces::{CHUNK, PieceError, join, split};
-use crate::wire::{VERSION_DIGEST, sha256};
+use crate::wire::sha256;
 
 fn stored(prefix: &Name, payload: &[u8]) -> (crate::wire::Blob, HashMap<Name, Bytes>) {
     let p = split(prefix, payload);

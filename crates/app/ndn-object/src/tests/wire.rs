@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
+use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_refusal::NextStep;
 use ndn_tlv::TlvWriter;
@@ -12,7 +13,7 @@ use crate::wire::{
     ACL, Blob, Body, CAP, Carried, KEY as KW_KEY, OBJ, Object, POL, decode_object, encode_object,
     object_prefix, version_name,
 };
-use crate::{O_INLINE, O_KIND, O_PARENT, O_POLICY, O_WSEQ, OBJECT, VERSION_DIGEST};
+use crate::{O_INLINE, O_KIND, O_PARENT, O_POLICY, O_WSEQ, OBJECT};
 
 fn tlv(t: u64, v: &[u8]) -> Vec<u8> {
     let mut w = TlvWriter::new();

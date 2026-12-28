@@ -31,7 +31,6 @@ use tokio::sync::Notify;
 use super::checkpoint::CheckpointKey;
 use super::core::Epoch;
 use super::key::{ChannelKey, FrameKey};
-use super::names;
 use super::wire::{ChannelMode, LIFETIME_MAX, LIFETIME_MIN, channel_id};
 use crate::rt::Instant;
 
@@ -388,7 +387,7 @@ impl Channel {
         } = opening;
         let ckpt = CheckpointKey::random();
         Channel {
-            id: channel_id(&sender, &names::collection(policy), mode, &ckpt.public()),
+            id: channel_id(&sender, &policy.prefix(), mode, &ckpt.public()),
             key: ChannelKey::random(),
             key_epoch: 0,
             ckpt: Arc::new(ckpt),

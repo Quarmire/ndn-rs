@@ -114,6 +114,9 @@ pub mod tlv_type {
     /// NDN packet format's application range for name component types,
     /// 128–252; the same type ndf-rs uses for its personal namespaces.
     pub const SELF_CERTIFYING: u64 = 0xA1;
+    /// `VersionDigest` name component (`162=…`), the last of a version's
+    /// name (ndn-rs `docs/specs/object.md` Names).
+    pub const VERSION_DIGEST: u64 = 0xA2;
     pub const CAN_BE_PREFIX: u64 = 0x21;
     pub const MUST_BE_FRESH: u64 = 0x12;
     pub const FORWARDING_HINT: u64 = 0x1e;

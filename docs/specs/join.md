@@ -1,8 +1,9 @@
 # Joining by a code (`ndn-join`)
 
 Status: normative; built at refounding stage 6. Crate `crates/app/ndn-join`, over `ndn-policy`,
-`ndn-access`, `ndn-object`, `ndn-notice`, `ndn-security`, `ndn-cert`, `ndn-pair-code` and
-`ndn-app`; never on `ndn-heap`, `ndn-invite` or `ndn-namespace`.
+`ndn-access`, `ndn-object`, `ndn-notice`, `ndn-security`, `ndn-cert`, `ndn-pair-code`,
+`ndn-surface` and `ndn-app`; never on `ndn-heap`, `ndn-invite` or `ndn-namespace`. What a link
+carries (§6, §6a) is `crates/app/ndn-surface`'s, which knows names and no policy, list or value.
 
 A device of a collection's owner makes a **code**; another person types it. One sealed ask and
 its sealed answer tell each device who the other is, and the owner's device signs the policy
@@ -241,9 +242,50 @@ The names under the peer's own device are the link layer's to add.
   and 24 h more.
 - **Let go.** The link carries only the policy version that says so, its pieces and `O`'s trust
   context and certificates. The person's device takes it as any version
-  (`Surface::take_departure`) if the teller is a device of `O` and the version is one of a
+  (`Surfaced::take_departure`) if the teller is a device of `O` and the version is one of a
   collection joined here; else `FixRequest` 162.
-- `Surface` reads a view that is replaced whole at each change, without a lock.
+- The links ask through `ndn_surface::Surfaced`. In one process with the codes and joins
+  `ndn_join::Surface` answers; it reads a view that is replaced whole at each change, without a
+  lock.
+
+### 6a. Told to another process
+
+Where the links are another process's, that one answers from a table (`ndn_surface::Table`) and is
+told what changes in **commands**. A command is `0x81` its number (u64), `0x83` octets and, at the
+last of a body, `0x85` (empty). The octets of consecutive commands up to `0x85`, at most 16 MiB,
+are one body of changes, applied together; a look sees all of a body or none.
+
+| Change | Fields, in this order |
+|---|---|
+| `0x91` reset | none. Only at the front of a body: everything told before is void |
+| `0x93` collection | `0xB1` folder, `0xBF`, `0xC1`, `0xC3` the prefixes of its list, key packets and group, `0xC5` each writer, `0xC7` each person removed, `0xC9` each reader, `0xB7` if this person writes, `0xCB` and `0xB3` the inviting device and its key's digest, if any |
+| `0x95` gone | `0xB1` folder |
+| `0x97` known | `0xB1` folder, `0xCD` marks of 16 octets each |
+| `0x99` routes | `0xCF` for each collection joined (`0xB3` the inviting device's key digest, `0xD1` owner, `0xD3` each name of the owner's, `0xB5` each other person), `0xC5` each writer for the person's own devices |
+| `0x9B` open until | `0xBD` ms since the Unix epoch: strangers are taken until then |
+| `0x9D` grant | `0xB3` key digest, `0xB5` person, `0xB1` folder, `0xB7` if they write |
+| `0x9F` revoke | `0xB3` key digest, `0xB1` folder |
+| `0xA1` departure | `0xB3` key digest, `0xB5` person, `0xB1` folder, `0xB9` version, `0xBB` the SHA-256 of its payload if that is in pieces, `0xBD` until when |
+
+Names are whole Name TLVs. The types are local to a command, of one octet, and in no registry. A
+field nobody knows is passed over if even and `Upgrade` 224 if odd. Folder, list, key packets and
+group lie under one owner.
+
+- **SL1** Each command has the number of the last one plus 1; only a reset may begin anew, with any
+  number. A gap, a command out of shape (`FixRequest` 224, 225; `Upgrade` 224) and the end of
+  whoever tells the table (`Table::end`) MUST leave a table that carries nothing, for strangers,
+  members and those let go, until a reset. The links' own grants and paths stay meanwhile, so that
+  nobody is cut off for a restart.
+- **SL2** What a body gives the links' own entries is returned to be applied in order. At a reset
+  the grants not told again are revoked, after those that are. So one let go while nobody told the
+  table loses the grant.
+- **SL3** A peer may ask for a value only if its **mark** was told *for that folder*: the first 16
+  octets of a version's `VersionDigest`, or of the SHA-256 of a payload in pieces, whose pieces it
+  then may ask for. It stands for `Policy::is_of`. Told late, a value is refused and asked again;
+  never one that isn't the collection's. Marks are told while the collection has a grant, stay when
+  its members change, and go with it.
+- **SL4** Another's name with a known mark would need a second preimage of 128 bits, and what the
+  peer would get is a packet it names in full.
 
 ## 7. Records
 
@@ -318,7 +360,9 @@ join is mended by joining again.
 | ji1–ji11 | §2 and §3: what can't be offered; silence; credentials; a claim and an adoption killed at every write; two askers at once; ends and forgetting |
 | jj1–jj9 | §4, on a simulated network in paused time: nothing sent for a code that can't be joined by; false inviters; nobody answers; later, then in; killed once let in; each missing piece; another device; let go and in again |
 | js1 | §6's table: each row crosses, its nearest neighbour doesn't |
+| ta1 | §6a: a table told what a device's codes and joins say answers as they do, for every row, its neighbours, and versions and pieces really held |
+| ta2–ta4 | §6a: marks are each folder's own; gaps, resets, bodies in parts, every octet changed or cut; 100,000 marks; looks during changes (`ndn-surface`) |
 | js2, js3, js4 | strangers; a hold; grants, departures and seven days over restarts and kills |
 | js5 | §5's splits: two let in apart, whoever hears first, both merging at once; deeper; three devices; no fresh context; a reader dropped on purpose |
-| jl1–jl7, jl10–jl12 | §6 over real links (ndn-ext `ndn-link`): readers hear at once; guests read each other and no other collection; each answers for themselves; let go, online and away; a reader made a writer; held copies alone; forwarders that validate |
+| jl1–jl12 | §6 over real links that are told by commands (ndn-ext `ndn-link`; jl2 also beside the joins): readers hear at once; guests read each other and no other collection; each answers for themselves; let go, online and away; a reader made a writer; held copies alone; forwarders that validate |
 | js6 | who may tell of a departure, and what its link carries |
