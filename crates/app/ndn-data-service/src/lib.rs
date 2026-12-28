@@ -6,6 +6,8 @@ mod agent;
 mod alerts;
 mod contexts;
 mod feed;
+mod host;
+mod refresh;
 mod refusal;
 mod service;
 mod store;

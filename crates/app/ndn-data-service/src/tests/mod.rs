@@ -1,8 +1,10 @@
 //! The cases of `docs/specs/data-service.md`.
 
+mod duties;
 mod world;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ndn_channel::Core as _;
@@ -10,6 +12,7 @@ use ndn_notice::Changed;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
+use ndn_security::FOLLOWED_GROUPS_MAX;
 use ndn_sync::test_kit::Life;
 
 use world::{Dev, World, oid, until};
@@ -18,6 +21,14 @@ use crate::{Agent, Config, Ended, Event, Service, What};
 
 fn is(e: &Refused, class: NextStep, n: u8) -> bool {
     e.reason == Reason::new(class, n)
+}
+
+fn refused(why: &str) -> Refused {
+    Refused {
+        reason: Reason::new(NextStep::FixLocal, 9),
+        why: why.into(),
+        retry_after_ms: None,
+    }
 }
 
 fn count(changed: &Changed, p: &PolicyId, path: &str) -> usize {
@@ -79,10 +90,10 @@ async fn so2_own_versions_stand_at_once() {
     assert_eq!(again.stands(&p, "/a").await, [(by, "one".to_owned())]);
 }
 
-/// so3: killed at each write of opening, creating and putting, it opens again, and what was
-/// answered is there.
+/// so3: killed at each write of opening, creating and putting, it opens again. (That what was
+/// answered is there is the doing of the objects and the policies; it is looked at all the same.)
 #[tokio::test(start_paused = true)]
-async fn so3_killed_at_every_write_it_opens_and_keeps_what_it_answered() {
+async fn so3_killed_at_every_write_it_opens_again() {
     let w = World::new().await;
     let mut finished = false;
     for n in 0.. {
@@ -130,8 +141,7 @@ async fn heads(d: &Dev, p: &PolicyId) -> Vec<Name> {
 }
 
 /// so4: the trust context of somebody who only writes in a collection comes from whoever gave
-/// their notice, though nobody serves it by name; it is kept, so a restart needs no network, and
-/// an older one never takes its place.
+/// their notice, though nobody serves it by name; it is kept, so a restart needs no network.
 #[tokio::test(start_paused = true)]
 async fn so4_a_co_writers_context_comes_from_who_gave_the_notice() {
     let mut w = World::new().await;
@@ -164,15 +174,30 @@ async fn so4_a_co_writers_context_comes_from_who_gave_the_notice() {
     assert_eq!(again.stands(&p, "/a").await, hello);
     let version = || {
         let parts = again.service.parts();
-        parts.validator().keyring().held(&by).unwrap().version()
+        parts.validator.keyring().held(&by).unwrap().version()
     };
     assert_eq!(version(), 2);
-    // The agent keeps bob now, and is behind.
-    let mut known = (*w.contexts(&["carol", "alice"])).clone();
-    known.push(w.people["bob"].contexts[0].clone());
-    kept.agent().contexts.send_replace(Arc::new(known));
+}
+
+/// so4: somebody the agent kept at first and keeps no more is taken again after a restart with
+/// no network, though only a later version of theirs was ever fetched here.
+#[tokio::test(start_paused = true)]
+async fn so4_somebody_the_agent_lets_go_is_kept_whole() {
+    let mut w = World::new().await;
+    let kept = w.kept("alice", "admin/laptop", &["alice", "bob"]).await;
+    let dev = kept.open().await.unwrap();
+    let bob = w.ns("bob");
+    kept.agent().contexts.send_replace(w.contexts(&["alice"]));
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(version(), 2);
+    w.people.get_mut("bob").unwrap().publish();
+    let online = w.publishes("bob").await;
+    dev.service.parts().refresh(&bob).await.unwrap();
+    drop(online);
+    dev.service.close().await.unwrap();
+    drop(dev);
+    let again = kept.open().await.unwrap();
+    let held = again.service.parts().validator.keyring().held(&bob);
+    assert_eq!(held.map(|c| c.version()), Some(2));
 }
 
 /// so5: the agent ends while a value is put: the service ends in order, and started again it has
@@ -291,7 +316,7 @@ async fn the_agents_marks_are_in_force_here() {
     let since = || {
         dev.service
             .parts()
-            .validator()
+            .validator
             .suspect_marks()
             .unwrap()
             .suspected(&key)
@@ -305,10 +330,22 @@ async fn the_agents_marks_are_in_force_here() {
         .await
         .unwrap();
     until(5, async || since() == Some(world::clock())).await;
+
+    // The same mark again, later: what the key signed meanwhile stays suspected.
+    let marked = world::clock();
+    world::hours_pass(1);
+    for (says, then) in [(u64::MAX, marked), (400, 400), (600, 400)] {
+        tx.send(Event::Marks(vec![(key.clone(), says)]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(since(), Some(then), "told {says}");
+    }
 }
 
-/// Nothing is joined that the agent does not carry, and why is said; at most 32 collections of
-/// other people are followed.
+/// Nothing is joined that the agent does not carry, and why is said. As many are followed as the
+/// links can name, one's own among them; started again with one more, that one says why it
+/// waits, and all others are followed by one word to the agent.
 #[tokio::test(start_paused = true)]
 async fn a_collection_the_agent_does_not_carry_is_not_joined() {
     let w = World::new().await;
@@ -318,22 +355,35 @@ async fn a_collection_the_agent_does_not_carry_is_not_joined() {
         pid: Name::root().append([i; 16]),
     };
     let me = dev.device();
-    let refused = Refused {
-        reason: Reason::new(NextStep::FixLocal, 9),
-        why: "no".into(),
-        retry_after_ms: None,
-    };
+    let refused = refused("no");
     *dev.kept.agent().no_carry.lock() = Some(refused.clone());
     let e = dev.service.follow(&theirs(0), &[], &me).await.unwrap_err();
     assert_eq!(e, refused);
     assert!(dev.service.collections().is_empty());
     *dev.kept.agent().no_carry.lock() = None;
-    for i in 0..32 {
-        dev.service.follow(&theirs(i), &[], &me).await.unwrap();
+    let first = dev.create("0", &[]).await.unwrap();
+    for i in 1..FOLLOWED_GROUPS_MAX {
+        dev.create(&i.to_string(), &[]).await.unwrap();
     }
-    let e = dev.service.follow(&theirs(32), &[], &me).await.unwrap_err();
+    let agent = Arc::clone(dev.kept.agent());
+    assert_eq!(agent.carried.lock().0.len(), FOLLOWED_GROUPS_MAX);
+    let e = dev.service.follow(&theirs(0), &[], &me).await.unwrap_err();
     assert!(is(&e, NextStep::FixLocal, 193), "{e}");
-    // One's own are not counted, and one followed already is no other one.
-    dev.create("mine", &[]).await.unwrap();
-    dev.service.follow(&theirs(3), &[], &me).await.unwrap();
+    let e = dev.create("one more", &[]).await.unwrap_err();
+    assert!(is(&e, NextStep::FixLocal, 193), "{e}");
+    // One followed already is no other one.
+    dev.service.follow(&first, &[], &me).await.unwrap();
+
+    let kept = dev.killed().await;
+    let asked = agent.asked.load(Ordering::SeqCst);
+    let again = kept.open().await.unwrap();
+    let all = again.service.collections();
+    assert_eq!(all.len(), FOLLOWED_GROUPS_MAX + 1);
+    let waiting: Vec<&Refused> = all.iter().filter_map(|c| c.waiting.as_ref()).collect();
+    assert!(
+        waiting.len() == 1 && is(waiting[0], NextStep::FixLocal, 193),
+        "{waiting:?}"
+    );
+    let asked = agent.asked.load(Ordering::SeqCst) - asked;
+    assert!(asked <= 2, "all at once, and not {asked} times");
 }

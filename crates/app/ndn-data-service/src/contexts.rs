@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_cert::{CaExchange, CertError, LinkAdoption};
+use ndn_cert::{CaExchange, CertError, ContextRefresh};
 use ndn_notice::Contexts;
 use ndn_object::Net;
 use ndn_packet::encode::DataBuilder;
@@ -19,7 +19,7 @@ use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
 use ndn_security::{Keyring, SignedTrustContext};
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::refusal;
@@ -109,10 +109,15 @@ pub(crate) struct Persons {
     net: Net,
     /// Of the persons the agent keeps.
     agents: Mutex<BTreeMap<Name, Vec<Bytes>>>,
+    /// The first version of everybody the agent told of in this run: without it nobody is taken
+    /// again after a restart.
+    firsts: Mutex<BTreeMap<Name, Bytes>>,
     /// Wanted, and who may have it, the likeliest first.
     wanted: Mutex<BTreeMap<Name, Wanted>>,
     /// Somebody else may have one that is wanted.
     news: Notify,
+    /// Ticks when another version may be held.
+    moved: watch::Sender<u64>,
     stop: CancellationToken,
 }
 
@@ -133,8 +138,10 @@ impl Persons {
             store,
             net,
             agents: Mutex::default(),
+            firsts: Mutex::default(),
             wanted: Mutex::default(),
             news: Notify::new(),
+            moved: watch::Sender::new(0),
             stop,
         });
         persons.told(agents).await;
@@ -156,6 +163,11 @@ impl Persons {
     /// The agent keeps `wires` now.
     pub(crate) async fn told(&self, wires: &[Bytes]) {
         let all = by_person(wires);
+        let firsts = (all.iter()).filter_map(|(person, v)| {
+            let (_, data) = v.get(&1)?;
+            Some((person.clone(), data.raw().clone()))
+        });
+        self.firsts.lock().extend(firsts);
         *self.agents.lock() = (all.iter())
             .map(|(person, v)| {
                 let wires = v.values().map(|(_, data)| data.raw().clone());
@@ -167,19 +179,92 @@ impl Persons {
                 tracing::warn!(%person, why, "a trust context of the agent's is not taken");
             }
         }
+        self.moved.send_modify(|n| *n += 1);
     }
 
-    fn keep(&self, a: &LinkAdoption) {
-        let at = |ctx: &SignedTrustContext| {
+    /// Ticks when another version of somebody's context may be held.
+    pub(crate) fn moved(&self) -> watch::Receiver<u64> {
+        self.moved.subscribe()
+    }
+
+    /// Keep the versions that were just adopted.
+    fn keep<'a>(&self, versions: impl Iterator<Item = (&'a Arc<SignedTrustContext>, &'a Data)>) {
+        let at = |person: &Name, version: u64| {
             record("context")
-                .append_component(NameComponent::generic(ctx.namespace().encode_to_tlv()))
-                .append(ctx.version().to_be_bytes())
+                .append_component(NameComponent::generic(person.encode_to_tlv()))
+                .append(version.to_be_bytes())
         };
-        let steps = a.earlier.iter().map(|s| (&s.context, &s.data));
-        let ops = steps
-            .chain([(&a.context, &a.data)])
-            .map(|(ctx, data)| StoreOp::Insert(at(ctx), data.raw().clone()));
-        self.store.apply(ops.collect());
+        let mut ops = Vec::new();
+        for (ctx, data) in versions {
+            let person = ctx.namespace();
+            // The first version, if the agent had it: before those that rest on it.
+            if ops.is_empty()
+                && let Some(first) = self.firsts.lock().get(person)
+            {
+                ops.push(StoreOp::Insert(at(person, 1), first.clone()));
+            }
+            ops.push(StoreOp::Insert(
+                at(person, ctx.version()),
+                data.raw().clone(),
+            ));
+        }
+        self.store.apply(ops);
+        self.moved.send_modify(|n| *n += 1);
+    }
+
+    /// Hold `person`'s context no more, unless the agent or this service keeps it.
+    pub(crate) async fn forget(&self, person: &Name) {
+        let mut moved = self.moved();
+        while self.of_agent(person) {
+            if moved.changed().await.is_err() {
+                return;
+            }
+        }
+        if self.held(person).is_empty() {
+            self.keyring.forget(person);
+        }
+    }
+
+    /// Whether the agent keeps `person`'s context.
+    pub(crate) fn of_agent(&self, person: &Name) -> bool {
+        self.agents.lock().contains_key(person)
+    }
+
+    /// Returns once `version` of `person`'s context is held, or a newer one.
+    pub(crate) async fn arrived(&self, person: &Name, version: u64) {
+        let mut moved = self.moved();
+        while !self.has(person, Some(version)) {
+            if moved.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The newest version of `person`'s context, as the network gives it now; held from then on,
+    /// unless a newer one is.
+    pub(crate) async fn refresh(&self, person: &Name) -> Result<u64, Refused> {
+        let mut from = From {
+            net: &self.net,
+            holder: None,
+            person,
+        };
+        if self.keyring.held(person).is_none() {
+            let got = ndn_cert::adopt_by_name(&self.keyring, None, &mut from, person, None).await;
+            let a = got.map_err(|e| refusal::not_fresh(person, e))?;
+            let earlier = a.earlier.iter().map(|s| (&s.context, &s.data));
+            self.keep(earlier.chain([(&a.context, &a.data)]));
+            return Ok(a.context.version());
+        }
+        match ndn_cert::refresh_context(&self.keyring, None, &mut from, person).await {
+            Ok(ContextRefresh::Current { version }) => Ok(version),
+            Ok(ContextRefresh::UpstreamOlder { offered, .. }) => Ok(offered),
+            Ok(ContextRefresh::Updated(u)) => {
+                let walked = u.walked.iter().map(|s| (&s.context, &s.data));
+                self.keep(walked.chain([(&u.context, &u.data)]));
+                Ok(u.context.version())
+            }
+            Err(e) => Err(refusal::not_fresh(person, e)),
+        }
     }
 
     /// Whether the version that is wanted of `person`'s context is held.
@@ -197,7 +282,8 @@ impl Persons {
             };
             match ndn_cert::adopt_by_name(&self.keyring, None, &mut from, person, None).await {
                 Ok(a) => {
-                    self.keep(&a);
+                    let earlier = a.earlier.iter().map(|s| (&s.context, &s.data));
+                    self.keep(earlier.chain([(&a.context, &a.data)]));
                     let wanted = (self.wanted.lock().get(person)).and_then(|(v, _)| *v);
                     if self.has(person, wanted) {
                         return;
@@ -246,7 +332,7 @@ impl Contexts for Persons {
             return;
         };
         // Newer versions of those the agent keeps come from there.
-        if self.has(&person, version) || self.agents.lock().contains_key(&person) {
+        if self.has(&person, version) || self.of_agent(&person) {
             return;
         }
         let Some(me) = self.me.upgrade() else {

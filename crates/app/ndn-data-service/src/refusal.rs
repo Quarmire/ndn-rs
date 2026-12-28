@@ -6,6 +6,7 @@ use std::path::Path;
 
 use ndn_packet::Name;
 use ndn_refusal::{NextStep, Reason, Refused};
+use ndn_security::FOLLOWED_GROUPS_MAX;
 
 fn of(class: NextStep, n: u8, why: String) -> Refused {
     Refused {
@@ -25,11 +26,11 @@ pub(crate) fn store_taken(dir: &Path) -> Refused {
     of(NextStep::FixLocal, 192, why)
 }
 
-/// `FixLocal` 193: too many collections of other people.
-pub(crate) fn too_many(most: usize) -> Refused {
+/// `FixLocal` 193: too many collections.
+pub(crate) fn too_many() -> Refused {
     let why = format!(
-        "this device follows {most} collections of other people, the most its links can name; \
-         leave one of them first"
+        "this device keeps {FOLLOWED_GROUPS_MAX} collections up to date, the most its links can \
+         name; leave one of them first, or use another device for this one"
     );
     of(NextStep::FixLocal, 193, why)
 }
@@ -47,6 +48,22 @@ pub(crate) fn store_failed(what: impl Display, e: impl Display) -> Refused {
 pub(crate) fn agent_unfit(why: impl Display) -> Refused {
     let what = "restart the agent; if that does not help, pair this device again";
     of(NextStep::FixLocal, 195, format!("{why}; {what}"))
+}
+
+/// `FixRequest` 193: a private collection has one person.
+pub(crate) fn private() -> Refused {
+    let why = "only you can be in a private collection, so nobody is invited to it; make a \
+               shared one and invite them there";
+    of(NextStep::FixRequest, 193, why.into())
+}
+
+/// `RetryLater` 197: nobody gives a person's trust context as it is now.
+pub(crate) fn not_fresh(person: &Name, e: impl Display) -> Refused {
+    let why = format!(
+        "whom {person} trusts now is not known here ({e}), so nothing that needs it is done; it \
+         is asked again once this device is connected"
+    );
+    of(NextStep::RetryLater, 197, why)
 }
 
 /// `RetryLater` 192: the service has ended, or is about to.

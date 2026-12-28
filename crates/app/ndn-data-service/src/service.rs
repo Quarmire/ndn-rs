@@ -2,19 +2,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::{Access, LocalOpener, PersonKeys, ValidatorPersonKeys};
 use ndn_app::{Node, ServeGuard};
 use ndn_channel::LocalCore;
+use ndn_join::{Code, CodeEntry, Joined, JoinedEntry, Joins, Offer};
 use ndn_notice::{Contexts, Notices, group_of};
 use ndn_object::{HeldAsk, LocalLedger, Net, Objects, Store, held_ask};
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_policy::{ContextRevocations, MarkRevocations, Policy, PolicyId, ValidatorTrust};
 use ndn_refusal::Refused;
-use ndn_security::{CertCache, Certificate, Keyring, SuspectMarks, Validator};
+use ndn_security::{CertCache, Certificate, FOLLOWED_GROUPS_MAX, Keyring, SuspectMarks, Validator};
+use ndn_signer::PacketSigner;
+use ndn_surface::Surfaced;
 use ndn_sync::{DataStore, SvsConfig};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -25,18 +28,19 @@ use crate::agent::{Agent, AgentKeys, Event, Me};
 use crate::alerts::{Alert, Alerts};
 use crate::contexts::Persons;
 use crate::feed::{Changes, Feed, FeedCore};
+use crate::host::{Hosted, Hosting};
 use crate::refusal;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
 
 /// How long one ask of the network is awaited.
-const ASK_FOR: Duration = Duration::from_secs(4);
+pub(crate) const ASK_FOR: Duration = Duration::from_secs(4);
 /// How long the certificate chains the validator walks may be.
 const CHAIN_MAX: usize = 9;
-/// The collections of other people this device follows: what a link's greeting can name.
-pub(crate) const OTHERS_MAX: usize = 32;
 /// How long ending takes at most.
 const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+/// What a private collection's name ends with, behind its root.
+const PRIVATE: &[u8] = b"private";
 
 /// Where the service keeps what it keeps.
 #[derive(Clone, Debug)]
@@ -66,6 +70,7 @@ pub struct Collection {
 pub(crate) struct Timing {
     pub(crate) clock: fn() -> u64,
     pub(crate) svs: SvsConfig,
+    pub(crate) joins: ndn_join::Config,
 }
 
 impl Default for Timing {
@@ -73,6 +78,7 @@ impl Default for Timing {
         Timing {
             clock: SuspectMarks::wall_clock_ms,
             svs: SvsConfig::default(),
+            joins: ndn_join::Config::default(),
         }
     }
 }
@@ -86,17 +92,22 @@ pub struct Service {
 
 pub(crate) struct Parts {
     pub(crate) me: Me,
-    agent: Arc<dyn Agent>,
+    pub(crate) agent: Arc<dyn Agent>,
     ds: Arc<dyn DataStore>,
-    validator: Arc<Validator>,
+    pub(crate) validator: Arc<Validator>,
     marks: Arc<SuspectMarks>,
     clock: fn() -> u64,
-    persons: Arc<Persons>,
+    pub(crate) persons: Arc<Persons>,
+    /// The encryption keys of everybody whose context is held.
+    pub(crate) keys: Arc<dyn PersonKeys>,
     pub(crate) objects: Arc<Objects>,
     pub(crate) policy: Arc<Policy>,
     pub(crate) access: Arc<Access>,
     pub(crate) notices: Arc<Notices>,
-    net: Net,
+    pub(crate) net: Net,
+    signer: Arc<dyn PacketSigner>,
+    joins: OnceLock<Arc<Joins>>,
+    pub(crate) hosted: Hosted,
     feed: Arc<Feed>,
     alerts: Alerts,
     /// The followed collections, and why nothing of one comes or goes.
@@ -109,7 +120,7 @@ pub(crate) struct Parts {
     ended: watch::Sender<Option<Ended>>,
     closing: tokio::sync::Mutex<()>,
     stop: CancellationToken,
-    tasks: TaskTracker,
+    pub(crate) tasks: TaskTracker,
 }
 
 fn keyword(word: &'static str) -> NameComponent {
@@ -248,14 +259,14 @@ impl Service {
             Arc::clone(&policy),
             Arc::clone(&objects),
             Arc::clone(&signer),
-            keys,
+            Arc::clone(&keys),
             Arc::new(opener),
             instance(&ds).await?,
         ));
         let notices = Notices::open(
             Arc::clone(&policy),
             Arc::clone(&objects),
-            signer,
+            Arc::clone(&signer),
             Arc::clone(&validator),
             net.with_sources(Vec::new()),
             agent.connection().await?,
@@ -285,11 +296,15 @@ impl Service {
             marks,
             clock,
             persons,
+            keys,
             objects,
             policy,
             access,
             notices,
             net,
+            signer,
+            joins: OnceLock::new(),
+            hosted: Hosted::default(),
             feed: Feed::new(core),
             followed: Mutex::default(),
             carried: tokio::sync::Mutex::default(),
@@ -301,7 +316,7 @@ impl Service {
             tasks: TaskTracker::new(),
         });
         // From here on something runs, which a refusal must end in order.
-        match parts.begin(contexts, serving.events).await {
+        match parts.begin(contexts, serving.events, timing.joins).await {
             Ok(()) => Ok(Service {
                 parts,
                 _stop: guard,
@@ -320,11 +335,45 @@ impl Service {
 
     /// Follow `p` and fetch `want` of it, first from `by`: the agent carries its group and its
     /// people from then on, and this device's changes are announced to them. `FixLocal` 193 when
-    /// that would be one too many of other people's.
+    /// that would be one too many.
     pub async fn follow(&self, p: &PolicyId, want: &[Name], by: &Name) -> Result<(), Refused> {
         self.parts.follow(p).await?;
         self.parts.notices.want_from(p, want, by);
         Ok(())
+    }
+
+    /// A code that lets one person into `p`, as [`Joins::invite`] makes it. `FixRequest` 193 for
+    /// this person's private collection.
+    pub async fn invite(&self, p: &PolicyId, offer: Offer) -> Result<Code, Refused> {
+        let last = p.pid.components().get(1..).and_then(<[_]>::last);
+        if last.is_some_and(|c| c.value[..] == *PRIVATE) {
+            return Err(refusal::private());
+        }
+        self.parts.joins()?.invite(p, offer).await
+    }
+
+    /// Join by the code another person gave, as [`Joins::join`] does. `FixLocal` 193, before
+    /// anybody is asked, when this device follows as many collections as it can.
+    pub async fn join(&self, code: &str) -> Result<Joined, Refused> {
+        if self.parts.carried.lock().await.0.len() >= FOLLOWED_GROUPS_MAX {
+            return Err(refusal::too_many());
+        }
+        self.parts.joins()?.join(code).await
+    }
+
+    /// The codes of this device whose holders are still told of them.
+    pub fn codes(&self) -> Result<Vec<CodeEntry>, Refused> {
+        Ok(self.parts.joins()?.codes())
+    }
+
+    /// End the code `id`; if somebody is in by it, it counts as used.
+    pub async fn close_code(&self, id: &[u8; 16]) -> Result<(), Refused> {
+        self.parts.joins()?.close_code(id).await
+    }
+
+    /// The collections of others this device was let into, and what each still lacks.
+    pub fn joined(&self) -> Result<Vec<JoinedEntry>, Refused> {
+        Ok(self.parts.joins()?.joined())
     }
 
     /// The collections kept here.
@@ -371,7 +420,8 @@ impl Service {
 }
 
 /// The keys in `now` are suspected, and no other: what the agent says. A time to come would be
-/// refused, and means the clocks differ: then it counts from this moment.
+/// refused, and means the clocks differ: then it counts from this moment. A mark that is there
+/// only ever moves to an earlier time: what the key signed since stays suspected.
 fn mark(
     validator: &Validator,
     marks: &SuspectMarks,
@@ -380,7 +430,7 @@ fn mark(
 ) -> Result<(), Refused> {
     for (key, since) in now {
         let since = (*since).min(clock());
-        if marks.suspected(key) != Some(since) {
+        if marks.suspected(key).is_none_or(|marked| marked > since) {
             validator.suspect(key, since)?;
         }
     }
@@ -393,26 +443,22 @@ fn mark(
 }
 
 impl Parts {
-    #[cfg(test)]
-    pub(crate) fn validator(&self) -> &Arc<Validator> {
-        &self.validator
-    }
-
     /// Answer the network, follow what is held, and begin what runs.
     async fn begin(
         self: &Arc<Self>,
         contexts: watch::Receiver<Arc<Vec<Bytes>>>,
         events: mpsc::Receiver<Event>,
+        joins: ndn_join::Config,
     ) -> Result<(), Refused> {
         self.serve().await?;
         self.serve_lists().await;
-        for p in self.policy.policies() {
-            if let Err(e) = self.follow(&p).await {
-                tracing::warn!(collection = %p.prefix(), why = %e.why, "nothing of it comes or goes");
-                self.followed.lock().insert(p, Some(e));
-            }
-        }
+        self.follow_all(self.policy.policies()).await;
+        self.renew_anchor().await;
         let me = Arc::downgrade(self);
+        let joins = Joins::open(self.for_joins(), joins).await?;
+        let (surface, changes) = (joins.surface(), self.feed.changes());
+        let _ = self.joins.set(joins);
+        self.run(Self::tell_links(me.clone(), surface, changes));
         self.run(Arc::clone(&self.feed).run());
         self.run(Self::watch_changes(me.clone(), self.feed.ticks()));
         self.run(Self::watch_contexts(me.clone(), contexts));
@@ -421,8 +467,37 @@ impl Parts {
         Ok(())
     }
 
+    fn for_joins(self: &Arc<Self>) -> ndn_join::Parts {
+        ndn_join::Parts {
+            policy: Arc::clone(&self.policy),
+            access: Arc::clone(&self.access),
+            objects: Arc::clone(&self.objects),
+            signer: Arc::clone(&self.signer),
+            notices: Arc::clone(&self.notices),
+            validator: Arc::clone(&self.validator),
+            keys: Arc::clone(&self.keys),
+            app: Arc::clone(self.net.node()),
+            records: Arc::clone(&self.ds),
+            host: Arc::new(Hosting(Arc::downgrade(self))),
+            device: self.me.device.clone(),
+            clock: self.clock,
+        }
+    }
+
+    fn joins(&self) -> Result<&Arc<Joins>, Refused> {
+        let running = !self.stop.is_cancelled();
+        (self.joins.get())
+            .filter(|_| running)
+            .ok_or_else(refusal::ended)
+    }
+
+    /// Cancelled once the service ends.
+    pub(crate) fn stopping(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     /// Run `task` until the service stops.
-    fn run(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn run(&self, task: impl Future<Output = ()> + Send + 'static) {
         let stop = self.stop.clone();
         self.tasks.spawn(async move {
             stop.run_until_cancelled(task).await;
@@ -490,23 +565,44 @@ impl Parts {
         }
     }
 
-    async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {
+    /// Follow all of these, asking the agent once. Those that can't be are kept with the reason;
+    /// if there are too many, another person's before one's own.
+    async fn follow_all(&self, mut all: Vec<PolicyId>) {
+        all.sort_by_key(|p| p.owner != self.me.person);
+        let refused = {
+            let mut carried = self.carried.lock().await;
+            let (mut groups, mut persons) = carried.clone();
+            for p in &all {
+                let group = group_of(p);
+                if groups.len() < FOLLOWED_GROUPS_MAX || groups.contains(&group) {
+                    groups.insert(group);
+                    persons.extend(self.people(p).await);
+                }
+            }
+            let done = self.carry(&mut carried, groups, persons).await;
+            done.err()
+        };
+        for p in all {
+            let done = match &refused {
+                Some(e) => Err(e.clone()),
+                None => self.follow(&p).await,
+            };
+            if let Err(e) = done {
+                tracing::warn!(collection = %p.prefix(), why = %e.why, "nothing of it comes or goes");
+                self.followed.lock().insert(p, Some(e));
+            }
+        }
+    }
+
+    pub(crate) async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {
         if self.stop.is_cancelled() {
             return Err(refusal::ended());
         }
         let mut carried = self.carried.lock().await;
         let (mut groups, mut persons) = carried.clone();
         if groups.insert(group_of(p)) {
-            let theirs = |p: &PolicyId| p.owner != self.me.person;
-            let others = {
-                let followed = self.followed.lock();
-                followed
-                    .iter()
-                    .filter(|(p, w)| theirs(p) && w.is_none())
-                    .count()
-            };
-            if theirs(p) && others >= OTHERS_MAX {
-                return Err(refusal::too_many(OTHERS_MAX));
+            if groups.len() > FOLLOWED_GROUPS_MAX {
+                return Err(refusal::too_many());
             }
             persons.extend(self.people(p).await);
             self.carry(&mut carried, groups, persons).await?;
@@ -528,8 +624,15 @@ impl Parts {
         Ok(())
     }
 
+    /// The collections whose changes come and go.
+    pub(crate) fn followed(&self) -> Vec<PolicyId> {
+        let followed = self.followed.lock();
+        let on = followed.iter().filter(|(_, waiting)| waiting.is_none());
+        on.map(|(p, _)| p.clone()).collect()
+    }
+
     /// Everybody in `p` but this person: whose names the forwarder must let through.
-    async fn people(&self, p: &PolicyId) -> BTreeSet<Name> {
+    pub(crate) async fn people(&self, p: &PolicyId) -> BTreeSet<Name> {
         let mut all = BTreeSet::from([p.owner.clone()]);
         all.extend(self.policy.signers(p).into_iter().map(|s| s.person));
         if let Ok(m) = self.policy.members(p).await {
@@ -542,16 +645,12 @@ impl Parts {
         all
     }
 
-    /// Have the agent carry whoever is in the followed collections now.
+    /// Have the agent carry whoever is in the followed collections now, or is about to be.
     async fn carry_people(&self) {
         let mut carried = self.carried.lock().await;
-        let mut persons = BTreeSet::new();
-        let followed: Vec<PolicyId> = {
-            let followed = self.followed.lock();
-            let on = followed.iter().filter(|(_, waiting)| waiting.is_none());
-            on.map(|(p, _)| p.clone()).collect()
-        };
-        for p in &followed {
+        let mut persons = self.hosted.persons.lock().clone();
+        persons.remove(&self.me.person);
+        for p in &self.followed() {
             persons.extend(self.people(p).await);
         }
         if persons == carried.1 {
@@ -573,8 +672,10 @@ impl Parts {
                 me.serve_lists().await;
                 me.carry_people().await;
             }
-            if ticks.changed().await.is_err() {
-                return;
+            let Some(asked) = me.upgrade() else { return };
+            tokio::select! {
+                r = ticks.changed() => if r.is_err() { return },
+                () = asked.hosted.persons_moved.notified() => {}
             }
         }
     }
@@ -601,6 +702,7 @@ impl Parts {
             let now = Arc::clone(&contexts.borrow_and_update());
             let Some(me) = me.upgrade() else { return };
             me.persons.told(&now).await;
+            me.renew_anchor().await;
         }
     }
 
@@ -615,6 +717,26 @@ impl Parts {
             let done = match event {
                 Some(Event::Marks(now)) => mark(&me.validator, &me.marks, me.clock, &now),
                 Some(Event::Chain) => me.renewed().await,
+                Some(Event::Address(at)) => {
+                    *me.hosted.address.lock() = at;
+                    Ok(())
+                }
+                Some(Event::Departed {
+                    from,
+                    folder,
+                    version,
+                    answer,
+                }) => {
+                    let joins = me.joins.get().map(|j| j.surface());
+                    me.run(async move {
+                        let taken = match joins {
+                            Some(j) => j.take_departure(&from, &folder, &version).await,
+                            None => Err(refusal::ended()),
+                        };
+                        let _ = answer.send(taken);
+                    });
+                    Ok(())
+                }
                 None => {
                     if let Err(e) = me.end(Ended::AgentGone).await {
                         tracing::warn!(why = %e.why, "the service ended with the agent, and not in order");
@@ -646,11 +768,15 @@ impl Parts {
         self.guards.lock().clear();
         self.tasks.close();
         let in_order = async {
+            let joins = match self.joins.get() {
+                Some(joins) => joins.close().await,
+                None => Ok(()),
+            };
             self.tasks.wait().await;
             let notices = self.notices.close().await;
             let objects = self.objects.close().await;
             let synced = store::sync(&self.ds).await;
-            notices.and(objects).and(synced)
+            joins.and(notices).and(objects).and(synced)
         };
         let done = tokio::time::timeout(CLOSE_WITHIN, in_order).await;
         self.ended.send_replace(Some(why));

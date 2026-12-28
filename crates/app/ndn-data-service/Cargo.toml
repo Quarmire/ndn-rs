@@ -15,6 +15,9 @@ ndn-access    = { path = "../ndn-access" }
 ndn-object    = { path = "../ndn-object" }
 ndn-notice    = { path = "../ndn-notice" }
 ndn-channel   = { path = "../ndn-channel" }
+ndn-join      = { path = "../ndn-join" }
+ndn-surface   = { path = "../ndn-surface" }
+ndn-pair-code = { workspace = true }
 ndn-signer    = { path = "../../security/ndn-signer" }
 ndn-refusal   = { path = "../../core/ndn-refusal" }
 ndn-security  = { workspace = true }

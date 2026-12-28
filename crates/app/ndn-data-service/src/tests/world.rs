@@ -1,18 +1,23 @@
 //! A world of real persons and devices on one forwarder: each device has a scripted agent that
 //! holds its keys, and a disk that loses what was not synced.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::wire::WRAPPED_LEN;
 use ndn_access::{HeldPersonKeys, PersonOpen};
-use ndn_app::{Connection, EngineAppExt};
+use ndn_app::{Connection, EngineAppExt, Node, ServeGuard};
+use ndn_cert::AnchorLink;
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
+use ndn_join::{Adoption, Anchor};
 use ndn_object::{Draft, KIND_DATA_MIN, ObjectRoot, Oid, Value, VersionName};
+use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Name, NameComponent};
+use ndn_pair_code::{HintCandidate, HintKind, LinkHint};
 use ndn_policy::{PolicyBody, PolicyId};
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::keeper::KeyStore;
@@ -23,12 +28,13 @@ use ndn_security::{
 };
 use ndn_signer::{BoxFuture, LocalSigner, PacketSigner, StreamLedger};
 use ndn_strategy::{ErasedStrategy, MulticastStrategy};
+use ndn_surface::{Entry, Sink, Table};
 use ndn_sync::test_kit::{Disk, Life};
 use ndn_sync::{DataStore, SvsConfig};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::service::Timing;
 use crate::{Agent, Event, Me, Service, Serving};
@@ -38,6 +44,10 @@ static NOW: AtomicU64 = AtomicU64::new(1_000_000);
 
 pub(crate) fn clock() -> u64 {
     NOW.load(Ordering::SeqCst)
+}
+
+pub(crate) fn hours_pass(n: u64) {
+    NOW.fetch_add(n * 3_600_000, Ordering::SeqCst);
 }
 
 #[derive(Clone)]
@@ -78,6 +88,7 @@ pub(crate) struct Person {
     anchor: Certificate,
     enc: Key,
     enc_cert: Bytes,
+    pub(crate) revoked: Vec<Name>,
     /// Every version of the trust context, oldest first.
     pub(crate) contexts: Vec<Bytes>,
 }
@@ -88,23 +99,38 @@ impl Person {
         let ns = self_certifying_name(&root.raw());
         root.name = ns.clone().append("KEY").append("0");
         let anchor = cert(&root.certified(&root).await);
-        let enc = ns
-            .clone()
-            .append_component(NameComponent::keyword(Bytes::from_static(b"enc")));
-        let enc = Key::new(enc.append("KEY").append(format!("{:016x}", 1)));
-        let spki = wrap_x25519(&RecipientKey::from_bytes(enc.seed).public());
-        let name = enc.name.clone().append("NDNCERT").append_version(1);
-        let enc_cert = encode_cert_data(&name, &spki, &root.signer(), 0, u64::MAX).await;
+        let (enc, enc_cert) = Self::encryption_key(&ns, &root, 1).await;
         let mut p = Person {
             ns,
             root,
             anchor,
             enc,
-            enc_cert: enc_cert.unwrap(),
+            enc_cert,
+            revoked: Vec::new(),
             contexts: Vec::new(),
         };
         p.publish();
         p
+    }
+
+    async fn encryption_key(ns: &Name, root: &Key, n: u64) -> (Key, Bytes) {
+        let enc = ns
+            .clone()
+            .append_component(NameComponent::keyword(Bytes::from_static(b"enc")));
+        let enc = Key::new(enc.append("KEY").append(format!("{n:016x}")));
+        let spki = wrap_x25519(&RecipientKey::from_bytes(enc.seed).public());
+        let name = enc.name.clone().append("NDNCERT").append_version(1);
+        let cert = encode_cert_data(&name, &spki, &root.signer(), 0, u64::MAX).await;
+        (enc, cert.unwrap())
+    }
+
+    /// The next version of the trust context names encryption key number `n`.
+    pub(crate) async fn change_key(&mut self, n: u64) {
+        (self.enc, self.enc_cert) = Self::encryption_key(&self.ns, &self.root, n).await;
+    }
+
+    pub(crate) fn enc_key(&self) -> Name {
+        self.enc.name.clone()
     }
 
     /// The next version of the trust context.
@@ -115,10 +141,13 @@ impl Person {
             let rule = format!("{vars}/<**r> => {vars}/{by}");
             schema.add_rule(SchemaRule::parse(&rule).unwrap());
         }
-        let ctx = SignedTrustContext::hierarchical(self.ns.clone())
+        let mut ctx = SignedTrustContext::hierarchical(self.ns.clone())
             .with_version(self.contexts.len() as u64 + 1)
             .schema_authoritative()
             .with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.name.clone());
+        for key in &self.revoked {
+            ctx = ctx.with_revocation(key.clone());
+        }
         assert!(ctx.add_anchor(self.anchor.clone()));
         ctx.set_schema(schema);
         let signed = ctx.sign_into_data(&self.root.signer()).unwrap();
@@ -145,6 +174,17 @@ pub(crate) struct Dev {
     pub(crate) service: Service,
 }
 
+/// How an agent takes people in.
+#[derive(Default)]
+pub(crate) struct Keeps {
+    pub(crate) by_id: BTreeMap<[u8; 16], Name>,
+    pub(crate) void: BTreeSet<[u8; 16]>,
+    /// How long it thinks before it takes somebody in; forever if there is no end.
+    pub(crate) thinks: Option<Duration>,
+    /// So many times it doesn't answer that somebody is let go, though they are.
+    pub(crate) unheard: u32,
+}
+
 /// The agent of one device.
 pub(crate) struct TestAgent {
     me: Me,
@@ -157,6 +197,18 @@ pub(crate) struct TestAgent {
     pub(crate) marks: Mutex<Vec<(Name, u64)>>,
     pub(crate) carried: Mutex<(Vec<Name>, Vec<Name>)>,
     pub(crate) no_carry: Mutex<Option<Refused>>,
+    /// How often it was asked to carry something.
+    pub(crate) asked: AtomicU64,
+    /// Which version of a person's context the network gives: the agent's own answer if nothing
+    /// is said here, and none at all with `offline`.
+    pub(crate) fresh: Mutex<BTreeMap<Name, u64>>,
+    pub(crate) offline: AtomicBool,
+    /// Whom it took in from codes, and what happens to the next ones.
+    pub(crate) keeps: Arc<Mutex<Keeps>>,
+    /// Answers for the links; the next commands it refuses, and the entries it gave them.
+    pub(crate) table: Table,
+    pub(crate) no_links: AtomicU64,
+    pub(crate) entries: Mutex<Vec<Entry>>,
     /// Ends the connections of the program that has the role.
     faces: Mutex<CancellationToken>,
     _dir: tempfile::TempDir,
@@ -167,6 +219,10 @@ impl TestAgent {
     pub(crate) fn dies(&self) {
         self.events.lock().take();
         std::mem::take(&mut *self.faces.lock()).cancel();
+    }
+
+    pub(crate) fn key_name(&self) -> Name {
+        self.me.key.clone()
     }
 }
 
@@ -192,6 +248,15 @@ impl Agent for TestAgent {
                 return Err(no(7, "another program has the role; close it first"));
             }
             let (tx, events) = mpsc::channel(16);
+            let here = HintCandidate {
+                kind: HintKind::Host,
+                addr: ([192, 0, 2, 1], 6363).into(),
+            };
+            let address = LinkHint {
+                key: ndn_security::public_key_digest(&self.key.raw()),
+                candidates: vec![here],
+            };
+            tx.try_send(Event::Address(Some(address))).unwrap();
             *role = Some(tx);
             Ok(Serving {
                 marks: self.marks.lock().clone(),
@@ -222,15 +287,116 @@ impl Agent for TestAgent {
     ) -> BoxFuture<'a, Result<ContentKey, Refused>> {
         self.held.unwrap(t_pub, name, wrapped)
     }
+    fn anchor(&self) -> BoxFuture<'_, Result<Anchor, Refused>> {
+        Box::pin(async move {
+            let of = |wire: &Bytes| {
+                let data = Data::decode(wire.clone()).unwrap();
+                let (ctx, _) = ndn_cert::open_signed_context(&data).unwrap();
+                (*ctx.namespace() == self.me.person).then_some(data)
+            };
+            let own: Vec<Data> = self.contexts.borrow().iter().filter_map(of).collect();
+            let lineage = ndn_cert::shortest_lineage(&own);
+            Ok(Anchor {
+                context: own.last().unwrap().raw().clone(),
+                lineage: lineage.iter().map(|d| d.raw().clone()).collect(),
+            })
+        })
+    }
+    fn adopt<'a>(&'a self, id: [u8; 16], a: &'a Adoption) -> BoxFuture<'a, Result<(), Refused>> {
+        let copy = |d: &Data| Data::decode(d.raw().clone()).unwrap();
+        let link = AnchorLink {
+            namespace: a.link().namespace.clone(),
+            context_data: a.link().context_data.as_ref().map(copy),
+            ..*a.link()
+        };
+        let lineage: Vec<Data> = a.lineage().iter().map(copy).collect();
+        let (keeps, contexts) = (Arc::clone(&self.keeps), self.contexts.clone());
+        // It goes on, whether anybody waits for it or not.
+        let taking = tokio::spawn(async move {
+            let thinks = keeps.lock().thinks;
+            match thinks {
+                Some(t) => tokio::time::sleep(t).await,
+                None => std::future::pending().await,
+            }
+            let keyring = Keyring::new();
+            let taken = ndn_cert::adopt_introduced(&keyring, &link, &lineage, |_| Ok(()));
+            let taken = taken.await.map_err(|e| no(5, &e.to_string()))?;
+            let mut keeps = keeps.lock();
+            if keeps.void.contains(&id) {
+                return Err(no(6, "undone"));
+            }
+            keeps.by_id.insert(id, link.namespace.clone());
+            let earlier = taken.earlier.iter().map(|s| s.data.raw().clone());
+            let mut all = (**contexts.borrow()).clone();
+            all.extend(earlier.chain([taken.data.raw().clone()]));
+            contexts.send_replace(Arc::new(all));
+            Ok(())
+        });
+        Box::pin(async move { taking.await.unwrap() })
+    }
+    fn unadopt(&self, id: [u8; 16]) -> BoxFuture<'_, Result<(), Refused>> {
+        Box::pin(async move {
+            let mut keeps = self.keeps.lock();
+            keeps.by_id.remove(&id);
+            keeps.void.insert(id);
+            if keeps.unheard > 0 {
+                keeps.unheard -= 1;
+                return Err(no(4, "the answer is lost"));
+            }
+            Ok(())
+        })
+    }
+    fn links<'a>(&'a self, command: &'a Bytes) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async move {
+            let left = self.no_links.load(Ordering::SeqCst);
+            if left > 0 {
+                self.no_links.store(left - 1, Ordering::SeqCst);
+                self.table.end();
+                return Err(no(3, "the links did not take it"));
+            }
+            let entries = self.table.apply(command)?;
+            self.entries.lock().extend(entries);
+            Ok(())
+        })
+    }
+    fn reach<'a>(
+        &'a self,
+        _: &'a Name,
+        _: Option<SocketAddr>,
+        _: Duration,
+    ) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn release<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<u64, Refused>> {
+        Box::pin(async move {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(no(8, "nobody answers"));
+            }
+            let said = self.fresh.lock().get(person).copied();
+            let of = |wire: &Bytes| {
+                let data = Data::decode(wire.clone()).unwrap();
+                let (ctx, _) = ndn_cert::open_signed_context(&data).unwrap();
+                (ctx.namespace() == person).then(|| ctx.version())
+            };
+            let kept = self.contexts.borrow().iter().filter_map(of).max();
+            Ok(said.or(kept).unwrap())
+        })
+    }
     fn carry<'a>(
         &'a self,
         groups: &'a [Name],
         persons: &'a [Name],
     ) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             if let Some(e) = self.no_carry.lock().clone() {
                 return Err(e);
             }
+            // As the links do.
+            assert!(groups.len() <= ndn_security::FOLLOWED_GROUPS_MAX);
             for g in groups {
                 let all = Arc::new(MulticastStrategy::new()) as Arc<dyn ErasedStrategy>;
                 self.engine.strategy_table().insert(g, all);
@@ -266,6 +432,41 @@ impl World {
         Arc::new(all.collect())
     }
 
+    /// The network gives `who`'s trust context, and the certificate of their encryption key, as
+    /// they are now, until the guard is dropped. Whoever doesn't ask for a fresh one is told of
+    /// the first version, as a cache does.
+    pub(crate) async fn publishes(&self, who: &str) -> (Node, ServeGuard, DropGuard) {
+        let person = &self.people[who];
+        let all: Vec<Data> = (person.contexts.iter())
+            .chain([&person.enc_cert])
+            .map(|wire| Data::decode(wire.clone()).unwrap())
+            .collect();
+        let newest = person.contexts.len() - 1;
+        let up = CancellationToken::new();
+        let node = Node::from_connection(self.engine.app_face(up.clone()).connection);
+        let pointer = ndn_cert::rdr_metadata_name(&person.ns);
+        let serve = node.serve(person.ns.clone(), move |ask, reply| {
+            let s = ask.selectors();
+            let answer = if *ask.name == pointer {
+                let of = if s.must_be_fresh { newest } else { 0 };
+                let at = all[of].name.encode_to_tlv();
+                Some(DataBuilder::new(pointer.clone(), &at).sign_digest_sha256())
+            } else {
+                let mut found = (all.iter().rev()).filter(|d| {
+                    *d.name == *ask.name || s.can_be_prefix && d.name.has_prefix(&ask.name)
+                });
+                found.next().map(|d| d.raw().clone())
+            };
+            async move {
+                if let Some(wire) = answer {
+                    reply.respond_bytes(wire).await.unwrap();
+                }
+            }
+        });
+        let guard = serve.await.unwrap();
+        (node, guard, up.drop_guard())
+    }
+
     /// The device `at` (`<role>/<device>`) of `who`, whose agent keeps the contexts of `knows`.
     pub(crate) async fn kept(&self, who: &str, at: &str, knows: &[&str]) -> Kept {
         let person = &self.people[who];
@@ -281,6 +482,12 @@ impl World {
         let genesis = Genesis::open_stored(&first).await.unwrap();
         let (ctx, _) = ndn_cert::open_signed_context(&first).unwrap();
         keyring.adopt_genesis(&genesis, Arc::new(ctx)).unwrap();
+        let sink: Sink = Box::new(|_, _, _| Box::pin(async { Ok(()) }));
+        let table = Table::new(device.clone(), person.ns.clone(), clock, sink);
+        let keeps = Keeps {
+            thinks: Some(Duration::ZERO),
+            ..Keeps::default()
+        };
         let agent = TestAgent {
             me: Me {
                 person: person.ns.clone(),
@@ -301,6 +508,13 @@ impl World {
             marks: Mutex::default(),
             carried: Mutex::default(),
             no_carry: Mutex::default(),
+            asked: AtomicU64::new(0),
+            fresh: Mutex::default(),
+            offline: AtomicBool::new(false),
+            keeps: Arc::new(Mutex::new(keeps)),
+            table,
+            no_links: AtomicU64::new(0),
+            entries: Mutex::default(),
             faces: Mutex::default(),
             key,
             _dir: dir,
@@ -343,7 +557,11 @@ impl Kept {
     pub(crate) async fn open_as(&self, life: &Arc<Life>) -> Result<Dev, Refused> {
         let ds: Arc<dyn DataStore> = self.disk.mount(life, false);
         let agent = Arc::clone(&self.agent) as Arc<dyn Agent>;
-        let timing = Timing { clock, svs: svs() };
+        let timing = Timing {
+            clock,
+            svs: svs(),
+            joins: ndn_join::Config::default(),
+        };
         Ok(Dev {
             service: Service::over(ds, agent, timing).await?,
             kept: self.clone(),
@@ -409,6 +627,21 @@ impl Dev {
         me.objects.store().barrier().await?;
         self.service.follow(&p, &[], &self.device()).await?;
         Ok(p)
+    }
+
+    /// `person` may write in `p` from now on.
+    pub(crate) async fn let_write(
+        &self,
+        p: &PolicyId,
+        person: &Name,
+    ) -> Result<VersionName, Refused> {
+        let me = self.service.parts();
+        let (_, mut body) = me.policy.merge_base(p).await?;
+        body.writers.push(person.clone());
+        body.writers.sort();
+        let ledger = me.objects.ledger();
+        let claim = ledger.claim(me.objects.key_digest(), &p.pid, [1; 16]);
+        me.policy.change(&claim.await?, p, body).await
     }
 
     pub(crate) async fn put(

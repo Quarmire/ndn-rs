@@ -1,17 +1,21 @@
 //! What the service needs of the person's agent, which holds the keys, the forwarder and the
 //! links.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::PersonOpen;
 use ndn_access::wire::WRAPPED_LEN;
 use ndn_app::Connection;
+use ndn_join::{Adoption, Anchor};
 use ndn_packet::Name;
+use ndn_pair_code::LinkHint;
 use ndn_refusal::Refused;
 use ndn_security::ContentKey;
 use ndn_signer::{BoxFuture, OpenFuture, PacketSigner};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Whose device this is, and the key it signs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +37,22 @@ pub struct Serving {
 }
 
 /// What the agent tells the service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Event {
     /// Every key marked as suspected now, and since when (ms).
     Marks(Vec<(Name, u64)>),
     /// This device's certificate was renewed: [`Agent::chain`] gives the new one.
     Chain,
+    /// Where other devices reach this one now: told first of all, and whenever it changes.
+    Address(Option<LinkHint>),
+    /// The device `from` says that `version` of the collection of `folder` lets this person go.
+    /// Answered with yes once it is in force here.
+    Departed {
+        from: Name,
+        folder: Name,
+        version: Name,
+        answer: oneshot::Sender<Result<(), Refused>>,
+    },
 }
 
 /// The person's agent.
@@ -71,6 +85,36 @@ pub trait Agent: Send + Sync {
         name: &'a Name,
         wrapped: &'a [u8; WRAPPED_LEN],
     ) -> BoxFuture<'a, Result<ContentKey, Refused>>;
+
+    /// This person as others are shown them.
+    fn anchor(&self) -> BoxFuture<'_, Result<Anchor, Refused>>;
+
+    /// Keep the person of `a`, taken in under `id`, if that wasn't undone; then
+    /// [`contexts`](Self::contexts) has them.
+    fn adopt<'a>(&'a self, id: [u8; 16], a: &'a Adoption) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// Let go whom `id` took in, if nothing else brought them since, and take in nobody under it
+    /// from now on. Yes also for an id never heard of.
+    fn unadopt(&self, id: [u8; 16]) -> BoxFuture<'_, Result<(), Refused>>;
+
+    /// One command to the table that answers for the links (`ndn_surface::Table::apply`).
+    fn links<'a>(&'a self, command: &'a Bytes) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// Until [`release`](Self::release): the names an invitation of `inviter`'s device needs are
+    /// carried, and a link to `at` is up, within `within`.
+    fn reach<'a>(
+        &'a self,
+        inviter: &'a Name,
+        at: Option<SocketAddr>,
+        within: Duration,
+    ) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// End what [`reach`](Self::reach) began.
+    fn release<'a>(&'a self, inviter: &'a Name) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// Fetch `person`'s trust context anew, past the agent's own publisher and every cache, and
+    /// keep it. The version the network gave. Only of a person the agent keeps.
+    fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<u64, Refused>>;
 
     /// Let the forwarder and the links carry these groups and these persons' names: the whole
     /// set, in place of the last one.
