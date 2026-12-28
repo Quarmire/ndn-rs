@@ -393,6 +393,10 @@ struct Pipe {
     /// lowest read of the stream since: what lies before that is told as missed if the `HELLO` was
     /// not the sender's.
     began: Option<(u64, u64)>,
+    /// The sequences, in runs, that checkpoints took which the sender did not sign as standing there: a
+    /// copy may stand where a frame of the sender's was. Each run ends at a frame or a checkpoint of
+    /// the sender's, so there are no more of them than frames nobody proved.
+    stood: Vec<(u64, u64)>,
 }
 
 /// What was given: the first and the last of the messages under their own sequences, and the
@@ -463,7 +467,40 @@ impl Pipe {
             run: Run::Idle,
             nameless: false,
             began: None,
+            stood: Vec::new(),
         }
+    }
+
+    /// A checkpoint whose sender did not say so stands at `seq`.
+    fn stands(&mut self, seq: u64) {
+        match self.stood.last_mut() {
+            Some((_, last)) if *last + 1 == seq => *last = seq,
+            _ => self.stood.push((seq, seq)),
+        }
+    }
+
+    /// Of the frames `record` lists, those that did not come (`settled` did) and that a checkpoint
+    /// stood for: the first of them, and how many sequences they took.
+    fn stood_for(&mut self, record: &Record, settled: &[u64]) -> Option<(u64, u64)> {
+        let mut missing: Option<(u64, u64)> = None;
+        self.stood.retain_mut(|(from, to)| {
+            if *from >= record.hi {
+                return true;
+            }
+            let end = (*to + 1).min(record.hi);
+            let at = record.entries.partition_point(|(seq, _)| seq < from);
+            let mut listed = record.entries[at..].iter().map(|(seq, _)| *seq).peekable();
+            while let Some(seq) = listed.next_if(|seq| *seq < end) {
+                let next = listed.peek().map_or(end, |next| end.min(*next));
+                if settled.binary_search(&seq).is_err() {
+                    let (first, count) = missing.unwrap_or((seq, 0));
+                    missing = Some((first, count + next - seq));
+                }
+            }
+            *from = end;
+            from <= to
+        });
+        missing
     }
 }
 
@@ -1317,6 +1354,10 @@ impl ChannelRx {
         // the sender's again at another: it is counted where the stream is, or where the sender's
         // own signature says it is.
         let next = st.pipe.expected.is_none_or(|next| header.seq0 <= next);
+        let new = st.pipe.expected.is_none_or(|next| header.seq0 == next);
+        if new && hi != Some(header.seq0) && self.mode != ChannelMode::Latest {
+            st.pipe.stands(header.seq0);
+        }
         if next || hi == Some(header.seq0) {
             self.sequence(&mut st.pipe, node.stats, sinks, header, false);
         }
@@ -1364,6 +1405,14 @@ impl ChannelRx {
             .is_some_and(|end| judged.settled.contains(&end));
         self.expose(st, node, sinks, &judged, post);
         self.release(st, node, sinks, &record, &judged, taken.now);
+        if let Some((first, count)) = st.pipe.stood_for(&record, &judged.settled) {
+            stats.gaps.bump();
+            self.tell_lost(sinks, count);
+            if self.mode == ChannelMode::Window {
+                let since = &mut st.pipe.pending_since;
+                *since = Some(since.map_or(first, |since| since.min(first)));
+            }
+        }
         if ends {
             // The `END` the sender said is listed by its own signature: now it ends the session.
             post.end.get_or_insert_with(|| {

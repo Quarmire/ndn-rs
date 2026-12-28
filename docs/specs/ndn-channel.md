@@ -196,7 +196,8 @@ checkpoint is the sender's signed list of what it sent (channel.md §15.2).
   is not given again under its sequence.
 - **F4 What a false frame hid is told as missing** (`Lagged`):
   - in `Reliable` and `Window`, as many as were taken back, unless the checkpoint shows that the
-    sender sent nothing there; and what lies before the first frame read, when a `HELLO` that said the
+    sender sent nothing there; a frame the checkpoint lists, that did not come, and in whose place a
+    copy of an older checkpoint stood; and what lies before the first frame read, when a `HELLO` that said the
     stream begins later was false;
   - in `Latest`, one for each path where a message was dropped as older than the false one, or
     replaced by it.

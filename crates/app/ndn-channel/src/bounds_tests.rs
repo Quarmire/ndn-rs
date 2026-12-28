@@ -554,6 +554,40 @@ async fn a_checkpoint_that_was_overtaken_proves_what_it_lists() {
     assert_eq!(fx.told(), Vec::<String>::new());
 }
 
+/// Whoever relays puts a copy of an old checkpoint in the place of a frame: the next checkpoint lists
+/// that frame, and the reader is told that it is missing. A checkpoint of the sender's own is no gap.
+#[tokio::test(start_paused = true)]
+async fn a_frame_a_copied_checkpoint_stood_for_is_told_as_missing() {
+    for mode in [ChannelMode::Reliable, ChannelMode::Window] {
+        let mut fx = listener(mode).await;
+        let msg = |seq: u64| {
+            fx.ch
+                .data(S, seq, &[bare(1, &seq.to_string().into_bytes())])
+        };
+        let hello = fx.ch.control(1, Control::Hello { seq: 2 });
+        let (two, four, five, seven) = (msg(2), msg(4), msg(5), msg(7));
+        let first = [&hello, &two];
+        fx.take(&[&hello, &two, &fx.ch.checkpoint(3, 1, 3, &first)])
+            .await;
+        assert_eq!(fx.told(), ["/a=2@2"]);
+        fx.deliver_from(&fx.ch.checkpoint(4, 1, 3, &first), HOLDER)
+            .await;
+        // The frame itself is not passed on.
+        fx.take(&[&five, &fx.ch.checkpoint(6, 3, 6, &[&four, &five])])
+            .await;
+        assert_eq!(fx.told(), ["/a=5@5", "lagged 1"], "{mode:?}");
+        // One that comes behind the copy is given and not missing.
+        fx.deliver_from(&fx.ch.checkpoint(7, 1, 3, &first), HOLDER)
+            .await;
+        fx.take(&[&seven, &fx.ch.checkpoint(8, 6, 8, &[&seven])])
+            .await;
+        assert_eq!(fx.told(), ["/a=7@7"], "{mode:?}");
+        let again: Vec<_> = fx.world.hub.take_asks().iter().map(|a| a.since).collect();
+        let window = mode == ChannelMode::Window;
+        assert_eq!(again, if window { vec![Some(4)] } else { vec![] });
+    }
+}
+
 /// A listener that loses most of a fast sender's messages gets its checkpoints all the same, one for
 /// each 1,024 frames sent: what it was given is proven by them and not taken back.
 #[tokio::test(start_paused = true)]
