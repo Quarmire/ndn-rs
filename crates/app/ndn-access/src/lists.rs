@@ -121,8 +121,10 @@ impl Access {
         Ok(())
     }
 
-    /// This person's current key, held on this device (L1, L2; else `RetryLater` 2).
-    pub(crate) async fn own_current(&self) -> Result<PersonEncKey, Refused> {
+    /// This person's current key (L1, L2). `Ok` proves that this device holds the private half of
+    /// the encryption key its person's held context lists, that neither the key nor its
+    /// certificate is revoked there, and that the certificate is valid now; else `RetryLater` 2.
+    pub async fn own_current(&self) -> Result<PersonEncKey, Refused> {
         let me = self.person().clone();
         let k = match self.keys.current(&me).await {
             KeyAnswer::Key(k) => k,
