@@ -385,6 +385,45 @@ async fn nf13_who_gave_a_notice_is_asked_first() {
     }
 }
 
+/// Everybody hears of a new notice at once, so whoever is asked for a copy may have it a moment
+/// later only, and what it names later still: it is asked again soon.
+#[tokio::test(start_paused = true)]
+async fn nf14_a_copy_is_asked_again_soon() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    until("she knows the laptop", LONG, async || {
+        c.notices.devices(&p).contains(&o.device())
+    })
+    .await;
+    w.hub.lose(&n("/bob"));
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    let at = absent(&w.pp.bob, 0..1)[0].get_prefix(5);
+    let v = w.pp.bob.data(at.name().clone(), b"");
+    let full = publish(&w.hub, &v);
+    let wire = bob.write(vec![full.clone()]);
+    let me = w.pp.bob.device();
+    let at = Notice::name_of(&me, &gid_of(&p), 1);
+    w.hub.clear();
+    bob.tell();
+    sleep(Duration::from_millis(150)).await;
+    w.hub.lie(&o.device(), &at, wire);
+    let most = Duration::from_millis(500);
+    until("the notice", most, async || held(&c, &me, &p) == 1).await;
+    let answered = || (c.asked().iter()).any(|a| a.answered && a.name == full);
+    sleep(Duration::from_millis(150)).await;
+    w.hub.lie(&o.device(), &full, v);
+    until("what it names", most, async || answered()).await;
+    // Of a number nobody has a notice for, no more than a few asks.
+    secs(60).await;
+    w.hub.clear();
+    w.hub.shout(&p, &[(me.clone(), 2)]);
+    secs(16).await;
+    let more = c.asked_for(&me);
+    assert!((5..=9).contains(&more), "{more} asks in 16 s");
+}
+
 /// A device tells what it has when a path to the group comes up, and so hears what it missed
 /// at once; however often one comes and goes, once a second at most.
 #[tokio::test(start_paused = true)]

@@ -534,9 +534,8 @@ async fn np5_a_restored_store_gets_its_own_notices_back() {
     let me = b.device();
     let top = numbered(&b, &me, &p);
     assert_eq!(top, 5);
-    let last = vs.last().unwrap().clone();
     until("the phone has it all", LONG, async || {
-        numbered_loosely(&c, &me, &p) == 5 && c.has(last.name())
+        numbered_loosely(&c, &me, &p) == 5 && vs.iter().all(|v| c.has(v.name()))
     })
     .await;
     // One in the middle is nowhere at first.

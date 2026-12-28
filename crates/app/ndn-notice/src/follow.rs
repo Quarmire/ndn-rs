@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::Either;
 use ndn_object::{Value, VersionName, envelope};
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_policy::{Admitted, MayAnnounce, PolicyId, Signer, is_final};
@@ -37,6 +39,13 @@ const ISSUERS_MAX: usize = 4;
 /// The pause after a look that brought nothing, doubling up to the longest.
 const LOOK: Duration = Duration::from_secs(1);
 const LOOK_MAX: Duration = Duration::from_secs(16);
+/// When a copy is asked for once more, after the first ask: everybody hears of news at once, and
+/// who is asked may be fetching it just then, and says nothing.
+const COPY_AGAIN: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_millis(1_750),
+];
 /// Claims kept per group: as many as the sync driver tracks devices.
 const CLAIMS_MAX: usize = crate::PRODUCERS_MAX + 1;
 
@@ -375,6 +384,8 @@ struct Look {
     high: Option<u64>,
     /// Another announcing device, or the device itself, asked for a held copy.
     other: Option<Name>,
+    /// Nothing was looked for in vain yet: the copy may be on its way to `other`.
+    news: bool,
     /// What it lacks came: the next look begins at once.
     over: CancellationToken,
 }
@@ -434,6 +445,7 @@ impl Inner {
                     (!others.is_empty())
                         .then(|| others[c.tries as usize / 2 % others.len()].clone())
                 },
+                news: c.tries == 0,
                 over: c.over.clone(),
                 device,
             };
@@ -473,11 +485,15 @@ impl Inner {
         let gid = crate::wire::gid_of(p);
         // One ask: whether it brought a notice that is accepted, and one that waits for a
         // certificate.
-        let one = |from: Source, seq: u64| {
+        let one = |from: Source, seq: u64, news: bool| {
             let at = Notice::name_of(&look.device, &gid, seq);
             let (i, device) = (self, &look.device);
             async move {
-                let Some(w) = i.brought(p, &from, &at, None).await else {
+                let got = match &from {
+                    Some(h) if news => i.copy_of_news(p, h, &at, None).await,
+                    _ => i.brought(p, &from, &at, None).await,
+                };
+                let Some(w) = got else {
                     return (false, None, false);
                 };
                 match i.accept(p, device, &w, &from).await {
@@ -496,16 +512,16 @@ impl Inner {
                 if own {
                     // Only members have what this device lost.
                     return match look.other.clone() {
-                        Some(h) => vec![one(Some(h), seq).await],
+                        Some(h) => vec![one(Some(h), seq, false).await],
                         None => Vec::new(),
                     };
                 }
-                let first = one(None, seq).await;
+                let first = one(None, seq, false).await;
                 if first.0 || !first.2 {
                     return vec![first];
                 }
                 // Something came that does not count: past the caches, from the device itself.
-                vec![first, one(Some(look.device.clone()), seq).await]
+                vec![first, one(Some(look.device.clone()), seq, false).await]
             }
         };
         let claimed = async {
@@ -516,14 +532,27 @@ impl Inner {
         };
         let copy = async {
             match look.other.clone().filter(|_| !own) {
-                Some(h) => vec![one(Some(h), look.next).await],
+                Some(h) => vec![one(Some(h), look.next, look.news).await],
                 None => Vec::new(),
             }
         };
-        let (a, b, c) = futures::join!(of(look.next), claimed, copy);
+        let names = async {
+            let (mut a, b) = futures::join!(of(look.next), claimed);
+            a.extend(b);
+            a
+        };
+        // Either way is enough: a source that says nothing holds up no notice that came.
+        futures::pin_mut!(names, copy);
+        let (mut came, rest) = match futures::future::select(names, copy).await {
+            Either::Left((a, rest)) => (a, rest.left_future()),
+            Either::Right((a, rest)) => (a, rest.right_future()),
+        };
+        if !came.iter().any(|x| x.0) {
+            came.extend(rest.await);
+        }
         let mut waiting: BTreeMap<Name, (Bytes, Source)> = BTreeMap::new();
         let mut had = false;
-        for (yes, waits, _) in a.into_iter().chain(b).chain(c) {
+        for (yes, waits, _) in came {
             had |= yes;
             waiting.extend(waits);
         }
@@ -564,6 +593,29 @@ impl Inner {
             r = ask => r.ok(),
             () = left.cancelled() => None,
         }
+    }
+
+    /// The held copy of `name`, just heard of, that `holder` gives: asked a few times, as it may
+    /// have it a moment later only. The first ask isn't given up for the next.
+    async fn copy_of_news(
+        &self,
+        p: &PolicyId,
+        holder: &Name,
+        name: &Name,
+        digest: Option<[u8; 32]>,
+    ) -> Option<Bytes> {
+        let from = Some(holder.clone());
+        let asks = [Duration::ZERO].into_iter().chain(COPY_AGAIN).map(|after| {
+            let from = &from;
+            Box::pin(async move {
+                if !after.is_zero() {
+                    rt::sleep(after).await;
+                }
+                self.brought(p, from, name, digest).await.ok_or(())
+            })
+        });
+        let got = futures::future::select_ok(asks).await;
+        got.ok().map(|(w, _)| w)
     }
 
     /// Whether `from` brought the notice `name` of `device`, and it is accepted.
@@ -993,8 +1045,15 @@ impl Inner {
         // What a held version waits for is charged to its writer, who is no device.
         let from = Some(announcer).filter(|d| *d != person);
         let mut round = Round::Again;
-        for source in self.sources_for(p, from, name) {
-            let Some(wire) = self.brought(p, &source, &at, digest).await else {
+        for (turn, source) in (self.sources_for(p, from, name).into_iter()).enumerate() {
+            let got = match &source {
+                // Who gave the notice may still be fetching what it names.
+                Some(h) if turn == 0 && digest.is_some() => {
+                    self.copy_of_news(p, h, &at, digest).await
+                }
+                _ => self.brought(p, &source, &at, digest).await,
+            };
+            let Some(wire) = got else {
                 continue;
             };
             match self.take(p, wire).await {

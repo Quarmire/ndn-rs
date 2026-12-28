@@ -110,15 +110,15 @@ async fn nb2_invented_names_displace_nobody() {
     };
     assert!(kept(&c) <= 65, "{}", kept(&c));
     secs(60).await;
-    // Four looks at once and one at a device known, each at most three asks; none for a name of
+    // Four looks at once and one at a device known, each at most six asks; none for a name of
     // nobody's.
-    assert!(w.hub.most_at_once() <= 15, "{}", w.hub.most_at_once());
+    assert!(w.hub.most_at_once() <= 30, "{}", w.hub.most_at_once());
     let mine = [n("/o"), n("/bob")];
     for a in c.asked() {
         assert!(mine.iter().any(|x| a.name.has_prefix(x)), "{}", a.name);
     }
-    // Four looks of 4 s and three asks each for a minute, whoever's turn it is.
-    assert!(c.asked().len() < 240, "{}", c.asked().len());
+    // Four looks of six asks each every 5.75 s, 13 times in 70 s, whoever's turn it is.
+    assert!(c.asked().len() <= 13 * 4 * 6, "{}", c.asked().len());
     // Bob is heard as ever.
     let v = b.put(&pv, "a", b"1").await;
     let most = Duration::from_secs(20);

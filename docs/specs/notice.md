@@ -105,6 +105,11 @@ TLV ‖ `pid`'s Name TLV)[..16].
   is not accepted, the device's own held copy is asked. A miss pauses the device 1 s, doubling
   to 16 s; only an accepted notice, or a trust context of its person adopted, ends the pause.
   A context ends the look under way too, which may still wait for a source that says nothing.
+  Everybody hears of a notice at once, so who is asked for a copy may still be fetching it, and
+  says nothing: while nothing was looked for in vain, that copy is asked for again after 0.25,
+  0.75 and 1.75 s, the first ask staying open. So is a version a notice names, of the device that
+  gave the notice. The look ends with the copy or with what the names bring, whichever is accepted
+  first.
   Devices not vouched for share 4 looks per group, the one not looked at for longest first.
 - **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
   then its Names; only then is it kept. A second genuine notice at one number is kept too, at
@@ -135,7 +140,7 @@ TLV ‖ `pid`'s Name TLV)[..16].
   as anybody's, and if it says nothing the next is asked after one lifetime of an ask. What the
   host wants because a device told of it (`want_from`: who let this person in, or let them go) is
   asked of that device before all others, heard in the group or not.
-- **Limits** over all groups: 64 looks, of at most 5 asks each, and 64 asks for owed names, at
+- **Limits** over all groups: 64 looks, of at most 8 asks each, and 64 asks for owed names, at
   most 32 of these for one person's notices, persons in turn. No name under `/localhost` or `/localhop` is ever asked.
 
 ## 6. Serving
