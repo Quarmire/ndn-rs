@@ -10,7 +10,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use ndn_notice::Changed;
-use ndn_object::VersionName;
+use ndn_object::{VersionName, envelope};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use tokio::time::Instant;
@@ -56,8 +56,8 @@ impl Disk {
 /// A value that is to be fetched.
 struct Owed {
     size: u64,
-    /// The later it came, the higher, and the sooner it is fetched.
-    turn: u64,
+    /// The later it came, the higher.
+    came: u64,
     next: Instant,
     pause: Duration,
 }
@@ -70,10 +70,23 @@ type Fetched = (At, VersionName, bool);
 struct Values {
     /// Of what stands only: what is replaced before its turn is fetched by nobody.
     owed: BTreeMap<At, HashMap<VersionName, Owed>>,
-    turn: u64,
+    came: u64,
     running: HashMap<VersionName, u64>,
+    /// How many were begun, and which was the last of each collection and of each person in it.
+    begun: u64,
+    last: HashMap<PolicyId, u64>,
+    last_of: HashMap<(PolicyId, Name), u64>,
     /// The disk had no room, and a person was told.
     low: bool,
+}
+
+/// What comes of looking for something to fetch.
+#[derive(Default)]
+struct Begun {
+    /// When there may be more to do, unless something moves before.
+    again: Option<Instant>,
+    /// The disk has no room since now, and how many octets are free.
+    low: Option<Option<u64>>,
 }
 
 impl Parts {
@@ -87,7 +100,14 @@ impl Parts {
                 let Some(me) = me.upgrade() else { return };
                 ticks.borrow_and_update();
                 values.see(&me, changes.take()).await;
-                values.begin(&me, &mut fetches)
+                let begun = values.begin(&me, &mut fetches);
+                if let Some(free) = begun.low {
+                    let most = me.most_values().await;
+                    let most = most.as_ref().map(|((p, who), n)| (who, p.prefix(), *n));
+                    let most = most.as_ref().map(|(who, p, n)| (*who, p, *n));
+                    me.alerts.disk_low(free, most);
+                }
+                begun.again
             };
             let due = async {
                 match due {
@@ -101,6 +121,29 @@ impl Parts {
                 () = due => {}
             }
         }
+    }
+}
+
+impl Parts {
+    /// Of which other person's values there is most here, by collection, and how many octets.
+    async fn most_values(&self) -> Option<((PolicyId, Name), u64)> {
+        let mut of: HashMap<(PolicyId, Name), u64> = HashMap::new();
+        for p in self.policy.policies() {
+            let held = self.policy.held_data(&p).await.unwrap_or_default();
+            for (i, v) in held.iter().enumerate() {
+                if v.writer() != self.me.person
+                    && let Ok(Some(wire)) = self.objects.store().fetch(v.name())
+                    && let Ok(Some((size, _))) = envelope(&wire).map(|e| e.blob)
+                    && let Ok(None) = self.objects.lacks(v)
+                {
+                    *of.entry((p.clone(), v.writer())).or_default() += size;
+                }
+                if i % BREATH == BREATH - 1 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        of.into_iter().max_by_key(|(_, octets)| *octets)
     }
 }
 
@@ -161,10 +204,10 @@ impl Values {
             }
             match me.objects.lacks(&v) {
                 Ok(Some(size)) if size <= BY_ITSELF_MAX => {
-                    self.turn += 1;
+                    self.came += 1;
                     let owed = Owed {
                         size,
-                        turn: self.turn,
+                        came: self.came,
                         next: Instant::now(),
                         pause: PAUSE,
                     };
@@ -179,44 +222,61 @@ impl Values {
         }
     }
 
-    /// Fetch what is next. When there may be more to do, unless something moves before.
+    /// The value whose turn it is at `now`: of the collection that had one longest ago, of the
+    /// person in it who had one longest ago, the one that came last.
+    fn next(&self, now: Instant) -> Option<(At, VersionName, u64)> {
+        type Turn = (u64, u64, std::cmp::Reverse<u64>);
+        let mut best: Option<(Turn, &At, &VersionName, u64)> = None;
+        for (at, of) in &self.owed {
+            for (v, o) in of {
+                if o.next > now || self.running.contains_key(v) {
+                    continue;
+                }
+                let writer = (at.0.clone(), v.writer());
+                let last = self.last.get(&at.0).copied().unwrap_or(0);
+                let last_of = self.last_of.get(&writer).copied().unwrap_or(0);
+                let turn = (last, last_of, std::cmp::Reverse(o.came));
+                if best.as_ref().is_none_or(|(first, ..)| turn < *first) {
+                    best = Some((turn, at, v, o.size));
+                }
+            }
+        }
+        best.map(|(_, at, v, size)| (at.clone(), v.clone(), size))
+    }
+
+    /// `v` is fetched from now on: that was a turn of its collection's and its writer's.
+    fn takes(&mut self, at: &At, v: &VersionName, size: u64) {
+        self.begun += 1;
+        self.last.insert(at.0.clone(), self.begun);
+        self.last_of.insert((at.0.clone(), v.writer()), self.begun);
+        self.running.insert(v.clone(), size);
+    }
+
+    /// Fetch what is next.
     fn begin(
         &mut self,
         me: &Parts,
         fetches: &mut FuturesUnordered<BoxFuture<'static, Fetched>>,
-    ) -> Option<Instant> {
+    ) -> Begun {
         let now = Instant::now();
-        let mut waiting = Vec::new();
-        for (at, of) in &self.owed {
-            let of = of.iter().filter(|(v, _)| !self.running.contains_key(*v));
-            waiting.extend(of.map(|(v, o)| (o.turn, o.next, o.size, at, v)));
-        }
-        let later = waiting.iter().map(|w| w.1).filter(|t| *t > now).min();
-        waiting.retain(|w| w.1 <= now);
-        waiting.sort_unstable_by_key(|w| std::cmp::Reverse(w.0));
-        // Whether there is room again is to be seen, though nothing waits any more.
-        if self.low && waiting.is_empty() && me.disk.room(0).is_ok() {
-            self.low = false;
-            me.alerts.disk_has_room();
-        }
-        for (_, _, size, at, v) in waiting {
-            if self.running.len() >= AT_ONCE {
-                break;
-            }
+        let mut begun = Begun::default();
+        let mut waits = false;
+        while self.running.len() < AT_ONCE
+            && let Some((at, v, size)) = self.next(now)
+        {
+            waits = true;
             let more = self.running.values().sum::<u64>() + size;
             if let Err(free) = me.disk.room(more) {
-                if !self.low {
-                    self.low = true;
-                    me.alerts.disk_low(free);
+                if !std::mem::replace(&mut self.low, true) {
+                    begun.low = Some(free);
                 }
                 break;
             }
             if std::mem::take(&mut self.low) {
                 me.alerts.disk_has_room();
             }
-            self.running.insert(v.clone(), size);
+            self.takes(&at, &v, size);
             let (objects, net) = (Arc::clone(&me.objects), me.notices.net(&at.0));
-            let (at, v) = (at.clone(), v.clone());
             fetches.push(Box::pin(async move {
                 let got = objects.value(&v, Some(&net)).await;
                 if let Err(e) = &got {
@@ -225,8 +285,16 @@ impl Values {
                 (at, v, got.is_ok())
             }));
         }
+        // Whether there is room again is to be seen, though nothing waits any more.
+        if self.low && !waits && me.disk.room(0).is_ok() {
+            self.low = false;
+            me.alerts.disk_has_room();
+        }
+        let all = self.owed.values().flat_map(HashMap::values);
+        let later = all.map(|o| o.next).filter(|t| *t > now).min();
         let look = self.low.then(|| now + LOOK);
-        later.into_iter().chain(look).min()
+        begun.again = later.into_iter().chain(look).min();
+        begun
     }
 
     fn done(&mut self, (at, v, got): Fetched) {
@@ -243,5 +311,56 @@ impl Values {
             owed.next = Instant::now() + owed.pause;
             owed.pause = (owed.pause * 2).min(PAUSE_MAX);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use ndn_packet::NameComponent;
+
+    use super::*;
+
+    /// A collection many write in has every second turn beside one of a single writer's, and in
+    /// it each of them has theirs.
+    #[tokio::test]
+    async fn collections_take_turns_and_then_who_writes_there() {
+        let of = |o: &str| PolicyId {
+            owner: o.parse().unwrap(),
+            pid: "/x".parse().unwrap(),
+        };
+        let (many, one) = (of("/m"), of("/o"));
+        let mut values = Values::default();
+        for (p, writer, n) in [
+            (&many, "a", 2),
+            (&many, "b", 9),
+            (&many, "c", 1),
+            (&one, "d", 3),
+        ] {
+            for i in 0..n {
+                let word = NameComponent::keyword(Bytes::from_static(b"obj"));
+                let digest = NameComponent::new(162, Bytes::from(vec![i; 32]));
+                let at = Name::root().append(writer).append_component(word);
+                let at = at.append([i; 16]).append_component(digest);
+                let v = VersionName::parse(at).unwrap();
+                values.came += 1;
+                let owed = Owed {
+                    size: 1,
+                    came: values.came,
+                    next: Instant::now(),
+                    pause: PAUSE,
+                };
+                let of = values.owed.entry((p.clone(), v.pid())).or_default();
+                of.insert(v, owed);
+            }
+        }
+        let mut turns = Vec::new();
+        for _ in 0..8 {
+            let (at, v, size) = values.next(Instant::now()).unwrap();
+            values.takes(&at, &v, size);
+            turns.push(v.writer().to_string());
+        }
+        // The newest of all first, then each in turn.
+        assert_eq!(turns.join(""), "/d/c/d/b/d/a/b/a");
     }
 }

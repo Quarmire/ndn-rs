@@ -130,6 +130,49 @@ async fn va3_a_full_disk_fetches_only_what_is_read() {
     assert!(!whole(&alice, &old), "replaced");
 }
 
+/// va6: a member who writes much holds up nobody else's values, neither in that collection nor
+/// in another; and once the disk is full, the person hears who filled it.
+#[tokio::test(start_paused = true)]
+async fn va6_one_who_writes_much_holds_up_nobody() {
+    let w = World::new().await;
+    let (alice, bob, p) = shared(&w).await;
+    let carol = w.device("carol", "member/phone", EVERYBODY).await;
+    let q = alice.create("other", &[w.ns("carol")]).await.unwrap();
+    alice.let_write(&p, &w.ns("carol")).await.unwrap();
+    for c in [&p, &q] {
+        let want = heads(&alice, c).await;
+        let done = carol.service.follow(c, &want, &alice.device()).await;
+        done.unwrap();
+        until(60, async || heads(&carol, c).await == want).await;
+    }
+    alice.kept.leaves(0);
+    let a_mib = |c: char| long(MIB, c);
+    let hers = carol.put(&p, "/c", &[], &a_mib('c')).await.unwrap();
+    let elsewhere = carol.put(&q, "/c", &[], &a_mib('d')).await.unwrap();
+    until(60, async || here(&alice, &hers) && here(&alice, &elsewhere)).await;
+    let mut his = Vec::new();
+    for i in 0..8 {
+        let letter = char::from(b'k' + i);
+        let v = bob.put(&p, &format!("/{i}"), &[], &a_mib(letter)).await;
+        his.push(v.unwrap());
+    }
+    until(60, async || his.iter().all(|v| here(&alice, v))).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+
+    // Room for five.
+    alice.kept.leaves(11 * MIB as u64 / 2);
+    let of_his = || his.iter().filter(|v| whole(&alice, v)).count();
+    until(120, async || of_his() == 3).await;
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    assert!(whole(&alice, &hers) && whole(&alice, &elsewhere));
+    assert_eq!(of_his(), 3);
+    assert!(whole(&alice, &his[7]), "the newest of his");
+    let (told, _) = alice.service.alerts();
+    let low = told.iter().find(|a| a.what == What::DiskLow).unwrap();
+    let who = [w.ns("bob").to_string(), p.prefix().to_string()];
+    assert!(who.iter().all(|x| low.why.contains(x)), "{}", low.why);
+}
+
 /// va4: what was left out comes also after a restart, with no new notice.
 #[tokio::test(start_paused = true)]
 async fn va4_what_was_left_out_comes_after_a_restart() {

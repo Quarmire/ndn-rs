@@ -154,7 +154,9 @@ notices fetch only those of policies and lists.
   value of each version that **stands** and isn't here whole, if it has at most **4 MiB**: so it
   can be read offline, and there is a second copy when a device is lost. A longer one comes when
   somebody reads it (`Core::value`).
-- Two at once, the one that came last first; one replaced before its turn is dropped. A fetch that
+- Two at once. The collections take turns, and in each the people who wrote there; of one person's
+  in one collection the one that came last is first. So nobody's many values hold up another's.
+  One replaced before its turn is dropped. A fetch that
   fails is made again after 5 s, doubling to 600 s, and within 5 s after anything of that
   collection came: somebody is there. What is missing is looked for in the store at the start and
   at each change, so a restart loses nothing and no new notice is needed.
@@ -162,8 +164,9 @@ notices fetch only those of policies and lists.
   isn't fetched again.
 - **The disk.** While less would be free than `Config::keep_free`, or the larger of 2 GiB and a
   twentieth of the disk, or while that can't be told, none is fetched, and the alert `DiskLow` is
-  given once until there is room; it is looked at again every 60 s. What is written here and what
-  somebody reads isn't held to it.
+  given once until there is room; it is looked at again every 60 s. It says whose values take most
+  of the room, and in which collection, so that they can be let go: there is no budget for one
+  writer. What is written here and what somebody reads isn't held to it.
 
 ## 7b. Another program's data core
 
@@ -278,7 +281,7 @@ and let every other record pass.
 | `a_code_lets_somebody_in_and_the_links_hear_of_it` | joining, and commands that get lost |
 | `a_departure_is_told_again_when_the_links_lost_it` | join.md SL3a |
 | `what_the_links_held_back_is_asked_for_at_once` | §6a: `Notices::ways_changed` |
-| `va1`–`va5` | H11: offline, too long, a full disk, a restart, sealed |
+| `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
 | `cl3b` | K2: a revocation in a new trust context |
 | `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |

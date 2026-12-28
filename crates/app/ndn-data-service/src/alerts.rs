@@ -112,15 +112,23 @@ impl Alerts {
         ));
     }
 
-    /// `free`: how many octets are; `None` when that can't be told.
-    pub(crate) fn disk_low(&self, free: Option<u64>) {
+    /// `free`: how many octets are; `None` when that can't be told. `most`: who else's values
+    /// take most of the room, in which collection, and how much.
+    pub(crate) fn disk_low(&self, free: Option<u64>, most: Option<(&Name, &Name, u64)>) {
         let left = match free {
             Some(free) => format!("has only {} MiB left", free >> 20),
             None => "does not say how much room is left".into(),
         };
+        let most = most.map_or(String::new(), |(person, collection, octets)| {
+            format!(
+                ". {person} takes most of the room your collections do, {} MiB in {collection}: \
+                 if that is not wanted, let them go or leave it",
+                octets >> 20
+            )
+        });
         let why = format!(
             "the disk {left}: longer contents of your collections come to this device only when \
-             you open them, and can't be opened here offline; make room on the disk"
+             you open them, and can't be opened here offline; make room on the disk{most}"
         );
         let what = What::DiskLow;
         self.told(Alert { what, why });
