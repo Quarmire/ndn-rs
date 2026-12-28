@@ -249,8 +249,8 @@ too.
   is told `Lagged` (channel.md §14.4). `Latest` drops the oldest path and says so.
 - **G8** Somebody who may no longer read is told `KeptEnded`, and the stream ends.
 - **G8a The connection ends** when either of its readers gives nothing more: the forwarder stopped, was
-  killed, or closed the face. Then, once: every stream gives what is queued (one that never got its
-  first value gives nothing), says `KeptEnded` with `RetryLater` 134, and ends; `emit`, `get` and
+  killed, or closed the face. Then, once: every stream gives what is kept and can be read now, and
+  the messages that are queued, says `KeptEnded` with `RetryLater` 134, and ends; `emit`, `get` and
   `value` are refused with it, waiting ones too; channels and sessions go, and their keys. Nothing is
   sent, so listeners hear no end: the session runs out, and what was not proven yet is taken back. A
   program opens a new connection and new channels, and is a new sender.

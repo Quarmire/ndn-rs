@@ -645,14 +645,26 @@ impl Items {
         self.reader.sizes()
     }
 
-    /// The channels are over and nothing is left to give: what the stream says last.
-    fn end(&mut self) -> Option<Result<Got, Notice>> {
+    /// Whether the connection ended: what is kept is here still, and is given first.
+    fn has_lost_it(&self) -> bool {
+        self.sink.is_closed() && self.hub.ended() == Some(Over::ConnectionEnded)
+    }
+
+    /// No message is left and none comes: what is kept, then what the stream says last.
+    fn end(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Got, Notice>>> {
+        let lost = self.has_lost_it();
+        if lost {
+            let kept = self.poll_kept(cx);
+            if kept.is_ready() || self.reading.is_some() {
+                return kept;
+            }
+        }
         self.over = true;
-        (self.hub.ended() == Some(Over::ConnectionEnded)).then(|| {
+        Poll::Ready(lost.then(|| {
             Err(Notice::KeptEnded {
                 why: Over::ConnectionEnded.refusal(),
             })
-        })
+        }))
     }
 
     /// Nothing more is taken for this stream.
@@ -695,12 +707,12 @@ impl Stream for Items {
                 this.turn = true;
                 return first;
             }
-            if !this.reader.has_begun() {
-                // Messages wait until what was kept is given; closing ends the wait.
-                return if this.sink.is_closed() {
-                    Poll::Ready(this.end())
-                } else {
-                    Poll::Pending
+            // Messages wait until what was kept is given. Closing ends the wait; when the connection
+            // ended, what cannot be read now never is, and holds up no message.
+            if !this.reader.has_begun() && (!this.has_lost_it() || this.reading.is_some()) {
+                return match this.sink.is_closed() && !this.has_lost_it() {
+                    true => this.end(cx),
+                    false => Poll::Pending,
                 };
             }
         }
@@ -713,7 +725,7 @@ impl Stream for Items {
         }
         match this.poll_live(cx) {
             Poll::Ready(Some(item)) => Poll::Ready(Some(item.map(Got::Live))),
-            Poll::Ready(None) => Poll::Ready(this.end()),
+            Poll::Ready(None) => this.end(cx),
             // The waker is registered: what changes after this look wakes it.
             Poll::Pending => this.poll_kept(cx),
         }

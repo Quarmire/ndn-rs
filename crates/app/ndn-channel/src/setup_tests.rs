@@ -1592,6 +1592,44 @@ async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused
     ended_by_the_connection(live.emit(&n("/a"), x(), Mode::Latest).await);
 }
 
+/// A stream that has not begun when the connection ends gives what is kept, though its value takes a
+/// moment, and what was queued behind it.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_has_not_begun_gives_what_it_has_when_the_connection_ends() {
+    let me = alice();
+    let peer = Peer::open(&me, &[&me], &[], &Signatures::default()).await;
+    peer.core.put(&policy(), "/kept", 1, "value");
+    let mut items = peer.live.get(everything()).await.unwrap();
+    peer.live.emit(&n("/a"), x(), Mode::Reliable).await.unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *peer.core.opens.lock() = Some(Arc::clone(&gate));
+    assert!(told(&mut items).is_empty());
+    peer.conn.end();
+    after(1).await;
+    assert!(told(&mut items).is_empty(), "the value is being read");
+    gate.add_permits(1);
+    let said = told(&mut items);
+    assert_eq!(said[0], "/kept holds value");
+    assert!(said[1].starts_with("/a=x@"), "{said:?}");
+    assert_eq!(said[2..], ["kept ended 134", "over"]);
+}
+
+/// So does one whose collection is on hold: nothing is kept that it may be given.
+#[tokio::test(start_paused = true)]
+async fn a_stream_on_hold_gives_the_messages_when_the_connection_ends() {
+    let me = alice();
+    let peer = Peer::open(&me, &[&me], &[], &Signatures::default()).await;
+    peer.live.emit(&n("/a"), x(), Mode::Reliable).await.unwrap();
+    peer.core.hold(&policy(), true);
+    let mut items = peer.live.get(everything()).await.unwrap();
+    peer.live.emit(&n("/a"), x(), Mode::Reliable).await.unwrap();
+    peer.conn.end();
+    after(1).await;
+    let said = told(&mut items);
+    assert!(said[0].starts_with("/a=x@"), "{said:?}");
+    assert_eq!(said[1..], ["kept ended 134", "over"]);
+}
+
 /// Who waits when the connection ends does not wait on: an emission for room, a `get` for the
 /// forwarder, a stream for its first value.
 #[tokio::test(start_paused = true)]
