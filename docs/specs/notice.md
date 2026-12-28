@@ -138,8 +138,8 @@ TLV ‖ `pid`'s Name TLV)[..16].
 
 `Notices::answer` answers under `/<D>/32=ntc` (own notices, announced ones only) and
 `/<D>/32=held` (held copies, [object.md](object.md)): notices, versions, their pieces, and the
-certificates and trust contexts of whoever signed a version, all of collections this device has
-announced in. For anything else it is silent, so nobody learns who only reads.
+certificates and trust contexts of whoever signed a version, its own person's among them, all of
+collections this device has announced in. For anything else it is silent, so nobody learns who only reads.
 
 ## 7. What the host sees
 

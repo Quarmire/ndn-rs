@@ -290,6 +290,34 @@ async fn nf12_what_a_device_told_of_is_asked_of_it() {
     .await;
 }
 
+/// A writer's own device gives their trust context, which nobody else may have yet; a reader
+/// gives none.
+#[tokio::test(start_paused = true)]
+async fn nf13_a_writer_s_device_gives_its_own_context() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let (b, c) = (w.device(&w.pp.bob).await, w.device(&w.pp.carol).await);
+    follows(&b, &p, &pv).await;
+    follows(&c, &p, &pv).await;
+    let gives = |d: &Dev| {
+        let person = d.key.person();
+        let word = NameComponent::keyword(Bytes::from_static(b"trust-context"));
+        let of = person.clone().append_component(word);
+        let i = InterestBuilder::new(copy_ask(&d.device(), &of)).build();
+        let got = d.notices.answer(&Interest::decode(i).unwrap())?;
+        assert_eq!(
+            Data::decode(got).unwrap().content(),
+            Some(&context_packet(&person))
+        );
+        Some(())
+    };
+    assert_eq!(gives(&b), None, "Bob told nothing here yet");
+    b.put(&pv, "mine", b"m").await;
+    b.notices.announced(&p).await.unwrap();
+    assert_eq!(gives(&b), Some(()));
+    assert_eq!(gives(&c), None, "a reader");
+}
+
 /// A device tells what it has when a path to the group comes up, and so hears what it missed
 /// at once; however often one comes and goes, once a second at most.
 #[tokio::test(start_paused = true)]

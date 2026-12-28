@@ -667,6 +667,13 @@ impl Connection for SyncFace {
     }
 }
 
+/// The packet that carries `person`'s trust context.
+pub(crate) fn context_packet(person: &Name) -> Bytes {
+    let of = NameComponent::keyword(Bytes::from_static(b"trust-context"));
+    let name = person.clone().append_component(of).append_version(1);
+    DataBuilder::new(name, b"context").sign_digest_sha256()
+}
+
 /// The host's part with contexts: what it was asked for, and what it gives.
 #[derive(Default)]
 pub(crate) struct Host {
@@ -677,8 +684,8 @@ impl Contexts for Host {
     fn want(&self, name: &Name, sources: Vec<Name>) {
         self.wants.lock().push((name.clone(), sources));
     }
-    fn held(&self, _: &Name) -> Vec<Bytes> {
-        Vec::new()
+    fn held(&self, person: &Name) -> Vec<Bytes> {
+        vec![context_packet(person)]
     }
 }
 

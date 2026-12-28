@@ -156,6 +156,7 @@ impl Inner {
         let of: HashSet<Name> = (self.kept.lock().iter())
             .filter_map(|c| self.validator.keyring().held_for(c))
             .map(|x| x.namespace().clone())
+            .chain([self.person.clone()])
             .collect();
         for person in of {
             self.keep_context(&person);
@@ -170,7 +171,8 @@ impl Inner {
         Ok(())
     }
 
-    /// Keep this device's certificates and their issuers', for others to have from it.
+    /// Keep this device's certificates, their issuers' and its person's trust context, for
+    /// others to have from it: at first nobody else may have them.
     pub(crate) fn keep_own_certificates(&self) -> Result<(), Refused> {
         let cache = self.validator.cert_cache();
         let mut next = cache.all(&self.me.key);
@@ -183,6 +185,7 @@ impl Inner {
                 }
             }
         }
+        self.keep_context(&self.person);
         Ok(())
     }
 
