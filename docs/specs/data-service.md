@@ -280,6 +280,7 @@ and let every other record pass.
 | `what_the_links_held_back_is_asked_for_at_once` | §6a: `Notices::ways_changed` |
 | `va1`–`va5` | H11: offline, too long, a full disk, a restart, sealed |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
+| `cl3b` | K2: a revocation in a new trust context |
 | `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
 | `what_is_told_and_not_read_has_an_end` | K5 |
 

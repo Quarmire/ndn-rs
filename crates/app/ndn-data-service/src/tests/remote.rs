@@ -287,6 +287,37 @@ async fn cl3_who_stands_is_told() {
     }
 }
 
+/// cl3: the same for a key its own person revoked, which only their new trust context says.
+#[tokio::test(start_paused = true)]
+async fn cl3b_a_key_revoked_by_its_person_stands_no_more() {
+    let mut w = World::new().await;
+    let (alice, bob, p) = shared(&w).await;
+    let v = bob.put(&p, "/b", &[], "of bob").await.unwrap();
+    until(30, async || !alice.stands(&p, "/b").await.is_empty()).await;
+    let far = remote(&alice, None).await;
+    let mut moved = far.moved();
+    let signer = far.authenticate(&packet(&alice, &v), &[]).await.unwrap();
+    let epoch = far.epoch_of(&p);
+    far.may_read(&p).await.unwrap();
+    let before = epoch();
+    assert!(far.stands(&signer).is_ok());
+
+    let person = w.people.get_mut("bob").unwrap();
+    person.revoked.push(signer.key.clone());
+    person.publish();
+    let agent = alice.kept.agent();
+    agent.contexts.send_replace(w.contexts(EVERYBODY));
+    let told = async {
+        while far.stands(&signer).is_ok() {
+            moved.changed().await.unwrap();
+        }
+    };
+    let within = tokio::time::timeout(Duration::from_secs(1), told).await;
+    within.unwrap();
+    far.may_read(&p).await.unwrap();
+    assert!(epoch() > before, "nothing more is believed by what was");
+}
+
 /// cl16: a program that asks for a value larger than its room and reads nothing loses its
 /// session after 10 s, and the next one's large value comes.
 #[tokio::test(start_paused = true)]
