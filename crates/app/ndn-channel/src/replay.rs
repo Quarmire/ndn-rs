@@ -10,7 +10,10 @@
 //!
 //! The window follows what authenticated, and a holder of the channel key can authenticate a
 //! frame at any `seq0` (within [`SEQ_JUMP_MAX`] of the highest): one such frame moves `highest`
-//! past every genuine frame still to come, and the silence rule ends the session at 3 s.
+//! past every genuine frame still to come, and the silence rule ends the session at 3 s. A
+//! checkpoint is judged by its own signature and by no silence, so it does not move the window: one
+//! of the sender's, sealed again far ahead, would silence it for good. A copy of it is read again,
+//! which changes nothing and is metered.
 //!
 //! No clock is read.
 
@@ -124,6 +127,13 @@ impl ReplayWindow {
         }
         self.set(seq0);
         Replay::Fresh
+    }
+
+    /// [`Self::mark`] for a frame that does not move the window: one above it is not remembered.
+    pub(crate) fn mark_within(&mut self, seq0: u64) {
+        if self.highest.is_some_and(|highest| seq0 <= highest) {
+            self.mark(seq0);
+        }
     }
 
     fn bit(&self, seq: u64) -> bool {

@@ -12,7 +12,7 @@ use crate::api::Mode;
 use crate::carrier_kit::LinkConfig;
 use crate::kit::*;
 use crate::message::OutMessage;
-use crate::rx::{Delivery, Dropped, RxStats};
+use crate::rx::{Delivery, RxStats};
 use crate::wire::ChannelMode;
 
 const MIB: usize = 1 << 20;
@@ -305,7 +305,7 @@ async fn a_fragment_in_a_datagram_is_refused() {
     let plain = opened.plaintext().to_vec();
     let datagram = fx.ch.sealed(SideKind::Data, SideClass::Datagram, 1, &plain);
     let done = fx.deliver(&datagram).await;
-    assert_eq!(done, Delivery::Dropped(Dropped::Malformed));
+    assert!(matches!(done, Delivery::Ended(_)), "{done:?}");
 }
 
 /// What a process puts together and has not read is bounded: past the bound a message is refused

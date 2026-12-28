@@ -287,11 +287,15 @@ pub(crate) struct Kept {
     pub(crate) octets: usize,
     /// It was read into the names and the queues (it is not held back).
     pub(crate) applied: bool,
+    /// Which frame read it was, once it was applied.
+    pub(crate) nth: u64,
     /// Its messages were given and not taken back.
     pub(crate) given: bool,
     /// It can change how others are read: a control frame, a message that carries its name, a
     /// fragment.
     pub(crate) shifts: bool,
+    /// It is a control frame: it gives nothing.
+    pub(crate) control: bool,
     /// The sequences under which its replayed messages were given (they keep the ones they were
     /// first sent with).
     pub(crate) replays: Option<(u64, u64)>,
@@ -307,9 +311,8 @@ impl Kept {
 /// What a verified checkpoint did to the frames held.
 #[derive(Debug, Default)]
 pub(crate) struct Judged {
-    /// The `seq0` of each frame the checkpoint listed with the hash held, rising, and the sequences
-    /// of its replayed messages.
-    pub(crate) settled: Vec<(u64, Option<(u64, u64)>)>,
+    /// The `seq0` of each frame the checkpoint listed with the hash held, rising.
+    pub(crate) settled: Vec<u64>,
     /// The frames in its range that it does not list, rising; `true`: it shows that the sender
     /// sent nothing at that frame's sequences.
     pub(crate) contradicted: Vec<(Kept, bool)>,
@@ -387,10 +390,15 @@ impl Verify {
         self.kept.get_mut(at)
     }
 
-    /// The frames kept from `seq0` on, rising.
-    pub(crate) fn since_mut(&mut self, seq0: u64) -> impl Iterator<Item = &mut Kept> {
-        let (Ok(at) | Err(at)) = self.at(seq0);
-        self.kept.range_mut(at..)
+    /// The frames that were read and that no checkpoint judged.
+    pub(crate) fn applied_mut(&mut self) -> impl Iterator<Item = &mut Kept> {
+        self.kept.iter_mut().filter(|k| k.applied)
+    }
+
+    /// The first frame read that no checkpoint judged and that can change how others are read.
+    pub(crate) fn first_shift(&self) -> Option<u64> {
+        let shifts = self.kept.iter().filter(|k| k.applied && k.shifts);
+        shifts.map(|k| k.nth).min()
     }
 
     /// The receiver did not read the stream for a while (it waited for room in an `Items`): the
@@ -458,7 +466,7 @@ impl Verify {
                 judged.unproven.push(kept);
             } else if record.listed(kept.seq0).any(|listed| *listed == kept.hash) {
                 listed_to = Some((kept.seq0, kept.last()));
-                judged.settled.push((kept.seq0, kept.replays));
+                judged.settled.push(kept.seq0);
             } else {
                 let empty = shown_empty(record, &kept, listed_to);
                 judged.contradicted.push((kept, empty));

@@ -246,10 +246,7 @@ async fn a_checkpoint_sealed_again_lifts_no_hold() {
     let f1 = fx.msg(1, b"1");
     let cp = fx.ch.checkpoint(2, 1, 2, &[&f1]);
     fx.take(&[&f1, &cp, &fx.msg(3, b"3")]).await;
-    assert_eq!(
-        fx.deliver_from(&cp, HOLDER).await,
-        Delivery::Dropped(Dropped::Replayed)
-    );
+    assert_eq!(fx.deliver_from(&cp, HOLDER).await, Delivery::Checkpoint);
     after(200).await;
     assert_eq!(fx.deliver(&fx.msg(4, b"4")).await, Delivery::Deferred);
     let again = fx.ch.checkpoint(5, 1, 2, &[&f1]);
@@ -341,7 +338,7 @@ async fn an_end_ends_the_session_when_a_checkpoint_lists_it_and_not_before() {
     assert_eq!(fx.world.bars.list(), [HOLDER]);
     assert_eq!(
         fx.told()[0],
-        "retracted 2-3",
+        "retracted 3-3",
         "it could change what followed"
     );
     fx.ch.join(&fx.world, 5).await.unwrap();
@@ -734,12 +731,15 @@ async fn a_false_bind_takes_back_all_that_followed_and_the_names_come_right() {
                 fx.ch.checkpoint(5, 1, 5, &[&f1, &f3, &f4])
             };
             fx.take(&[&checkpoint]).await;
-            let want = if held_back {
+            let mut want = Vec::new();
+            if held_back {
+                if fx.in_order() {
+                    want.push("lagged 1".into());
+                }
                 // The checkpoint that was held back covered the first message as well.
-                fx.and_lagged(s(&["retracted 1-4"]), 4)
-            } else {
-                fx.and_lagged(s(&["retracted 2-4"]), 3)
-            };
+                want.extend(fx.and_lagged(s(&["retracted 1-1"]), 1));
+            }
+            want.extend(fx.and_lagged(s(&["retracted 3-4"]), 2));
             assert_eq!(fx.told(), want, "{mode:?} {held_back}");
             assert_eq!(fx.asks(), [true], "asked from the beginning");
             let barred = if held_back { vec![] } else { vec![HOLDER] };
@@ -748,6 +748,127 @@ async fn a_false_bind_takes_back_all_that_followed_and_the_names_come_right() {
             fx.take(&[&fx.msg(6, b"6")]).await;
             assert_eq!(fx.told().last().unwrap(), "/a=6@6");
         }
+    }
+}
+
+/// A false `BIND` far ahead: the sender's own messages below it came out at the wrong path, though
+/// their sequences are lower. They are taken back when it is judged, and when the session ends
+/// first.
+#[tokio::test(start_paused = true)]
+async fn a_false_bind_ahead_of_the_sender_takes_back_what_was_given_after_it() {
+    for mode in MODES {
+        for ended in [false, true] {
+            let mut fx = listener(mode).await;
+            let f1 = fx.msg(1, b"1");
+            fx.take(&[&f1, &fx.ch.checkpoint(2, 1, 2, &[&f1])]).await;
+            let bind = fx.ch.bind(40, 1, &letter(b'b'));
+            assert_eq!(fx.deliver_from(&bind, HOLDER).await, Delivery::Control);
+            let (f3, f4) = (fx.msg(3, b"3"), fx.msg(4, b"4"));
+            fx.take(&[&f3, &f4]).await;
+            assert!(fx.told().contains(&"/b=4@4".to_string()));
+            fx.take(&[&fx.ch.checkpoint(5, 2, 5, &[&f3, &f4])]).await;
+            assert!(fx.told().is_empty(), "they are the sender's");
+            if ended {
+                after(3_000).await;
+                fx.look();
+            } else {
+                fx.take(&[&fx.ch.checkpoint(41, 5, 41, &[])]).await;
+            }
+            let told = fx.told();
+            assert!(told.contains(&"retracted 3-4".to_string()), "{told:?}");
+        }
+    }
+}
+
+/// What was taken back is not given again, whatever comes under its sequences.
+#[tokio::test(start_paused = true)]
+async fn a_false_message_among_what_was_taken_back_is_not_given() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let name = fx.ch.data(D, 102, &[named(1, &letter(b'b'), b"false")]);
+    fx.take(&[&fx.msg(101, b"101")]).await;
+    fx.deliver_from(&name, HOLDER).await;
+    let f120 = fx.msg(120, b"120");
+    fx.take(&[&f120]).await;
+    fx.take(&[&fx.ch.checkpoint(103, 103, 103, &[])]).await;
+    assert_eq!(fx.told().last().unwrap(), "retracted 101-120");
+    let again = fx.ch.data(D, 119, &[named(1, &letter(b'c'), b"false")]);
+    assert_eq!(fx.deliver_from(&again, HOLDER).await, ONE);
+    assert!(fx.told().is_empty());
+    let above = fx.ch.data(D, 122, &[named(1, &letter(b'c'), b"false")]);
+    assert_eq!(fx.deliver_from(&above, HOLDER).await, ONE);
+    assert_eq!(fx.told(), ["/c=false@122"]);
+    fx.take(&[&fx.ch.checkpoint(123, 103, 123, &[&f120])]).await;
+    assert_eq!(fx.told(), ["retracted 122-122"]);
+}
+
+/// A message that waits for its name when it is shown to be false is never given, and one that is
+/// given when the name comes is taken back under the sequence it was given with.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_waits_for_its_name_is_not_given_once_it_was_judged() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let waits = fx.ch.data(D, 5, &[bare(7, b"false")]);
+    assert_eq!(fx.deliver_from(&waits, HOLDER).await, ONE);
+    fx.take(&[&fx.ch.checkpoint(6, 1, 6, &[])]).await;
+    assert!(fx.told().is_empty(), "nothing was given");
+    fx.take(&[&fx.ch.bind(7, 7, &letter(b'g'))]).await;
+    assert!(fx.told().is_empty());
+
+    let mut fx = listener(ChannelMode::Latest).await;
+    let replay = OutMessage {
+        origin: Some(55),
+        ..bare(7, b"false")
+    };
+    let waits = fx.ch.data(D, 200, &[replay]);
+    fx.deliver_from(&waits, HOLDER).await;
+    let bind = fx.ch.bind(100, 7, &letter(b'g'));
+    fx.take(&[&bind]).await;
+    assert_eq!(fx.told(), ["/g=false@55"]);
+    fx.take(&[&fx.ch.checkpoint(101, 100, 101, &[&bind])]).await;
+    assert!(fx.told().is_empty());
+    fx.take(&[&fx.ch.checkpoint(201, 101, 201, &[])]).await;
+    let told = fx.told();
+    assert!(told.contains(&"retracted 55-55".to_string()), "{told:?}");
+}
+
+/// An authentic frame that says nothing readable is nobody's but a holder's of the key: it ends the
+/// session like a checkpoint that is not the sender's, wherever it is. One of the sender's
+/// checkpoints sealed again far ahead moves nothing.
+#[tokio::test(start_paused = true)]
+async fn no_frame_silences_the_sender_without_a_word() {
+    for what in ["data", "control", "checkpoint"] {
+        let mut fx = listener(ChannelMode::Latest).await;
+        let f1 = fx.msg(1, b"1");
+        fx.take(&[&f1, &fx.ch.checkpoint(2, 1, 2, &[&f1])]).await;
+        let kind = match what {
+            "data" => SideKind::Data,
+            "control" => SideKind::Control,
+            _ => SideKind::Checkpoint,
+        };
+        let class = if what == "data" { D } else { S };
+        let junk = fx.ch.sealed(kind, class, 1 << 24, &[0xff; 8]);
+        let done = fx.deliver_from(&junk, HOLDER).await;
+        assert!(matches!(done, Delivery::Ended(_)), "{what}: {done:?}");
+        assert_eq!(fx.world.bars.list(), [HOLDER]);
+        assert_eq!(fx.told(), ["/a=1@1", "ended 132"], "{what}");
+    }
+    for mode in MODES {
+        let mut fx = listener(mode).await;
+        let f1 = fx.msg(1, b"1");
+        fx.take(&[&f1, &fx.ch.checkpoint(2, 1, 2, &[&f1])]).await;
+        let again = fx.ch.checkpoint(1 << 24, 1, 2, &[&f1]);
+        fx.deliver_from(&again, HOLDER).await;
+        let f3 = fx.msg(3, b"3");
+        fx.take(&[&f3, &fx.ch.checkpoint(4, 3, 4, &[&f3])]).await;
+        let told = fx.told();
+        assert_eq!(told.last().unwrap(), "/a=3@3", "{mode:?}");
+        assert!(!told.iter().any(|w| w.starts_with("lagged")), "{told:?}");
+        // A gap is still seen.
+        fx.take(&[&fx.msg(6, b"6")]).await;
+        let want: &[&str] = match mode {
+            ChannelMode::Latest => &["/a=6@6"],
+            _ => &["lagged 1", "/a=6@6"],
+        };
+        assert_eq!(fx.told(), want);
     }
 }
 
@@ -796,7 +917,7 @@ async fn a_false_fragment_never_makes_a_message_that_stays() {
             fx.take(&[&checkpoint]).await;
             let told = fx.told();
             if completed {
-                assert_eq!(told[0], "retracted 1-10", "{mode:?}: {told:?}");
+                assert_eq!(told[0], "retracted 10-10", "{mode:?}: {told:?}");
             } else {
                 assert!(!told.iter().any(|w| w.starts_with("retracted")));
                 assert!(told.iter().any(|w| w.starts_with("lagged")), "{told:?}");

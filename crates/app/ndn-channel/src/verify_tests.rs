@@ -22,8 +22,10 @@ fn kept(seq0: u64, sequences: u64, hash: u8, at: Instant) -> Kept {
         at,
         octets: 100,
         applied: true,
+        nth: 0,
         given: true,
         shifts: false,
+        control: false,
         replays: None,
     }
 }
@@ -51,7 +53,7 @@ fn a_checkpoint_judges_each_frame_once_and_keeps_nothing_of_it() {
         t0,
     );
     let judged = v.judge(&record(10, 20, &[(10, 2), (12, 9), (15, 6)]));
-    assert_eq!(judged.settled, [(10, None)]);
+    assert_eq!(judged.settled, [10]);
     assert_eq!(seqs(judged.contradicted.iter().map(|(k, _)| k)), [11, 12]);
     assert_eq!(seqs(&judged.unproven), [1]);
     assert_eq!(v.uncovered(), (1, 100), "only 20 is left");
@@ -66,7 +68,7 @@ fn frames_that_came_out_of_order_are_judged_in_order() {
     let t0 = Instant::now();
     let mut v = verifier(&[(5, 1, 5), (2, 1, 2), (9, 1, 9), (3, 1, 3)], t0);
     let judged = v.judge(&record(1, 10, &[(3, 3), (9, 9)]));
-    assert_eq!(judged.settled, [(3, None), (9, None)]);
+    assert_eq!(judged.settled, [3, 9]);
     assert_eq!(seqs(judged.contradicted.iter().map(|(k, _)| k)), [2, 5]);
 }
 

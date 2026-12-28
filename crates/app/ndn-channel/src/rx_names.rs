@@ -171,6 +171,13 @@ impl<T> Names<T> {
         (ready, late)
     }
 
+    /// Drop the messages held that `of` names; returns how many.
+    pub(crate) fn drop_held(&mut self, of: impl Fn(&T) -> bool) -> usize {
+        let before = self.held.len();
+        self.held.retain(|w| !of(&w.item));
+        before - self.held.len()
+    }
+
     /// Drop the messages held for [`HOLD`] or longer at `now`; returns how many.
     pub(crate) fn sweep(&mut self, now: Instant) -> usize {
         let mut dropped = 0;
@@ -267,6 +274,22 @@ impl Seen {
                 self.bound();
             }
         }
+    }
+
+    /// `from` to `to` count as delivered.
+    pub(crate) fn insert_range(&mut self, from: u64, to: u64) {
+        let first = self
+            .ranges
+            .partition_point(|&(_, hi)| hi.saturating_add(1) < from);
+        let end = self
+            .ranges
+            .partition_point(|&(lo, _)| lo <= to.saturating_add(1));
+        let mut whole = (from, to);
+        for (lo, hi) in self.ranges.drain(first..end) {
+            whole = (whole.0.min(lo), whole.1.max(hi));
+        }
+        self.ranges.insert(first, whole);
+        self.bound();
     }
 
     fn push(&mut self, seq: u64) {

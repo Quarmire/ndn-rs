@@ -62,6 +62,7 @@ use super::ring::frame_hash;
 use super::rx_hold::{self, Hold};
 use super::rx_names::{Held, Names, Seen};
 use super::sessions::{EndReason, KeyFor, RecvSession, RecvSessions};
+use super::since::Since;
 use super::table::name_octets;
 use super::task::{Counter, Hub};
 use super::verify::{
@@ -362,15 +363,20 @@ struct Deferred {
 /// What the readers have been given of a channel: the name table it is read by, the
 /// sequence expected, and the messages on their way to them.
 struct Pipe {
-    names: Names<Message>,
+    /// A message waits with the sequence of the frame it came in.
+    names: Names<(u64, Message)>,
     seen: Seen,
+    /// What was taken back: nothing of it is given again.
+    taken: Seen,
     /// The sequence the next frame of the stream should start at.
     expected: Option<u64>,
     /// The messages of the frame being taken, on their way to the sinks (a buffer kept between
     /// frames, so a frame costs no allocation for them).
     out: Vec<Out>,
-    /// The first and last sequence under which the frame being taken gave replayed messages.
-    replays: Option<(u64, u64)>,
+    /// What was given while the frame being taken was read.
+    gave: Gave,
+    /// Of it, what waited for its name: by the frame it came in.
+    woke: Vec<(u64, Gave)>,
     /// The first sequence a `Window` re-ask is still owed from.
     pending_since: Option<u64>,
     reask_at: Option<Instant>,
@@ -378,9 +384,37 @@ struct Pipe {
     run: Run,
 }
 
+/// The first and the last sequence given of a kind: the messages under their own sequences, and the
+/// replayed ones, which keep those they were first sent with.
+#[derive(Clone, Copy, Default)]
+struct Gave {
+    own: Option<(u64, u64)>,
+    replays: Option<(u64, u64)>,
+}
+
+fn join(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+        (one, other) => one.or(other),
+    }
+}
+
+impl Gave {
+    fn and(self, other: Gave) -> Gave {
+        Gave {
+            own: join(self.own, other.own),
+            replays: join(self.replays, other.replays),
+        }
+    }
+
+    fn is_none(&self) -> bool {
+        self.own.is_none() && self.replays.is_none()
+    }
+}
+
 /// Bind what `table`, which the sender signed, says and `names` does not. An id or name that is not
 /// valid is skipped.
-fn learn(names: &mut Names<Message>, table: &[Bind]) {
+fn learn(names: &mut Names<(u64, Message)>, table: &[Bind]) {
     for bind in table {
         if names.get(bind.id).is_none() {
             let _ = names.bind(bind.id, &name_octets(&bind.name));
@@ -395,9 +429,11 @@ impl Pipe {
         Pipe {
             names,
             seen: Seen::default(),
+            taken: Seen::default(),
             expected: None,
             out: Vec::new(),
-            replays: None,
+            gave: Gave::default(),
+            woke: Vec::new(),
             pending_since: None,
             reask_at: None,
             run: Run::Idle,
@@ -427,10 +463,13 @@ struct RxState {
     hold_active: bool,
     /// The sender's `END` waits here, by its sequence, until a checkpoint lists it.
     pending_end: Option<u64>,
-    /// The highest sequence given.
-    given_to: Option<u64>,
-    /// Everything given up to here was taken back once: it is not told again.
-    taken_to: Option<u64>,
+    /// How many frames were read.
+    read: u64,
+    /// A frame that can change how others are read was read and not judged: from it on it is kept
+    /// what was given, the messages under their own sequences and the replayed ones.
+    shifted: bool,
+    own: Since,
+    replays: Since,
     /// How many checkpoints this channel may have verified: [`Bucket::for_period`].
     checkpoint_bucket: Bucket,
     /// When this channel asked to be looked at.
@@ -468,11 +507,31 @@ impl RxState {
 }
 
 /// Sequences given and not proven.
+#[derive(Clone, Copy)]
 struct Range {
     from: u64,
     to: u64,
     /// The sender may have sent something there, which this receiver then did not get.
     lost: bool,
+}
+
+/// `ranges`, rising, those that meet joined.
+fn joined(mut ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_by_key(|r| (r.from, r.to));
+    let mut out: Vec<Range> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match out.last_mut() {
+            Some(last)
+                if range.from <= last.to
+                    || (range.from == last.to + 1 && last.lost == range.lost) =>
+            {
+                last.to = last.to.max(range.to);
+                last.lost |= range.lost;
+            }
+            _ => out.push(range),
+        }
+    }
+    out
 }
 
 /// One channel as this device receives it: the session, the replay window, the name table, and
@@ -562,8 +621,10 @@ impl ChannelRx {
                 share: None,
                 hold_active: false,
                 pending_end: None,
-                given_to: None,
-                taken_to: None,
+                read: 0,
+                shifted: false,
+                own: Since::default(),
+                replays: Since::default(),
                 checkpoint_bucket: Bucket::for_period(period),
                 look_at: None,
             }),
@@ -933,7 +994,11 @@ impl ChannelRx {
             return Delivery::Dropped(Dropped::TooFar);
         }
         // Marked only now: a forged frame of a genuine `seq0` burned nothing.
-        st.replay.mark(header.seq0);
+        if header.kind == SideKind::Checkpoint {
+            st.replay.mark_within(header.seq0);
+        } else {
+            st.replay.mark(header.seq0);
+        }
         self.session
             .opened(taken.epoch, header.class, taken.closes, taken.now);
         stats.accepted.bump();
@@ -941,10 +1006,7 @@ impl ChannelRx {
             SideKind::Data => {
                 let mut messages = match opened.messages(self.message_limit) {
                     Ok(messages) => messages,
-                    Err(_) => {
-                        stats.malformed.bump();
-                        return Delivery::Dropped(Dropped::Malformed);
-                    }
+                    Err(_) => return self.unreadable(node, taken.ingress, post),
                 };
                 let parsed = &mut st.parsed;
                 parsed.messages.clear();
@@ -957,8 +1019,7 @@ impl ChannelRx {
                 if !read || (fragments && header.class != SideClass::Stream) {
                     parsed.messages.clear();
                     parsed.names.clear();
-                    stats.malformed.bump();
-                    return Delivery::Dropped(Dropped::Malformed);
+                    return self.unreadable(node, taken.ingress, post);
                 }
                 let shifts = fragments || !parsed.names.is_empty();
                 (Body::Data(std::mem::take(parsed)), shifts)
@@ -968,10 +1029,7 @@ impl ChannelRx {
                     stats.controls.bump();
                     (Body::Control(control), true)
                 }
-                Err(_) => {
-                    stats.malformed.bump();
-                    return Delivery::Dropped(Dropped::Malformed);
-                }
+                Err(_) => return self.unreadable(node, taken.ingress, post),
             },
             SideKind::Checkpoint => {
                 let delivery =
@@ -995,8 +1053,10 @@ impl ChannelRx {
             at: taken.now,
             octets,
             applied: false,
+            nth: 0,
             given: false,
             shifts,
+            control: header.kind == SideKind::Control,
             replays: None,
         };
         let plain = opened.plaintext().len() + FRAME_OVERHEAD;
@@ -1148,36 +1208,37 @@ impl ChannelRx {
         }
         let gathered = st.pipe.run.clear();
         self.tell_lost(sinks, gathered);
+        let mut ranges = Vec::new();
+        if let Some(nth) = st.verify.first_shift() {
+            given_since(&mut ranges, st, nth);
+        }
         let kept = st.verify.take_all();
         stats.unproven.add(kept.len() as u64);
-        let mut ranges = Vec::new();
-        if let (Some(first), Some(to)) = (kept.iter().find(|k| k.given), st.given_to) {
+        // Nothing between two of them was proven: they lie above what any checkpoint reached.
+        let mut given = kept.iter().filter(|k| k.given);
+        if let Some(first) = given.next() {
             ranges.push(Range {
                 from: first.seq0,
-                to: to.max(first.last()),
+                to: given.next_back().unwrap_or(first).last(),
                 lost: true,
             });
         }
         for k in kept.iter().filter(|k| k.given) {
             replayed(&mut ranges, k.replays);
         }
-        self.take_back(sinks, ranges);
+        self.take_back(&mut st.pipe, sinks, ranges);
         st.ended = true;
     }
 
     /// Tell every reader that `ranges` were given and are not proven, joining those that meet.
-    fn take_back(&self, sinks: &[Arc<Sink>], ranges: Vec<Range>) {
-        let mut joined: Vec<Range> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            match joined.last_mut() {
-                Some(last) if last.lost == range.lost && range.from == last.to + 1 => {
-                    last.to = range.to;
-                }
-                _ => joined.push(range),
-            }
+    /// Nothing of them is given again.
+    fn take_back(&self, pipe: &mut Pipe, sinks: &[Arc<Sink>], ranges: Vec<Range>) {
+        let ranges = joined(ranges);
+        for range in &ranges {
+            pipe.taken.insert_range(range.from, range.to);
         }
         for sink in sinks {
-            for range in &joined {
+            for range in &ranges {
                 let lagged = range.lost && self.mode != ChannelMode::Latest;
                 sink.retract(
                     &self.author.device,
@@ -1207,8 +1268,14 @@ impl ChannelRx {
         taken: &Taken,
         post: &mut Post,
     ) -> Delivery {
-        let delivery = self.judge_checkpoint(st, node, sinks, plaintext, taken, post);
-        self.sequence(&mut st.pipe, node.stats, sinks, header, false);
+        let (delivery, hi) = self.judge_checkpoint(st, node, sinks, plaintext, taken, post);
+        // It takes a sequence of the stream like any frame. Whoever holds the key can seal one of
+        // the sender's again at another: it is counted where the stream is, or where the sender's
+        // own signature says it is.
+        let next = st.pipe.expected.is_none_or(|next| header.seq0 <= next);
+        if next || hi == Some(header.seq0) {
+            self.sequence(&mut st.pipe, node.stats, sinks, header, false);
+        }
         delivery
     }
 
@@ -1220,7 +1287,7 @@ impl ChannelRx {
         plaintext: &Bytes,
         taken: &Taken,
         post: &mut Post,
-    ) -> Delivery {
+    ) -> (Delivery, Option<u64>) {
         let stats = node.stats;
         stats.checkpoints.bump();
         // The cost is bounded before it is paid: a channel and the process verify so many a second,
@@ -1228,27 +1295,21 @@ impl ChannelRx {
         // opened under the key; nothing is concluded about it.
         if !st.checkpoint_bucket.take(taken.now) || !node.rx.ceiling.take(taken.now) {
             stats.checkpoints_over_rate.bump();
-            return Delivery::Checkpoint;
+            return (Delivery::Checkpoint, None);
         }
-        let record = match Record::decode(plaintext) {
-            Ok(record) => record,
-            Err(error) => {
-                stats.malformed.bump();
-                tracing::debug!(
-                    channel = self.channel,
-                    "a checkpoint does not parse: {error}"
-                );
-                return Delivery::Dropped(Dropped::Malformed);
-            }
+        let Ok(record) = Record::decode(plaintext) else {
+            return (self.unreadable(node, taken.ingress, post), None);
         };
         if !record.verify(self.channel, taken.epoch, self.session.checkpoint_key()) {
-            return self.bad_checkpoint(node, taken.ingress, post);
+            stats.bad_checkpoints.bump();
+            let what = "a checkpoint of this channel is not the sender's";
+            return (self.not_the_senders(what, taken.ingress, post), None);
         }
         stats.checkpoints_verified.bump();
         let judged = st.verify.judge(&record);
         let ends = st
             .pending_end
-            .is_some_and(|end| judged.settled.iter().any(|(seq0, _)| *seq0 == end));
+            .is_some_and(|end| judged.settled.contains(&end));
         self.expose(st, node, sinks, &judged, post);
         self.release(st, node, sinks, &record, &judged, taken.now);
         if ends {
@@ -1257,23 +1318,30 @@ impl ChannelRx {
                 EndReason::Told(refusal::sender_closed(&self.author.device))
             });
         }
-        Delivery::Checkpoint
+        (Delivery::Checkpoint, Some(record.hi))
     }
 
-    /// A checkpoint opened under the channel key and was not signed by the sender: a holder of the
-    /// key made it. The session is dropped, the face is barred.
-    fn bad_checkpoint(&self, node: &RxNode<'_>, ingress: u64, post: &mut Post) -> Delivery {
-        node.stats.bad_checkpoints.bump();
+    /// A frame opened under the channel's key and says nothing that can be read: no sender makes
+    /// one. It took its sequence, so to drop it would silence whoever sends below it.
+    fn unreadable(&self, node: &RxNode<'_>, ingress: u64, post: &mut Post) -> Delivery {
+        node.stats.malformed.bump();
+        let what = "a frame of this channel cannot be read and is not the sender's";
+        self.not_the_senders(what, ingress, post)
+    }
+
+    /// `what` opened under the channel's key and is not the sender's: a holder of the key made it.
+    /// The session ends, and the face it came over is barred.
+    fn not_the_senders(&self, what: &str, ingress: u64, post: &mut Post) -> Delivery {
         tracing::warn!(
             sender = %self.session.sender(),
             channel = format_args!("{:016x}", self.channel),
             face = ingress,
-            "a checkpoint of this channel is not the sender's: somebody who holds the channel's \
-             key made it; the session ends and that link is barred from channel frames"
+            "{what}: somebody who holds the channel's key made it; the session ends and that link \
+             is barred from channel frames"
         );
         post.bars.push(ingress);
         let why = EndReason::Told(refusal::unproven(format_args!(
-            "a checkpoint of {} was not its own",
+            "a frame or a checkpoint of {} was not its own",
             self.author.device
         )));
         post.end = Some(why.clone());
@@ -1282,9 +1350,10 @@ impl ChannelRx {
 
     /// Take back what a verified checkpoint contradicts or leaves unproven. A
     /// contradicted frame bars the link it came over, with one line in the log; one that is only
-    /// unproven says nothing against its link. A frame that can change how others are read takes
-    /// everything given after it with it: the names are forgotten, a message being
-    /// gathered is dropped, and the sender is asked again.
+    /// unproven says nothing against its link. What such a frame influenced goes with it: its
+    /// messages that wait for their name, and, if it can change how others are read, all that was
+    /// given since it was read; then the names are forgotten, a message being gathered is dropped,
+    /// and the sender is asked again.
     fn expose(
         &self,
         st: &mut RxState,
@@ -1313,18 +1382,21 @@ impl ChannelRx {
                  made it; what it gave is taken back and that link is barred from channel frames"
             );
         }
-        // Those below the range come before those in it.
         let bad = judged
             .unproven
             .iter()
             .map(|k| (k, true))
-            .chain(judged.contradicted.iter().map(|(k, empty)| (k, !empty)));
+            .chain(judged.contradicted.iter().map(|(k, empty)| (k, !empty)))
+            .filter(|(k, _)| k.applied);
         let mut ranges = Vec::new();
-        let mut from = None;
-        for (k, lost) in bad.filter(|(k, _)| k.applied) {
-            if k.shifts {
-                from = Some((k.seq0, k.last(), lost));
-                break;
+        let mut shift: Option<u64> = None;
+        for (k, lost) in bad {
+            let waited = st.pipe.names.drop_held(|(frame, _)| *frame == k.seq0);
+            node.rx.held.fetch_sub(waited, Ordering::AcqRel);
+            // A false frame may have come in the place of something of the sender's, though it gave
+            // nothing itself.
+            if lost {
+                self.tell_in_order(sinks, waited as u64 + u64::from(k.control));
             }
             if k.given {
                 ranges.push(Range {
@@ -1334,47 +1406,34 @@ impl ChannelRx {
                 });
                 replayed(&mut ranges, k.replays);
             }
+            if k.shifts {
+                shift = Some(shift.map_or(k.nth, |nth| nth.min(k.nth)));
+            }
         }
-        if let Some((seq0, last, lost)) = from {
-            let first = st.taken_to.map_or(seq0, |to| seq0.max(to + 1));
-            if let Some(to) = st.given_to.filter(|to| *to >= first) {
-                ranges.push(Range {
-                    from: first,
-                    to,
-                    lost: lost || to > last,
-                });
-                st.taken_to = Some(to);
-            }
-            let after = judged.unproven.iter().filter(|k| k.given);
-            let after = after.chain(
-                judged
-                    .contradicted
-                    .iter()
-                    .map(|(k, _)| k)
-                    .filter(|k| k.given),
-            );
-            for k in after.filter(|k| k.seq0 >= seq0) {
-                replayed(&mut ranges, k.replays);
-            }
-            for (_, replays) in judged.settled.iter().filter(|(at, _)| *at >= seq0) {
-                replayed(&mut ranges, *replays);
-            }
-            for k in st.verify.since_mut(seq0) {
-                if std::mem::take(&mut k.given) {
-                    replayed(&mut ranges, k.replays.take());
-                }
+        if let Some(nth) = shift {
+            given_since(&mut ranges, st, nth);
+            // What was read since stands for nothing any more: it is as if it were read now, with
+            // no name known.
+            st.read += 1;
+            for k in st.verify.applied_mut().filter(|k| k.nth >= nth) {
+                k.given = false;
+                k.replays = None;
+                k.nth = st.read;
             }
             stats.resets.bump();
             let held = st.pipe.names.clear();
             if held > 0 {
                 self.names_lost(node.rx, stats, held);
             }
-            learn(&mut st.pipe.names, &self.session.terms().table);
             let gathered = st.pipe.run.clear();
             self.tell_lost(sinks, gathered);
             post.resync = true;
         }
-        self.take_back(sinks, ranges);
+        let first = st.verify.first_shift();
+        st.shifted = first.is_some();
+        st.own.forget(first);
+        st.replays.forget(first);
+        self.take_back(&mut st.pipe, sinks, ranges);
     }
 
     /// A checkpoint verified: the frames held for want of one are given, in the order they were
@@ -1397,11 +1456,7 @@ impl ChannelRx {
         for mut d in std::mem::take(&mut st.held) {
             let seq0 = d.header.seq0;
             let judged_now = seq0 < record.hi;
-            let listed = judged_now
-                && judged
-                    .settled
-                    .binary_search_by_key(&seq0, |(at, _)| *at)
-                    .is_ok();
+            let listed = judged_now && judged.settled.binary_search(&seq0).is_ok();
             if judged_now && !listed {
                 self.lose(st, node.stats, sinks, &d.header);
             } else if st.hold_active {
@@ -1461,7 +1516,6 @@ impl ChannelRx {
         let stats = node.stats;
         let paused = self.session.is_undecided();
         let pipe = &mut st.pipe;
-        pipe.replays = None;
         let (delivery, given) = match body {
             Body::Data(parsed) => {
                 self.sequence(pipe, stats, sinks, header, false);
@@ -1478,7 +1532,15 @@ impl ChannelRx {
                     self.tell_in_order(sinks, count as u64);
                 } else {
                     for message in parsed.messages.drain(..) {
-                        given |= self.accept(pipe, node, sinks, &parsed.names, message, now);
+                        given |= self.accept(
+                            pipe,
+                            node,
+                            sinks,
+                            &parsed.names,
+                            header.seq0,
+                            message,
+                            now,
+                        );
                     }
                     self.flush(pipe, stats, sinks);
                 }
@@ -1508,27 +1570,44 @@ impl ChannelRx {
                 (Delivery::Control, false)
             }
         };
-        let replays = st.pipe.replays.take();
-        if given {
-            let last = header.seq0 + header.sequences().saturating_sub(1);
-            st.given_to = Some(st.given_to.map_or(last, |to| to.max(last)));
-        }
+        let gave = std::mem::take(&mut st.pipe.gave);
+        st.read += 1;
+        let mut all = gave;
         if let Some(kept) = st.verify.get_mut(header.seq0) {
             kept.applied = true;
+            kept.nth = st.read;
             kept.given = given;
-            kept.replays = replays;
+            kept.replays = gave.replays;
+            st.shifted |= kept.shifts;
+        }
+        for (frame, gave) in st.pipe.woke.drain(..) {
+            all = all.and(gave);
+            if let Some(kept) = st.verify.get_mut(frame) {
+                kept.given = true;
+                kept.replays = join(kept.replays, gave.replays);
+            }
+        }
+        if st.shifted {
+            if let Some(own) = all.own {
+                st.own.gave(st.read, own);
+            }
+            if let Some(replays) = all.replays {
+                st.replays.gave(st.read, replays);
+            }
         }
         delivery
     }
 
-    /// Take one message: bind its name if it carries one, hold it if its bare id is unknown, and
-    /// otherwise queue it for the sinks. Whether it is given, now or when its name comes.
+    /// Take one message of the frame at `frame`: bind its name if it carries one, hold it if its
+    /// bare id is unknown, and otherwise queue it for the sinks. Whether it was given.
+    #[allow(clippy::too_many_arguments)]
     fn accept(
         &self,
         pipe: &mut Pipe,
         node: &RxNode<'_>,
         sinks: &[Arc<Sink>],
         names: &[Bytes],
+        frame: u64,
         message: Message,
         now: Instant,
     ) -> bool {
@@ -1569,11 +1648,11 @@ impl ChannelRx {
                 }
                 given
             }
-            None => match pipe.names.hold(id, message, now) {
+            None => match pipe.names.hold(id, (frame, message), now) {
                 Held::Kept => {
                     stats.name_held.bump();
                     node.rx.held.fetch_add(1, Ordering::AcqRel);
-                    true
+                    false
                 }
                 Held::Full => {
                     stats.hold_full.bump();
@@ -1688,8 +1767,14 @@ impl ChannelRx {
         else {
             return;
         };
-        for message in ready {
+        for (frame, message) in ready {
+            // It is the frame it came in that gives it, and that a checkpoint judges.
+            let before = std::mem::take(&mut pipe.gave);
             self.resolve(pipe, stats, message, name.clone(), bound);
+            let gave = std::mem::replace(&mut pipe.gave, before);
+            if !gave.is_none() {
+                pipe.woke.push((frame, gave));
+            }
         }
     }
 
@@ -1702,6 +1787,12 @@ impl ChannelRx {
         name: Name,
         bound: u32,
     ) -> bool {
+        let sequence = message.origin().unwrap_or(message.seq);
+        if pipe.taken.contains(sequence) {
+            stats.duplicates.bump();
+            return false;
+        }
+        let at = Some((sequence, sequence));
         let seq = match message.origin() {
             Some(original) => {
                 if pipe.seen.contains(original) {
@@ -1709,11 +1800,11 @@ impl ChannelRx {
                     return false;
                 }
                 pipe.seen.insert(original);
-                let (from, to) = pipe.replays.unwrap_or((original, original));
-                pipe.replays = Some((from.min(original), to.max(original)));
+                pipe.gave.replays = join(pipe.gave.replays, at);
                 original
             }
             None => {
+                pipe.gave.own = join(pipe.gave.own, at);
                 if self.mode != ChannelMode::Latest {
                     pipe.seen.insert(message.seq);
                 }
@@ -1771,6 +1862,12 @@ impl ChannelRx {
             ))
         })
     }
+}
+
+/// Take back all that was given since the `nth` frame was read.
+fn given_since(ranges: &mut Vec<Range>, st: &RxState, nth: u64) {
+    replayed(ranges, st.own.after(nth));
+    replayed(ranges, st.replays.after(nth));
 }
 
 fn replayed(ranges: &mut Vec<Range>, replays: Option<(u64, u64)>) {

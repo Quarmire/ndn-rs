@@ -329,10 +329,8 @@ async fn a_first_sequence_in_the_future_is_refused_with_its_frame() {
     crate::varint::write(&mut plain, 1 << 60).unwrap();
     plain.extend_from_slice(&[1, 3, 8, 1, b'a', 1, b'x']);
     let forged = fx.ch.sealed(SideKind::Data, D, 1, &plain);
-    assert_eq!(fx.deliver(&forged).await, dropped(Dropped::Malformed));
-    fx.take(&[&fx.ch.data(D, 2, &[named(1, &letter(b'a'), b"genuine")])])
-        .await;
-    assert_eq!(fx.told(), ["/a=genuine@2"]);
+    assert!(matches!(fx.deliver(&forged).await, Delivery::Ended(_)));
+    assert_eq!(fx.told(), ["ended 132"]);
 }
 
 /// A full queue stops the stream, and a read or the end of the `Items` lets it go on.
@@ -651,6 +649,7 @@ async fn a_frame_whose_plaintext_is_no_message_is_refused_whole() {
     let header = Header::new(D, SideKind::Data, fx.ch.id, 0, 1, 2).unwrap();
     // It says two messages and carries one.
     let one = seal(&fx.ch.cipher(), &header, &[1, 1, 3, 8, 1, b'a', 1, b'x']).unwrap();
-    assert_eq!(fx.deliver(&one).await, dropped(Dropped::Malformed));
-    assert!(one.len() >= MIN_FRAME_LEN && fx.told().is_empty());
+    assert!(matches!(fx.deliver(&one).await, Delivery::Ended(_)));
+    assert!(one.len() >= MIN_FRAME_LEN);
+    assert_eq!(fx.told(), ["ended 132"]);
 }

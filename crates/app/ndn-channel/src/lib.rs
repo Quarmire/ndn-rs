@@ -38,6 +38,7 @@ mod rx;
 mod rx_hold;
 mod rx_names;
 mod sessions;
+mod since;
 mod table;
 mod task;
 mod tx;
@@ -53,6 +54,8 @@ mod checkpoint_flow_tests;
 mod corpus_tests;
 #[cfg(test)]
 mod frag_tests;
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod kit;
 #[cfg(test)]
