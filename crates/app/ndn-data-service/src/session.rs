@@ -24,6 +24,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::feed::FeedCore;
+use crate::peer::Peer;
 use crate::refusal;
 use crate::service::Parts;
 
@@ -341,12 +342,13 @@ impl Parts {
         self.validator.keyring().generation() + marks + self.renewals.load(Ordering::SeqCst)
     }
 
-    /// Speak with a program of this person over `socket`, whose process is `pid`, until one of
+    /// Speak with a program of this person over `socket`, whose process is `peer`, until one of
     /// the two ends.
-    pub(crate) async fn attend_to<S>(self: Arc<Self>, socket: S, pid: Option<u32>)
+    pub(crate) async fn attend_to<S>(self: Arc<Self>, socket: S, peer: Peer)
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        let pid = peer.pid();
         let (mut from, mut to) = tokio::io::split(socket);
         let (Ok(greeting), Ok(_place)) = (
             self.budgets.greeting.try_acquire(),
@@ -363,7 +365,7 @@ impl Parts {
             return;
         };
         drop(greeting);
-        let taken = self.take_in(&hello, pid).await;
+        let taken = self.take_in(&hello, &peer).await;
         let (session, label) = match taken {
             Ok(taken) => taken,
             Err(e) => {
@@ -405,7 +407,7 @@ impl Parts {
     async fn take_in(
         self: &Arc<Self>,
         hello: &Record,
-        pid: Option<u32>,
+        peer: &Peer,
     ) -> Result<(Session, String), Refused> {
         if hello.typ != wire::HELLO {
             return Err(refusal::other_version("it does not greet"));
@@ -420,7 +422,7 @@ impl Parts {
         }
         let who = tokio::time::timeout(HELLO_WITHIN, self.agent.who(&hello.pass)).await;
         let app = who.map_err(|_| refusal::agent_silent())??;
-        if pid != Some(app.pid) {
+        if !peer.is(app.pid) {
             return Err(refusal::not_its_pass());
         }
         let core = self.feed.core();

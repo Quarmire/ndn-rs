@@ -173,8 +173,9 @@ service (`Service::accept`).
 
 **Who.** The peer must be of the same user, else it is closed without a word. It greets within
 5 s, in at most 4 KiB, with a pass its agent gave it; `Agent::who` says which process that was,
-and it must be the peer's (`FixRequest` 198). At most 64 connections, of them at most 16 that
-haven't greeted yet; one more is closed.
+and it must be the peer's (`FixRequest` 198) and still live: the service holds the peer's process
+(a pidfd, on Linux and Android) from the moment it connects. At most 64 connections, of them at
+most 16 that haven't greeted yet; one more is closed.
 
 **The records.** Length (u32) of what follows, type (u8), number of the request (u32, 0 for none),
 body; at most 1 MiB. Bodies are fields as `ndn_packet::fields` reads them: an unknown odd type is

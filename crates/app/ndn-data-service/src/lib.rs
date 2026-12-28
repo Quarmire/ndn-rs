@@ -8,6 +8,7 @@ mod contexts;
 mod duties;
 mod feed;
 mod host;
+mod peer;
 mod refresh;
 mod refusal;
 mod service;

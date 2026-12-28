@@ -18,6 +18,7 @@ use tokio::net::UnixStream;
 
 use super::world::{Dev, World, clock, oid, until};
 use super::{heads, is};
+use crate::peer::Peer;
 use crate::{Agent as _, Event};
 
 const MIB: usize = 1 << 20;
@@ -379,8 +380,8 @@ async fn cl8_a_program_that_reads_nothing_takes_its_room_and_no_more() {
     }
     let parts = Arc::clone(alice.service.parts());
     let (ours, theirs) = UnixStream::pair().unwrap();
-    let other = std::process::id() + 1;
-    tokio::spawn(Arc::clone(&parts).attend_to(theirs, Some(other)));
+    let other = std::os::unix::process::parent_id();
+    tokio::spawn(Arc::clone(&parts).attend_to(theirs, Peer::new(Some(other))));
     let mut other = greeted(&alice, ours, other).await;
     for n in 1..=100 {
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -1740,6 +1740,7 @@ dependencies = [
  "ndn-surface",
  "ndn-sync",
  "parking_lot",
+ "rustix",
  "sha2 0.11.0",
  "tempfile",
  "tokio",

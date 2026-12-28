@@ -34,6 +34,7 @@ use crate::contexts::Persons;
 use crate::duties::{Split, Splits};
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
+use crate::peer::Peer;
 use crate::refusal;
 use crate::session::Budgets;
 use crate::store::{self, record};
@@ -484,7 +485,7 @@ impl Service {
         }
         let pid = theirs.pid().and_then(|pid| u32::try_from(pid).ok());
         let parts = Arc::clone(&self.parts);
-        self.parts.run(parts.attend_to(socket, pid));
+        self.parts.run(parts.attend_to(socket, Peer::new(pid)));
     }
 
     /// What a person should have heard of so far, and what comes.
