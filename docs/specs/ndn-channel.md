@@ -149,6 +149,11 @@ nobody's: it is treated as a frame that cannot be read (§5, F7).
   instance that answered before may be asked every 10 s; all others share, for each collection, 8 at
   once and one a second; at most 32 asks are on the way. `NoRoute` is not asked again before the next
   announce; `Congestion` and `Busy` after a second or the time they say, five times.
+- **A5 A sender that was lost** (its session ended with `RetryLater` 131 or 132, which it did not say
+  itself) is asked again at once, then 1, 2, 4 and 8 s after the ask before, as long as the sender
+  signs no answer: an unsigned `NoRoute` ends nothing. Whatever it signs ends this. After the
+  five its announces are waited for. Only a session that was heard for 30 s begins the count anew, so
+  a sender is asked no more by a listener whose sessions end as soon as they are given.
 
 ## 4. Bounds
 

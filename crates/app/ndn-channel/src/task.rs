@@ -501,7 +501,14 @@ impl Hub {
             }
             next = first([next, Some(session.renew_at())]);
         }
-        next
+        let (lost, later) = self.hearing.lock().take_lost(now);
+        for wanted in lost {
+            let held = |s: &Arc<RecvSession>| s.usable(now) && s.is_of(&wanted);
+            if self.rx.wanted(&wanted.policy) && !self.sessions.all().iter().any(held) {
+                self.ask(wanted, None, false);
+            }
+        }
+        first([next, later])
     }
 
     /// Announce what is due at `now`. Returns when the next is.
@@ -795,6 +802,14 @@ impl RxHost for Hub {
     }
 
     fn judge(&self) {
+        self.wake.notify_one();
+    }
+
+    fn lost(&self, session: &RecvSession) {
+        let now = Instant::now();
+        self.hearing
+            .lock()
+            .lost(&session.wanted(), session.ran(), now);
         self.wake.notify_one();
     }
 

@@ -112,6 +112,8 @@ pub(crate) trait RxHost: Send + Sync {
     fn judge(&self);
     /// A channel is to be looked at by `at`, earlier than it said before.
     fn look_by(&self, at: Instant);
+    /// `session` ended though its sender did not say so.
+    fn lost(&self, session: &RecvSession);
 }
 
 /// What the receiver counted: the proof of what a frame cost and why it was not delivered.
@@ -2405,6 +2407,11 @@ impl RxNode<'_> {
         session.end(why.clone());
         self.sessions.remove(session);
         self.rx.end_channel(session, self.stats, why);
+        if let EndReason::Told(why) = why
+            && refusal::lost(why)
+        {
+            self.host.lost(session);
+        }
     }
 }
 

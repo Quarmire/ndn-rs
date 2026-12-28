@@ -16,6 +16,7 @@ use ndn_refusal::{NextStep, Refused};
 use ndn_security::confidentiality::{RecipientKey, Sealed, wrap_secret_to};
 use ndn_signer::PacketSigner;
 
+use crate::announce::{Hearing, Wanted};
 use crate::api::{Mode, Select};
 use crate::channels::Opening;
 use crate::core::table::Signatures;
@@ -1152,6 +1153,101 @@ async fn a_busy_sender_is_asked_again_and_an_absent_one_is_not() {
         after(20).await;
         assert_eq!(said(peer.conn.take_packets()).len(), 1, "{answer}");
     }
+}
+
+/// When a session ends though its sender did not say so, it is asked again at once and then after 1,
+/// 2, 4 and 8 s, for as long as nobody is there; then its announces are waited for. Whoever refuses is
+/// not asked again.
+#[tokio::test(start_paused = true)]
+async fn a_sender_that_was_lost_is_asked_again_at_once_and_then_less_often() {
+    let [me, bob, _] = people();
+    let all = Signatures::default();
+    for (answer, want) in [
+        ("NoRoute", &[0, 1_000, 3_000, 7_000, 15_000][..]),
+        // An answer is waited for 4.5 s.
+        ("nothing", &[0, 4_500, 9_000, 13_500, 21_500]),
+        ("another refuses", &[0, 1_000, 3_000, 7_000, 15_000]),
+        ("refuses", &[0]),
+    ] {
+        let peer = Peer::open(&bob, &[&me, &bob], &[], &all).await;
+        let _items = peer.live.get(everything()).await.unwrap();
+        after(5_000).await;
+        let mut ch = Forge::new(ChannelMode::Latest, &me);
+        ch.inst = "12345678";
+        let hub = &peer.channels.hub;
+        let epoch = hub.core.epoch_of(&policy());
+        let answered = crate::sessions::Answered {
+            record: ch.record(1, 3_600),
+            policy: policy(),
+            key: crate::key::ChannelKey::from_bytes(*ch.key.expose()),
+            signer: me.clone(),
+            until: Instant::now() + Duration::from_secs(1 << 24),
+            judged: epoch(),
+            epoch,
+        };
+        let installed = hub.install(answered, true, Instant::now()).await;
+        installed.unwrap();
+        after(1_998).await;
+        let _ = peer.conn.take_packets();
+        // Nothing came of it for 2 s.
+        let mut at = Vec::new();
+        for ms in 0..60_000u32 {
+            after(1).await;
+            for packet in peer.conn.take_packets() {
+                let Packet::Interest(wire, ask) = packet else {
+                    panic!("{packet:?}")
+                };
+                if !ask.name.has_prefix(&ch.sender()) {
+                    continue;
+                }
+                at.push(ms);
+                let back = match answer {
+                    "NoRoute" => encode_lp_nack(NackReason::NoRoute, &wire),
+                    "refuses" | "another refuses" => {
+                        let refusal = RefusalRecord {
+                            code: RefusalCode::TooMany,
+                            text: "no".into(),
+                            retry_ms: 0,
+                        };
+                        let by = if answer == "refuses" { &me } else { &bob };
+                        let data = DataBuilder::new((*ask.name).clone(), &refusal.encode());
+                        TestSigner::new(by, &all).sign(data).await.unwrap()
+                    }
+                    _ => continue,
+                };
+                peer.conn.arrive(back, 7);
+            }
+        }
+        let near = |(got, want): (&u32, &u32)| (*want..want + 50).contains(got);
+        assert!(
+            at.len() == want.len() && at.iter().zip(want).all(near),
+            "{answer}: {at:?}"
+        );
+    }
+}
+
+/// Sessions that end again and again as soon as they were given cost their sender five asks; one that
+/// ran begins anew.
+#[test]
+fn a_sender_that_is_lost_again_and_again_is_asked_five_times() {
+    let mut hearing = Hearing::default();
+    let wanted = Wanted {
+        policy: policy(),
+        sender: a_sender("/alice/laptop", b"12345678"),
+        mode: ChannelMode::Latest,
+    };
+    let t0 = Instant::now();
+    let mut asked = Vec::new();
+    for ms in (0..200_000).step_by(100) {
+        let now = t0 + Duration::from_millis(ms);
+        hearing.lost(&wanted, ms == 100_000, now);
+        if !hearing.take_lost(now).0.is_empty() {
+            asked.push(ms);
+        }
+    }
+    let series = [0, 1_000, 3_000, 7_000, 15_000];
+    assert_eq!(asked[..5], series);
+    assert_eq!(asked[5..], series.map(|ms| 100_000 + ms));
 }
 
 /// An ask for a channel this program did not open gets the stranger's answer, whoever asks, and

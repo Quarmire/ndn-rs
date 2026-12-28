@@ -57,6 +57,9 @@ pub(crate) const PER_DEVICE_MAX: usize = 8;
 /// checkpoints need.
 pub(crate) const PER_PERSON_MAX: usize = 16;
 
+/// How long a session was heard that ran, and did not end as soon as it was given.
+const RAN: Duration = Duration::from_secs(30);
+
 /// Why a session ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EndReason {
@@ -406,6 +409,12 @@ impl RecvSession {
     fn heard_at(&self, now: Instant) {
         let ms = now.saturating_duration_since(self.made).as_millis() as u64;
         self.heard.store(ms, Ordering::Relaxed);
+    }
+
+    /// Whether it was heard for long enough to have run: longer than its sender is asked again for
+    /// after it was lost.
+    pub(crate) fn ran(&self) -> bool {
+        self.heard.load(Ordering::Relaxed) >= RAN.as_millis() as u64
     }
 
     /// When it was last heard from.

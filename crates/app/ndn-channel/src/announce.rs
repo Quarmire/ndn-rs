@@ -55,6 +55,24 @@ const WAITING_MAX: usize = 32;
 /// The most instances that answered that are remembered.
 const KNOWN_MAX: usize = 1_024;
 
+/// How long after the ask before it a sender that was lost is asked again, from the second ask on; the
+/// first is made at once.
+const LOST_PAUSES: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// A sender whose session ended though it did not say so.
+struct Lost {
+    /// How many asks were made for it.
+    asks: usize,
+    asked: Option<Instant>,
+    /// When the next is due, if one is.
+    due: Option<Instant>,
+}
+
 /// One sender's channel as it is asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Wanted {
@@ -77,6 +95,8 @@ pub(crate) struct Hearing {
     said: HashMap<PolicyId, Instant>,
     /// Why an instance cannot be heard, as its readers were told.
     told: HashMap<(PolicyId, Name), Reason>,
+    /// The senders that were lost, until a session of theirs runs again.
+    lost: HashMap<Wanted, Lost>,
 }
 
 impl Hearing {
@@ -118,10 +138,79 @@ impl Hearing {
         self.asking.remove(wanted);
     }
 
+    /// A session of `wanted` ended at `now` and its sender did not say so: it is asked again at once,
+    /// then after each of [`LOST_PAUSES`], then its announces are waited for. Only a session that
+    /// `ran` begins this anew, so one that ends as soon as it is given costs its sender no more.
+    pub(crate) fn lost(&mut self, wanted: &Wanted, ran: bool, now: Instant) {
+        if ran {
+            self.lost.remove(wanted);
+        }
+        if self.lost.len() >= KNOWN_MAX && !self.lost.contains_key(wanted) {
+            let oldest = self.lost.iter().min_by_key(|(_, lost)| lost.asked);
+            if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {
+                self.lost.remove(&oldest);
+            }
+        }
+        self.lost.entry(wanted.clone()).or_insert(Lost {
+            asks: 0,
+            asked: None,
+            due: None,
+        });
+        self.nobody_there(wanted, now);
+    }
+
+    /// Nobody answered for `wanted`, or somebody who did not sign it said that nobody is there: if it
+    /// was lost, the next of its asks is due.
+    pub(crate) fn nobody_there(&mut self, wanted: &Wanted, now: Instant) {
+        let Some(lost) = self.lost.get_mut(wanted) else {
+            return;
+        };
+        if lost.due.is_none() {
+            lost.due = match lost.asks.checked_sub(1) {
+                None => Some(now),
+                Some(nth) => LOST_PAUSES
+                    .get(nth)
+                    .map(|pause| lost.asked.map_or(now, |at| now.max(at + *pause))),
+            };
+        }
+    }
+
+    /// `wanted` said, signed, that it gives no session, or something of no use: it is not asked again
+    /// for having been lost.
+    pub(crate) fn refused(&mut self, wanted: &Wanted) {
+        if let Some(lost) = self.lost.get_mut(wanted) {
+            lost.asks = LOST_PAUSES.len() + 1;
+            lost.due = None;
+        }
+    }
+
+    /// The lost senders to ask at `now`, which counts as asked, and when the next is due.
+    pub(crate) fn take_lost(&mut self, now: Instant) -> (Vec<Wanted>, Option<Instant>) {
+        let (mut asks, mut next) = (Vec::new(), None);
+        for (wanted, lost) in &mut self.lost {
+            match lost.due {
+                // The ask that waits says when it is over.
+                Some(_) if self.asking.contains(wanted) => {}
+                Some(at) if at <= now => {
+                    lost.due = None;
+                    lost.asked = Some(now);
+                    lost.asks += 1;
+                    asks.push(wanted.clone());
+                }
+                Some(at) => next = Some(next.map_or(at, |n: Instant| n.min(at))),
+                None => {}
+            }
+        }
+        (asks, next)
+    }
+
     /// `wanted` was asked at `at` and gave a session.
     pub(crate) fn answered(&mut self, wanted: &Wanted, at: Instant) {
         self.told
             .remove(&(wanted.policy.clone(), wanted.sender.clone()));
+        if let Some(lost) = self.lost.get_mut(wanted) {
+            lost.due = None;
+        }
         if self.known.len() >= KNOWN_MAX && !self.known.contains_key(wanted) {
             let oldest = self.known.iter().min_by_key(|(_, at)| **at);
             if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {

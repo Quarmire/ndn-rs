@@ -56,6 +56,12 @@ pub(crate) fn lapsed(device: &Name) -> Refused {
     ))
 }
 
+/// Whether `why` ended a session whose sender did not say so: it may be there and be heard over
+/// another path.
+pub(crate) fn lost(why: &Refused) -> bool {
+    why.next() == NextStep::RetryLater && matches!(why.reason.n(), 131 | 132)
+}
+
 /// `RetryLater` 131: nothing came over the path to the sender.
 pub(crate) fn no_path(device: &Name, within: Duration) -> Refused {
     refused(
@@ -64,7 +70,7 @@ pub(crate) fn no_path(device: &Name, within: Duration) -> Refused {
         format!(
             "nothing of {device} came within {} s of its session: a forwarder on the way carries \
              no channel frames (update it), or the first frames were lost; the device is asked \
-             again at its next announce",
+             again",
             within.as_secs()
         ),
     )
@@ -75,7 +81,7 @@ pub(crate) fn unproven(why: impl std::fmt::Display) -> Refused {
     refused(
         NextStep::RetryLater,
         132,
-        format!("{why}; the sender is asked again at its next announce"),
+        format!("{why}; the sender is asked again"),
     )
 }
 

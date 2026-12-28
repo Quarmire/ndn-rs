@@ -9,7 +9,8 @@
 //!
 //! One ask of a channel waits at a time. A sender that is busy is asked again after the time it says,
 //! [`AGAIN_MAX`] times; one that does not answer, or does not know this device, at its next
-//! announce.
+//! announce, and a few times before that if a session of it was just lost
+//! ([`Hearing::lost`](super::announce::Hearing::lost)).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,8 +51,11 @@ const EPHEMERAL: usize = 32;
 enum Unheard {
     /// The sender is busy: ask again after this.
     Busy(Duration),
-    /// The sender, or what is between, refused or said nothing. The next announce is a new reason
-    /// to ask.
+    /// The sender itself said nothing that this process can tell: nobody answered, or somebody who is
+    /// not the sender did, or this process cannot judge now. The next announce is a new reason to ask.
+    Nobody(Refused),
+    /// The sender refused, or gave something of no use: as `Nobody`, and it is not asked again for
+    /// having been lost.
     Failed(Refused),
     /// As `Failed`, and time does not mend it: the readers are told.
     Told(Refused),
@@ -111,11 +115,19 @@ impl Hub {
                 let after = match hub.ask_once(wanted, since, anew).await {
                     Ok(()) => return,
                     Err(Unheard::Busy(after)) => after,
+                    Err(Unheard::Nobody(why)) => {
+                        tracing::debug!(sender = %wanted.sender, "not heard: {}", why.why);
+                        let mut hearing = hub.hearing.lock();
+                        hearing.nobody_there(wanted, Instant::now());
+                        return;
+                    }
                     Err(Unheard::Failed(why)) => {
                         tracing::debug!(sender = %wanted.sender, "not heard: {}", why.why);
+                        hub.hearing.lock().refused(wanted);
                         return;
                     }
                     Err(Unheard::Told(why)) => {
+                        hub.hearing.lock().refused(wanted);
                         hub.cannot_hear(wanted, &why);
                         return;
                     }
@@ -176,11 +188,12 @@ impl Hub {
                 self.judge_answer(wanted, held, new, wire, *data).await
             }
             Some(Reply::Nack(Some(NackReason::Congestion))) => Err(Unheard::Busy(AGAIN_AFTER)),
-            Some(Reply::Nack(_)) => Err(refusal::unknown_device(format_args!(
+            Some(Reply::Nack(_)) => Err(Unheard::Nobody(refusal::unknown_device(format_args!(
                 "{sender} is not there, or does not know that this device may listen"
-            ))
-            .into()),
-            None => Err(refusal::unknown_device(format_args!("{sender} did not answer")).into()),
+            )))),
+            None => Err(Unheard::Nobody(refusal::unknown_device(format_args!(
+                "{sender} did not answer"
+            )))),
         }
     }
 
@@ -200,15 +213,16 @@ impl Hub {
             Ok(Answer::Session(session)) => &session.certs[..],
             _ => &[],
         };
-        let signer = self.core.authenticate(&wire, carried).await?;
+        let signer = self.core.authenticate(&wire, carried).await;
+        let signer = signer.map_err(Unheard::Nobody)?;
         if Some(&signer.device) != names::device_of(&wanted.sender).as_ref() {
-            return Err(refusal::senseless(format_args!(
+            return Err(Unheard::Nobody(refusal::senseless(format_args!(
                 "{} signed the answer of {}",
                 signer.key, wanted.sender
-            ))
-            .into());
+            ))));
         }
-        let (parties, judged) = self.core.parties(&wanted.policy).await?;
+        let parties = self.core.parties(&wanted.policy).await;
+        let (parties, judged) = parties.map_err(Unheard::Nobody)?;
         if !parties.writers.contains(&signer.person) {
             return Err(refusal::sender_lost(format_args!(
                 "{} is no writer of the collection",
@@ -258,7 +272,9 @@ impl Hub {
         // The sender begins nothing anew for a renewal: with its session gone, this answer brings no
         // name and no `HELLO`.
         if !new && held.is_some_and(|s| s.id() == record.id && s.ended().is_some()) {
-            return Err(refusal::senseless("the session it renews has ended").into());
+            return Err(Unheard::Nobody(refusal::senseless(
+                "the session it renews has ended",
+            )));
         }
         let answered = Answered {
             record,
