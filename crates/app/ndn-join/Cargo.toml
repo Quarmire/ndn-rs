@@ -1,0 +1,56 @@
+[package]
+name = "ndn-join"
+description = "Inviting a person into a collection by a short code: the code, one sealed ask and its answer, the admission by a policy version, and what a joiner's link may carry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-policy    = { path = "../ndn-policy" }
+ndn-access    = { path = "../ndn-access" }
+ndn-object    = { path = "../ndn-object" }
+ndn-notice    = { path = "../ndn-notice" }
+ndn-signer    = { path = "../../security/ndn-signer" }
+ndn-refusal   = { path = "../../core/ndn-refusal" }
+ndn-security  = { workspace = true }
+# `lineage_reaches`. A path, so that `default-features = false` holds: the workspace entry can
+# only add features, and the default one does not build for wasm32.
+ndn-cert      = { path = "../../security/ndn-cert", default-features = false }
+ndn-pair-code = { workspace = true }
+ndn-app       = { workspace = true }
+ndn-sync      = { workspace = true }
+ndn-tlv       = { workspace = true, features = ["std"] }
+arc-swap      = { workspace = true }
+bytes         = { workspace = true, features = ["std"] }
+getrandom     = { workspace = true }
+hkdf          = { workspace = true }
+parking_lot   = { workspace = true }
+sha2          = { workspace = true }
+tokio-util    = { workspace = true }
+tracing       = { workspace = true }
+zeroize       = "1.5"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ndn-packet = { workspace = true, features = ["std"] }
+# `rt`: the records are synced on the blocking pool.
+tokio      = { workspace = true, features = ["sync", "macros", "time", "rt"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ndn-packet = { workspace = true, features = ["std-wasm"] }
+getrandom  = { workspace = true, features = ["js"] }
+tokio      = { workspace = true, features = ["sync", "macros"] }
+web-time   = { workspace = true }
+
+[dev-dependencies]
+async-trait    = { workspace = true }
+ndn-face-local = { workspace = true }
+ndn-transport  = { workspace = true }
+tempfile       = "3.20"
+tokio          = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
+
+[lints]
+workspace = true

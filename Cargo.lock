@@ -1611,10 +1611,13 @@ name = "ndn-channel"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "arc-swap",
+ "async-trait",
  "blake3",
  "bytes",
  "chacha20poly1305",
  "foldhash",
+ "futures",
  "getrandom 0.2.17",
  "hkdf 0.13.0",
  "ndn-app",
@@ -1633,6 +1636,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
  "web-time",
  "zeroize",
 ]
@@ -1912,6 +1916,40 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "ndn-join"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "bytes",
+ "getrandom 0.2.17",
+ "hkdf 0.13.0",
+ "ndn-access",
+ "ndn-app",
+ "ndn-cert",
+ "ndn-face-local",
+ "ndn-notice",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-pair-code",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "ndn-transport",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "web-time",
+ "zeroize",
 ]
 
 [[package]]
