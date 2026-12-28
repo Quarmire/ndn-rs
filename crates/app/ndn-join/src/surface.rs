@@ -223,9 +223,10 @@ impl View {
                 _ => None,
             };
         }
-        // The first component that is no plain one says what lies under a device or a person.
+        // The first keyword says what lies under a device or a person, whose own name may hold
+        // the proof of their key.
         let c = name.components();
-        let Some(at) = c.iter().position(|x| x.typ != tlv_type::NAME_COMPONENT) else {
+        let Some(at) = c.iter().position(|x| x.typ == tlv_type::KEYWORD) else {
             return self.proves(name);
         };
         let (whose, rest) = (Name::from_components(c[..at].iter().cloned()), &c[at..]);
@@ -376,6 +377,11 @@ impl Surface {
                 || is_certificate(rest)
                 || (is_kw(&rest[0], b"obj") && view.of.writers.contains(person))
         })
+    }
+
+    /// This device's person.
+    pub fn person(&self) -> Option<Name> {
+        self.inner.upgrade().map(|i| i.person.clone())
     }
 
     /// The paths to lay now; [`changes`](Self::changes) ticks when they change.

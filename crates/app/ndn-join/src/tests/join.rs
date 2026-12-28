@@ -143,11 +143,14 @@ async fn jj1_nothing_is_sent_for_a_code_that_can_t_be_joined_by() {
     for own in ["/bob/member/laptop", "/bob/member/phone"] {
         assert_reason(phone.joins.join(&of(n(own))).await, FixRequest, 161);
     }
-    // Somebody else's Alice is known here.
-    let other = Person::posing("/alice", &["admin/laptop"]).await;
-    phone.kept.keyring.adopt(other.ctx()).unwrap();
-    let e = assert_reason(phone.joins.join(&made.text).await, AskInviter, 164);
-    assert!(e.why.contains("/alice"), "{}", e.why);
+    // Somebody else's Erin is known here.
+    let erin = w.device("erin", "d").await;
+    let theirs = erin.plain("notes", &[]).await;
+    let hers = code(&erin, &theirs).await;
+    let other = Person::posing("/erin", &["member/d"]).await;
+    take_in(&phone.kept.keyring, &other.contexts).await;
+    let e = assert_reason(phone.joins.join(&hers.text).await, AskInviter, 164);
+    assert!(e.why.contains("/erin"), "{}", e.why);
     quiet(&phone);
 
     let tv = w.device("bob", "tv").await;
@@ -231,7 +234,7 @@ async fn jj2_only_the_person_of_the_code_is_taken_in() {
     let c = pol.components();
     let of = |ns: &str, kw: &str| {
         let mut x = n(&format!("{ns}/32={kw}"));
-        for c in &c[2..] {
+        for c in &c[alice.ns.len() + 1..] {
             x = x.append_component(c.clone());
         }
         x
@@ -318,11 +321,13 @@ async fn jj2_a_refusal_and_an_inviter_who_can_t_be_taken_in() {
     assert_eq!((records(&phone), phone.told(|t| t.released.len())), (0, 1));
 
     // Somebody under her name is known here.
+    let erin = w.device("erin", "d").await;
+    let notes = erin.plain("notes", &[]).await;
+    let hers = code(&erin, &notes).await;
+    let under = Person::named("/erin/fan", &["member/d"]).await;
+    take_in(&phone.kept.keyring, &under.contexts).await;
+    assert_reason(phone.joins.join(&hers.text).await, AskInviter, 164);
     let made = code(&laptop, &p).await;
-    let under = Person::named("/alice/fan", &["member/d"]).await;
-    phone.kept.keyring.adopt(under.ctx()).unwrap();
-    assert_reason(phone.joins.join(&made.text).await, AskInviter, 164);
-    phone.kept.keyring.forget(&n("/alice/fan"));
 
     // The host's word goes through; its silence ends.
     let no = Refused {
@@ -343,7 +348,7 @@ async fn jj2_a_refusal_and_an_inviter_who_can_t_be_taken_in() {
     // Her laptop's key is revoked, which this device knows and the laptop doesn't say.
     w.publish("alice", |a| a.revoked.push(n("/alice/admin/laptop/KEY/1")));
     let carol = w.device("carol", "d").await;
-    carol.kept.keyring.adopt(w.p("alice").ctx()).unwrap();
+    take_in(&carol.kept.keyring, &w.p("alice").contexts).await;
     let other = code(&laptop, &p).await;
     assert_reason(carol.joins.join(&other.text).await, AskInviter, 163);
     assert_eq!(records(&carol), 0);
@@ -490,11 +495,11 @@ async fn jj6_it_returns_only_when_one_can_write() {
     for (what, says) in [
         ("/alice/32=pol", "the policy version"),
         ("/alice/32=key", "key packet"),
-        ("carol", "/carol"),
+        ("carol", &n("/carol").to_string()),
     ] {
         let w = World::new().await;
         let laptop = w.device("alice", "laptop").await;
-        laptop.kept.keyring.adopt(w.p("carol").ctx()).unwrap();
+        take_in(&laptop.kept.keyring, &w.p("carol").contexts).await;
         let cert = w.p("carol").enc[0].2.clone();
         laptop.objects.store().insert(cert).unwrap();
         let p = laptop.sealed("photos", &[n("/carol")]).await;
@@ -517,7 +522,7 @@ async fn jj6_not_while_two_lists_stand_or_a_head_removes_him() {
         tablet.take(&laptop, &p).await;
         // Apart from the laptop, which lets Bob in.
         for person in ["carol", "bob"] {
-            tablet.kept.keyring.adopt(w.p(person).ctx()).unwrap();
+            take_in(&tablet.kept.keyring, &w.p(person).contexts).await;
             let cert = w.p(person).enc[0].2.clone();
             tablet.objects.store().insert(cert).unwrap();
         }
@@ -617,13 +622,14 @@ async fn jj_one_adoption_at_a_time_both_ways() {
     let mut seen = [0; 2];
     for k in 0..10 {
         let w = World::new().await;
-        let (laptop, p) = w.alice().await;
-        let made = code(&laptop, &p).await;
+        let erin = w.device("erin", "d").await;
+        let p = erin.plain("notes", &[]).await;
+        let made = code(&erin, &p).await;
         let phone = w.device("bob", "phone").await;
         phone.told(|t| t.yields = true);
         let own = phone.plain("mine", &[]).await;
         let mine = code(&phone, &own).await;
-        let under = Person::named("/alice/fan", &["member/d"]).await;
+        let under = Person::named("/erin/fan", &["member/d"]).await;
         let asks = super::invite::ask(&under, "d", &mine);
         // The join is far on its way when the ask comes.
         let late = async {
@@ -632,10 +638,7 @@ async fn jj_one_adoption_at_a_time_both_ways() {
         };
         let (joined, asked, _) = beside(0, phone.joins.join(&made.text), late).await;
         let held = |ns: &str| phone.kept.keyring.held(&n(ns)).is_some();
-        assert!(
-            held("/alice") != held("/alice/fan"),
-            "{k}: both, or neither"
-        );
+        assert!(held("/erin") != held("/erin/fan"), "{k}: both, or neither");
         match joined {
             Ok(_) => {
                 assert_eq!(asked, Some(Answer::No(crate::refusal::CONFLICT)));

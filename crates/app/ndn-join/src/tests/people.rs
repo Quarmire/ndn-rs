@@ -2,7 +2,7 @@
 //! encryption key. Everything they show is what a real one shows.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use ndn_packet::encode::DataBuilder;
@@ -16,7 +16,35 @@ use sha2::{Digest, Sha256};
 
 use crate::wire::{binding, proof_name};
 
+/// Whose names prove their keys, and are written in the tests by these short ones.
+static PROVEN: LazyLock<BTreeMap<&str, Name>> = LazyLock::new(|| {
+    let of = |p| (p, self_certifying_name(&proven_root(p).raw()));
+    (["alice", "bob", "carol", "dave", "mallory"].into_iter().map(of)).collect()
+});
+
+fn proven_root(person: &str) -> Key {
+    Key {
+        name: Name::root(),
+        seed: Sha256::digest(person).into(),
+    }
+}
+
+/// The name `s`, where `/alice/…` stands for what lies under Alice's own name. `/erin` and all
+/// others are called what they are called.
 pub(crate) fn n(s: &str) -> Name {
+    let name = plain(s);
+    let first = name.components().first();
+    let whose = first.and_then(|c| PROVEN.get(std::str::from_utf8(&c.value).ok()?));
+    let Some(whose) = whose else {
+        return name;
+    };
+    let rest = &name.components()[1..];
+    rest.iter()
+        .fold(whose.clone(), |x, c| x.append_component(c.clone()))
+}
+
+/// The name `s` as it stands.
+pub(crate) fn plain(s: &str) -> Name {
     s.parse().unwrap()
 }
 
@@ -94,7 +122,10 @@ impl Person {
     /// `/<name>` with `devices` (`<role>/<device>`).
     pub(crate) async fn named(name: &str, devices: &[&str]) -> Person {
         let ns = n(name);
-        let root = Key::new(ns.clone().append("KEY").append("0"));
+        let mut root = Key::new(ns.clone().append("KEY").append("0"));
+        if PROVEN.contains_key(&name[1..]) {
+            root.seed = proven_root(&name[1..]).seed;
+        }
         Self::rooted(ns, root, devices).await
     }
 

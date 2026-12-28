@@ -364,17 +364,22 @@ async fn js1_what_a_peer_answers_and_where_it_is_asked() {
     // One who only reads needs no other reader.
     assert_eq!(carols.routes().joined[0].persons, [n("/bob")]);
     // And any device of the owner's finds the writers, whoever let them in.
-    assert_eq!(alices.routes().own, [n("/bob")]);
+    let _erin = let_in(&w, &laptop, &p, "erin", "d", Role::Write).await;
+    let both = [n("/erin"), n("/bob")];
+    until("Erin too", Duration::from_secs(5), async || {
+        alices.routes().own == both
+    })
+    .await;
     let tablet = follower(&w, "tablet", &laptop, &p).await;
     let theirs = tablet.joins.surface();
-    assert_eq!(
-        theirs.routes().own,
-        Vec::<Name>::new(),
-        "nobody known by name"
-    );
-    tablet.kept.keyring.adopt(w.p("bob").ctx()).unwrap();
-    until("known", Duration::from_secs(5), async || {
+    // A name that proves nothing is asked for only once its person is held.
+    until("Bob", Duration::from_secs(5), async || {
         theirs.routes().own == [n("/bob")]
+    })
+    .await;
+    take_in(&tablet.kept.keyring, &w.p("erin").contexts).await;
+    until("known", Duration::from_secs(5), async || {
+        theirs.routes().own == both
     })
     .await;
 }
@@ -606,7 +611,7 @@ async fn apart(w: &World, by: &[(&Dev, &str, &str)], p: &PolicyId) -> Vec<Dev> {
 /// `d` holds the encryption key of each who is let in.
 async fn knows_all(w: &World, d: &Dev) {
     for x in ["bob", "carol", "dave"] {
-        let _ = d.kept.keyring.adopt(w.p(x).ctx());
+        take_in(&d.kept.keyring, &w.p(x).contexts).await;
         d.objects.store().insert(w.p(x).enc[0].2.clone()).unwrap();
     }
 }

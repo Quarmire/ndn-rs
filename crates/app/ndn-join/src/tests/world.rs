@@ -490,7 +490,7 @@ fn person_of(context: &Name) -> Option<Name> {
 }
 
 /// Take `contexts`, oldest first, into `keyring`.
-async fn take_in(keyring: &Keyring, contexts: &[Bytes]) {
+pub(crate) async fn take_in(keyring: &Keyring, contexts: &[Bytes]) {
     let newest = Arc::new(open(contexts.last().unwrap()));
     match keyring.held(newest.namespace()) {
         Some(h) if h.version() >= newest.version() => {}
@@ -728,7 +728,8 @@ pub(crate) fn config() -> Config {
 
 impl World {
     /// alice (laptop, tablet, phone: admin), bob (phone, laptop: member; tv: guest), carol,
-    /// dave and mallory (one member device `d` each), and erin, whose name proves her key.
+    /// dave and mallory (one member device `d` each), whose names prove their keys; and erin,
+    /// whose name proves nothing.
     pub(crate) async fn new() -> World {
         set_clock(START);
         let mut people = BTreeMap::new();
@@ -746,7 +747,8 @@ impl World {
                 Person::named(&format!("/{p}"), &["member/d"]).await,
             );
         }
-        people.insert("erin".into(), Person::proven(7, &["member/d"]).await);
+        let erin = Person::named("/erin", &["member/d", "member/e"]).await;
+        people.insert("erin".into(), erin);
         let hub = Arc::new(Hub {
             st: Mutex::default(),
             start: Instant::now(),

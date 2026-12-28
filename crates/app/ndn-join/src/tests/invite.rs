@@ -240,9 +240,9 @@ async fn ji1_a_collection_nobody_can_be_let_into_now() {
     // Two steps on one side, one on the other.
     let list = |of: &[&str]| of.iter().map(|x| reader(&n(x))).collect::<Vec<_>>();
     for c in ["/bob", "/carol"] {
-        let ctx = open_of(&w, c);
-        laptop.kept.keyring.adopt(ctx).unwrap();
-        tablet.kept.keyring.adopt(open_of(&w, c)).unwrap();
+        for d in [&laptop, &tablet] {
+            take_in(&d.kept.keyring, &w.p(&c[1..]).contexts).await;
+        }
     }
     let one = laptop.access.change_list(&p, list(&["/bob"])).await;
     one.unwrap();
@@ -277,10 +277,6 @@ async fn ji1_a_collection_nobody_can_be_let_into_now() {
     let r = laptop.joins.invite(&q, Offer::default()).await;
     assert_reason(r, RetryLater, 162);
     assert_eq!(recorded(&laptop), 65);
-}
-
-fn open_of(w: &World, person: &str) -> Arc<ndn_security::SignedTrustContext> {
-    w.p(&person[1..]).ctx()
 }
 
 #[tokio::test(start_paused = true)]
@@ -416,7 +412,8 @@ async fn ji3_nobody_poses_as_another() {
         .is_told(&laptop, NO_WRITING_DEVICE)
         .await;
     // A person whose name is her key's, with a history that isn't hers, or none.
-    let (erin, other) = (w.p("erin"), Person::proven(8, &["member/d"]).await);
+    let first = Person::proven(7, &["member/d"]).await;
+    let (erin, other) = (&first, Person::proven(8, &["member/d"]).await);
     let mut newer = Person::proven(7, &["member/d"]).await;
     newer.publish(|_| ());
     ask_with(&newer, "d", &code, &newer.shows("d"), &[])
@@ -438,11 +435,8 @@ async fn ji3_nobody_poses_as_another() {
         "phone",
         &laptop.joins.invite(&p, Offer::default()).await.unwrap(),
     );
-    let ctx = {
-        w.publish("bob", |b| b.revoked.push(n("/bob/member/phone/KEY/1")));
-        w.p("bob").ctx()
-    };
-    laptop.kept.keyring.adopt(ctx).unwrap();
+    w.publish("bob", |b| b.revoked.push(n("/bob/member/phone/KEY/1")));
+    take_in(&laptop.kept.keyring, &w.p("bob").contexts).await;
     old.is_told(&laptop, CONFLICT).await;
     assert_eq!(laptop.writers(&p).await.len(), 1);
     // He was held before, so nobody new came of it: the claim is gone, and his laptop may.
@@ -617,7 +611,7 @@ async fn claimed(laptop: &Dev, p: &PolicyId, who: &Person) -> Code {
 async fn admitted(laptop: &Dev, p: &PolicyId, who: &Person) {
     let keyring = &laptop.kept.keyring;
     if keyring.held(&who.ns).is_none() {
-        keyring.adopt(who.ctx()).unwrap();
+        take_in(keyring, &who.contexts).await;
     }
     laptop.objects.store().insert(who.enc[0].2.clone()).unwrap();
     let a = Admission {
@@ -671,15 +665,17 @@ async fn ji6_closing_and_the_end_of_its_time_around_a_claim() {
 #[tokio::test(start_paused = true)]
 async fn ji7_names_that_would_speak_for_another_and_whoever_was_let_go() {
     let w = World::new().await;
-    let (laptop, p) = w.alice().await;
+    // Whose name proves nothing, so that others can be made under it.
+    let laptop = w.device("erin", "d").await;
+    let p = laptop.sealed("photos", &[]).await;
     let keyring = &laptop.kept.keyring;
     let known = Person::named("/known/one", &["member/d"]).await;
-    keyring.adopt(known.ctx()).unwrap();
+    take_in(keyring, &known.contexts).await;
     let code = laptop.joins.invite(&p, Offer::default()).await.unwrap();
     let mut bad = vec![Person::posing("/known/one", &["member/d"]).await];
     for name in [
-        "/alice",
-        "/alice/admin",
+        "/erin",
+        "/erin/member",
         "/known",
         "/known/one/member",
         "/localhost/x",
@@ -707,7 +703,7 @@ async fn ji7_names_that_would_speak_for_another_and_whoever_was_let_go() {
         .await;
     assert_eq!(laptop.signed(&p), signed);
     let why = assert_reason::<()>(Err(waiting(&laptop, &code).unwrap()), AskInviter, 165);
-    assert!(why.why.contains("/mallory"), "{}", why.why);
+    assert!(why.why.contains(&n("/mallory").to_string()), "{}", why.why);
     // The one it was meant for is still let in by it. A name under a shared one is a person's.
     let acme = Person::named("/com/acme", &["member/d"]).await;
     ask(&acme, "d", &code).is_let_in(&laptop).await;
@@ -881,7 +877,7 @@ async fn ji9_no_code_undoes_a_removal() {
     tablet.take(&laptop, &p).await;
     let code = claimed(&laptop, &p, carol).await;
     let sent = ask(carol, "d", &code);
-    tablet.kept.keyring.adopt(carol.ctx()).unwrap();
+    take_in(&tablet.kept.keyring, &carol.contexts).await;
     tablet.let_go(&p, &carol.ns).await;
     laptop.take_raw(&tablet, &p.owner).await;
     let signed = laptop.signed(&p);
@@ -897,7 +893,7 @@ async fn ji9_no_code_undoes_a_removal() {
     let dave = w.p("dave");
     let code = claimed(&laptop, &p, dave).await;
     admitted(&laptop, &p, dave).await;
-    tablet.kept.keyring.adopt(dave.ctx()).unwrap();
+    take_in(&tablet.kept.keyring, &dave.contexts).await;
     tablet.take(&laptop, &p).await;
     tablet.let_go(&p, &dave.ns).await;
     laptop.take_raw(&tablet, &p.owner).await;
@@ -1065,9 +1061,9 @@ async fn ji11_two_names_one_under_the_other_at_the_same_moment() {
             laptop.joins.invite(&p, Offer::default()).await.unwrap(),
             laptop.joins.invite(&p, Offer::default()).await.unwrap(),
         ];
-        let under = Person::named("/bob/member", &["member/d"]).await;
+        let under = Person::named("/erin/member", &["member/d"]).await;
         let (above, below) = (
-            ask(w.p("bob"), "phone", &codes[0]),
+            ask(w.p("erin"), "d", &codes[0]),
             ask(&under, "d", &codes[1]),
         );
         let (one, two, _) = beside(k, above.to(&laptop), below.to(&laptop)).await;

@@ -6,7 +6,7 @@ use ndn_pair_code::{Contact, ShortCode, keyed_fingerprint};
 use ndn_refusal::{NextStep, Reason};
 use ndn_tlv::TlvWriter;
 
-use super::people::{Person, n};
+use super::people::{Person, plain as n};
 use crate::Role;
 use crate::credentials::Opened;
 use crate::keys::CodeKeys;
