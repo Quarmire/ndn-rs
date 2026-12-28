@@ -66,7 +66,9 @@ pub struct PairingPolicy {
     pub new_per_minute: usize,
     /// The most requesting keys one code is tried with.
     pub sessions_per_code: usize,
-    /// The most characters a code's text may have (three lines of 98).
+    /// The most characters a code's text may have. The device name and a
+    /// self-certifying person's fingerprint are the same in every code of a
+    /// device: a bound near a usual code's length denies some people every code.
     pub short_width: usize,
 }
 
@@ -77,7 +79,7 @@ impl Default for PairingPolicy {
             open_max: 4,
             new_per_minute: 30,
             sessions_per_code: 3,
-            short_width: 294,
+            short_width: 1024,
         }
     }
 }

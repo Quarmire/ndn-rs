@@ -83,10 +83,11 @@ pub struct IntroPolicy {
     /// host gives a first contact (a dialable candidate in its link hint, or a
     /// relay of the namespace) and the line fits `short_width`.
     pub short_code: bool,
-    /// The most characters a short code's one line may have: 294, three lines of
-    /// 98 columns. A longer one is not made, and
-    /// [`Code::short_why`](crate::Code) says why: longer names are the owner's
-    /// choice, and the full link still works.
+    /// The most characters a short code's one line may have. A longer one is not
+    /// made, and [`Code::short_why`](crate::Code) says why; the full link still
+    /// works. The device name and, for a self-certifying person, the words of the
+    /// fingerprint are the same in every code of a device: a bound near a usual
+    /// line's length denies some people every short code.
     pub short_width: usize,
     /// Whether a hint record is served only while its offer is open (not expired,
     /// not closed); afterwards a gone mark answers for the same token. On by
@@ -130,7 +131,7 @@ impl IntroPolicy {
             grant_for: None,
             departure_for: DEPARTURE_FOR,
             short_code: true,
-            short_width: 294,
+            short_width: 1024,
             hint_while_open: true,
             code_candidates: 3,
             code_relays: 2,

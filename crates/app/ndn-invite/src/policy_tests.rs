@@ -53,7 +53,7 @@ fn the_default_shared_list_is_the_documented_one() {
     assert!(p.short_code && p.hint_while_open);
     assert_eq!(
         (p.short_width, p.code_candidates, p.code_relays),
-        (294, 3, 2)
+        (1024, 3, 2)
     );
     // A name under a shared one is a person's; the shared one and a name over
     // it are not.

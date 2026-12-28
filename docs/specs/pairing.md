@@ -283,7 +283,7 @@ pending code issue by its token alone.
 ## 5. The contact
 
 The CA device chooses the contact when the code is made, the first that fits the
-code width (`PairingPolicy::short_width`, 294) of:
+code width (`PairingPolicy::short_width`, 1024) of:
 
 1. each relay the context advertises (trust-context §3.3.11 `RelayEndpoint`),
    endpoints that are IP literals, in preference order. A relay endpoint that is

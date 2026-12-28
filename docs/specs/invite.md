@@ -683,7 +683,7 @@ the compact link (`ndn-trust://intro/…`), with the names of the code's tests:
 | IPv4, `/user/161=*/member/laptop` (self-certifying) | 273 | 36 |
 | IPv6 `[2001:db8:1:2:3:4:5:6]:4433`, self-certifying | 288 | 36 |
 | relay `/user/161=*/node/relay`, self-certifying | 281 | 36 |
-| the longest IPv6, self-certifying | 305, over `short_width`: no short code | 36 |
+| the longest IPv6, self-certifying | 305 | 36 |
 
 | Compact link | Characters |
 |---|---:|
@@ -707,8 +707,10 @@ the device name and address, none.
 
 `offer` makes the short code, and with it publishes the hint record, only when
 `IntroPolicy::short_code` is on (the default), the host gives a first contact and
-the line fits `IntroPolicy::short_width` characters (default 294: three lines of 98
-columns, counted in characters with the spaces). The first contacts are, in order,
+the line fits `IntroPolicy::short_width` characters (default 1024, counted with the
+spaces). The device name and, for a self-certifying person, about 23 words of the
+fingerprint are the same in every code of a device, so a bound near a usual line's
+length denies some people every short code. The first contacts are, in order,
 the dialable candidates of the host's link hint, which is in ndn-link's order (an
 address another computer can reach first; loopback and link-local ones last, and
 only under `local_candidates`), then the namespace's relays (up to 8), and the first
@@ -1772,7 +1774,7 @@ number below is a field, and a deployment changes it without changing the crate.
 | `grant_for` | `None` | an optional hard bound on how long a grant lasts after the admission it follows, by the offering device's clock; `None`: it follows the members; `Some(Duration::ZERO)`: no grant is made (§10 rules 1, 2) |
 | `departure_for` | 7 days (`DEPARTURE_FOR`) | how long a departure mark lasts; `Duration::ZERO`: no mark is made (§11 rule 14) |
 | `short_code` | `true` | make a short code and publish its hint record (§6.6) |
-| `short_width` | 294 | the most characters of a short code's line (§6.6) |
+| `short_width` | 1024 | the most characters of a short code's line (§6.6) |
 | `hint_while_open` | `true` | serve the record only while the offer is open, a gone mark after (§7.1 item 5) |
 | `code_candidates` | 3 | the most link-hint candidates a full link carries (the record serves all 8) |
 | `code_relays` | 2 | the most relays a full link names |

@@ -130,9 +130,8 @@ fn short_codes_round_trip_and_fit_three_lines() {
             text.chars().count(),
             words.len()
         );
-        // The one shape that does not fit: the longest IPv6 address beside a
-        // self-certifying device name. An offer of it makes no short code and
-        // says why (`IntroPolicy::short_width`); the full link still works.
+        // The one shape past three lines of 98: the longest IPv6 address beside
+        // a self-certifying device name.
         let wide = name == "IPv6 worst, self-certifying";
         assert_eq!(
             text.chars().count() > 294,
