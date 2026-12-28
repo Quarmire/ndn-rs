@@ -13,7 +13,7 @@ use ndn_signer::KeyOpener;
 use super::assert_reason;
 use super::world::*;
 use crate::wire::{From, ListName, key_list_prefix, list_prefix};
-use crate::{Changed, LetGo};
+use crate::{Admission, Changed, LetGo};
 
 fn persons(c: &[(Name, ndn_refusal::Refused)]) -> BTreeSet<Name> {
     c.iter().map(|(p, _)| p.clone()).collect()
@@ -223,6 +223,57 @@ async fn al2_unresolved_readers_and_wrap_pending() {
     assert_eq!(packets(&laptop, &a1), old, "never under the old A");
     assert_eq!(packets(&laptop, &a2).len(), 4);
     let _ = dave_pub;
+}
+
+/// A person listed before their context was here: no key is recorded, which only another list
+/// mends.
+#[tokio::test]
+async fn al2_a_reader_listed_without_a_key() {
+    set_clock(10_000_000);
+    let mut w = World::new().await;
+    let laptop = w
+        .device_with(
+            "alice",
+            "laptop",
+            Opts {
+                without: vec!["bob".into()],
+                ..Opts::default()
+            },
+        )
+        .await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    let list = readers(&[w.ns("bob"), w.ns("carol")]);
+    laptop.access.create_list(&p, list).await.unwrap();
+    assert_eq!(laptop.access.keyless(&p).await, Ok(vec![w.ns("bob")]));
+    let bob = Admission {
+        person: w.ns("bob"),
+        write: false,
+        readmit: Vec::new(),
+    };
+    let e = laptop.access.admit(&p, &bob).await.unwrap_err();
+    assert_eq!(e.reason, ndn_refusal::Reason::new(RetryLater, 67));
+
+    laptop.adopt(&w.p("bob").ctx);
+    laptop.fetched_fresh(&w.ns("bob"));
+    let r = laptop.access.wrap_pending(&p).await.unwrap();
+    assert_eq!(persons(&r.pending), set(&[w.ns("bob")]));
+    assert_eq!(laptop.access.keyless(&p).await, Ok(vec![w.ns("bob")]));
+    laptop.access.admit(&p, &bob).await.unwrap();
+    assert_eq!(laptop.access.keyless(&p).await, Ok(Vec::new()));
+    let phone = w.device("bob", "phone").await;
+    phone.take(&laptop, &w.ns("alice")).await;
+    assert_eq!(
+        phone.access.readers(&p).await.unwrap().agreed.len(),
+        2,
+        "the list opens for him"
+    );
+
+    // Carol's key changed since: one is recorded, and it is hers no more.
+    w.new_enc("carol").await;
+    let ctx = w.publish("carol", |c| c.listed = 1);
+    laptop.adopt(&ctx);
+    laptop.insert(&[w.p("carol").certs.last().unwrap().clone()]);
+    assert_eq!(laptop.access.keyless(&p).await, Ok(Vec::new()));
 }
 
 #[tokio::test]

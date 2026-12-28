@@ -126,7 +126,9 @@ that is gone would be keys for somebody not let in.
   (else `AskOwner` 68: call `change_list`), and only if the caller fetched that reader's
   context MustBeFresh and gave `Access::refreshed(reader, &began, version)` the version it
   answered, that version is the one held, and the fetch began within `REFRESH` (else
-  `RetryLater` 67 naming the context to fetch), then the history left.
+  `RetryLater` 67 naming the context to fetch), then the history left. `keyless(p)` names whom
+  the one list in force lists with an empty key Name: `admit` or `change_list` mends that once
+  their key resolves.
 - **L4 history** (`A_FROM`): a newly added reader (one that not every head's list names) with
   `Current` also gets packets under each list version that is the `ACL_REF` of a valid data head
   held under `p`; with `History`, under every earlier held version of the list. ≤ 4,096 per call, the rest in `history_pending`. An

@@ -1179,6 +1179,28 @@ impl Access {
         Ok(want)
     }
 
+    /// Whom the one list of `p` names without a recorded key: theirs didn't resolve when it was
+    /// made, [`wrap_pending`](Self::wrap_pending) gives them none, and only another list does.
+    /// Nobody while the heads name several lists or none. Whom a head lets go isn't named.
+    pub async fn keyless(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
+        let acls = Access::acls(&self.heads(p).await?);
+        let [Some(acl)] = acls.as_slice() else {
+            return Ok(Vec::new());
+        };
+        let a = ListName::parse(acl)?;
+        let no_packet =
+            |_: &_| refusal::grant_missing(format_args!("no packet of this person under {acl}"));
+        let rl = match self.open_list(&a, no_packet).await? {
+            Got::Yes((_, _, rl)) => rl,
+            Got::Want(w) => return Err(refusal::not_held(&w)),
+        };
+        let removed = self.policy.removed(p).await?;
+        Ok((rl.readers.into_iter())
+            .filter(|e| e.key.is_empty() && !removed.contains(&e.person))
+            .map(|e| e.person)
+            .collect())
+    }
+
     /// [`Self::readers`] over the lists `heads` name.
     async fn readers_of(&self, heads: &[(VersionName, PolicyBody)]) -> Result<Readers, Refused> {
         let mut sets: Vec<BTreeMap<Name, From>> = Vec::new();
