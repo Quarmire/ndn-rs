@@ -181,6 +181,19 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-notice` | `Upgrade` 96 | an unknown critical field in `NOTICE` |
 | `ndn-notice` | `AskOwner` 96 | this device may not announce in the collection |
 | `ndn-notice` | `FixLocal` 96 | this device's own notices, records or store failed, or were opened wrongly |
+| `ndn-channel` | `RetryLater` 128 | it is not decided who may take part: on hold, no policy version in force here, or the list does not open here |
+| `ndn-channel` | `RetryLater` 129 | the sender is busy, or 256 MiB of large messages wait |
+| `ndn-channel` | `RetryLater` 130 | the sender did not answer, or this device does not know it yet |
+| `ndn-channel` | `RetryLater` 131 | nothing came over the path to the sender within 2 s |
+| `ndn-channel` | `RetryLater` 132 | what proves the sender's messages stopped, or was not its own |
+| `ndn-channel` | `RetryLater` 133 | the sender closed, or its answer made no sense |
+| `ndn-channel` | `FixRequest` 128 | a message or path too large, or an owner under `/localhost` or `/localhop` |
+| `ndn-channel` | `FixRequest` 129 | no ordered stream on the way to the sender |
+| `ndn-channel` | `AskOwner` 128 | this device may not write here |
+| `ndn-channel` | `AskOwner` 129 | this person may not read here |
+| `ndn-channel` | `AskOwner` 130 | the sender may no longer write here |
+| `ndn-channel` | `FixLocal` 128 | the connection carries no channel frames or no ordered stream, the forwarder takes no prefix, or the channels are closed |
+| `ndn-channel` | `Upgrade` 128 | an unknown critical field |
 | `ndn-join` | `FixRequest` 160 | the code doesn't read |
 | `ndn-join` | `FixRequest` 161 | the code is for a collection of one's own |
 | `ndn-join` | `FixRequest` 162 | an offer this device or collection can't make, no such code, or a departure that isn't one |
@@ -205,8 +218,9 @@ impl Refused { pub fn next(&self) -> NextStep; }
 Numbers are global per class. **32–63 in each class** belong to the refounding's object
 layer: `ndn-object`'s stream ledger and `ndn-policy` ([object.md](object.md),
 [policy.md](policy.md)); **64–95** to `ndn-access` ([access.md](access.md)); **96–127** to
-`ndn-notice` ([notice.md](notice.md)); **160–191** to `ndn-join` ([join.md](join.md)); other
-modules take numbers below 32 or from 128 that no other has.
+`ndn-notice` ([notice.md](notice.md)); **128–159** to `ndn-channel`
+([ndn-channel.md](ndn-channel.md)); **160–191** to `ndn-join` ([join.md](join.md)); other
+modules take numbers below 32 or from 192 that no other has.
 
 Every `Refused.why` from `person_enc` begins with its code and `": "`.
 
