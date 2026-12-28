@@ -284,6 +284,9 @@ group lie under one owner.
   then may ask for. It stands for `Policy::is_of`. Told late, a value is refused and asked again;
   never one that isn't the collection's. Marks are told while the collection has a grant, stay when
   its members change, and go with it.
+- **SL3a** `ndn_join::Telling` finds what to tell: everything once, behind a reset, then only what
+  changed. If a command is refused or isn't answered, everything is told again, with the
+  departures that were on the way.
 - **SL4** Another's name with a known mark would need a second preimage of 128 bits, and what the
   peer would get is a packet it names in full.
 

@@ -75,7 +75,7 @@ impl Net {
 
     /// The node it asks over, for what else is to be answered on the same connection: a name
     /// answered for on another one would be asked of that, and never of the network.
-    pub fn node(&self) -> &Node {
+    pub fn node(&self) -> &Arc<Node> {
         &self.node
     }
 

@@ -46,7 +46,7 @@ pub(crate) fn collection_of(p: &PolicyId) -> Collection {
 /// nobody in and nothing through.
 #[derive(Clone)]
 pub struct Surface {
-    inner: Weak<Inner>,
+    pub(crate) inner: Weak<Inner>,
 }
 
 impl std::fmt::Debug for Surface {
@@ -233,7 +233,7 @@ impl Inner {
 
     /// Until when some code's holder is told how it stands: open ones, and those that ended
     /// less than 24 h ago; a used one ends with its time.
-    fn open_until(&self) -> u64 {
+    pub(crate) fn open_until(&self) -> u64 {
         let codes = self.codes.lock();
         let until = codes.values().map(|c| c.rec.told_until());
         until.max().unwrap_or(0)

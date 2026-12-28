@@ -15,6 +15,7 @@ mod refusal;
 mod rt;
 mod settle;
 mod surface;
+mod tell;
 pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,6 +45,7 @@ use crate::records::{CodeRecord, JoinedRecord, Records};
 use crate::settle::Settled;
 pub use crate::surface::Surface;
 use crate::surface::Views;
+pub use crate::tell::Telling;
 
 /// What this crate works on, all of one device.
 pub struct Parts {
@@ -56,7 +58,8 @@ pub struct Parts {
     pub notices: Arc<Notices>,
     pub validator: Arc<Validator>,
     pub keys: Arc<dyn PersonKeys>,
-    pub app: ndn_app::Node,
+    /// Asks inviters, and is asked by joiners.
+    pub app: Arc<ndn_app::Node>,
     /// Keeps codes and joins; never served.
     pub records: Arc<dyn DataStore>,
     pub host: Arc<dyn Host>,

@@ -901,7 +901,7 @@ impl Dev {
             notices: Arc::clone(&notices),
             validator,
             keys,
-            app,
+            app: Arc::new(app),
             records: disk(3),
             host: Arc::clone(&host) as Arc<dyn Host>,
             device,
