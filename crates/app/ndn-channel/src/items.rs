@@ -19,13 +19,12 @@ use futures::future::select;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Refused};
-use ndn_signer::BoxFuture;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
 
 use super::api::{Got, Kept, Message, Notice, Select};
-use super::core::Standing;
+use super::core::{CoreFuture, Standing};
 use super::fifo::{Entry, Fifo, QUEUE_BYTES};
 use super::kept::{self, Next, Owed, Reader, Shelf};
 use super::latest::{Coalescing, LATEST_BYTES, PAIRS_MAX, Pair};
@@ -557,7 +556,7 @@ pub struct Items {
 struct Reading {
     path: Name,
     stands: Arc<Standing>,
-    value: BoxFuture<'static, Result<Bytes, Refused>>,
+    value: CoreFuture<'static, Result<Bytes, Refused>>,
 }
 
 impl Items {

@@ -69,6 +69,9 @@ chacha20poly1305  = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# A real data core for `LocalCore`'s cases: its stores, and each person's key file.
+ndn-sync    = { workspace = true }
+tempfile    = "3.20"
 tokio    = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 proptest = { workspace = true }
 

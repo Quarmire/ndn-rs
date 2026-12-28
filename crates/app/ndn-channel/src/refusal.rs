@@ -17,7 +17,6 @@ fn refused(class: NextStep, n: u8, why: String) -> Refused {
 }
 
 /// `RetryLater` 128: it is not decided who may take part.
-#[cfg_attr(not(test), expect(dead_code, reason = "the core refuses with it"))]
 pub(crate) fn undecided(why: impl std::fmt::Display) -> Refused {
     refused(
         NextStep::RetryLater,
@@ -137,6 +136,15 @@ pub(crate) fn may_not_write(why: impl std::fmt::Display) -> Refused {
         NextStep::AskOwner,
         128,
         format!("{why}, so this device may not send here; ask the owner to add you"),
+    )
+}
+
+/// `AskOwner` 129: this person may not read here.
+pub(crate) fn may_not_read(why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::AskOwner,
+        129,
+        format!("{why}, so nothing here can be read; ask the owner to add you"),
     )
 }
 

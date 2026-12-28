@@ -116,9 +116,9 @@ pub(crate) const TEXT_MAX: usize = 256;
 /// The most carrier kinds an ask lists.
 const CARRIERS_MAX: usize = 16;
 /// The most certificates an ask or a session carries, and their octets in all and each.
-const CHAIN_MAX: usize = 4;
-const CHAIN_OCTETS_MAX: usize = 6_144;
-const CERT_MAX: usize = 4_096;
+pub(crate) const CHAIN_MAX: usize = 4;
+pub(crate) const CHAIN_OCTETS_MAX: usize = 6_144;
+pub(crate) const CERT_MAX: usize = 4_096;
 
 /// The carrier kinds ([`ASK_CARRIERS`], [`S_CARRIER`]).
 pub(crate) mod carrier {

@@ -8,7 +8,7 @@ use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_policy::{Changed, PolicyId, Signer};
 use ndn_refusal::Refused;
-use ndn_signer::BoxFuture;
+use ndn_signer::OpenFuture;
 use tokio::sync::watch;
 
 /// The persons who may take part in a collection's live data.
@@ -57,6 +57,10 @@ pub struct Found {
     pub later: Vec<Name>,
 }
 
+/// What an answer is awaited as: it can be sent to another thread, but in a browser, which has one
+/// and whose keys stay on it.
+pub type CoreFuture<'a, T> = OpenFuture<'a, T>;
+
 /// The epoch of one policy, read without a lookup.
 pub type Epoch = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -73,7 +77,7 @@ pub trait Core: Send + Sync {
 
     /// Who may take part, and the epoch of `p` it is true for. `RetryLater` 128 while that is
     /// not decided.
-    fn parties<'a>(&'a self, p: &'a PolicyId) -> BoxFuture<'a, Result<(Parties, u64), Refused>>;
+    fn parties<'a>(&'a self, p: &'a PolicyId) -> CoreFuture<'a, Result<(Parties, u64), Refused>>;
 
     /// This device's own key, as the others know it: whose device it is decides whether it may
     /// send.
@@ -88,7 +92,7 @@ pub trait Core: Send + Sync {
         &'a self,
         wire: &'a Bytes,
         carried: &'a [Bytes],
-    ) -> BoxFuture<'a, Result<Signer, Refused>>;
+    ) -> CoreFuture<'a, Result<Signer, Refused>>;
 
     /// This device's certificate and its issuers, at most 4 and 6,144 octets, to carry.
     fn chain(&self) -> Vec<Bytes>;
@@ -96,7 +100,7 @@ pub trait Core: Send + Sync {
     /// Whether this device's person may read what is kept in `p`. `AskOwner` 129: not, for certain;
     /// `RetryLater` 128: that is not known yet. A collection on hold can be read: nothing is found
     /// in it until the hold ends.
-    fn may_read<'a>(&'a self, p: &'a PolicyId) -> BoxFuture<'a, Result<(), Refused>>;
+    fn may_read<'a>(&'a self, p: &'a PolicyId) -> CoreFuture<'a, Result<(), Refused>>;
 
     /// The objects that changed since the last call. It empties the queue, so only one program part
     /// calls it.
@@ -108,7 +112,7 @@ pub trait Core: Send + Sync {
         &'a self,
         p: &'a PolicyId,
         of: Option<&'a [Name]>,
-    ) -> BoxFuture<'a, Result<Option<Found>, Refused>>;
+    ) -> CoreFuture<'a, Result<Option<Found>, Refused>>;
 
     /// What stands where the objects `oids` of `p` lie together: their heads ranked as one object's.
     /// `None` when nothing does, or on hold.
@@ -116,7 +120,7 @@ pub trait Core: Send + Sync {
         &'a self,
         p: &'a PolicyId,
         oids: &'a [Name],
-    ) -> BoxFuture<'a, Result<Option<Standing>, Refused>>;
+    ) -> CoreFuture<'a, Result<Option<Standing>, Refused>>;
 
     /// The value of the version `v`, opened; with `fetch`, from the members too. `RetryLater` when it
     /// is not here whole.
@@ -125,7 +129,7 @@ pub trait Core: Send + Sync {
         p: &'a PolicyId,
         v: &'a VersionName,
         fetch: bool,
-    ) -> BoxFuture<'a, Result<Bytes, Refused>>;
+    ) -> CoreFuture<'a, Result<Bytes, Refused>>;
 }
 
 #[cfg(test)]
@@ -397,7 +401,7 @@ pub(crate) mod table {
         fn parties<'a>(
             &'a self,
             p: &'a PolicyId,
-        ) -> BoxFuture<'a, Result<(Parties, u64), Refused>> {
+        ) -> CoreFuture<'a, Result<(Parties, u64), Refused>> {
             Box::pin(async move {
                 self.looks.fetch_add(1, Ordering::AcqRel);
                 let (parties, epoch) = {
@@ -436,7 +440,7 @@ pub(crate) mod table {
             &'a self,
             wire: &'a Bytes,
             _carried: &'a [Bytes],
-        ) -> BoxFuture<'a, Result<Signer, Refused>> {
+        ) -> CoreFuture<'a, Result<Signer, Refused>> {
             Box::pin(async move {
                 self.checks.fetch_add(1, Ordering::AcqRel);
                 self.run(&self.during_check);
@@ -449,7 +453,7 @@ pub(crate) mod table {
             Vec::new()
         }
 
-        fn may_read<'a>(&'a self, p: &'a PolicyId) -> BoxFuture<'a, Result<(), Refused>> {
+        fn may_read<'a>(&'a self, p: &'a PolicyId) -> CoreFuture<'a, Result<(), Refused>> {
             let why = self.rows.lock().get(p).and_then(|r| r.barred.clone());
             Box::pin(async move { why.map_or(Ok(()), Err) })
         }
@@ -465,7 +469,7 @@ pub(crate) mod table {
             &'a self,
             p: &'a PolicyId,
             of: Option<&'a [Name]>,
-        ) -> BoxFuture<'a, Result<Option<Found>, Refused>> {
+        ) -> CoreFuture<'a, Result<Option<Found>, Refused>> {
             Box::pin(async move {
                 let rows = self.rows.lock();
                 let Some(row) = rows.get(p) else {
@@ -488,7 +492,7 @@ pub(crate) mod table {
             &'a self,
             p: &'a PolicyId,
             oids: &'a [Name],
-        ) -> BoxFuture<'a, Result<Option<Standing>, Refused>> {
+        ) -> CoreFuture<'a, Result<Option<Standing>, Refused>> {
             Box::pin(async move {
                 let rows = self.rows.lock();
                 let Some(row) = rows.get(p).filter(|r| !r.hold) else {
@@ -511,7 +515,7 @@ pub(crate) mod table {
             _: &'a PolicyId,
             v: &'a VersionName,
             fetch: bool,
-        ) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        ) -> CoreFuture<'a, Result<Bytes, Refused>> {
             Box::pin(async move {
                 let path = Name::from_components(v.readable().iter().cloned()).to_string();
                 if fetch {

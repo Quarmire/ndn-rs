@@ -74,6 +74,11 @@ thread_local! {
 /// Where the clock of the tests begins (ms since 1970).
 pub(crate) const EPOCH_MS: u64 = 1_700_000_000_000;
 
+/// A world begins: the clock counts from here.
+pub(crate) fn begin_clock() {
+    BASE.set(Some(Instant::now()));
+}
+
 /// The time in ms, which goes with tokio's.
 pub(crate) fn clock() -> u64 {
     let base = BASE.get().expect("a world began the clock");
@@ -407,7 +412,7 @@ impl World {
     /// A core in which `writers` may write and `readers` read, each with the devices the tests
     /// use standing for ever.
     pub(crate) fn core(writers: &[&Signer], readers: &[&Signer]) -> Arc<Table> {
-        BASE.set(Some(Instant::now()));
+        begin_clock();
         let core = Arc::new(Table::default());
         for s in writers.iter().chain(readers) {
             core.key(s, Some(FOREVER));
@@ -727,6 +732,49 @@ pub(crate) struct Sending {
     pub(crate) mode: ChannelMode,
 }
 
+/// The sender `me` of `hub` gives somebody the key of its channel `tx` in `p`: see
+/// [`Sending::admit`].
+pub(crate) fn admit(
+    hub: &Arc<Hub>,
+    p: &PolicyId,
+    tx: &Arc<TxChannel>,
+    mode: ChannelMode,
+    me: &Signer,
+    (who, anew, since): (&Signer, bool, Option<u64>),
+) -> Forge {
+    let now = Instant::now();
+    let epoch = hub.core.epoch_of(p);
+    let far = now + Duration::from_secs(1 << 24);
+    let asker = Asker {
+        signer: who,
+        until: far,
+        wanted: Duration::from_secs(3_600),
+        new: anew,
+    };
+    let opening = Opening {
+        task: Arc::clone(&hub.wake),
+        judged: epoch(),
+        epoch,
+        until: far,
+    };
+    let given = hub.channels.admit(p, mode, &asker, opening, now).unwrap();
+    let terms = tx
+        .welcome(given.fresh, given.claim, since, now)
+        .expect("the welcome is not limited");
+    Forge {
+        id: given.send.id,
+        mode,
+        key: given.key,
+        epoch: given.send.key_epoch,
+        ckpt: CheckpointKey::random(),
+        aead: tx.aead(),
+        who: me.clone(),
+        inst: "i1",
+        table: terms.table.clone(),
+        says: Some((given.send.ckpt.public(), terms)),
+    }
+}
+
 /// Alice's laptop.
 pub(crate) fn alice() -> Signer {
     signer("/alice", "laptop")
@@ -753,42 +801,8 @@ impl Sending {
     /// `who` asks, `anew` or not, for what came after `since`, and is given the key: what the
     /// session says, and the key.
     pub(crate) fn admit(&self, who: &Signer, anew: bool, since: Option<u64>) -> Forge {
-        let now = Instant::now();
-        let hub = &self.world.hub;
-        let epoch = self.world.core.epoch_of(&policy());
-        let far = now + Duration::from_secs(1 << 24);
-        let asker = Asker {
-            signer: who,
-            until: far,
-            wanted: Duration::from_secs(3_600),
-            new: anew,
-        };
-        let opening = Opening {
-            task: Arc::clone(&hub.wake),
-            judged: epoch(),
-            epoch,
-            until: far,
-        };
-        let given = hub
-            .channels
-            .admit(&policy(), self.mode, &asker, opening, now)
-            .unwrap();
-        let terms = self
-            .tx
-            .welcome(given.fresh, given.claim, since, now)
-            .expect("the welcome is not limited");
-        Forge {
-            id: given.send.id,
-            mode: self.mode,
-            key: given.key,
-            epoch: given.send.key_epoch,
-            ckpt: CheckpointKey::random(),
-            aead: self.tx.aead(),
-            who: self.world.me.clone(),
-            inst: "i1",
-            table: terms.table.clone(),
-            says: Some((given.send.ckpt.public(), terms)),
-        }
+        let (hub, me) = (&self.world.hub, &self.world.me);
+        admit(hub, &policy(), &self.tx, self.mode, me, (who, anew, since))
     }
 
     /// A listener that asked now: its process, what it reads, and what it holds of the channel.

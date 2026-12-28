@@ -26,6 +26,7 @@ mod key;
 mod latest;
 mod limits;
 mod local;
+mod local_core;
 mod message;
 mod names;
 mod net;
@@ -56,6 +57,8 @@ mod checkpoint_flow_tests;
 #[cfg(test)]
 mod corpus_tests;
 #[cfg(test)]
+mod data_kit;
+#[cfg(test)]
 mod frag_tests;
 #[cfg(test)]
 mod hostile_tests;
@@ -63,6 +66,8 @@ mod hostile_tests;
 mod kept_tests;
 #[cfg(test)]
 mod kit;
+#[cfg(test)]
+mod local_core_tests;
 #[cfg(test)]
 mod local_tests;
 #[cfg(test)]
@@ -79,8 +84,9 @@ mod task_tests;
 mod tx_tests;
 
 pub use crate::api::{Channels, Got, Kept, Live, Message, Mode, Notice, Select};
-pub use crate::core::{Core, Epoch, Found, Object, Parties, Standing};
+pub use crate::core::{Core, CoreFuture, Epoch, Found, Object, Parties, Standing};
 pub use crate::items::Items;
+pub use crate::local_core::LocalCore;
 
 /// The map of the per-message paths: `foldhash` is seeded per map, as SipHash is, and the
 /// keys are the device's own or were authenticated before they were inserted.
