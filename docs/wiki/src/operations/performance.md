@@ -44,7 +44,7 @@ worker tasks are named; strategies expose their own spans.
 
 ### Is the channel full?
 
-Set `RUST_LOG=ndn_engine::pipeline=warn` and watch for
+Set `RUST_LOG=fwd.pipeline=debug` and watch for
 "as many packets wait as may: it lost one", with the face that sends more than
 is forwarded. If that face should: raise `pipeline_channel_cap` or add
 `pipeline_threads`.
