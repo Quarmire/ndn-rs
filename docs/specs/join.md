@@ -151,9 +151,12 @@ a join here. It is read off the heads; no mark is kept.
 - **IS4 A split.** While a person this device let in is in, and several heads don't all list them
   or name more than one list, it fetches `O`'s context fresh, then the keys of readers it
   lacks (at most 10 s), and calls `admit` again: at once if the lowest-named head is its own,
-  else after 5 s, doubling at each try to 5 minutes. It signs only while there is more than one
-  head. A failed refresh signs nothing. A split deeper than one step, or one that three devices
-  merged differently, stays, and each code's `waiting` says so (Ri4).
+  else after 5 s, doubling at each try to 5 minutes. It MUST look just before each `admit` that
+  there is still more than one head: `admit` also signs over a single one in which the person has
+  no key, and two devices that each lack the other joiner's would split it again without end. The
+  pause outlives the healing, so that two devices that merged at once do not go on meeting; it is
+  5 s again after 5 quiet minutes. A failed refresh signs nothing. A split deeper than one step,
+  or one that three devices merged differently, stays, and each code's `waiting` says so (Ri4).
 
 ## 6. What a link carries
 
@@ -177,6 +180,18 @@ person a head removes; `R` each reader the list names if it opens here.
 Nothing else: no other collection, no other notice group, no `32=cap`, nothing under `/localhost`.
 The names under the peer's own device are the link layer's to add.
 
+- **What a peer may answer.** A device that isn't `O`'s: Data under its own device names, under its
+  person's trust context, key and certificate names, and, if the heads list that person as a
+  writer, under `/<P>/32=obj`. Everything else it could give comes as a held copy, under its device
+  name. A device of `O`'s: what the table carries, but nothing under the person of this device.
+  From any peer, the unsigned pointer to a context's newest version (`32=trust-context/
+  32=metadata`) only of its own person. A reader so answers nothing of the collection.
+- **Routes** ([ndn-link.md](ndn-link.md) §8.7), beside a grant link's own. To whoever was let in:
+  `/<O>/32=sync`, `/<P>/32=enc/KEY`, and of a writer `/<P>/32=obj`. To the inviter: `/<O>`,
+  `/<O>/32=acl/<lid>`, `/<O>/32=key/<lid>`, `/<O>/32=sync`, and `/<X>` of each other writer and, for
+  a joiner who writes, each other reader. To each other device of the owner's: `/<W>` of every
+  other writer of any collection of theirs. `X` and `W` only if they are held here or named by their
+  own key, and lie neither above nor below this device's person or one held.
 - **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
   24 h ago, and carries only `/<D>/32=intro/<digest>`. A used code counts until its time is over.
 - **Let go.** The link carries only the policy version that says so, its pieces and `O`'s trust

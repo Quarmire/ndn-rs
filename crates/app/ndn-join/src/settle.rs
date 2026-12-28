@@ -59,6 +59,8 @@ pub(crate) struct Settled {
     /// The policy's authority and the keyring's generation each view was made at.
     seen: BTreeMap<PolicyId, (u64, u64)>,
     carried: Option<BTreeSet<Name>>,
+    /// The keyring's generation the routes were made at.
+    routed: Option<u64>,
 }
 
 /// Who is in a collection, as its heads say.
@@ -201,9 +203,17 @@ impl Inner {
         if moved {
             self.parts.host.carry(&persons);
         }
-        if *before != views {
+        let generation = self.parts.validator.keyring().generation();
+        let held = self.settled.lock().routed.replace(generation) == Some(generation);
+        let same = *before == views;
+        if !same || !held {
+            let routes = self.routes_of(&views);
+            let rerouted = **self.routes.load() != routes;
             self.views.store(Arc::new(views));
-            self.view_changes.send_modify(|n| *n += 1);
+            self.routes.store(Arc::new(routes));
+            if !same || rerouted {
+                self.view_changes.send_modify(|n| *n += 1);
+            }
         }
         for rec in joined.values() {
             let waits = |j: &crate::HeldJoin| j.waiting.is_some();

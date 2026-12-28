@@ -260,6 +260,125 @@ async fn js1_a_peer_gets_what_the_policy_s_index_knows() {
     assert!(!s.grant_carries(&folder, mine.name()));
 }
 
+/// What each side of a link takes from the other, and the paths each lays.
+#[tokio::test(start_paused = true)]
+async fn js1_what_a_peer_answers_and_where_it_is_asked() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = let_in(&w, &laptop, &p, "bob", "phone", Role::Write).await;
+    let carol = let_in(&w, &laptop, &p, "carol", "d", Role::Read).await;
+    let (alices, bobs, carols) = (
+        laptop.joins.surface(),
+        phone.joins.surface(),
+        carol.joins.surface(),
+    );
+    let folder = pol_prefix(&p);
+    // Bob takes Carol's person in when he writes, and she his when she reads it.
+    until("all know all", Duration::from_secs(60), async || {
+        if phone.write(&p, "hello").await.is_err() || carols.routes().joined[0].persons.is_empty() {
+            return false;
+        }
+        let all = [n("/alice"), n("/bob"), n("/carol")];
+        for s in [&alices, &bobs, &carols] {
+            let Some(c) = s.collection(&folder) else {
+                return false;
+            };
+            if !all
+                .iter()
+                .all(|x| c.writers.contains(x) || c.readers.contains(x))
+            {
+                return false;
+            }
+        }
+        bobs.routes().joined[0].persons == [n("/carol")]
+    })
+    .await;
+    let newest = |x: &str| n(&format!("/{x}/32=trust-context/32=metadata"));
+    let context = |x: &str| n(&format!("/{x}/32=trust-context")).append_version(4);
+    let enc = |x: &str| n(&format!("/{x}/32=enc/KEY/1/x")).append_version(1);
+    let of_policy = version(&folder);
+    let takes = |s: &Surface, from: &str, yes: &[Name], no: &[Name]| {
+        for (names, want) in [(yes, true), (no, false)] {
+            for x in names {
+                assert_eq!(s.peer_may_answer(&folder, &n(from), x), want, "{from}: {x}");
+            }
+        }
+    };
+    let (his, hers) = (object("/bob", 1), object("/carol", 1));
+    takes(
+        &alices,
+        "/bob",
+        &[newest("bob"), context("bob"), enc("bob"), his.clone()],
+        &[
+            of_policy.clone(),
+            newest("alice"),
+            newest("carol"),
+            context("carol"),
+            hers.clone(),
+            object("/alice", 1),
+            n("/alice/member/tablet/32=ntc/x/y"),
+        ],
+    );
+    // A reader answers nothing of the collection.
+    takes(
+        &alices,
+        "/carol",
+        &[newest("carol"), enc("carol")],
+        &[hers, his.clone(), of_policy.clone(), newest("bob")],
+    );
+    takes(
+        &bobs,
+        "/alice",
+        &[
+            of_policy,
+            newest("alice"),
+            context("carol"),
+            object("/alice", 1),
+        ],
+        &[
+            newest("carol"),
+            his,
+            context("bob"),
+            enc("bob"),
+            newest("bob"),
+        ],
+    );
+
+    let joined = bobs.routes();
+    assert!(joined.own.is_empty());
+    let way = &joined.joined[0];
+    assert_eq!(
+        (way.inviter, &way.owner),
+        (laptop.kept.key.digest(), &n("/alice"))
+    );
+    let lid = lid_of(&p);
+    assert_eq!(
+        way.owned,
+        [
+            n("/alice"),
+            list_prefix(&n("/alice"), &lid),
+            key_list_prefix(&n("/alice"), &lid),
+            n("/alice/32=sync"),
+        ]
+    );
+    // One who only reads needs no other reader.
+    assert_eq!(carols.routes().joined[0].persons, [n("/bob")]);
+    // And any device of the owner's finds the writers, whoever let them in.
+    assert_eq!(alices.routes().own, [n("/bob")]);
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let theirs = tablet.joins.surface();
+    assert_eq!(
+        theirs.routes().own,
+        Vec::<Name>::new(),
+        "nobody known by name"
+    );
+    tablet.kept.keyring.adopt(w.p("bob").ctx()).unwrap();
+    until("known", Duration::from_secs(5), async || {
+        theirs.routes().own == [n("/bob")]
+    })
+    .await;
+}
+
 fn writers(s: &Surface, p: &PolicyId) -> BTreeSet<Name> {
     let c = s.collection(&pol_prefix(p));
     c.map(|c| c.writers).unwrap_or_default()

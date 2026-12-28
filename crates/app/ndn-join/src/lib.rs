@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use crate::records::{CodeRecord, JoinedRecord, Records};
 use crate::settle::Settled;
 use crate::surface::Views;
-pub use crate::surface::{Collection, Surface};
+pub use crate::surface::{Collection, InviterRoutes, Routes, Surface, folder_of};
 
 /// What this crate works on, all of one device.
 pub struct Parts {
@@ -305,6 +305,8 @@ struct Inner {
     stop: CancellationToken,
     /// What the filters of the links read, at each packet.
     views: ArcSwap<Views>,
+    routes: ArcSwap<Routes>,
+    /// Ticks when either changed.
     view_changes: watch::Sender<u64>,
     /// Itself, for what it leaves running.
     me: Weak<Inner>,
@@ -350,9 +352,14 @@ impl Joins {
             wake: Arc::default(),
             stop: CancellationToken::new(),
             views: ArcSwap::default(),
+            routes: ArcSwap::default(),
             view_changes: watch::channel(0).0,
             me: Weak::clone(me),
         });
+        // A person newly held may be routed.
+        let wake = Arc::clone(&inner.wake);
+        let keyring = inner.parts.validator.keyring();
+        keyring.on_adoption(move |_| wake.notify_one());
         // What this device stored just before it stopped may not be indexed yet: without it an
         // ask would be answered with one more admission.
         inner.parts.policy.refresh().await?;

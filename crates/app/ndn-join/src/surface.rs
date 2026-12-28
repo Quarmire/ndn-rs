@@ -15,8 +15,10 @@ use ndn_packet::{Name, NameComponent, tlv_type};
 use ndn_pair_code::intro_prefix;
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
+use ndn_security::sync_group;
 use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
 
+use crate::credentials::routable;
 use crate::invite::{LOOK, pol_prefix};
 use crate::rt::{self, Instant};
 use crate::{Inner, Joins, refusal};
@@ -35,6 +37,35 @@ pub struct Collection {
     pub write: bool,
     /// The device that let this one in, and its key's digest.
     pub inviter: Option<(Name, [u8; 32])>,
+}
+
+/// What a link's grant and its filter know the collection `p` by.
+pub fn folder_of(p: &PolicyId) -> Name {
+    pol_prefix(p)
+}
+
+/// The paths laid for the collections beside a grant's own. A path and never a right: each
+/// link's filter decides what crosses it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Routes {
+    /// Over the link to the device that let this one in.
+    pub joined: Vec<InviterRoutes>,
+    /// Over the link to each other device of this person: the other writers of all their
+    /// collections, whichever device let them in, in name order.
+    pub own: Vec<Name>,
+}
+
+/// The paths of one collection joined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviterRoutes {
+    /// The digest of the inviting device's key.
+    pub inviter: [u8; 32],
+    pub owner: Name,
+    /// The owner, and what lies under them that this device answers for too: a shorter path is
+    /// hidden by its own.
+    pub owned: Vec<Name>,
+    /// The other writers and, for one who writes, the other readers.
+    pub persons: Vec<Name>,
 }
 
 /// A collection and the names made from it.
@@ -315,6 +346,45 @@ impl Surface {
         view.row(&inner.parts.device, name, &known)
     }
 
+    /// Whether Data named `name` is taken from a device of `person`, over the link of the
+    /// collection of `folder`; what lies under that device's own name is the link layer's to
+    /// add. Who isn't the owner answers for themselves alone, so that a guest can't answer in
+    /// the owner's place; the rest comes as held copies, under their device's name.
+    pub fn peer_may_answer(&self, folder: &Name, person: &Name, name: &Name) -> bool {
+        let Some(i) = self.inner.upgrade() else {
+            return false;
+        };
+        let views = i.views.load();
+        let Some(view) = views.get(folder) else {
+            return false;
+        };
+        let name = bare(name);
+        // Signed by nobody: whoever answers first would say which version is the newest.
+        let newest = |c: &[NameComponent]| {
+            let at = c.iter().position(|x| is_kw(x, TRUST_CONTEXT_KEYWORD));
+            at.is_some_and(|at| c.get(at + 1).is_some_and(|x| is_kw(x, b"metadata")))
+        };
+        if newest(name.components()) && !name.has_prefix(person) {
+            return false;
+        }
+        if *person == view.of.id.owner {
+            return !name.has_prefix(&i.person)
+                && view.row(&i.parts.device, &name, &|_| true).is_some();
+        }
+        after(person, &name).is_some_and(|rest| {
+            is_kw(&rest[0], TRUST_CONTEXT_KEYWORD)
+                || is_certificate(rest)
+                || (is_kw(&rest[0], b"obj") && view.of.writers.contains(person))
+        })
+    }
+
+    /// The paths to lay now; [`changes`](Self::changes) ticks when they change.
+    pub fn routes(&self) -> Routes {
+        let i = self.inner.upgrade();
+        i.map(|i| Routes::clone(&i.routes.load()))
+            .unwrap_or_default()
+    }
+
     /// Whether `name` may cross the link of a person `version` lets go: that version, its
     /// pieces, and what proves its owner.
     pub fn departure_carries(&self, version: &Name, name: &Name) -> bool {
@@ -340,18 +410,6 @@ impl Surface {
         })
     }
 
-    /// Every collection the links have a part in, by its folder.
-    pub fn collections(&self) -> Vec<(Name, Collection)> {
-        let Some(i) = self.inner.upgrade() else {
-            return Vec::new();
-        };
-        let views = i.views.load();
-        views
-            .iter()
-            .map(|(f, v)| (f.clone(), v.of.clone()))
-            .collect()
-    }
-
     /// The collection of `folder`.
     pub fn collection(&self, folder: &Name) -> Option<Collection> {
         let i = self.inner.upgrade()?;
@@ -359,7 +417,8 @@ impl Surface {
         views.get(folder).map(|v| v.of.clone())
     }
 
-    /// Ticks when [`collections`](Self::collections) changed; ends once the joins are gone.
+    /// Ticks when a [`collection`](Self::collection) or the [`routes`](Self::routes) changed;
+    /// ends once the joins are gone.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         match self.inner.upgrade() {
             Some(i) => i.view_changes.subscribe(),
@@ -413,6 +472,37 @@ impl Surface {
 }
 
 impl Inner {
+    pub(crate) fn routes_of(&self, views: &Views) -> Routes {
+        let others = |of: &BTreeSet<Name>, owner: &Name| -> BTreeSet<Name> {
+            (of.iter())
+                .filter(|x| **x != self.person && *x != owner && routable(&self.parts, x))
+                .cloned()
+                .collect()
+        };
+        let mut out = Routes::default();
+        let mut own = BTreeSet::new();
+        for v in views.values() {
+            let (c, owner) = (&v.of, &v.of.id.owner);
+            let mut persons = others(&c.writers, owner);
+            if *owner == self.person {
+                own.append(&mut persons);
+            } else if let Some((_, inviter)) = c.inviter {
+                if c.write {
+                    persons.append(&mut others(&c.readers, owner));
+                }
+                let of_owner = [owner.clone(), v.acl.clone(), v.key.clone()];
+                out.joined.push(InviterRoutes {
+                    inviter,
+                    owner: owner.clone(),
+                    owned: of_owner.into_iter().chain([sync_group(owner)]).collect(),
+                    persons: persons.into_iter().collect(),
+                });
+            }
+        }
+        out.own = own.into_iter().collect();
+        out
+    }
+
     /// Whether some code is open, or ended less than 24 h ago; a used one ends with its time.
     fn tells_strangers(&self) -> bool {
         let now = (self.parts.clock)();

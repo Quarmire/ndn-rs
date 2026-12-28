@@ -344,6 +344,24 @@ const SHARED: [&str; 16] = [
 /// it is no one person's name, or it lies above, below or in the place of one this device
 /// trusts, for whom it would then speak. Completes "`ns` …".
 pub(crate) fn overlaps(parts: &Parts, ns: &Name, fingerprint: &[u8; 32]) -> Option<String> {
+    let trusted = parts.validator.keyring().held(ns);
+    let same = |a: &Certificate| anchor_fingerprint(a) == *fingerprint;
+    if trusted.is_some_and(|c| !c.anchors().iter().any(|a| same(a.value()))) {
+        return Some("is trusted here under another key".into());
+    }
+    in_the_way(parts, ns)
+}
+
+/// Whether a path to all of `ns` may be laid over another's link: it is one person's name, who
+/// is held here or named by their own key, and speaks for nobody else.
+pub(crate) fn routable(parts: &Parts, ns: &Name) -> bool {
+    (parts.validator.keyring().held(ns).is_some()
+        || self_certifying_digest(ns).is_ok_and(|d| d.is_some()))
+        && in_the_way(parts, ns).is_none()
+}
+
+/// [`overlaps`], whatever key `ns` has.
+fn in_the_way(parts: &Parts, ns: &Name) -> Option<String> {
     let named = |of: &[&str]| {
         (ns.components().first()).is_some_and(|c| of.iter().any(|x| c.value[..] == *x.as_bytes()))
     };
@@ -359,12 +377,7 @@ pub(crate) fn overlaps(parts: &Parts, ns: &Name, fingerprint: &[u8; 32]) -> Opti
     }
     for ctx in parts.validator.keyring().contexts() {
         let held = ctx.namespace();
-        if held == ns {
-            let same = |a: &Certificate| anchor_fingerprint(a) == *fingerprint;
-            if !ctx.anchors().iter().any(|a| same(a.value())) {
-                return Some("is trusted here under another key".into());
-            }
-        } else if ns.has_prefix(held) || held.has_prefix(ns) {
+        if held != ns && (ns.has_prefix(held) || held.has_prefix(ns)) {
             return Some(format!("overlaps {held}, which this device trusts"));
         }
     }
