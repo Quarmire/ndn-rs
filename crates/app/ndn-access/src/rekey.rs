@@ -2,8 +2,9 @@
 //! readmission (`readmits`). RK1–RK3, RK6's signing and RK7 are the root device's flow
 //! around them (ndn-namespace's run, and the sim driver at stage 4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use bytes::Bytes;
 use ndn_object::{Draft, KIND_ACL, KIND_KEY, KIND_POL, Oid, Value, VersionName};
 use ndn_packet::Name;
 use ndn_policy::{PolicyBody, PolicyId, Verdict};
@@ -114,11 +115,12 @@ impl Access {
             pre.extend(self.policy.recorded_kind(k, *bound, KIND_KEY));
         }
         let mut out = Reissued::default();
-        let mut tops: BTreeMap<PolicyId, VersionName> = BTreeMap::new();
-        let mut drafts = Vec::new();
-        // Every held key packet of this person a run key signed.
+        // Every held key packet of this person a run key signed, by policy: what is missing for
+        // one signs nothing for any.
         let mut seen = BTreeSet::new();
+        let mut work: Vec<(VersionName, Vec<(Oid, Bytes)>)> = Vec::new();
         for p in self.policy.policies().into_iter().filter(|p| p.owner == me) {
+            let mut packets = Vec::new();
             let root = key_list_prefix(&me, &crate::lid_of(&p));
             for full in self.objects.store().held(&root) {
                 let n = bare(&full);
@@ -141,35 +143,32 @@ impl Access {
                 let Ok(k) = KeyName::parse(&n) else {
                     continue;
                 };
-                let pv = match tops.get(&p) {
-                    Some(v) => v.clone(),
-                    None => {
-                        let top = self.top_outside(&p, &run).await?;
-                        tops.insert(p.clone(), top.clone());
-                        top
-                    }
+                let oid = Oid {
+                    root: k.list.lid,
+                    readable: n.components()[n.len() - 3..n.len() - 1].to_vec(),
                 };
-                let claim = self.claim(&pv.pid()).await?;
-                drafts.push(Draft {
-                    oid: Some(Oid {
-                        root: k.list.lid,
-                        readable: n.components()[n.len() - 3..n.len() - 1].to_vec(),
-                    }),
-                    kind: KIND_KEY,
-                    parents: Vec::new(),
-                    policy: Some(pv),
-                    claim,
-                    value: Value::Plain(inline),
-                    path: None,
-                });
+                packets.push((oid, inline));
+            }
+            if !packets.is_empty() {
+                work.push((self.top_outside(&p, &run).await?, packets));
             }
         }
-        out.resigned = self
-            .put(drafts)
-            .await?
-            .into_iter()
-            .map(|v| v.name().clone())
-            .collect();
+        for (pv, packets) in work {
+            // Here, not above: a claim for another policy may end this one's.
+            let claim = self.claim(&pv.pid()).await?;
+            let drafts = packets.into_iter().map(|(oid, inline)| Draft {
+                oid: Some(oid),
+                kind: KIND_KEY,
+                parents: Vec::new(),
+                policy: Some(pv.clone()),
+                claim: claim.clone(),
+                value: Value::Plain(inline),
+                path: None,
+            });
+            let made = self.put(drafts.collect()).await?;
+            out.resigned
+                .extend(made.into_iter().map(|v| v.name().clone()));
+        }
         out.not_adopted.sort();
         // RK4 is done: the root may now reduce the run keys' acl and key bodies (A4).
         self.policy

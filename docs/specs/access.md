@@ -92,7 +92,14 @@ if one of them, or the merged body, leaves a removal of a listed reader standing
 directly with `Policy`, at any time: `create`, `ratify`, and a `change` that keeps `P_ACL`, lifts
 no removal and removes nobody. It removes with `let_go`, lets back with `admit`, and changes
 lists here: a removal it signs itself while the policy version of such a call is at the signer is
-seen by nobody.
+seen by nobody. The turn is one for every collection of the device and has no time limit: a
+signer or opener that never answers holds up all these calls until the caller drops the one that
+waits.
+
+**A signature that fails** or is dropped locks nothing. The positions reserved for it stay open in
+the ledger, which has room for 4 per claim ([object.md](object.md)): the claim is released before
+the next is taken. Claims are asked for right before signing and never kept, as an instance holds
+16 and a person may have more collections.
 
 - **L1 `create_list(p, readers)`**: this device's person is `p`'s `O` (else `AskOwner` 65),
   `p` has no `P_ACL`, and this device holds its person's current code-3 key (else `RetryLater`

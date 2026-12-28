@@ -2,7 +2,7 @@
 //! makes of a removal that arrives while it runs.
 
 use ndn_packet::Name;
-use ndn_policy::{PolicyBody, Removal};
+use ndn_policy::{PolicyBody, PolicyId, Removal};
 use ndn_refusal::NextStep::RetryLater;
 use ndn_security::reader_tag_for;
 
@@ -93,6 +93,84 @@ async fn whoever_is_not_in_yet_opens_nothing() {
         }
         assert!(between > 0, "{from:?} was never stopped before the history");
     }
+}
+
+/// However often signing fails, or a call is dropped while it signs, the next one signs: also in
+/// another collection than those it happened in.
+#[tokio::test]
+async fn a_failed_or_dropped_signature_locks_no_collection() {
+    let w = World::new().await;
+    let (bob, dave) = (w.ns("bob"), w.ns("dave"));
+    for dropped in [false, true] {
+        let laptop = w.device("alice", "laptop").await;
+        let access = &laptop.access;
+        let stops = &laptop.spec.stops;
+        let fails = async |p: PolicyId| {
+            let bob = writer(&bob);
+            if dropped {
+                stops.hang(true);
+                let while_it_waits = async {
+                    for _ in 0..50 {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    r = access.admit(&p, &bob) => panic!("{r:?}"),
+                    () = while_it_waits => {}
+                }
+                stops.hang(false);
+            } else {
+                stops.sign_only(Some(0));
+                access.admit(&p, &bob).await.unwrap_err();
+                stops.sign_only(None);
+            }
+        };
+        let (sealed, _) = laptop.create("sealed", &[]).await;
+        let list = readers(&w.all(&["carol"]));
+        access.create_list(&sealed, list).await.unwrap();
+        let (plain, _) = laptop.create("plain", &[]).await;
+        for p in [&sealed, &plain] {
+            for _ in 0..9 {
+                fails(p.clone()).await;
+            }
+            access.admit(p, &writer(&bob)).await.unwrap();
+            let r = access.let_go(p, &bob, nothing_of(p), &[]).await;
+            r.unwrap();
+        }
+        // One left open in each of more collections than an instance holds claims.
+        for i in 0..20 {
+            let (p, _) = laptop.create(&format!("more{i}"), &[]).await;
+            fails(p).await;
+        }
+        access.admit(&plain, &writer(&dave)).await.unwrap();
+    }
+}
+
+/// An instance holds a claim on 16 streams at most; a person has more collections.
+#[tokio::test]
+async fn the_seventeenth_collection_and_the_first_again() {
+    let w = World::new().await;
+    let phone = w.device("alice", "phone").await;
+    let tablet = w.device("alice", "tablet").await;
+    let bob = writer(&w.ns("bob"));
+    let mut ps = Vec::new();
+    for i in 0..18 {
+        let (p, _) = tablet.create(&format!("c{i}"), &[]).await;
+        let list = readers(&w.all(&["carol"]));
+        tablet.access.create_list(&p, list).await.unwrap();
+        ps.push(p);
+    }
+    for p in &ps {
+        tablet.access.admit(p, &bob).await.unwrap();
+    }
+    // One call that signs in all of them.
+    phone.take(&tablet, &w.ns("alice")).await;
+    let k = w.p("alice").device("tablet").clone();
+    set_clock(3_000_000);
+    ratify(&phone, &k, 2_000_000, &ps.iter().collect::<Vec<_>>()).await;
+    let r = phone.access.reissue(&[run(&k, 2_000_000)]).await.unwrap();
+    assert!(r.resigned.len() >= 2 * ps.len(), "{}", r.resigned.len());
 }
 
 /// A removal that comes while a list is being made, signed by the host itself or on another

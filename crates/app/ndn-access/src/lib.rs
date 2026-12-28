@@ -57,7 +57,9 @@ pub struct Access {
     pub(crate) keys: Arc<dyn PersonKeys>,
     pub(crate) opener: Arc<dyn KeyOpener>,
     instance: [u8; 16],
-    claims: Mutex<HashMap<Name, Claim>>,
+    /// The claim of each `pid` under which something was to be signed and wasn't, or isn't
+    /// yet: positions reserved for it may be open, and a claim has room for few.
+    unfinished: Mutex<HashMap<Name, Claim>>,
     /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
     pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
     pub(crate) held: held::State,
@@ -94,7 +96,7 @@ impl Access {
             keys,
             opener,
             instance,
-            claims: Mutex::new(HashMap::new()),
+            unfinished: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),
@@ -106,28 +108,63 @@ impl Access {
         self.objects.writer()
     }
 
-    /// This device's claim on the stream (its key, `pid`), taken once.
+    /// This device's live claim on the stream (its key, `pid`). To be asked for right before
+    /// signing: an instance holds a few claims, so one for another `pid` may end this one. Those
+    /// a failed or dropped signature left open are released first, or they would lock their
+    /// collections, and at last every other. Only for a call that has its turn.
     pub(crate) async fn claim(&self, pid: &Name) -> Result<Claim, Refused> {
-        if let Some(c) = self.claims.lock().get(pid) {
-            return Ok(c.clone());
+        let ledger = self.objects.ledger();
+        let open: Vec<Claim> = self.unfinished.lock().values().cloned().collect();
+        for c in open {
+            match ledger.release(&c).await {
+                // 32: it had lapsed already.
+                Err(e) if !is(&e, NextStep::FixLocal, 32) => return Err(e),
+                _ => self.unfinished.lock().remove(&c.stream.pid),
+            };
         }
-        let c = self
-            .objects
-            .ledger()
+        ledger
             .claim(self.objects.key_digest(), pid, self.instance)
-            .await?;
-        self.claims.lock().insert(pid.clone(), c.clone());
-        Ok(c)
+            .await
+    }
+
+    /// Await `sign`, which signs under `claims`: unless it ends well they are released before the
+    /// next claim, also when this future is dropped.
+    async fn signing<T>(
+        &self,
+        claims: impl Iterator<Item = &Claim> + Clone,
+        sign: impl Future<Output = Result<T, Refused>>,
+    ) -> Result<T, Refused> {
+        let pid = |c: &Claim| c.stream.pid.clone();
+        (self.unfinished.lock()).extend(claims.clone().map(|c| (pid(c), c.clone())));
+        let out = sign.await?;
+        let mut unfinished = self.unfinished.lock();
+        for c in claims {
+            unfinished.remove(&c.stream.pid);
+        }
+        Ok(out)
+    }
+
+    /// `Policy::change` under this device's claim.
+    pub(crate) async fn change(
+        &self,
+        p: &PolicyId,
+        body: PolicyBody,
+    ) -> Result<VersionName, Refused> {
+        let c = self.claim(&p.pid).await?;
+        self.signing([&c].into_iter(), self.policy.change(&c, p, body))
+            .await
     }
 
     /// Sign `drafts` in order, in batches of ≤ 64, store them and admit each into the policy
-    /// (its own versions are judged like any other).
+    /// (its own versions are judged like any other). Their claims are the last this took.
     pub(crate) async fn put(&self, drafts: Vec<Draft>) -> Result<Vec<VersionName>, Refused> {
         let mut out = Vec::with_capacity(drafts.len());
         let mut it = drafts.into_iter().peekable();
         while it.peek().is_some() {
             let batch: Vec<Draft> = it.by_ref().take(BATCH).collect();
-            for v in self.objects.put_many(batch).await? {
+            let claims: Vec<Claim> = batch.iter().map(|d| d.claim.clone()).collect();
+            let put = self.objects.put_many(batch);
+            for v in self.signing(claims.iter(), put).await? {
                 let wire = self.wire(v.name())?.ok_or_else(|| {
                     refusal::local(format_args!("{} was put and is not held", v.name()))
                 })?;

@@ -462,12 +462,11 @@ impl Access {
                 .sort_by(|x, y| (&x.person, x.rid).cmp(&(&y.person, y.rid)));
             Ok(())
         };
-        let claim = self.claim(&p.pid).await?;
         let heads = self.base(p).await?;
         if heads.iter().all(|(_, b)| b.acl.is_none()) {
             let (_, mut body) = self.policy.merge_base(p).await?;
             edit(&mut body)?;
-            let v = self.policy.change(&claim, p, body).await?;
+            let v = self.change(p, body).await?;
             return Ok(LetGo::Plain(v));
         }
         let own = self.own_current().await?;
@@ -534,9 +533,7 @@ impl Access {
         self.let_in(p, a, &mut body)?;
         PolicyBody::decode(&body.encode(), p)?;
         if plain {
-            let claim = self.claim(&p.pid).await?;
-            let v = self.policy.change(&claim, p, body).await?;
-            return Ok(Admitted::at(v));
+            return Ok(Admitted::at(self.change(p, body).await?));
         }
         let mut readers = self.kept_readers(p, &base).await?;
         let removed = self.policy.removed(p).await?;
@@ -886,7 +883,6 @@ impl Access {
         readers: &[Reader],
         edit: impl FnOnce(&mut PolicyBody) -> Result<(), Refused>,
     ) -> Result<VersionName, Refused> {
-        let claim = self.claim(&p.pid).await?;
         let heads = self.heads(p).await?;
         let (_, mut body) = self.policy.merge_base(p).await?;
         body.acl = Some(a.name().clone());
@@ -898,7 +894,7 @@ impl Access {
         if let Some(x) = gone {
             return Err(refusal::let_go_meanwhile(x, &p.pid));
         }
-        self.policy.change(&claim, p, body).await
+        self.change(p, body).await
     }
 
     /// H1's heads among `p`'s held data versions: `Valid`, and no `Valid` held version of the

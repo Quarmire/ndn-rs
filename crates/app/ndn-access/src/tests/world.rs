@@ -895,6 +895,7 @@ impl KeyOpener for Counting {
 #[derive(Default)]
 pub(crate) struct Stops {
     on: AtomicBool,
+    hangs: AtomicBool,
     signs: parking_lot::Mutex<Option<u64>>,
     hidden: parking_lot::Mutex<Option<Name>>,
 }
@@ -919,7 +920,15 @@ impl Stops {
         }
     }
 
-    fn may_sign(&self) -> Result<(), Refused> {
+    /// The signer answers no ask.
+    pub(crate) fn hang(&self, on: bool) {
+        self.hangs.store(on, Ordering::SeqCst);
+    }
+
+    async fn may_sign(&self) -> Result<(), Refused> {
+        if self.hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         match &mut *self.signs.lock() {
             Some(0) => Err(crate::refusal::local("the agent is locked")),
             Some(n) => {
@@ -946,7 +955,7 @@ impl PacketSigner for Stopping<LocalSigner<Ed25519Signer>> {
     ) -> BoxFuture<'a, Result<Bytes, Refused>> {
         Box::pin(async move {
             self.stops.stop().await;
-            self.stops.may_sign()?;
+            self.stops.may_sign().await?;
             self.inner.sign(data).await
         })
     }
@@ -956,7 +965,7 @@ impl PacketSigner for Stopping<LocalSigner<Ed25519Signer>> {
     ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
         Box::pin(async move {
             self.stops.stop().await;
-            self.stops.may_sign()?;
+            self.stops.may_sign().await?;
             self.inner.sign_many(data).await
         })
     }
