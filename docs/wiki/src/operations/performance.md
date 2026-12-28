@@ -13,7 +13,7 @@ The pipeline shape (PacketContext by value, DashMap PIT,
 | Knob | Where | Effect |
 |---|---|---|
 | `[engine] pipeline_threads` | `ndn-fwd.toml` | 0 (auto) / 1 (inline) / N. Inline is lowest-latency; N is highest-throughput. |
-| `[engine] pipeline_channel_cap` | `ndn-fwd.toml` | Inter-task channel depth. Raise if you see "channel full, packet dropped". |
+| `[engine] pipeline_channel_cap` | `ndn-fwd.toml` | The most packets that wait to be forwarded, of all faces. Raise it if a face you trust loses packets in bursts (its `in_drops`). |
 | `[cs] variant` | `ndn-fwd.toml` | `sharded-lru` cuts lock contention at high concurrency. |
 | `[cs] capacity_mb` | `ndn-fwd.toml` | Bigger cache → more hits → less producer round-trip. |
 | Log filter | `RUST_LOG` / `[log] filter` | `debug`/`trace` is expensive on hot paths. Run production at `info`. |
@@ -45,8 +45,9 @@ worker tasks are named; strategies expose their own spans.
 ### Is the channel full?
 
 Set `RUST_LOG=ndn_engine::pipeline=warn` and watch for
-"channel full, packet dropped". If frequent: raise
-`pipeline_channel_cap` or add `pipeline_threads`.
+"as many packets wait as may: it lost one", with the face that sends more than
+is forwarded. If that face should: raise `pipeline_channel_cap` or add
+`pipeline_threads`.
 
 ### Is the PIT churning?
 

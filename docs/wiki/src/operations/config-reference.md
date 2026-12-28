@@ -30,7 +30,7 @@ Absent file → defaults from `ndn-config`.
 | Key | Default | Use |
 |---|---|---|
 | `cs_capacity_mb` | 64 | Content-store capacity (MiB). Deprecated alias for `[cs] capacity_mb`. |
-| `pipeline_channel_cap` | 4096 | Depth of the inter-task pipeline channel. Increase under sustained load. |
+| `pipeline_channel_cap` | 4096 | The most packets that wait to be forwarded, of all faces. The faces take turns; past the limit the face with the most waiting loses its newest (its `in_drops`). |
 | `pipeline_threads` | 0 | Pipeline parallelism. `0` = auto (CPU count). `1` = single-threaded inline. |
 
 ## `[cs]` — content store
