@@ -325,6 +325,11 @@ impl From<RecoveryError> for RootError {
             E::Init(e) => return e.into(),
             E::RootDevice(e) => return (*e).into(),
             E::Cut(bump) => return bump_refusal(&bump).caused_by(E::Cut(bump)),
+            // What a recovery asked of this library: its own refusal.
+            E::Asked(e) => match e.downcast::<RootError>() {
+                Ok(own) => return *own,
+                Err(e) => E::Asked(e),
+            },
             other => other,
         };
         let refused = match &e {

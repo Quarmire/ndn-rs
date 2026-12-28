@@ -15,6 +15,7 @@ use ndn_security::{Ed25519Signer, Keyring, SecurityManager, SignedTrustContext, 
 use parking_lot::Mutex;
 use tempfile::TempDir;
 
+use super::collections::{KeptOfKey, LostKey};
 use super::device::{Adoption, DeviceSession, Reach, RecoveryLink, RunningDevice};
 use super::init::RootStoreChoice;
 use super::kit::KitSpec;
@@ -349,7 +350,12 @@ struct Device {
     /// The device adopts, but its answer never reaches the recovery (a
     /// timed-out exchange: `device-failed`).
     adopt_answer_lost: bool,
+    /// What the program that keeps the collections heard, and answers.
+    told: Mutex<Vec<String>>,
+    keeps: Option<Keeps>,
 }
+
+type Keeps = Box<dyn Fn(&[LostKey]) -> Result<Vec<KeptOfKey>, RootError> + Send + Sync>;
 
 /// Where the Hub takes faces.
 const HUB: &str = "192.0.2.7:6363";
@@ -384,6 +390,8 @@ impl Device {
             routed: Arc::new(Mutex::new(false)),
             unrouted: Arc::new(Mutex::new(Vec::new())),
             adopt_answer_lost: false,
+            told: Mutex::default(),
+            keeps: None,
         }
     }
 
@@ -415,6 +423,24 @@ fn serve(engine: &ForwarderEngine, dir: &Path) {
 impl RunningDevice for Device {
     fn address(&self) -> String {
         "in-process".into()
+    }
+
+    async fn collections(
+        &self,
+        lost: &[LostKey],
+        new_enc: Option<&ndn_security::Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        assert!(new_enc.is_none(), "these namespaces list no encryption key");
+        let mut told = self.told.lock();
+        told.push(format!("{} lost", lost.len()));
+        match &self.keeps {
+            Some(keeps) => keeps(lost),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn collections_done(&self, signed: bool) {
+        self.told.lock().push(format!("done {signed}"));
     }
 
     async fn reach(&self) -> Result<Reach, RootError> {
@@ -699,6 +725,76 @@ async fn lt1_lt3_a_recovery_says_when_the_old_root_device_was_lost() {
             match (lost, cut.lost_at().unwrap()) {
                 (Some(said), signed) => assert_eq!(signed, said),
                 (None, signed) => assert!((before..=now()).contains(&signed)),
+            }
+        }
+        device.stop().await;
+    }
+}
+
+/// hk1, hk2: a recovery tells the collections of the old root device's key before the kit signs,
+/// and signs what they keep into its cut. Their refusal undoes it. One that revokes no device key
+/// tells them nothing.
+#[tokio::test]
+async fn hk_a_recovery_lets_the_collections_make_ready() {
+    for (old_root, refuses) in [
+        (OldRoot::Compromised, false),
+        (OldRoot::Compromised, true),
+        (OldRoot::Destroyed, false),
+    ] {
+        let mut line = Line::new(4).await;
+        let desk = line.record_root_device().await;
+        let (hub, b) = dirs();
+        line.keep_in(hub.path(), 5);
+        let mut device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        let kept = line
+            .ns
+            .clone()
+            .append_component(ndn_packet::NameComponent::keyword(
+                bytes::Bytes::from_static(b"pol"),
+            ));
+        let kept = kept.append("photos").append_implicit_digest([1; 32]);
+        let exact = vec![kept.clone()];
+        device.keeps = Some(Box::new(move |lost| match refuses {
+            true => Err(RootError::new(code::DEVICE_FAILED, "the person said no")),
+            false => Ok(vec![KeptOfKey {
+                key: lost[0].key.clone(),
+                digest: [3; 32],
+                exact: exact.clone(),
+            }]),
+        }));
+        let from = RecoverFrom::Held;
+        let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), from);
+        asked.from_held = true;
+        asked.old_root = old_root;
+        let done = recover(asked, &device, &secrets(&line)).await;
+        let told = device.told.lock().clone();
+        match (old_root, refuses) {
+            (OldRoot::Destroyed, _) => {
+                done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+                assert!(told.is_empty(), "{told:?}");
+            }
+            (_, true) => {
+                let e = done.err().expect("refused");
+                assert_code(&e, code::DEVICE_FAILED);
+                assert_eq!(told, ["1 lost", "done false"]);
+                assert_eq!(device.p.keyring().version_of(&line.ns), Some(5));
+                let pib = ndn_security::FilePib::open(b.path(), None).unwrap();
+                let root = ndn_cert::RootStore::open_for(&pib, &line.ns).unwrap();
+                assert!(root.is_none(), "the new root is undone");
+            }
+            (_, false) => {
+                let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+                assert_eq!(told, ["1 lost", "done true"]);
+                let n1 = &done.recovered.version.bump.context;
+                assert_eq!(n1.revocation_cut(&desk).unwrap().exact(), [kept]);
             }
         }
         device.stop().await;

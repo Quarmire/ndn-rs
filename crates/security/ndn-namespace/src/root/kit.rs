@@ -25,6 +25,7 @@ use ndn_cert::{
 use ndn_packet::Name;
 use ndn_security::{KeyRole, Signer};
 
+use super::collections::Told;
 use super::device::{hand_over, not_taken, settle};
 use super::end_keys::{Ending, ended_param, prepare};
 use super::secret::{kit_secret, kit_words};
@@ -277,7 +278,7 @@ pub async fn create(
     };
     let pib = open_pib(&pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace.as_ref(), KIT_WORK)?;
-    let to_end = prepare(&pib_dir, &root, &ending)?;
+    let mut to_end = prepare(&pib_dir, &root, &ending)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
@@ -399,6 +400,10 @@ pub async fn create(
         refused
     };
 
+    let new_enc = rotation.as_ref().map(|r| &r.cert);
+    let told = Told::tell(device, &ctx, &to_end.keys, &mut to_end.cuts, new_enc)
+        .await
+        .map_err(not_added)?;
     let signed = async {
         let root = unlock_root(
             &store,
@@ -455,7 +460,9 @@ pub async fn create(
     if let Some(escrowed) = &escrowed {
         super::enc::commit_escrow(&pib, &bump.context, escrowed).await;
     }
-    let handed = match hand_over(device, &pib_dir, &bump).await {
+    let handed = hand_over(device, &pib_dir, &bump).await;
+    told.handed(&handed);
+    let handed = match handed {
         Ok(handed) => Ok((
             handed,
             bump.context
@@ -660,7 +667,7 @@ pub async fn revoke(
         .with("namespace", root.store.namespace())
         .with("version", root.context.version()));
     }
-    let to_end = prepare(pib_dir, &root, &ending)?;
+    let mut to_end = prepare(pib_dir, &root, &ending)?;
     let ndn_cert::RootDevice {
         store,
         context: ctx,
@@ -678,6 +685,8 @@ pub async fn revoke(
         revoking.push(escrow.clone());
     }
     let rotation = super::enc::rotation_for(&pib, &ctx, &revoking).await?;
+    let new_enc = rotation.as_ref().map(|r| &r.cert);
+    let told = Told::tell(device, &ctx, &to_end.keys, &mut to_end.cuts, new_enc).await?;
     let root = unlock_root(
         &store,
         secrets,
@@ -702,12 +711,9 @@ pub async fn revoke(
     };
     let mut params = vec![("key", key.to_string())];
     params.extend(ended_param(&ending));
-    let handed_over = settle(
-        hand_over(device, pib_dir, &bump).await,
-        version,
-        ctx.version(),
-        &params,
-    )?;
+    let handed = hand_over(device, pib_dir, &bump).await;
+    told.handed(&handed);
+    let handed_over = settle(handed, version, ctx.version(), &params)?;
     Ok(KitRevoked {
         namespace,
         key: key.clone(),

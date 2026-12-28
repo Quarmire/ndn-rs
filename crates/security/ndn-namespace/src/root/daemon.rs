@@ -21,6 +21,7 @@ use ndn_mgmt_wire::control_response::status;
 use ndn_packet::{Data, Name};
 
 use super::RootError;
+use super::collections::{KeptOfKey, LostKey};
 use super::device::{Adoption, DeviceSession, Reach, RecoveryLink, RunningDevice};
 use crate::admin::SinkError;
 
@@ -97,6 +98,17 @@ impl RunningDevice for MgmtDevice {
     fn peer(&self) -> String {
         format!("{} at {}", self.peer, self.socket)
     }
+
+    /// A forwarder keeps no collections.
+    async fn collections(
+        &self,
+        _lost: &[LostKey],
+        _new_enc: Option<&ndn_security::Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        Ok(Vec::new())
+    }
+
+    fn collections_done(&self, _signed: bool) {}
 
     async fn reach(&self) -> Result<Reach, RootError> {
         match MgmtClient::connect(&self.socket).await {

@@ -59,6 +59,9 @@
 //! codes are listed in `ndn-rs/docs/specs/mgmt-trust.md` ("Root-device
 //! operations (library)").
 
+pub mod collections;
+#[cfg(test)]
+mod collections_tests;
 pub mod daemon;
 pub mod device;
 pub mod enc;

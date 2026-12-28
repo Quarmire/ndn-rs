@@ -84,6 +84,16 @@ impl RunningDevice for Device {
         "test-socket".into()
     }
 
+    async fn collections(
+        &self,
+        _: &[collections::LostKey],
+        _: Option<&ndn_security::Certificate>,
+    ) -> Result<Vec<collections::KeptOfKey>, RootError> {
+        Ok(Vec::new())
+    }
+
+    fn collections_done(&self, _: bool) {}
+
     async fn reach(&self) -> Result<Reach, RootError> {
         Ok(match self {
             Device::NotRunning => Reach::NotRunning {

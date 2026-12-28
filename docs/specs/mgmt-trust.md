@@ -1316,6 +1316,24 @@ recovery needs the device running (`device-not-running`): it refreshes the
 namespace by name first, so the recovery starts from the newest version (the
 `newest-*` codes).
 
+**Collections make ready.** Before an operation revokes a device key of the
+person (`revoke`, `end-keys`, any operation that carries keys to end, and a
+recovery with the old root compromised), it tells the program that keeps the
+person's shared collections, through `RunningDevice::collections`: each such
+key with the digest of its public key, if a certificate is held, and the time
+the version will say it was lost (`CutLostAt`), and the certificate of the
+encryption key the version lists. Called after that key is made and certified
+and before the root's secret is asked for (in a recovery: before the kit signs `N+1`). It answers,
+key by key, the full names that stay readable (`pol` and `acl` versions,
+trust-context.md §3.3.12), which are added to the key's cut, with the digest
+of the public key that signed them; a name a cut may not list, a key not
+revoked here or another public key is `cut-refused`. The host shows the person
+what would be lost; its refusal is the operation's, and nothing is signed.
+After every call `collections_done` says once whether the version was signed
+and may be in force: `false` when it was refused, given up while the secret
+was asked for, or not taken by the running device. `MgmtDevice` keeps no
+collections and answers none.
+
 **Suspect before revoking.** A lost device's key is first marked suspected
 on the devices that validate its packets: `Validator::suspect(key, since)` on
 the engine's validator, with `ndn_security::SuspectMarks` attached over the

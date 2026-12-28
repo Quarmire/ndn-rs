@@ -86,10 +86,11 @@ use ndn_cert::{
     RecoveredNamespace, RootStore, anchor_fingerprint, kit_anchor, read_stored_context,
     recertify_cut_keys_in_pib, recover_namespace_in_pib,
 };
-use ndn_packet::Name;
+use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, FilePib, RevocationCut};
 use ndn_trust_envelope::TrustEnvelope;
 
+use super::collections::Told;
 use super::device::{Adoption, DeviceSession, hand_over, not_taken, session_on};
 use super::init::{RootStoreChoice, absolute, anchor_link, new_root_store};
 use super::kit::{KitSpec, kit_namespace, kit_public_key, open_read_kit};
@@ -515,6 +516,7 @@ pub async fn recover(
         NewestSource::Vouched { .. } => (old_root, kept_kits, None),
     };
     let prepared = prepare(
+        device,
         &pib,
         &pib_dir,
         &namespace,
@@ -527,16 +529,14 @@ pub async fn recover(
         &device_name,
         old_root,
         &kept_kits,
-        LostKeys {
-            cuts: &cuts,
-            lost_at,
-        },
+        &cuts,
+        lost_at,
         at,
         &cut_files,
         without_escrow,
     )
     .await;
-    let (recovered, enc) = match prepared {
+    let (recovered, enc, told) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return Err(forget(e).await),
     };
@@ -556,7 +556,9 @@ pub async fn recover(
     //    undoes steps 1 and 3: without an answer it may still adopt N+1,
     //    which names the new root.
     let next = recovered.version.bump.context.version();
-    let handed = match hand_over(device, &pib_dir, &recovered.version.bump).await {
+    let handed = hand_over(device, &pib_dir, &recovered.version.bump).await;
+    told.handed(&handed);
+    let handed = match handed {
         Ok(handed) => handed,
         Err(not) => {
             let refused = not.is_refused();
@@ -978,12 +980,44 @@ async fn forget_if(
     }
 }
 
+/// Certifies the new person encryption key by the new CA, and tells the program that keeps the
+/// person's collections of the device keys the recovery revokes ([`Told::tell`]).
+struct Asking<'a, 'd> {
+    device: &'d dyn RunningDevice,
+    held: &'a ndn_security::SignedTrustContext,
+    /// The new encryption key and its public key.
+    new_enc: Option<(&'a Name, &'a [u8; 32])>,
+    /// What came of it: the certificate, and who hears whether the version was signed.
+    done: parking_lot::Mutex<Option<(Option<Data>, Told<'d>)>>,
+}
+
+impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
+    fn cuts<'a>(
+        &'a self,
+        ca: std::sync::Arc<dyn ndn_security::Signer>,
+        revoking: &'a [Name],
+        mut cuts: Vec<RevocationCut>,
+    ) -> ndn_cert::CutsAsked<'a> {
+        Box::pin(async move {
+            let cert = match self.new_enc {
+                Some((key, public)) => Some(super::enc::certify_by(ca, key, public).await?),
+                None => None,
+            };
+            let told =
+                Told::tell(self.device, self.held, revoking, &mut cuts, cert.as_ref()).await?;
+            *self.done.lock() = Some((cert, told));
+            Ok(cuts)
+        })
+    }
+}
+
 /// Steps 2 and 3, from the stored version `version` the device holds.
 #[allow(
     clippy::too_many_arguments,
     reason = "the recovery's inputs, passed on from its one caller"
 )]
-async fn prepare(
+async fn prepare<'a>(
+    device: &'a dyn RunningDevice,
     pib: &FilePib,
     pib_dir: &Path,
     namespace: &Name,
@@ -996,11 +1030,12 @@ async fn prepare(
     device_name: &str,
     old_root: OldRoot,
     kept_kits: &[Name],
-    lost: LostKeys<'_>,
+    cuts: &[RevocationCut],
+    lost_at: u64,
     at: Option<u64>,
     cut_files: &[CutFile],
     without_escrow: bool,
-) -> Result<(RecoveredNamespace, Option<super::enc::EncRotated>), RootError> {
+) -> Result<(RecoveredNamespace, Option<super::enc::EncRotated>, Told<'a>), RootError> {
     let mismatch = || {
         RootError::new(
             code::DEVICE_STORE_MISMATCH,
@@ -1078,6 +1113,17 @@ async fn prepare(
     if let (NewRootStore::YubikeyPiv { guard, .. }, Some(serial)) = (&mut root, opened.token) {
         guard.not_on = Some((serial, "the recovery kit used here".to_string()));
     }
+    let asking = Asking {
+        device,
+        held: &held,
+        new_enc: rotation.as_ref().map(|(r, public)| (&r.new_key, public)),
+        done: parking_lot::Mutex::default(),
+    };
+    let lost = LostKeys {
+        cuts,
+        lost_at,
+        asked: Some(&asking),
+    };
     let recovered = recover_namespace_in_pib(
         pib,
         &held_data,
@@ -1095,6 +1141,7 @@ async fn prepare(
     drop(root);
     drop(opened);
     let recovered = recovered?;
+    let (new_cert, told) = (asking.done.into_inner()).expect("asked before the version was signed");
     // The cuts' manifest packets go beside the contexts before N+1 is
     // handed over, so the running device serves them with it.
     for file in cut_files {
@@ -1110,15 +1157,16 @@ async fn prepare(
         return Err(e);
     }
     drop(seed);
-    // The new CA certifies the key; the recovered root's own delivery key is
+    // The new CA certified the key; the recovered root's own delivery key is
     // made and granted, the rest of the devices by the catch-up pass at its
     // start (a library operation reaches no device).
     let enc = match rotation {
-        Some((rotation, public)) => {
+        Some((rotation, _)) => {
+            let cert = new_cert.expect("a new key was certified");
             let n1 = &recovered.version.bump.context;
             let prepared = async {
                 super::enc::ensure_own_delivery(pib, namespace).await?;
-                super::enc::certify_and_seal(pib, n1, rotation, &public, &[]).await
+                super::enc::sealed(pib, n1, rotation, cert, &[]).await
             }
             .await;
             match prepared {
@@ -1131,7 +1179,7 @@ async fn prepare(
         }
         None => None,
     };
-    Ok((recovered, enc))
+    Ok((recovered, enc, told))
 }
 
 /// The person dismissed the kit-alone mark of `namespace` (the line the

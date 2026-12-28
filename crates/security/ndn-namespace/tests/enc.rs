@@ -21,6 +21,7 @@ use ndn_face::local::InProcFace;
 use ndn_namespace::admin::SinkError;
 use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
 use ndn_namespace::publish::{OwnCertificates, PublishedContexts};
+use ndn_namespace::root::collections::{KeptOfKey, LostKey};
 use ndn_namespace::root::device::{Adoption, DeviceSession, Reach, RecoveryLink};
 use ndn_namespace::root::enc::{self, EncRotated, RootEnc};
 use ndn_namespace::root::end_keys::Ending;
@@ -141,6 +142,16 @@ impl RunningDevice for Running {
     fn address(&self) -> String {
         "in-process".into()
     }
+
+    async fn collections(
+        &self,
+        _: &[LostKey],
+        _: Option<&Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        Ok(Vec::new())
+    }
+
+    fn collections_done(&self, _: bool) {}
 
     async fn reach(&self) -> Result<Reach, RootError> {
         Ok(match &self.p {

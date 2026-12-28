@@ -264,6 +264,9 @@ pub enum RecoveryError {
         /// The keys the recovery newly revokes.
         revoking: Vec<String>,
     },
+    /// What was asked before signing ([`LostKeys::asked`]) refused.
+    #[error("{0}; nothing was signed")]
+    Asked(Box<dyn std::error::Error + Send + Sync>),
     #[error("two revocation cuts are given for {0}: a key has one cut. Give each key's cut once")]
     DuplicateCut(String),
     #[error("{0}; nothing was signed")]
@@ -1323,19 +1326,49 @@ pub struct RecoveryPlan<'a> {
 }
 
 /// What a recovery says of the keys it newly revokes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct LostKeys<'a> {
     /// As [`RecoveryPlan::cuts`].
     pub cuts: &'a [RevocationCut],
     /// As [`RecoveryPlan::lost_at`].
     pub lost_at: u64,
+    /// Asked before anything is signed for the cuts.
+    pub asked: Option<&'a dyn BeforeRecovery>,
 }
 
 impl LostKeys<'_> {
     /// Lost at `lost_at` (ms since the Unix epoch), nothing of theirs kept.
     pub fn at(lost_at: u64) -> Self {
-        Self { cuts: &[], lost_at }
+        Self {
+            cuts: &[],
+            lost_at,
+            asked: None,
+        }
     }
+}
+
+/// What a [`BeforeRecovery`] comes to.
+pub type CutsAsked<'a> = std::pin::Pin<
+    Box<
+        dyn Future<Output = Result<Vec<RevocationCut>, Box<dyn std::error::Error + Send + Sync>>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// Asked once the new root device's keys exist, and before the kit signs
+/// `N+1`: whoever keeps what the lost keys signed makes ready.
+pub trait BeforeRecovery: Send + Sync {
+    /// The cuts of `N+1`, from `cuts` (what it would sign otherwise, each
+    /// device key's saying when it was lost), for the version that newly
+    /// revokes `revoking`. `ca` signs as the new CA. An error signs nothing,
+    /// and the recovery is undone ([`RecoveryError::Asked`]).
+    fn cuts<'a>(
+        &'a self,
+        ca: Arc<dyn Signer>,
+        revoking: &'a [Name],
+        cuts: Vec<RevocationCut>,
+    ) -> CutsAsked<'a>;
 }
 
 /// Version `N+1` made by a recovery key.
@@ -2046,6 +2079,16 @@ pub async fn recover_namespace_in_pib(
             NDNCERT_ISSUER,
         )
         .await?;
+        let cuts = match lost.asked {
+            None => cuts.clone(),
+            Some(asked) => {
+                let ca = pib.get_signer(&ca_key)?;
+                let cuts = asked.cuts(ca, &newly, cuts.clone()).await;
+                let cuts = cuts.map_err(RecoveryError::Asked)?;
+                check_recovery_cuts(&ctx, old_root, &newly, &cuts)?;
+                cuts
+            }
+        };
         let version = recovery_version(
             recovery,
             held,

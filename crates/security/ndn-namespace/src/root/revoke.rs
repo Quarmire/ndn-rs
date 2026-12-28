@@ -46,6 +46,7 @@ use ndn_cert::report::code;
 use ndn_cert::{ContextBump, CutFile, GivenCut, RevocationPlan, RootDevice, bump_context_revoking};
 use ndn_packet::Name;
 
+use super::collections::Told;
 use super::device::{check_device, hand_over, settle};
 use super::end_keys::{Ending, ended_param, prepare};
 use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib, unlock_root};
@@ -273,8 +274,9 @@ pub(super) type Target<'a> = (&'a Path, &'a dyn RunningDevice, &'a dyn SecretSou
 /// version, each device key's cut saying when it was lost (`lost`, else the
 /// moment this began; [`ndn_cert::with_loss_times`]), signed after the running device is checked,
 /// every manifest is
-/// stored and the person encryption key's rotation is made
-/// ([`super::enc::rotation_for`]), by the root unlocked for `change`; the
+/// stored, the person encryption key's rotation is made
+/// ([`super::enc::rotation_for`]) and the program that keeps the person's collections has made
+/// ready ([`RunningDevice::collections`]), by the root unlocked for `change`; the
 /// rotation's packets kept for publishing, then handed over
 /// (`hand-over-unknown` params: `keys`, the keys of `keys` the version
 /// adds, when any, then `params`, then `ended` when keys were ended).
@@ -301,11 +303,13 @@ pub(super) async fn sign_revoking(
     let mut cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
     cuts.extend(to_end.cuts);
     let record = super::end_keys::ca_record(pib_dir, root.context.namespace())?;
-    let cuts = ndn_cert::with_loss_times(&root.context, &revoking, cuts, lost_at, |key| {
+    let mut cuts = ndn_cert::with_loss_times(&root.context, &revoking, cuts, lost_at, |key| {
         record.key_digest(key)
     });
     let pib = super::root_pib(pib_dir, root)?;
     let rotation = super::enc::rotation_for(&pib, &root.context, &revoking).await?;
+    let new_enc = rotation.as_ref().map(|r| &r.cert);
+    let told = Told::tell(device, &root.context, &revoking, &mut cuts, new_enc).await?;
     let signer = unlock_root(&root.store, secrets, change, ending).await?;
     let bump = bump_context_revoking(
         signer.as_ref(),
@@ -333,11 +337,8 @@ pub(super) async fn sign_revoking(
     }
     all.extend(params);
     all.extend(ended_param(ending));
-    let handed_over = settle(
-        hand_over(device, pib_dir, &bump).await,
-        bump.context.version(),
-        held_version,
-        &all,
-    )?;
+    let handed = hand_over(device, pib_dir, &bump).await;
+    told.handed(&handed);
+    let handed_over = settle(handed, bump.context.version(), held_version, &all)?;
     Ok((bump, handed_over, enc))
 }

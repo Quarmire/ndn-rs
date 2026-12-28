@@ -212,7 +212,7 @@ pub(crate) fn is_grant_of(ns: &Name, key: &Name, name: &Name) -> bool {
 
 // ── what the root device keeps ─────────────────────────────────────────────
 
-fn local(what: &str, e: impl std::fmt::Display) -> RootError {
+pub(super) fn local(what: &str, e: impl std::fmt::Display) -> RootError {
     RootError::new(
         code::ROOT_LOCAL_FAILURE,
         format!("the person encryption key: {what}"),
@@ -384,6 +384,16 @@ async fn certify(
 ) -> Result<Data, RootError> {
     let ca_key = ca_dir_key(pib.root(), ns, ndn_cert::namespace::CA_CERT_FILE)?;
     let ca = signer(pib, &ca_key)?;
+    certify_by(ca, key, public).await
+}
+
+/// The same, by the CA's signer `ca`.
+pub(super) async fn certify_by(
+    ca: Arc<dyn Signer>,
+    key: &Name,
+    public: &[u8; 32],
+) -> Result<Data, RootError> {
+    let ca_key = ca.key_name().clone();
     let mgr = ndn_security::SecurityManager::new();
     mgr.register_signer(ca_key.clone(), ca);
     ndn_cert::certify_enc_key(
@@ -822,7 +832,7 @@ fn delivery_target(data: &Data) -> Option<Target> {
 pub(crate) struct Prepared {
     namespace: Name,
     pub(crate) rotation: EncRotation,
-    cert: Bytes,
+    pub(super) cert: Data,
     sealed: Vec<Sealed>,
 }
 
@@ -834,24 +844,23 @@ pub(crate) fn new_key(pib: &FilePib, ns: &Name) -> Result<(Name, [u8; 32]), Root
     Ok((key, public))
 }
 
-/// Certify the new key `key` and seal it to the targets of `ctx`'s
-/// namespace (`excluded`: the keys the version being made revokes).
-pub(crate) async fn certify_and_seal(
+/// Seal the new key of `rotation`, certified by `cert`, to the targets of
+/// `ctx`'s namespace (`excluded`: the keys the version being made revokes).
+pub(super) async fn sealed(
     pib: &FilePib,
     ctx: &SignedTrustContext,
     rotation: EncRotation,
-    public: &[u8; 32],
+    cert: Data,
     excluded: &[Name],
 ) -> Result<Prepared, RootError> {
     let ns = ctx.namespace().clone();
-    let cert = certify(pib, &ns, &rotation.new_key, public).await?;
     let targets = targets(pib, ctx, excluded)?;
     let device = device_signer(pib, &ns)?;
     let sealed = seal(&enc_keys(pib), &device, &ns, &rotation.new_key, &targets).await?;
     Ok(Prepared {
         namespace: ns,
         rotation,
-        cert: cert.raw().clone(),
+        cert,
         sealed,
     })
 }
@@ -899,7 +908,8 @@ pub(crate) async fn rotate(
         revoke,
         grant_set,
     };
-    certify_and_seal(pib, ctx, rotation, &public, excluded).await
+    let cert = certify(pib, ctx.namespace(), &rotation.new_key, &public).await?;
+    sealed(pib, ctx, rotation, cert, excluded).await
 }
 
 /// After the version listing `prepared` is signed, before it is handed
@@ -914,7 +924,7 @@ pub(crate) async fn commit(pib: &FilePib, prepared: Prepared) -> EncRotated {
         cert,
         sealed,
     } = prepared;
-    if let Err(e) = keep_certificate(pib_dir, &namespace, &cert) {
+    if let Err(e) = keep_certificate(pib_dir, &namespace, cert.raw()) {
         tracing::error!(target: "security", key = %rotation.new_key, error = %e, "the new encryption key's certificate was not kept: renew it from the root device");
     }
     let grants = match device_signer(pib, &namespace) {

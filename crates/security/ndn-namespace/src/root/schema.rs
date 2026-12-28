@@ -35,6 +35,7 @@ use ndn_security::{
     SignedTrustContext,
 };
 
+use super::collections::Told;
 use super::device::{check_device, hand_over, settle};
 use super::end_keys::{Ending, ended_param, prepare};
 use super::{RootError, RunningDevice, SecretSource, VersionChange, open_pib, unlock_root};
@@ -340,7 +341,7 @@ pub async fn update(
         return Err(nothing());
     }
     check_device(device, pib_dir).await?;
-    let to_end = prepare(pib_dir, &root, &ending)?;
+    let mut to_end = prepare(pib_dir, &root, &ending)?;
     // A schema with rule G lists the first key; a version ending a key
     // rotates the listed one.
     let pib = super::root_pib(pib_dir, &root)?;
@@ -348,6 +349,15 @@ pub async fn update(
         None => Some(super::enc::rotate(&pib, &root.context, None, false, &to_end.keys).await?),
         Some(_) => super::enc::rotation_for(&pib, &root.context, &to_end.keys).await?,
     };
+    let new_enc = rotation.as_ref().map(|r| &r.cert);
+    let told = Told::tell(
+        device,
+        &root.context,
+        &to_end.keys,
+        &mut to_end.cuts,
+        new_enc,
+    )
+    .await?;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -382,12 +392,9 @@ pub async fn update(
     };
     let mut params = vec![("namespace", namespace.to_string())];
     params.extend(ended_param(&ending));
-    let handed_over = settle(
-        hand_over(device, pib_dir, &signed.bump).await,
-        version,
-        held_version,
-        &params,
-    )?;
+    let handed = hand_over(device, pib_dir, &signed.bump).await;
+    told.handed(&handed);
+    let handed_over = settle(handed, version, held_version, &params)?;
     Ok(SchemaUpdated {
         namespace,
         held_version,
@@ -538,9 +545,18 @@ pub async fn set_data_requires_cut(
         return Err(nothing());
     }
     check_device(device, pib_dir).await?;
-    let to_end = prepare(pib_dir, &root, &ending)?;
+    let mut to_end = prepare(pib_dir, &root, &ending)?;
     let pib = super::root_pib(pib_dir, &root)?;
     let rotation = super::enc::rotation_for(&pib, &root.context, &to_end.keys).await?;
+    let new_enc = rotation.as_ref().map(|r| &r.cert);
+    let told = Told::tell(
+        device,
+        &root.context,
+        &to_end.keys,
+        &mut to_end.cuts,
+        new_enc,
+    )
+    .await?;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -568,12 +584,9 @@ pub async fn set_data_requires_cut(
     };
     let mut params = vec![("namespace", namespace.to_string())];
     params.extend(ended_param(&ending));
-    let handed_over = settle(
-        hand_over(device, pib_dir, &bump).await,
-        version,
-        held_version,
-        &params,
-    )?;
+    let handed = hand_over(device, pib_dir, &bump).await;
+    told.handed(&handed);
+    let handed_over = settle(handed, version, held_version, &params)?;
     Ok(DataRequiresCutSet {
         namespace,
         held_version,

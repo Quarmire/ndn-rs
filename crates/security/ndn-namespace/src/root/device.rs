@@ -17,9 +17,11 @@ use bytes::Bytes;
 use ndn_cert::ContextBump;
 use ndn_cert::report::{ContextRefreshInfo, code};
 use ndn_packet::{Data, Name};
+use ndn_security::Certificate;
 use ndn_trust_envelope::TrustEnvelope;
 
 use super::RootError;
+use super::collections::{KeptOfKey, LostKey};
 use crate::admin::{ContextUpdateSink, HandedOver, NotTaken, SinkError};
 use crate::host::PibContextStore;
 
@@ -54,6 +56,26 @@ pub trait RunningDevice: Send + Sync {
     /// Called before `version` is handed over again after it got no answer
     /// in time (to tell a person waiting).
     fn no_answer_yet(&self, _version: u64) {}
+
+    /// A version is about to be signed that revokes `lost`, device keys of
+    /// the person, and lists the encryption key of `new_enc` (its
+    /// certificate; `None`: the namespace lists none). The program that
+    /// keeps the person's shared collections makes ready for it: what of
+    /// theirs rests on these keys is signed anew, and what must stay
+    /// readable is named here, for the keys' cuts. The host shows the person
+    /// what they would lose; a refusal signs nothing. Called after the new
+    /// key is certified and before the root's secret is asked for. Nothing
+    /// for a device without such a program.
+    async fn collections(
+        &self,
+        lost: &[LostKey],
+        new_enc: Option<&Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError>;
+
+    /// Once after every call of [`Self::collections`], whatever came of it:
+    /// whether the version was signed and may be in force. `false` also when
+    /// the operation was given up. Tells it, and waits for nothing.
+    fn collections_done(&self, signed: bool);
 }
 
 /// One session with the running device.
