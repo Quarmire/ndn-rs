@@ -64,10 +64,15 @@ fingerprint of the anchor of `O`, whole for a self-certifying person, else keyed
 - **II3** Refused before anything is recorded: `p` on hold, or no version of it, or this
   device's person's encryption key, to be used just now (after one `Host::refresh`;
   `RetryLater` 162); `Read` on a collection without a list, a time outside 60 s to 7 days, a 65th
-  open code, or a split that a person must settle first (`FixRequest` 162); a chain, context,
+  open code, a code that brings back somebody nobody let go, or a split that a person must settle
+  first (`FixRequest` 162); a chain, context,
   lineage or link key this device can't show (`FixLocal` 161).
 - **II4** The record, and before it the collection it is for, is synced before the code is
   returned. The code's text is kept nowhere.
+- **II4a Bringing somebody back.** Whom a head lets go comes in again only by a code made for them
+  by name (`Offer::readmit`). Its record keeps the person and the `rid` of each removal of theirs
+  that some head leaves standing then; it undoes those and no later one. No other person can use
+  it.
 - **II5** `close_code` takes the same turn as an ask. If the person of its claim is known to be
   in by then, the code counts as used; else it is closed, even while nobody can say so. Closing
   again changes nothing.
@@ -100,8 +105,9 @@ In this order; from step 3 on one ask at a time, whatever its code (the **turn**
 5. **The person** is not the root, a reserved or shared name, this person or above or below it,
    nor above or below one trusted here or about to be (a standing claim's, or one the host was
    asked to take in and hasn't answered of), nor one trusted under another anchor
-   (`FixRequest` 163). This is asked again once the person is taken in. No head removes them
-   (`AskInviter` 165). None of these spends the code.
+   (`FixRequest` 163). This is asked again once the person is taken in. A code that brings
+   somebody back is theirs (`AskInviter` 166). No head removes them by a removal the code doesn't
+   undo (`AskInviter` 165). None of these spends the code, and the code's `waiting` says who tried.
 6. **Claim**, synced: the key's name and digest, the person, whether they were held here before.
 7. **Adopt** (`Host::adopt`, at most 5 s). A refusal that is the joiner's to mend drops the claim
    and answers `FixRequest` 163; any other keeps it: `RetryLater` 162. A call given up on MUST
@@ -158,7 +164,9 @@ a join here. It is read off the heads; no mark is kept.
 - **IS1a** Whether a person is in has one answer: a removal by any head says no; a head that
   lists them as a writer, or every list, or one that added them, says yes; one of several lists
   that names them while the others dropped them says nothing, and so does a list that doesn't
-  open here. While nothing is said, the grant stays as it was and nobody is admitted.
+  open here. While nothing is said, the grant stays as it was and nobody is admitted. A removal
+  that a used code undid counts no more, though an older head still has it: the next merge undoes
+  it there too. A reader brought back so is in once the heads are one.
 - **IS2** Whom a head lists may link, with the role the policy gives now.
 - **IS3** Whom a head removes, or a single head lists neither as writer nor as reader, is let go:
   `Host::departure` names the version that says so, then the grant ends. They are told for 7
@@ -228,7 +236,7 @@ follows from it is done.
 
 | Key | Holds |
 |---|---|
-| `/localhost/ndn-join/code/<token>` | the collection, role, end, secret; then the claim (the key, the person, whether they were held before it, whether step 8 was passed), the version that let its person in, when they were let go, when it was closed |
+| `/localhost/ndn-join/code/<token>` | the collection, role, end, secret; then the claim (the key, the person, whether they were held before it, whether step 8 was passed), the version that let its person in, when they were let go, when it was closed, and whom it brings back with the removals it may undo |
 | `/localhost/ndn-join/in/<O's Name TLV>/<pid's Name TLV>` | the token, role, inviting device and its key's digest, the admitting version |
 
 A record that can't be read costs its own code or join and no other (`FixLocal` 160). A damaged
@@ -255,6 +263,7 @@ join is mended by joining again.
 | `AskInviter` 163 | what answered isn't the person the code names | |
 | `AskInviter` 164 | the inviter's name conflicts with one trusted here | |
 | `AskInviter` 165 | the person was let go | yes |
+| `AskInviter` 166 | the code brings back somebody else | yes |
 | `UseOtherDevice` 160 | a guest or node device | yes |
 | `Upgrade` 160 | an unknown critical field in an answer | |
 

@@ -19,7 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::credentials::{Opened, Shown, SignedBy, overlaps, signs_versions, unreached};
 use crate::keys::CodeKeys;
-use crate::records::{Claim, CodeRecord};
+use crate::records::{Back, Claim, CodeRecord};
 use crate::refusal::{self, is};
 use crate::rt::{self, Instant};
 use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, encode_answer};
@@ -161,6 +161,20 @@ impl Inner {
             ));
         }
         self.could_let_in(p, offer.role).await?;
+        let readmit = match offer.readmit {
+            None => None,
+            Some(person) => {
+                let rids = self.removals(p, &person).await?;
+                if rids.is_empty() {
+                    return Err(refusal::bad_offer(format_args!(
+                        "{person} wasn't let go of this collection, so there is nothing to take \
+                         back; make an ordinary code"
+                    )));
+                }
+                let rids = rids.into_iter().collect();
+                Some(Back { person, rids })
+            }
+        };
         let shown = Shown::new(&self.parts).await?;
         let mut secret = Zeroizing::new([0u8; 16]);
         getrandom::getrandom(&mut *secret)
@@ -210,6 +224,7 @@ impl Inner {
             used: None,
             let_go_ms: None,
             closed_ms: None,
+            readmit,
         };
         self.save(&rec).await?;
         Ok(Code {
@@ -579,7 +594,11 @@ impl Inner {
         if let Some(why) = self.overlaps(&person, &who.fingerprint()) {
             return Err(overlap(why));
         }
-        if let Some(stop) = self.let_go(token, &p, &person).await {
+        if let Some(b) = rec.readmit.as_ref().filter(|b| b.person != person) {
+            let why = refusal::for_another(&person, &b.person);
+            return Err(self.no(token, refusal::FOR_ANOTHER, why));
+        }
+        if let Some(stop) = self.let_go(&rec, &person).await {
             return Err(stop);
         }
 
@@ -639,7 +658,7 @@ impl Inner {
         let admission = Admission {
             person: person.clone(),
             write: rec.role == Role::Write,
-            readmit: Vec::new(),
+            readmit: rec.readmit.iter().flat_map(|b| b.rids.clone()).collect(),
         };
         let (version, lacks) = match self.admit(&p, &admission).await {
             Ok(a) => a,
@@ -650,7 +669,7 @@ impl Inner {
             Err(e) => return Err(self.later(token, e)),
         };
         // A head that may not be merged yet can remove them all the same.
-        if let Some(stop) = self.let_go(token, &p, &person).await {
+        if let Some(stop) = self.let_go(&rec, &person).await {
             return Err(stop);
         }
         // Listed, but without a key: the next ask gives them one.
@@ -664,17 +683,15 @@ impl Inner {
         Ok(version)
     }
 
-    /// Why `person` isn't let in when a head, mergeable or not, removes them.
-    async fn let_go(&self, token: &[u8; 16], p: &PolicyId, person: &Name) -> Option<Stop> {
-        match self.removed(p, person).await {
-            Ok(false) => None,
-            Ok(true) => Some(self.no(token, refusal::LET_GO, refusal::let_go_tried(person))),
-            Err(e) => Some(self.later(token, e)),
+    /// Why `person` isn't let in by the code of `rec`, when a head, mergeable or not, lets them
+    /// go by an entry the code doesn't undo.
+    async fn let_go(&self, rec: &CodeRecord, person: &Name) -> Option<Stop> {
+        let undoes = |rid| rec.readmit.iter().any(|b| b.rids.contains(rid));
+        match self.removals(&rec.collection, person).await {
+            Ok(rids) if rids.iter().all(undoes) => None,
+            Ok(_) => Some(self.no(&rec.token, refusal::LET_GO, refusal::let_go_tried(person))),
+            Err(e) => Some(self.later(&rec.token, e)),
         }
-    }
-
-    async fn removed(&self, p: &PolicyId, person: &Name) -> Result<bool, Refused> {
-        Ok(self.parts.policy.removed(p).await?.contains(person))
     }
 
     /// Have the host take in the person of `a`. While it is asked, and after it was given up

@@ -11,6 +11,7 @@ pub(crate) const USED: Reason = Reason::new(NextStep::AskInviter, 160);
 pub(crate) const EXPIRED: Reason = Reason::new(NextStep::AskInviter, 161);
 pub(crate) const CLOSED: Reason = Reason::new(NextStep::AskInviter, 162);
 pub(crate) const LET_GO: Reason = Reason::new(NextStep::AskInviter, 165);
+pub(crate) const FOR_ANOTHER: Reason = Reason::new(NextStep::AskInviter, 166);
 pub(crate) const NO_WRITING_DEVICE: Reason = Reason::new(NextStep::UseOtherDevice, 160);
 
 pub(crate) fn refused(reason: Reason, why: String) -> Refused {
@@ -229,7 +230,18 @@ pub(crate) fn let_go_tried(person: &Name) -> Refused {
         LET_GO,
         format!(
             "{person} tried this code, and was let go of the collection; an ordinary code never \
-             lets them back in"
+             lets them back in. If you want them back, make a code that invites them back by name"
+        ),
+    )
+}
+
+/// `AskInviter` 166, as the inviter sees it: `person` tried a code that brings back `meant`.
+pub(crate) fn for_another(person: &Name, meant: &Name) -> Refused {
+    refused(
+        FOR_ANOTHER,
+        format!(
+            "{person} tried this code, which brings back {meant} and nobody else; make {person} a \
+             code of their own if you want them in"
         ),
     )
 }
@@ -264,6 +276,9 @@ pub(crate) fn from_wire(device: &Name, r: Reason) -> Refused {
         EXPIRED => "the code has expired; ask for a new one".into(),
         CLOSED => "the code was withdrawn; ask for a new one".into(),
         LET_GO => "you were let go of this collection; ask to be invited back".into(),
+        FOR_ANOTHER => {
+            "the code was made for somebody else; ask the inviter for one of your own".into()
+        }
         LATER => format!("{device} can't let anyone in just now; the same code works later"),
         CONFLICT => format!(
             "{device} doesn't take in your person: its name lies above, below or beside one \

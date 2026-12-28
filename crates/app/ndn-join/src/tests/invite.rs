@@ -25,7 +25,9 @@ use super::people::{Key, Person, cert, n, plain};
 use super::world::*;
 use crate::credentials::Opened;
 use crate::keys::CodeKeys;
-use crate::refusal::{CLOSED, CONFLICT, EXPIRED, LATER, LET_GO, NO_WRITING_DEVICE, USED};
+use crate::refusal::{
+    CLOSED, CONFLICT, EXPIRED, FOR_ANOTHER, LATER, LET_GO, NO_WRITING_DEVICE, USED,
+};
 use crate::wire::{Answer, Ask, AskBody, binding, decode_answer, proof_name};
 use crate::{Code, CodeState, Offer, Role};
 
@@ -857,6 +859,28 @@ async fn ji7_names_that_would_speak_for_another_and_whoever_was_let_go() {
     assert_eq!(laptop.signed(&p), signed);
     let why = assert_reason::<()>(Err(waiting(&laptop, &code).unwrap()), AskInviter, 165);
     assert!(why.why.contains(&n("/mallory").to_string()), "{}", why.why);
+    assert!(why.why.contains("invites them back by name"));
+
+    // A code that brings her back: only somebody let go, and nobody else by it.
+    let back = |who: &str| Offer {
+        readmit: Some(n(who)),
+        ..Offer::default()
+    };
+    let r = laptop.joins.invite(&p, back("/dave")).await;
+    assert_reason(r, FixRequest, 162);
+    let hers = laptop.joins.invite(&p, back("/mallory")).await.unwrap();
+    let laptop = laptop.restart().await;
+    ask(w.p("dave"), "d", &hers)
+        .is_told(&laptop, FOR_ANOTHER)
+        .await;
+    let why = assert_reason::<()>(Err(waiting(&laptop, &hers).unwrap()), AskInviter, 166).why;
+    assert!(why.contains(&n("/dave").to_string()) && why.contains(&n("/mallory").to_string()));
+    assert_eq!(state(&laptop, &hers), CodeState::Open);
+    assert_eq!(laptop.signed(&p), signed);
+    ask(w.p("mallory"), "d", &hers).is_let_in(&laptop).await;
+    assert_eq!(waiting(&laptop, &hers), None);
+    assert_eq!(laptop.writers(&p).await, [n("/mallory")]);
+    laptop.let_go(&p, &n("/mallory")).await;
     // The one it was meant for is still let in by it. A name under a shared one is a person's.
     let acme = Person::named("/com/acme", &["member/d"]).await;
     ask(&acme, "d", &code).is_let_in(&laptop).await;
@@ -879,6 +903,7 @@ fn ji8_how_long_a_code_is_told_of() {
         used: None,
         let_go_ms: None,
         closed_ms: None,
+        readmit: None,
     };
     let gone = |r: &crate::records::CodeRecord, at: u64| {
         assert!(!r.forgotten(at - 1));
@@ -1060,6 +1085,64 @@ async fn ji9_no_code_undoes_a_removal() {
     for _ in 0..2 {
         ask(dave, "d", &code).is_told(&laptop, LET_GO).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ji9_a_code_undoes_only_the_removals_it_was_made_for() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let (bob, name) = (w.p("bob"), n("/bob"));
+    let back = Offer {
+        readmit: Some(name.clone()),
+        ..Offer::default()
+    };
+    let first = laptop.joins.invite(&p, Offer::default()).await.unwrap();
+    ask(bob, "phone", &first).is_let_in(&laptop).await;
+    // Somebody stays: lists made apart from one that names nobody aren't merged.
+    let dave = laptop.joins.invite(&p, Offer::default()).await.unwrap();
+    ask(w.p("dave"), "d", &dave).is_let_in(&laptop).await;
+    laptop.let_go(&p, &name).await;
+    let codes = [
+        laptop.joins.invite(&p, back.clone()).await.unwrap(),
+        laptop.joins.invite(&p, back.clone()).await.unwrap(),
+    ];
+    // The tablet, apart, still has the removal.
+    let tablet = w.device("alice", "tablet").await;
+    tablet.take(&laptop, &p).await;
+    let asked = ask(bob, "phone", &codes[0]);
+    asked.is_let_in(&laptop).await;
+    assert!(laptop.writers(&p).await.contains(&name));
+    until(
+        "the link is his again",
+        Duration::from_secs(5),
+        async || laptop.told(|t| t.grants.last().is_some_and(|g| g.person == name)),
+    )
+    .await;
+    let let_go = laptop.told(|t| t.revoked.len());
+
+    // It lets Carol in beside that, and its head comes: he stays in, and the merge says so.
+    admitted(&tablet, &p, w.p("carol")).await;
+    laptop.take(&tablet, &p).await;
+    until("one again", Duration::from_secs(60), async || {
+        let both = [name.clone(), n("/carol")];
+        let all = laptop.writers(&p).await;
+        laptop.heads(&p).await.len() == 1 && both.iter().all(|x| all.contains(x))
+    })
+    .await;
+    asked.is_let_in(&laptop).await;
+    assert_eq!(
+        laptop.told(|t| t.revoked.len()),
+        let_go,
+        "never let go again"
+    );
+
+    // Let go once more: neither code undoes that.
+    laptop.let_go(&p, &name).await;
+    let signed = laptop.signed(&p);
+    asked.is_told(&laptop, LET_GO).await;
+    ask(bob, "phone", &codes[1]).is_told(&laptop, LET_GO).await;
+    ask(bob, "phone", &first).is_told(&laptop, LET_GO).await;
+    assert_eq!(laptop.signed(&p), signed);
 }
 
 #[tokio::test(start_paused = true)]

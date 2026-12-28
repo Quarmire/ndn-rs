@@ -12,7 +12,7 @@ use ndn_sync::{DataStore, MemoryStore, StoreOp};
 use super::assert_reason;
 use super::people::n;
 use crate::Role;
-use crate::records::{Claim, CodeRecord, JoinedRecord, Records};
+use crate::records::{Back, Claim, CodeRecord, JoinedRecord, Records};
 
 fn policy(id: &str) -> PolicyId {
     PolicyId {
@@ -32,6 +32,7 @@ fn code(i: u8) -> CodeRecord {
         used: None,
         let_go_ms: None,
         closed_ms: None,
+        readmit: None,
     }
 }
 
@@ -83,6 +84,10 @@ async fn jr1_a_damaged_record_is_named_and_the_others_work() {
         CodeRecord {
             role: Role::Read,
             closed_ms: Some(77),
+            readmit: Some(Back {
+                person: n("/bob"),
+                rids: vec![[1; 16], [2; 16]],
+            }),
             ..code(2)
         },
         CodeRecord {

@@ -201,6 +201,9 @@ pub struct Offer {
     pub role: Role,
     /// From a minute to seven days.
     pub valid_for: Duration,
+    /// Let this person back in, who was let go. The code is good for nobody else, and undoes only
+    /// the removals known here now: one made later stands. No other code lets them in.
+    pub readmit: Option<Name>,
 }
 
 /// To write, for a day.
@@ -209,6 +212,7 @@ impl Default for Offer {
         Offer {
             role: Role::Write,
             valid_for: Duration::from_secs(24 * 3_600),
+            readmit: None,
         }
     }
 }

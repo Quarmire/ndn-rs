@@ -1,7 +1,7 @@
 //! Who is in a collection, as its heads say: the one question codes, joins, links and merges
 //! ask.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ndn_object::VersionName;
 use ndn_packet::Name;
@@ -19,6 +19,21 @@ pub(crate) struct Now {
     /// Whom only one of several lists names, though the others came after it named them: a
     /// device of the owner's may have dropped them.
     pub(crate) doubtful: BTreeSet<Name>,
+    /// The removals that codes of this device undid, by person: an older head that still has one
+    /// says nothing against them.
+    pub(crate) undone: BTreeMap<Name, BTreeSet<[u8; 16]>>,
+}
+
+/// The entries for `person` that let them go in `b`, and that `b` itself doesn't undo.
+fn standing<'a>(b: &'a PolicyBody, person: &Name) -> impl Iterator<Item = &'a [u8; 16]> {
+    let person = person.clone();
+    (b.removes.iter())
+        .filter(move |e| e.person == person)
+        .filter(|e| {
+            let lifts = |r: &ndn_policy::Readmit| r.person == e.person && r.rid == e.rid;
+            !b.readmits.iter().any(lifts)
+        })
+        .map(|e| &e.rid)
 }
 
 impl Now {
@@ -53,12 +68,7 @@ impl Now {
 
     /// The version that says `person` is out.
     pub(crate) fn without(&self, person: &Name) -> Option<Name> {
-        let removes = |b: &PolicyBody| {
-            (b.removes.iter()).filter(|e| e.person == *person).any(|e| {
-                let lifts = |r: &ndn_policy::Readmit| r.person == e.person && r.rid == e.rid;
-                !b.readmits.iter().any(lifts)
-            })
-        };
+        let removes = |b: &PolicyBody| standing(b, person).next().is_some();
         let head = self.heads.iter().find(|(_, b)| removes(b));
         let head = head.or_else(|| self.heads.first());
         head.map(|(v, _)| v.name().clone())
@@ -82,6 +92,21 @@ impl Now {
 }
 
 impl Inner {
+    /// The entries that let `person` go of `p`, over every head, mergeable or not, also during
+    /// a hold.
+    pub(crate) async fn removals(
+        &self,
+        p: &PolicyId,
+        person: &Name,
+    ) -> Result<BTreeSet<[u8; 16]>, Refused> {
+        let policy = &self.parts.policy;
+        let mut out = BTreeSet::new();
+        for h in policy.policy_heads(p).await? {
+            out.extend(standing(&policy.body(&h).await?, person).copied());
+        }
+        Ok(out)
+    }
+
     /// Who is in `p`; `None` on hold, or with no version of it in force here.
     pub(crate) async fn now_in(&self, p: &PolicyId) -> Result<Option<Now>, Refused> {
         let policy = &self.parts.policy;
@@ -96,7 +121,30 @@ impl Inner {
         if heads.is_empty() {
             return Ok(None);
         }
-        let m = policy.members(p).await?;
+        let mut undone: BTreeMap<Name, BTreeSet<[u8; 16]>> = BTreeMap::new();
+        for c in self.codes.lock().values() {
+            if let (Some(b), Some(_)) = (&c.rec.readmit, &c.rec.used)
+                && c.rec.collection == *p
+            {
+                undone.entry(b.person.clone()).or_default().extend(&b.rids);
+            }
+        }
+        let mut removed: BTreeSet<Name> = policy.members(p).await?.removed.into_iter().collect();
+        // Read of the heads alone while only undone entries stand against them.
+        let mut back = BTreeSet::new();
+        for (person, rids) in &undone {
+            let mut of = heads.iter().flat_map(|(_, b)| standing(b, person));
+            if removed.contains(person) && of.all(|rid| rids.contains(rid)) {
+                removed.remove(person);
+                back.insert(person.clone());
+            }
+        }
+        let mut writers: BTreeSet<Name> = (heads.iter())
+            .flat_map(|(_, b)| b.writers.iter())
+            .filter(|w| !removed.contains(w))
+            .cloned()
+            .collect();
+        writers.insert(p.owner.clone());
         let mut doubtful = BTreeSet::new();
         let readers = if heads.iter().all(|(_, b)| b.acl.is_none()) {
             Some(BTreeSet::new())
@@ -107,12 +155,16 @@ impl Inner {
                 named.map(|x| x.person).collect()
             })
         };
+        // The lists leave out whom any head lets go: whether they read isn't known until the
+        // heads are one.
+        doubtful.extend(back.into_iter().filter(|x| !writers.contains(x)));
         Ok(Some(Now {
             heads,
-            writers: m.writers.into_iter().collect(),
-            removed: m.removed.into_iter().collect(),
+            writers,
+            removed,
             readers,
             doubtful,
+            undone,
         }))
     }
 }

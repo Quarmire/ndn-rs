@@ -198,6 +198,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-join` | `AskInviter` 163 | what answered isn't the person the code names |
 | `ndn-join` | `AskInviter` 164 | the inviter's name conflicts with one trusted here |
 | `ndn-join` | `AskInviter` 165 | the person was let go |
+| `ndn-join` | `AskInviter` 166 | the code brings back somebody else |
 | `ndn-join` | `UseOtherDevice` 160 | a guest or node device |
 | `ndn-join` | `Upgrade` 160 | an unknown critical field in an answer |
 

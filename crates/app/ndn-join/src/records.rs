@@ -32,6 +32,14 @@ pub(crate) struct Claim {
     pub(crate) proved: bool,
 }
 
+/// Whom a code brings back, and the entries that let them go when it was made: the ones it may
+/// undo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Back {
+    pub(crate) person: Name,
+    pub(crate) rids: Vec<[u8; 16]>,
+}
+
 /// A code this device made.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CodeRecord {
@@ -46,6 +54,7 @@ pub(crate) struct CodeRecord {
     /// When that person was let go.
     pub(crate) let_go_ms: Option<u64>,
     pub(crate) closed_ms: Option<u64>,
+    pub(crate) readmit: Option<Back>,
 }
 
 /// Never the secret.
@@ -59,6 +68,7 @@ impl std::fmt::Debug for CodeRecord {
             .field("used", &self.used)
             .field("let_go_ms", &self.let_go_ms)
             .field("closed_ms", &self.closed_ms)
+            .field("readmit", &self.readmit)
             .finish_non_exhaustive()
     }
 }
@@ -195,6 +205,7 @@ const LET_GO: u64 = 13;
 const CLOSED: u64 = 15;
 const TOKEN: u64 = 17;
 const INVITER: u64 = 19;
+const READMIT: u64 = 21;
 
 fn encode_code(rec: &CodeRecord) -> Bytes {
     let mut w = TlvWriter::new();
@@ -219,6 +230,12 @@ fn encode_code(rec: &CodeRecord) -> Bytes {
         if let Some(v) = v {
             w.write_tlv(t, &v);
         }
+    }
+    if let Some(b) = &rec.readmit {
+        w.write_nested(READMIT, |w| {
+            w.write_raw(&b.person.encode_to_tlv());
+            b.rids.iter().for_each(|rid| w.write_raw(rid));
+        });
     }
     w.finish()
 }
@@ -312,9 +329,40 @@ fn claim_of(v: Bytes) -> Option<Claim> {
     })
 }
 
+fn back(v: Bytes) -> Option<Back> {
+    whole(v, |r| {
+        let person = name(r)?;
+        let mut rids = Vec::new();
+        while !r.is_empty() {
+            rids.push(array(&r.read_bytes(16).ok()?)?);
+        }
+        (!rids.is_empty()).then_some(Back { person, rids })
+    })
+}
+
 fn decode_code(token: [u8; 16], v: &Bytes) -> Option<CodeRecord> {
-    let order = [OF, ROLE, UNTIL, SECRET, CLAIM, VERSION_NAME, LET_GO, CLOSED];
-    let [of, kind, until, secret, claim, used, let_go, closed] = fields(body(v)?, order).ok()?;
+    let order = [
+        OF,
+        ROLE,
+        UNTIL,
+        SECRET,
+        CLAIM,
+        VERSION_NAME,
+        LET_GO,
+        CLOSED,
+        READMIT,
+    ];
+    let [
+        of,
+        kind,
+        until,
+        secret,
+        claim,
+        used,
+        let_go,
+        closed,
+        readmit,
+    ] = fields(body(v)?, order).ok()?;
     let rec = CodeRecord {
         token,
         collection: policy(of?)?,
@@ -325,6 +373,7 @@ fn decode_code(token: [u8; 16], v: &Bytes) -> Option<CodeRecord> {
         used: optional(used, |v| whole(v, name))?,
         let_go_ms: optional(let_go, millis)?,
         closed_ms: optional(closed, millis)?,
+        readmit: optional(readmit, back)?,
     };
     let whose = ndn_pair_code::hint_token(&rec.secret) == token;
     (whose && (rec.claim.is_some() || rec.used.is_none())).then_some(rec)

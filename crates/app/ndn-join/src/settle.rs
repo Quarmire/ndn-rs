@@ -439,10 +439,11 @@ impl Inner {
         let admissions = (people.into_iter())
             .map(|(token, person)| {
                 let write = now.writers.contains(&person);
+                let undone = now.undone.get(&person).into_iter().flatten();
                 let a = Admission {
-                    person,
                     write,
-                    readmit: Vec::new(),
+                    readmit: undone.copied().collect(),
+                    person,
                 };
                 (token, a)
             })

@@ -726,16 +726,12 @@ async fn jj8_let_go_and_in_again_by_a_new_code() {
     assert!(asks(&phone) > sent);
     assert_eq!(records(&phone), 0);
 
-    // Alice takes the removal back by hand, and makes a code.
-    let head = laptop.heads(&p).await.remove(0);
-    let rid = laptop.policy.body(&head).await.unwrap().removes[0].rid;
-    let back = Admission {
-        person: n("/bob"),
-        write: true,
-        readmit: vec![rid],
+    // Alice makes a code that brings him back.
+    let back = Offer {
+        readmit: Some(n("/bob")),
+        ..Offer::default()
     };
-    laptop.access.admit(&p, &back).await.unwrap();
-    let second = code(&laptop, &p).await;
+    let second = laptop.joins.invite(&p, back).await.unwrap();
     phone.joins.join(&second.text).await.unwrap();
     phone.write(&p, "back").await.unwrap();
     assert_eq!(records(&phone), 1);
