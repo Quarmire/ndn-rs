@@ -693,10 +693,9 @@ impl Hub {
         }
         tracing::warn!("{}", refusal::connection_ended().why);
         self.tasks.stop();
-        for (policy, mode, ended) in self.channels.close_all() {
-            if let Some(tx) = self.tx.get(&policy, mode) {
-                tx.end(&ended.key(), true);
-            }
+        drop(self.channels.close_all());
+        for tx in self.tx.all() {
+            tx.cut();
         }
         self.tx.sweep_closed();
         for session in self.sessions.all() {

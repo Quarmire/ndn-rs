@@ -1547,6 +1547,7 @@ async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused
     let _net = switch(vec![sends.conn.clone(), hears.conn.clone()]);
     let mut items = hears.live.get(everything()).await.unwrap();
     let mut other = hears.live.get(Select::Path(n("/z"))).await.unwrap();
+    let _hers = sends.live.get(everything()).await.unwrap();
     // The first is what makes the listener ask; both sides hold a channel then.
     for payload in ["1", "2"] {
         let payload = Bytes::from_static(payload.as_bytes());
@@ -1555,9 +1556,17 @@ async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused
         after(3_000).await;
     }
     hears.live.emit(&n("/b"), x(), Mode::Latest).await.unwrap();
-    after(100).await;
+    after(3_000).await;
     let hub = Arc::clone(&hears.channels.hub);
     assert!(hub.channels.count() == 1 && hub.sessions.all().len() == 1);
+    // Somebody hears it, so closing would send an `END`; and a handle keeps the sender.
+    let device = alice.device.clone();
+    assert_eq!(
+        hub.channels.receivers(&policy(), ChannelMode::Latest),
+        [device]
+    );
+    let mine = hub.tx.all().remove(0);
+    assert!(mine.holds_checkpoint_key());
     let _ = hears.conn.take();
     let _ = hears.conn.take_packets();
 
@@ -1575,7 +1584,7 @@ async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused
     ended_by_the_connection(live.emit(&n("/b"), x(), Mode::Latest).await);
     ended_by_the_connection(live.get(everything()).await);
     assert!(hub.channels.count() == 0 && hub.sessions.all().is_empty());
-    assert!(hub.tx.all().is_empty());
+    assert!(hub.tx.all().is_empty() && !mine.holds_checkpoint_key());
     after(10_000).await;
     assert!(hears.conn.take().is_empty() && hears.conn.take_packets().is_empty());
     // Closing them after it says nothing else, and does not wait.

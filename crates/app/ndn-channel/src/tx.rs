@@ -931,6 +931,22 @@ impl TxChannel {
         self.room.notify_waiters();
     }
 
+    /// The connection is gone: nothing is written any more, no `END` either, and the keys go at once
+    /// though a program may keep this sender.
+    pub(crate) fn cut(&self) {
+        {
+            let mut st = self.state.lock();
+            st.lose_pending(&self.stats);
+            self.finish(&mut st);
+            st.ending = false;
+            st.ckpt.key = None;
+            // What seals frames is replaced by what opens nothing.
+            let nobodys = super::key::ChannelKey::random().frame_key(self.id, 0);
+            st.cipher = Arc::new(FrameCipher::new(&nobodys, self.aead));
+        }
+        self.room.notify_waiters();
+    }
+
     /// Wait until the stream lane's writer has nothing left to write (after an [`Self::end`],
     /// the `END` is out or could not be): the caller bounds the wait.
     pub(crate) async fn flushed(&self) {
