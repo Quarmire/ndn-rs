@@ -286,22 +286,23 @@ async fn window_asks_again_from_the_first_missing_sequence_once_a_second() {
     let mut fx = Fx::new(ChannelMode::Window).await;
     let ch = &fx.ch;
     fx.take(&[
-        &ch.data(S, 1, &[named(1, &letter(b'a'), b"1")]),
-        &ch.data(S, 4, &[bare(1, b"4")]),
+        &ch.control(1, Control::Hello { seq: 2 }),
+        &ch.data(S, 2, &[named(1, &letter(b'a'), b"2")]),
+        &ch.data(S, 5, &[bare(1, b"5")]),
     ])
     .await;
     let since = |fx: &Fx| {
         let asks = fx.world.hub.take_asks();
         asks.iter().map(|a| a.since).collect::<Vec<_>>()
     };
-    assert_eq!(since(&fx), [Some(2)]);
-    fx.take(&[&ch.data(S, 7, &[bare(1, b"7")])]).await;
+    assert_eq!(since(&fx), [Some(3)]);
+    fx.take(&[&ch.data(S, 8, &[bare(1, b"8")])]).await;
     assert!(since(&fx).is_empty(), "a second has not passed");
     after(REASK_EVERY.as_millis() as u64).await;
-    let next = ch.data(S, 8, &[bare(1, b"8")]);
+    let next = ch.data(S, 9, &[bare(1, b"9")]);
     assert_eq!(fx.deliver(&next).await, Delivery::Deferred);
-    assert_eq!(since(&fx), [Some(5)]);
-    let want = ["/a=1@1", "lagged 2", "/a=4@4", "lagged 2", "/a=7@7"];
+    assert_eq!(since(&fx), [Some(6)]);
+    let want = ["/a=2@2", "lagged 2", "/a=5@5", "lagged 2", "/a=8@8"];
     assert_eq!(told(&mut fx.items), want);
 }
 

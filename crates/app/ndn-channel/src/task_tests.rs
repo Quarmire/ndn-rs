@@ -421,7 +421,11 @@ async fn a_session_over_a_path_without_channel_frames_ends_after_2_s() {
 /// The greeting was lost and what the sender says comes: there is a way, and the session stays.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_hears_its_sender_needs_no_greeting() {
-    for mode in [ChannelMode::Latest, ChannelMode::Reliable] {
+    for mode in [
+        ChannelMode::Latest,
+        ChannelMode::Reliable,
+        ChannelMode::Window,
+    ] {
         let mut fx = Fx::new(mode).await;
         let one = fx.ch.data(
             ndn_transport::SideClass::Stream,
@@ -429,10 +433,22 @@ async fn a_session_that_hears_its_sender_needs_no_greeting() {
             &[named(1, &letter(b'a'), b"x")],
         );
         fx.take(&[&one, &fx.ch.checkpoint(6, 1, 6, &[&one])]).await;
+        let asks = |fx: &Fx| -> Vec<_> {
+            let asks = fx.world.hub.take_asks();
+            asks.iter().map(|a| a.since).collect()
+        };
+        // The greeting of a window brings what was kept: all of it is asked for, once.
+        let window = mode == ChannelMode::Window;
+        assert_eq!(asks(&fx), if window { vec![Some(0)] } else { vec![] });
         after(2_500).await;
         fx.world.pass().await;
         let told = fx.told();
         assert!(!told.iter().any(|w| w.starts_with("ended")), "{told:?}");
+        if window {
+            let stream = ndn_transport::SideClass::Stream;
+            fx.take(&[&fx.ch.data(stream, 9, &[bare(1, b"y")])]).await;
+            assert_eq!(asks(&fx), [Some(7)]);
+        }
     }
 }
 

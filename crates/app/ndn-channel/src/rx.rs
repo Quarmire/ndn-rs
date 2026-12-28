@@ -393,6 +393,8 @@ struct Pipe {
     /// lowest read of the stream since: what lies before that is told as missed if the `HELLO` was
     /// not the sender's.
     began: Option<(u64, u64)>,
+    /// The sender greeted this receiver, or was asked for all that its greeting brings.
+    greeted: bool,
     /// The sequences, in runs, that checkpoints took which the sender did not sign as standing there: a
     /// copy may stand where a frame of the sender's was. Each run ends at a frame or a checkpoint of
     /// the sender's, so there are no more of them than frames nobody proved.
@@ -467,6 +469,7 @@ impl Pipe {
             run: Run::Idle,
             nameless: false,
             began: None,
+            greeted: false,
             stood: Vec::new(),
         }
     }
@@ -1169,7 +1172,10 @@ impl ChannelRx {
                 .reask_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= REASK_EVERY)
         {
-            post.reask = pipe.pending_since.take();
+            // Before the sender greeted it, this receiver was given no window.
+            let since = pipe.pending_since.take();
+            post.reask = since.map(|since| if pipe.greeted { since } else { 0 });
+            pipe.greeted = true;
             pipe.reask_at = Some(now);
         }
         delivery
@@ -1682,7 +1688,10 @@ impl ChannelRx {
                         }
                     }
                     Control::Unbind { id } => pipe.names.unbind(*id),
-                    Control::Hello { .. } => stats.hellos.bump(),
+                    Control::Hello { .. } => {
+                        pipe.greeted = true;
+                        stats.hellos.bump();
+                    }
                     // An `END` is a claim until the sender's signature lists
                     // it: any receiver can seal one, so it ends nothing by itself.
                     Control::End => st.pending_end = Some(header.seq0),
