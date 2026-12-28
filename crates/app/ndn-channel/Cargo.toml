@@ -11,6 +11,7 @@ classification = "spec"
 
 [dependencies]
 ndn-policy    = { path = "../ndn-policy" }
+ndn-notice    = { path = "../ndn-notice" }
 ndn-signer    = { path = "../../security/ndn-signer" }
 ndn-refusal   = { path = "../../core/ndn-refusal" }
 ndn-security  = { workspace = true }

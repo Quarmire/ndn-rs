@@ -75,12 +75,24 @@ pub(crate) mod table {
         epoch: Arc<AtomicU64>,
     }
 
+    pub(crate) type Signatures = Arc<Mutex<HashMap<Bytes, Signer>>>;
+    pub(crate) type Hook = Box<dyn FnMut(&Table) + Send>;
+
     /// The table: who takes part in each policy, which keys stand, and who signed what.
     pub(crate) struct Table {
         rows: Mutex<HashMap<PolicyId, Row>>,
         keys: Mutex<HashMap<Name, u64>>,
-        signed: Mutex<HashMap<Bytes, Signer>>,
+        /// Who signed what, shared by the tables of one world.
+        signed: Mutex<Signatures>,
         me: Mutex<Option<Signer>>,
+        /// How often a signature was checked.
+        pub(crate) checks: AtomicU64,
+        /// How often the parties were read.
+        pub(crate) looks: AtomicU64,
+        /// Runs while the next signature is checked.
+        pub(crate) during_check: Mutex<Option<Hook>>,
+        /// Runs after the parties were read, before the caller has them.
+        pub(crate) after_look: Mutex<Option<Hook>>,
         /// The keyring's and the marks' part of every policy's epoch.
         shared: Arc<AtomicU64>,
         ticks: watch::Sender<u64>,
@@ -93,6 +105,10 @@ pub(crate) mod table {
                 keys: Mutex::default(),
                 signed: Mutex::default(),
                 me: Mutex::default(),
+                checks: AtomicU64::new(0),
+                looks: AtomicU64::new(0),
+                during_check: Mutex::default(),
+                after_look: Mutex::default(),
                 shared: Arc::default(),
                 ticks: watch::Sender::new(0),
             }
@@ -135,7 +151,20 @@ pub(crate) mod table {
 
         /// `wire` was signed by `s`.
         pub(crate) fn signed(&self, wire: Bytes, s: Signer) {
-            self.signed.lock().insert(wire, s);
+            self.signed.lock().lock().insert(wire, s);
+        }
+
+        /// This table knows who signed what `all` says from now on.
+        pub(crate) fn reads(&self, all: &Signatures) {
+            *self.signed.lock() = Arc::clone(all);
+        }
+
+        fn run(&self, hook: &Mutex<Option<Hook>>) {
+            let taken = hook.lock().take();
+            if let Some(mut run) = taken {
+                run(self);
+                hook.lock().get_or_insert(run);
+            }
         }
     }
 
@@ -155,11 +184,15 @@ pub(crate) mod table {
             p: &'a PolicyId,
         ) -> BoxFuture<'a, Result<(Parties, u64), Refused>> {
             Box::pin(async move {
-                let rows = self.rows.lock();
-                let row = rows.get(p);
-                let parties = row.and_then(|r| r.parties.clone());
-                let own = row.map_or(0, |r| r.epoch.load(Ordering::Acquire));
-                let epoch = own + self.shared.load(Ordering::Acquire);
+                self.looks.fetch_add(1, Ordering::AcqRel);
+                let (parties, epoch) = {
+                    let rows = self.rows.lock();
+                    let row = rows.get(p);
+                    let parties = row.and_then(|r| r.parties.clone());
+                    let own = row.map_or(0, |r| r.epoch.load(Ordering::Acquire));
+                    (parties, own + self.shared.load(Ordering::Acquire))
+                };
+                self.run(&self.after_look);
                 match parties {
                     Some(parties) => Ok((parties, epoch)),
                     None => Err(refusal::undecided(format_args!(
@@ -190,7 +223,9 @@ pub(crate) mod table {
             _carried: &'a [Bytes],
         ) -> BoxFuture<'a, Result<Signer, Refused>> {
             Box::pin(async move {
-                let signer = self.signed.lock().get(wire).cloned();
+                self.checks.fetch_add(1, Ordering::AcqRel);
+                self.run(&self.during_check);
+                let signer = self.signed.lock().lock().get(wire).cloned();
                 signer.ok_or_else(|| refusal::unknown_device("nobody signed these octets"))
             })
         }

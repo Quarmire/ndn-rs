@@ -285,7 +285,6 @@ impl From<ndn_refusal::Refused> for Refused {
 
 /// What a new receiver's session is given by the sender.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "a session is written from it"))]
 pub(crate) struct Terms {
     /// The name table bound so far: at most 64 binds and 4 KiB; the rest follow as `BIND` frames.
     pub(crate) table: Vec<wire::Bind>,
@@ -818,7 +817,6 @@ impl TxChannel {
     }
 
     /// The AEAD the channel seals under: the one its sessions name.
-    #[cfg_attr(not(test), expect(dead_code, reason = "a session is written from it"))]
     pub(crate) fn aead(&self) -> Aead {
         self.aead
     }
@@ -2616,10 +2614,6 @@ impl TxChannel {
     /// room: the one limiter an `ASK_SINCE` is judged by). Otherwise `Err(ClaimRefused)`: nothing
     /// is queued and the stream's gate is not armed, and the caller refuses the ask `Busy` with
     /// the time to wait, since a session with no `HELLO` would end two seconds on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the answer to an ask welcomes its receiver")
-    )]
     pub(crate) fn welcome(
         self: &Arc<Self>,
         fresh: bool,

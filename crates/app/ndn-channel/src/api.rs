@@ -123,7 +123,7 @@ pub struct Channels {
 impl Channels {
     /// The channels of `device` over `conn`: one per process and device. `core` says who may take
     /// part, `signer` signs what is asked and answered, `clock` is the time in milliseconds since
-    /// 1970.
+    /// 1970. `conn` is the channels' alone: nothing else may read its packets.
     ///
     /// # Errors
     ///
@@ -176,7 +176,8 @@ impl Live {
     ///
     /// Each says why and what to do: `AskOwner` 128 (this device may not write here), `RetryLater`
     /// 128 (nobody's right is known now), `RetryLater` 129 (as much waits as may), `FixRequest` 128
-    /// (too large: the message or its path), `FixLocal` 128 (the channels are closed).
+    /// (too large: the message or its path; an owner whose name means only this host), `FixLocal`
+    /// 128 (the channels are closed, or the forwarder does not register their names).
     pub async fn emit(&self, path: &Name, bytes: Bytes, mode: Mode) -> Result<(), Refused> {
         let mut bytes = bytes;
         if let Some(done) = self.emit_kept(path, &mut bytes, mode) {
@@ -233,13 +234,19 @@ impl Live {
     ///
     /// # Errors
     ///
-    /// `FixLocal` 128 when the channels are closed.
+    /// `FixLocal` 128 when the channels are closed or the forwarder does not register the
+    /// collection's group; `FixRequest` 128 when its owner's name means only this host.
     pub async fn get(&self, what: Select) -> Result<Items, Refused> {
+        if self.hub.is_closed() {
+            return Err(refusal::closed());
+        }
+        self.hub.joins(&self.policy).await?;
         if self.hub.is_closed() {
             return Err(refusal::closed());
         }
         let sink = Arc::new(Sink::new(self.policy.clone(), what));
         self.hub.rx.add_sink(Arc::clone(&sink));
+        self.hub.hearing.lock().listens(&self.policy);
         Ok(Items::new(Arc::clone(&self.hub), sink))
     }
 }

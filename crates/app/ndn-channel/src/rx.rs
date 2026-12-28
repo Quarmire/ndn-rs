@@ -1947,6 +1947,14 @@ impl Receivers {
         }
     }
 
+    /// `device` cannot be heard in `policy`, because of `why`: the readers are told.
+    pub(crate) fn cannot_hear(&self, policy: &PolicyId, device: &Name, why: &ndn_refusal::Refused) {
+        let sinks = self.sinks.lock().clone();
+        for sink in sinks.iter().filter(|s| s.takes(policy)) {
+            sink.unheard(device, why.clone());
+        }
+    }
+
     /// Look at everything that waits, at `now`: a channel that waited too long for a checkpoint
     /// ends. Returns when to look next.
     pub(crate) fn look(&self, node: &RxNode<'_>, now: Instant) -> Option<Instant> {

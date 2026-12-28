@@ -3,31 +3,33 @@
 //! anything whoever holds its keys could.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
-use ndn_app::{AppError, Connection};
-use ndn_packet::Name;
+use ndn_app::{AppError, Connection, LpInfo};
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::lp::{CachePolicyType, LpPacket, encode_lp_nack, is_lp_packet};
+use ndn_packet::{Data, Interest, NackReason, Name, SignatureType};
 use ndn_policy::{PolicyId, Signer};
 use ndn_refusal::Refused;
 use ndn_signer::{BoxFuture, PacketSigner};
+use ndn_transport::side_header::SideHeader;
 use ndn_transport::{FaceId, SideClass, SideKind, SideRefused};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::aead::{Aead, FrameCipher};
-use crate::api::{Got, Message, Mode, Notice, Select};
+use crate::api::{Channels, Got, Live, Message, Mode, Notice, Select};
 use crate::bar::IngressBar;
 use crate::carrier_kit::{Link, LinkConfig};
 use crate::channels::{Asker, Opening};
 use crate::checkpoint::{self, CheckpointKey};
 use crate::control::Control;
-use crate::core::table::Table;
+use crate::core::table::{Signatures, Table};
 use crate::core::{Core, Parties};
 use crate::frame::{Header, seal};
 use crate::items::{Items, Sink};
@@ -95,6 +97,16 @@ pub(crate) struct FakeConn {
     incoming: Mutex<VecDeque<(Bytes, FaceId)>>,
     came: Notify,
     pub(crate) room: Notify,
+    /// The prefixes registered, in order.
+    pub(crate) prefixes: Mutex<Vec<Name>>,
+    /// The packets sent since they were last taken.
+    packets: Mutex<Vec<Bytes>>,
+    arriving: Mutex<VecDeque<(Bytes, u64)>>,
+    arrived: Notify,
+    /// Faces of the forwarder with no ordered stream.
+    pub(crate) datagrams_only: Mutex<Vec<u64>>,
+    /// Something was sent.
+    out: Notify,
 }
 
 impl Default for FakeConn {
@@ -109,6 +121,12 @@ impl Default for FakeConn {
             incoming: Mutex::default(),
             came: Notify::new(),
             room: Notify::new(),
+            prefixes: Mutex::default(),
+            packets: Mutex::default(),
+            arriving: Mutex::default(),
+            arrived: Notify::new(),
+            datagrams_only: Mutex::default(),
+            out: Notify::new(),
         }
     }
 }
@@ -124,18 +142,85 @@ impl FakeConn {
     pub(crate) fn take(&self) -> Vec<(Bytes, SideClass)> {
         std::mem::take(&mut *self.sent.lock())
     }
+
+    /// `packet` came here from the forwarder, which got it over its face `ingress`.
+    pub(crate) fn arrive(&self, packet: Bytes, ingress: u64) {
+        self.arriving.lock().push_back((packet, ingress));
+        self.arrived.notify_one();
+    }
+
+    /// The packets sent since the last call.
+    pub(crate) fn take_packets(&self) -> Vec<Packet> {
+        let sent = std::mem::take(&mut *self.packets.lock());
+        sent.into_iter().map(Packet::read).collect()
+    }
+}
+
+/// A packet a process sent.
+#[derive(Debug)]
+pub(crate) enum Packet {
+    Interest(Bytes, Interest),
+    /// A Data, with the channel its route label names.
+    Data(Bytes, Data, Option<u64>),
+    /// Why, which Interest, and the packet as it was sent.
+    Nack(NackReason, Name, Bytes),
+}
+
+impl Packet {
+    fn read(wire: Bytes) -> Packet {
+        let mut label = None;
+        let wire = if is_lp_packet(&wire) {
+            let lp = LpPacket::decode(wire.clone()).unwrap();
+            let inner = lp.fragment.expect("a packet in the frame");
+            if let Some(nack) = lp.nack {
+                let of = Interest::decode(inner).unwrap();
+                return Packet::Nack(nack.reason.unwrap(), (*of.name).clone(), wire);
+            }
+            label = lp.side_route.map(|route| route.id);
+            assert_eq!(lp.cache_policy, Some(CachePolicyType::NoCache));
+            inner
+        } else {
+            wire
+        };
+        match Interest::decode(wire.clone()) {
+            Ok(interest) => Packet::Interest(wire, interest),
+            Err(_) => {
+                let data = Data::decode(wire.clone()).unwrap();
+                Packet::Data(wire, data, label)
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Connection for FakeConn {
-    async fn send(&self, _wire: Bytes) -> Result<(), AppError> {
-        panic!("no packet is sent in these tests")
+    async fn send(&self, wire: Bytes) -> Result<(), AppError> {
+        self.packets.lock().push(wire);
+        self.out.notify_one();
+        Ok(())
     }
     async fn recv(&self) -> Option<Bytes> {
-        std::future::pending().await
+        self.recv_with_meta().await.map(|(packet, _)| packet)
     }
-    async fn register_prefix(&self, _prefix: &Name) -> Result<(), AppError> {
-        panic!("no prefix is registered in these tests")
+    async fn recv_with_meta(&self) -> Option<(Bytes, LpInfo)> {
+        loop {
+            let came = self.arrived.notified();
+            if let Some((packet, face)) = self.arriving.lock().pop_front() {
+                let info = LpInfo {
+                    incoming_face_id: Some(FaceId(face)),
+                    ..LpInfo::default()
+                };
+                return Some((packet, info));
+            }
+            came.await;
+        }
+    }
+    async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.prefixes.lock().push(prefix.clone());
+        Ok(())
+    }
+    fn side_carries(&self, face: FaceId, class: SideClass) -> bool {
+        class == SideClass::Datagram || !self.datagrams_only.lock().contains(&face.0)
     }
     fn side_frame_max(&self) -> usize {
         self.frame_max.load(Ordering::SeqCst)
@@ -148,6 +233,7 @@ impl Connection for FakeConn {
     }
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), AppError> {
         self.sent.lock().push((frame, class));
+        self.out.notify_one();
         Ok(())
     }
     fn try_send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
@@ -155,6 +241,7 @@ impl Connection for FakeConn {
             return Err(why);
         }
         self.sent.lock().push((frame, class));
+        self.out.notify_one();
         Ok(())
     }
     async fn side_ready(&self) {
@@ -172,6 +259,68 @@ impl Connection for FakeConn {
     async fn side_quarantine(&self, face: FaceId) -> Result<Duration, AppError> {
         self.barred.lock().push(face.0);
         Ok(Duration::from_secs(60))
+    }
+}
+
+/// Signs as one device: its signatures are entries in the table of who signed what.
+pub(crate) struct TestSigner {
+    me: Signer,
+    all: Signatures,
+    pub(crate) data: AtomicU64,
+    pub(crate) interests: AtomicU64,
+    /// While set, a signature waits for it.
+    pub(crate) waits: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+}
+
+impl TestSigner {
+    pub(crate) fn new(me: &Signer, all: &Signatures) -> Arc<TestSigner> {
+        Arc::new(TestSigner {
+            me: me.clone(),
+            all: Arc::clone(all),
+            data: AtomicU64::new(0),
+            interests: AtomicU64::new(0),
+            waits: Mutex::default(),
+        })
+    }
+
+    async fn turn(&self) {
+        let waits = self.waits.lock().clone();
+        if let Some(waits) = waits {
+            waits.acquire().await.unwrap().forget();
+        }
+    }
+
+    fn signed(&self, wire: Bytes) -> Bytes {
+        self.all.lock().insert(wire.clone(), self.me.clone());
+        wire
+    }
+}
+
+impl PacketSigner for TestSigner {
+    fn key(&self) -> &Name {
+        &self.me.key
+    }
+    fn sign<'a>(&'a self, data: DataBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        self.data.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            self.turn().await;
+            let ed = SignatureType::SignatureEd25519;
+            Ok(self.signed(data.sign_sync(ed, Some(&self.me.key), |_| vec![1; 64].into())))
+        })
+    }
+    fn sign_many<'a>(
+        &'a self,
+        _data: Vec<DataBuilder>,
+    ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
+        panic!("several packets were signed at once")
+    }
+    fn sign_interest<'a>(&'a self, i: InterestBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
+        self.interests.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            self.turn().await;
+            let ed = SignatureType::SignatureEd25519;
+            Ok(self.signed(i.sign_sync(ed, Some(&self.me.key), |_| vec![1; 64].into())))
+        })
     }
 }
 
@@ -691,6 +840,118 @@ impl Drop for Carry {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// One program of a device with everything running, over a connection of its own.
+pub(crate) struct Peer {
+    pub(crate) me: Signer,
+    pub(crate) core: Arc<Table>,
+    pub(crate) conn: Arc<FakeConn>,
+    pub(crate) signer: Arc<TestSigner>,
+    pub(crate) channels: Arc<Channels>,
+    pub(crate) live: Live,
+}
+
+impl Peer {
+    /// `me` in the collection of the tests, where `writers` write and `readers` read; every table
+    /// of the world reads the signatures in `all`.
+    pub(crate) async fn open(
+        me: &Signer,
+        writers: &[&Signer],
+        readers: &[&Signer],
+        all: &Signatures,
+    ) -> Peer {
+        let core = World::core(writers, readers);
+        core.i_am(me);
+        core.reads(all);
+        let (conn, signer) = (Arc::new(FakeConn::default()), TestSigner::new(me, all));
+        let device = me.device.clone();
+        let channels = Channels::open(core.clone(), signer.clone(), conn.clone(), device, clock);
+        let channels = channels.await.unwrap();
+        let live = channels.at(&policy());
+        Peer {
+            me: me.clone(),
+            core,
+            conn,
+            signer,
+            channels,
+            live,
+        }
+    }
+
+    /// The name this program sends under, once it is registered.
+    pub(crate) fn sender(&self) -> Option<Name> {
+        let prefixes = self.conn.prefixes.lock();
+        prefixes
+            .iter()
+            .find(|p| p.has_prefix(&self.me.device))
+            .cloned()
+    }
+}
+
+/// The forwarder between the connections of a world: it hands Interests to who registered their
+/// names (a sync group's to all of them), answers back, and frames along the routes the sessions
+/// set up. The face a packet comes in over at `conns[n]` from `conns[m]` is `100 + m`.
+pub(crate) fn switch(conns: Vec<Arc<FakeConn>>) -> Carry {
+    let mut asked: HashMap<Name, usize> = HashMap::new();
+    let mut routes: HashMap<u64, (usize, Vec<usize>)> = HashMap::new();
+    Carry(tokio::spawn(async move {
+        loop {
+            for (from, conn) in conns.iter().enumerate() {
+                let face = 100 + from as u64;
+                for packet in conn.take_packets() {
+                    match packet {
+                        Packet::Interest(wire, interest) => {
+                            let wants = |c: &Arc<FakeConn>| {
+                                let prefixes = c.prefixes.lock();
+                                prefixes.iter().any(|p| interest.name.has_prefix(p))
+                            };
+                            let mut to = 0;
+                            for (at, other) in conns.iter().enumerate() {
+                                if at != from && wants(other) {
+                                    other.arrive(wire.clone(), face);
+                                    to += 1;
+                                }
+                            }
+                            asked.insert((*interest.name).clone(), from);
+                            if to == 0 {
+                                conn.arrive(encode_lp_nack(NackReason::NoRoute, &wire), 1);
+                            }
+                        }
+                        Packet::Data(wire, data, label) => {
+                            if let Some(to) = asked.remove(&*data.name) {
+                                if let Some(id) = label {
+                                    routes.entry(id).or_insert((from, Vec::new())).1.push(to);
+                                }
+                                conns[to].arrive(wire, face);
+                            }
+                        }
+                        Packet::Nack(_, name, wire) => {
+                            if let Some(to) = asked.remove(&name) {
+                                conns[to].arrive(wire, face);
+                            }
+                        }
+                    }
+                }
+                for (frame, _) in conn.take() {
+                    let header = SideHeader::parse(&frame).unwrap();
+                    let Some((source, sinks)) = routes.get(&header.id()) else {
+                        continue;
+                    };
+                    if header.kind() == SideKind::Up {
+                        conns[*source].route(frame, face);
+                    } else {
+                        for sink in sinks {
+                            conns[*sink].route(frame.clone(), face);
+                        }
+                    }
+                }
+            }
+            let sent = conns.iter().map(|c| Box::pin(c.out.notified()));
+            futures::future::select_all(sent).await;
+            after(1).await;
+        }
+    }))
 }
 
 /// Whether `frame` is a checkpoint.

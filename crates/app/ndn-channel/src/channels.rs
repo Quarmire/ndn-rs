@@ -182,7 +182,6 @@ pub(crate) struct Channel {
 }
 
 /// What a receiver is given.
-#[cfg_attr(not(test), expect(dead_code, reason = "a session is written from it"))]
 pub(crate) struct Admitted {
     /// What the frame layer needs of the channel.
     pub(crate) send: SendKey,
@@ -258,13 +257,13 @@ pub(crate) struct Opening {
 
 /// A token bucket: how many tokens it held at `at`.
 #[derive(Clone, Copy)]
-struct Bucket {
+pub(crate) struct Bucket {
     tokens: f64,
     at: Instant,
 }
 
 impl Bucket {
-    fn full(burst: f64, now: Instant) -> Bucket {
+    pub(crate) fn full(burst: f64, now: Instant) -> Bucket {
         Bucket {
             tokens: burst,
             at: now,
@@ -277,7 +276,7 @@ impl Bucket {
     }
 
     /// One token, if it holds one.
-    fn take(&mut self, rate: f64, burst: f64, now: Instant) -> bool {
+    pub(crate) fn take(&mut self, rate: f64, burst: f64, now: Instant) -> bool {
         self.tokens = self.held(rate, burst, now);
         self.at = now;
         if self.tokens >= 1.0 {
@@ -483,7 +482,6 @@ impl Channels {
     /// Whether `key` may ask now: one token of its bucket (4 a second, burst 8). Charged only for
     /// an ask whose signature verified: the key an unverified ask names is whatever its sender
     /// wrote, so a bucket charged before the signature is an asker's for anyone to empty.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the answer to an ask takes it"))]
     pub(crate) fn throttle(&self, key: &Name, now: Instant) -> bool {
         self.table.lock().buckets.take(key, now)
     }
@@ -493,7 +491,6 @@ impl Channels {
     /// naming the key, and an ask that names a key in this state is the key's own flood or
     /// someone's copy of it: refused before its signature is checked, for it would be refused
     /// after.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the answer to an ask reads it"))]
     pub(crate) fn over_rate(&self, key: &Name, now: Instant) -> bool {
         self.table
             .lock()
@@ -509,10 +506,6 @@ impl Channels {
     /// channel was judged at and the current one are the same ([`NotAdmitted::Moved`]).
     /// Otherwise somebody could be removed, and the holders judged, between his judgement and
     /// this, and nobody would look at him again.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the answer to an ask gives the key")
-    )]
     pub(crate) fn admit(
         &self,
         policy: &PolicyId,
@@ -602,7 +595,6 @@ impl Channels {
     }
 
     /// The modes this process has a channel of `policy` in: what an announce lists.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the announce lists them"))]
     pub(crate) fn modes(&self, policy: &PolicyId) -> Vec<ChannelMode> {
         let table = self.table.lock();
         let modes = table.channels.get(policy);
@@ -709,7 +701,6 @@ impl Channels {
 
     /// The collections whose channels are due an announce at `now` (never announced, or the last was
     /// [`ANNOUNCE_EVERY`] ago), each marked announced.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the announce is sent for them"))]
     pub(crate) fn announce_due(&self, now: Instant) -> Vec<PolicyId> {
         let mut table = self.table.lock();
         let mut due = Vec::new();
@@ -726,6 +717,29 @@ impl Channels {
             }
         }
         due
+    }
+
+    /// The channels of `policy` are due an announce now.
+    pub(crate) fn announce_soon(&self, policy: &PolicyId) {
+        let mut table = self.table.lock();
+        for channel in table.channels.get_mut(policy).into_iter().flatten() {
+            channel.1.last_announce = None;
+        }
+    }
+
+    /// When the next announce is due, once those due now are out.
+    pub(crate) fn next_announce(&self) -> Option<Instant> {
+        let table = self.table.lock();
+        let channels = table.channels.values().flat_map(BTreeMap::values);
+        channels
+            .filter_map(|c| c.last_announce)
+            .map(|at| at + ANNOUNCE_EVERY)
+            .min()
+    }
+
+    /// Whether this process has a channel of `policy`.
+    pub(crate) fn sends_in(&self, policy: &PolicyId) -> bool {
+        self.table.lock().channels.contains_key(policy)
     }
 
     /// Take the channel of `(policy, mode)` out of the table: every receiver's next ask is

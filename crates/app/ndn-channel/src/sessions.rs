@@ -107,6 +107,8 @@ struct State {
     previous: Option<Previous>,
     installed: Instant,
     lifetime: Duration,
+    /// When it is to be renewed: at three quarters of the lifetime, later if that failed.
+    renew: Instant,
     /// When the right of the key that signed the last answer ends as far as is known: it is judged
     /// again then.
     until: Instant,
@@ -179,6 +181,10 @@ pub(crate) struct Answered {
     pub(crate) judged: u64,
 }
 
+fn renew_after(now: Instant, lifetime_s: u64) -> Instant {
+    now + Duration::from_secs(lifetime_s) * 3 / 4
+}
+
 fn newer(epoch: u32, than: u32) -> bool {
     epoch != than && epoch.wrapping_sub(than) < (1 << 31)
 }
@@ -213,6 +219,7 @@ impl RecvSession {
                 previous: None,
                 installed: now,
                 lifetime: Duration::from_secs(record.lifetime),
+                renew: renew_after(now, record.lifetime),
                 until,
                 terms: Terms::of(&record),
                 signer,
@@ -297,12 +304,18 @@ impl RecvSession {
 
     /// Whether the session may be used at `now`: it has not ended, and its lifetime plus
     /// [`LIFETIME_GRACE`] has not passed since it was received.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "an announce asks for what no session covers")
-    )]
     pub(crate) fn usable(&self, now: Instant) -> bool {
         self.ended().is_none() && now < self.lapses_at()
+    }
+
+    /// When the session is to be renewed.
+    pub(crate) fn renew_at(&self) -> Instant {
+        self.state.lock().renew
+    }
+
+    /// The session is renewed now, and again at `at` if that comes to nothing.
+    pub(crate) fn renew_by(&self, at: Instant) {
+        self.state.lock().renew = at;
     }
 
     /// The key that frames of `class` were sealed under at the key epoch whose low octet is
@@ -404,6 +417,7 @@ impl RecvSession {
         }
         state.installed = now;
         state.lifetime = Duration::from_secs(answer.record.lifetime);
+        state.renew = renew_after(now, answer.record.lifetime);
         state.until = answer.until;
         state.terms = Terms::of(&answer.record);
         state.signer = answer.signer;

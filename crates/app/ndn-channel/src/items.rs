@@ -256,6 +256,21 @@ impl Sink {
         self.waker.wake();
     }
 
+    /// `device` cannot be heard because of `why`: it never was.
+    pub(crate) fn unheard(&self, device: &Name, why: Refused) {
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return;
+            }
+            st.ends.push_back(Notice::SenderEnded {
+                device: device.clone(),
+                why,
+            });
+        }
+        self.waker.wake();
+    }
+
     /// The session of channel `channel` ended because of `why`: told after what is queued.
     pub(crate) fn end(&self, channel: u64, device: &Name, why: Refused) {
         {

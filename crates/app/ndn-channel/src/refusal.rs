@@ -98,6 +98,30 @@ pub(crate) fn senseless(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `FixRequest` 128: a collection of an owner whose name means only this host, or its neighbours.
+pub(crate) fn host_scoped(owner: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        128,
+        format!(
+            "{owner} is a name of this host or its neighbours and no person's, so nobody else could \
+             take part; name the collection's owner"
+        ),
+    )
+}
+
+/// `FixRequest` 129: single packets only on the way to a sender.
+pub(crate) fn no_stream(device: &Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        129,
+        format!(
+            "the network between this device and {device} carries single packets only; connect by a \
+             link, or put the value"
+        ),
+    )
+}
+
 /// `FixRequest` 128: `what` is `size`, over its limit.
 pub(crate) fn too_large(what: &str, size: usize, limit: usize) -> Refused {
     refused(
@@ -128,6 +152,27 @@ pub(crate) fn no_channel_frames(what: &str) -> Refused {
     )
 }
 
+/// `FixLocal` 128: the forwarder did not take a prefix this process must hear.
+pub(crate) fn not_registered(prefix: &Name, why: impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixLocal,
+        128,
+        format!(
+            "this device's forwarder did not register {prefix} ({why}), and live data needs it; see \
+             that the forwarder runs and lets this program register names"
+        ),
+    )
+}
+
+/// `FixLocal` 128: this device cannot write its own ask.
+pub(crate) fn own_ask(why: &impl std::fmt::Display) -> Refused {
+    refused(
+        NextStep::FixLocal,
+        128,
+        format!("this device's ask cannot be written: {why}; see its certificate and its key"),
+    )
+}
+
 /// `FixLocal` 128: the channels of this process are closed.
 pub(crate) fn closed() -> Refused {
     refused(
@@ -148,7 +193,6 @@ pub(crate) fn sender_lost(why: impl std::fmt::Display) -> Refused {
 
 /// A sender's answer that cannot be read: `Upgrade` 128 for an unknown critical field,
 /// `RetryLater` 133 for one that makes no sense.
-#[cfg_attr(not(test), expect(dead_code, reason = "the ask reads an answer"))]
 pub(crate) fn unreadable(error: &WireError) -> Refused {
     match error {
         WireError::UnknownCritical(_) => refused(

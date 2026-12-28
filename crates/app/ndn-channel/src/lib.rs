@@ -5,7 +5,10 @@
 mod aead;
 #[cfg(test)]
 pub(crate) mod alloc_probe;
+mod announce;
+mod answer;
 mod api;
+mod ask;
 mod bar;
 mod carrier;
 mod channels;
@@ -15,10 +18,6 @@ mod core;
 mod fifo;
 mod frag;
 mod frame;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the answer to an ask passes them")
-)]
 mod gates;
 mod history;
 mod items;
@@ -27,6 +26,8 @@ mod latest;
 mod limits;
 mod local;
 mod message;
+mod names;
+mod net;
 mod queues;
 mod refusal;
 mod replay;
@@ -42,10 +43,6 @@ mod task;
 mod tx;
 mod varint;
 mod verify;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "asks, answers and announces are written in them")
-)]
 mod wire;
 
 #[cfg(test)]
@@ -66,6 +63,8 @@ mod proof_tests;
 mod route_tests;
 #[cfg(test)]
 mod rx_tests;
+#[cfg(test)]
+mod setup_tests;
 #[cfg(test)]
 mod task_tests;
 #[cfg(test)]
