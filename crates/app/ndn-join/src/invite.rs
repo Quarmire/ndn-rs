@@ -115,12 +115,10 @@ impl Inner {
         });
     }
 
-    /// Make `rec` durable, then what this device goes by. What a code or its use rests on, the
-    /// collection's list, or the version that lists or removes its person, is durable before it.
+    /// Make `rec` durable, then what this device goes by. The policy version a code or its use
+    /// rests on, which lists or removes its person, is durable before: `ndn-policy` goes by none
+    /// that isn't.
     pub(crate) async fn save(&self, rec: &CodeRecord) -> Result<(), Refused> {
-        if rec.used.is_some() || rec.claim.is_none() {
-            self.parts.objects.store().barrier().await?;
-        }
         self.records.put_code(rec).await?;
         let mut codes = self.codes.lock();
         let waiting = codes.remove(&rec.token).and_then(|c| c.waiting);

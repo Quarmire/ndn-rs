@@ -67,8 +67,8 @@ fingerprint of the anchor of `O`, whole for a self-certifying person, else keyed
   open code, a code that brings back somebody nobody let go, or a split that a person must settle
   first (`FixRequest` 162); a chain, context,
   lineage or link key this device can't show (`FixLocal` 161).
-- **II4** The record, and before it the collection it is for, is synced before the code is
-  returned. The code's text is kept nowhere.
+- **II4** The record is synced before the code is returned, and the policy version it is for was
+  before that (`ndn-policy` goes by none that isn't). The code's text is kept nowhere.
 - **II4a Bringing somebody back.** Whom a head lets go comes in again only by a code made for them
   by name (`Offer::readmit`). Its record keeps the person and the `rid` of each removal of theirs
   that some head leaves standing then; it undoes those and no later one. No other person can use

@@ -1223,7 +1223,7 @@ async fn ji10_a_host_that_doesn_t_answer_holds_up_nothing() {
     erin.is_told(&laptop, LATER).await;
     assert!(laptop.kept.keyring.held(&w.ns("erin")).is_none());
     let r = laptop.joins.close_code(&codes[2].id).await;
-    assert_reason(r, FixLocal, 1);
+    assert_reason(r, FixLocal, 160);
     assert_eq!(state(&laptop, &codes[2]), CodeState::Open);
     // It is trusted again once it was opened anew.
     let laptop = laptop.restart().await;
