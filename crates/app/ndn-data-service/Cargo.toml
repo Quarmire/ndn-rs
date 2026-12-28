@@ -17,6 +17,7 @@ ndn-notice    = { path = "../ndn-notice" }
 ndn-channel   = { path = "../ndn-channel" }
 ndn-join      = { path = "../ndn-join" }
 ndn-surface   = { path = "../ndn-surface" }
+ndn-data-client = { path = "../ndn-data-client" }
 ndn-pair-code = { workspace = true }
 ndn-signer    = { path = "../../security/ndn-signer" }
 ndn-refusal   = { path = "../../core/ndn-refusal" }
@@ -30,7 +31,7 @@ fs4           = "1.1"
 futures       = { workspace = true }
 getrandom     = { workspace = true }
 parking_lot   = { workspace = true }
-tokio         = { workspace = true, features = ["sync", "macros", "time", "rt"] }
+tokio         = { workspace = true, features = ["sync", "macros", "time", "rt", "io-util", "net"] }
 tokio-util    = { workspace = true }
 tracing       = { workspace = true }
 

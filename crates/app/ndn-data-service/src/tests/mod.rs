@@ -1,6 +1,7 @@
 //! The cases of `docs/specs/data-service.md`.
 
 mod duties;
+mod remote;
 mod values;
 mod world;
 

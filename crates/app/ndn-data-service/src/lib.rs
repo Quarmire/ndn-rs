@@ -11,13 +11,14 @@ mod host;
 mod refresh;
 mod refusal;
 mod service;
+mod session;
 mod store;
 mod suspects;
 #[cfg(test)]
 mod tests;
 mod values;
 
-pub use agent::{Agent, Event, Me, Serving};
+pub use agent::{Agent, App, Event, Me, Serving};
 pub use alerts::{Alert, What};
 pub use duties::Split;
 pub use feed::{Changes, FeedCore};

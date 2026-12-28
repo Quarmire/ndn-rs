@@ -1,11 +1,11 @@
 //! One feed of changes. The notices' queue can be emptied by one reader only; here each reader
 //! has a queue of its own, and every change goes to all of them.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use ndn_channel::{Core, CoreFuture, Epoch, Found, LocalCore, Parties, Standing};
+use ndn_data_client::Queue;
 use ndn_notice::Changed;
 use ndn_object::VersionName;
 use ndn_packet::Name;
@@ -13,39 +13,6 @@ use ndn_policy::{PolicyId, Signer};
 use ndn_refusal::Refused;
 use parking_lot::Mutex;
 use tokio::sync::watch;
-
-/// The changes one reader may be behind with; past it, everything changed.
-const QUEUE_MAX: usize = 4_096;
-
-struct Queue {
-    all: bool,
-    order: Vec<(PolicyId, Name)>,
-    members: HashSet<(PolicyId, Name)>,
-}
-
-impl Queue {
-    fn add(&mut self, changed: &Changed) {
-        let these = match changed {
-            Changed::These(these) if !self.all => these,
-            Changed::These(_) => return,
-            Changed::All => return self.overflow(),
-        };
-        for c in these {
-            if self.members.insert(c.clone()) {
-                self.order.push(c.clone());
-            }
-        }
-        if self.order.len() > QUEUE_MAX {
-            self.overflow();
-        }
-    }
-
-    fn overflow(&mut self) {
-        self.all = true;
-        self.order = Vec::new();
-        self.members = HashSet::new();
-    }
-}
 
 /// A reader's own queue of changes. At first everything has changed.
 pub struct Changes {
@@ -56,12 +23,7 @@ pub struct Changes {
 impl Changes {
     /// What changed since the last call.
     pub fn take(&self) -> Changed {
-        let mut q = self.queue.lock();
-        if std::mem::take(&mut q.all) {
-            return Changed::All;
-        }
-        q.members.clear();
-        Changed::These(std::mem::take(&mut q.order))
+        self.queue.lock().take()
     }
 
     /// Ticks after a change is in the queue, and when a policy moved.
@@ -87,11 +49,7 @@ impl Feed {
     }
 
     pub(crate) fn changes(&self) -> Changes {
-        let queue = Arc::new(Mutex::new(Queue {
-            all: true,
-            order: Vec::new(),
-            members: HashSet::new(),
-        }));
+        let queue = Arc::<Mutex<Queue>>::default();
         self.readers.lock().push(Arc::downgrade(&queue));
         Changes {
             queue,
@@ -113,7 +71,7 @@ impl Feed {
     }
 
     /// Give on what changed, then tick.
-    fn turn(&self) {
+    pub(crate) fn turn(&self) {
         let changed = self.core.take_changed();
         if changed != Changed::These(Vec::new()) {
             self.readers.lock().retain(|r| {

@@ -2,10 +2,10 @@
 
 Status: normative; being built at refounding stage 7. What this text has is built: opening, the
 trust contexts of co-writers, one feed of changes, the alerts, following, joining, the duties of
-an owner's device, fetching values and ending. Writing and
-reading, and what a revocation asks of the owner's devices, come with it. Crate
-`crates/app/ndn-data-service`, over `ndn-object`, `ndn-policy`, `ndn-access`, `ndn-notice`,
-`ndn-join` and `ndn-channel`; never on `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
+an owner's device, fetching values, the data core of another program, and ending. Writing and
+reading, and what a revocation asks of the owner's devices, come with it. Crates
+`crates/app/ndn-data-service`, and `ndn-data-client` for the other programs, over `ndn-object`,
+`ndn-policy`, `ndn-access`, `ndn-notice`, `ndn-join` and `ndn-channel`; never on `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
 
 One program for each person and device keeps the person's shared collections: it alone has the
 store and signs versions in the name of the device. The keys, the forwarder and the links are the
@@ -165,6 +165,60 @@ notices fetch only those of policies and lists.
   given once until there is room; it is looked at again every 60 s. What is written here and what
   somebody reads isn't held to it.
 
+## 7b. Another program's data core
+
+A program that has the person's channels in its own process needs a data core there and can't open
+the store. `ndn_data_client::RemoteCore` is that `Core` (ndn-channel.md), over a socket to the
+service (`Service::accept`).
+
+**Who.** The peer must be of the same user, else it is closed without a word. It greets within
+5 s with a pass its agent gave it; `Agent::who` says which process that was, and it must be the
+peer's (`FixRequest` 198). At most 64 sessions.
+
+**The records.** Length (u32) of what follows, type (u8), number of the request (u32, 0 for none),
+body; at most 1 MiB. Bodies are fields as `ndn_packet::fields` reads them: an unknown odd type is
+refused, an even one passed over. The records are versioned as a whole, now 1; another version is
+`Upgrade` 192. Nothing else is spoken.
+
+| Type | Record | Body |
+|---|---|---|
+| 1 | hello, the program's first | version, pass (16 octets), what the program calls itself |
+| 2 | welcome | as 67 |
+| 3 | done | the answer, or how long the parts behind it are |
+| 4 | refused | reason (u16), why, when to ask again |
+| 5 | part | up to 256 KiB of a longer answer; an empty one ends it |
+| 6 | stop | the request is given up |
+| 26 | value | collection, version, whether to fetch |
+| 40–44 | parties, may read, authenticate, objects, together | the calls of `Core` |
+| 64 | epoch | collection, epoch |
+| 65 | changed | the objects, or nothing: everything |
+| 66 | stands | a key's digest, and until when it stands or why not; neither: no more is told of it |
+| 67 | mine | this device's signer, until when it stands, its chain |
+
+A collection is named by `PolicyId::prefix`. The parts of long answers take turns with each other
+and let every other record pass.
+
+- **Hearing.** From the first request that names a collection on, the session is told of its
+  changes and its epoch; 256 collections at most (`FixRequest` 199).
+- **K1** The service's epochs begin at 0 with each run. The client's go on: those of a core made
+  `before` this one, plus 1.
+- **K2** Whether a signer stands is told with the answer that names it, and again whenever that
+  changed: the service remembers the last 4,096 of a session. One not told of stands not
+  (`RetryLater` 199).
+- **K3** Before each answer, and at each change, the session is told first who stands, the own key
+  and what changed, then the epochs, then the answer. So nothing is sealed for somebody let go once
+  any answer from after that is there.
+- **K5** 4 MiB told and not read: the session is closed.
+- **K6** A `RemoteCore` lives as long as its socket. Then every call that waits, and every later one,
+  is refused `RetryLater` 134; every epoch moves; `moved` ends; and the channels made by
+  `RemoteCore::channels` end with it, after they gave what they had.
+- **A value** is given only if it is of the collection named and an object's (`FixRequest` 196):
+  the core opens whatever it is asked for.
+- **Room.** The values on their way to one process have 128 MiB together; a sealed one counts twice
+  while it is opened. It is taken before the value is read; without room a request waits, and the
+  33rd that would is `RetryLater` 194. A value larger than all of it goes alone, one such at a time in
+  the service. A session that takes up room and takes no octet for 10 s is closed.
+
 ## 8. Ending
 
 - **T4** When the agent ends (its events end), the service ends in order: `Ended::AgentGone`.
@@ -177,12 +231,19 @@ notices fetch only those of policies and lists.
 
 | Reason | When, and what to do |
 |---|---|
-| `RetryLater` 192 | the service is ending, or the forwarder takes no name; ask again |
+| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, or the forwarder takes no name; ask again |
+| `RetryLater` 194 | too much is on its way to this program, or too many programs; read, then ask again |
+| `RetryLater` 199 | whether a key stands isn't known in this program; it is judged when it asks again |
+| `Upgrade` 192 | the program and the service are of different versions; restart both |
 | `FixLocal` 192 | another program of this person has the store; use it, or close it |
 | `RetryLater` 197 | nobody gives a trust context as it is now; it is asked again |
 | `RetryLater` 198 | the split was settled otherwise; look who is in |
 | `FixRequest` 193 | a private collection invites nobody |
 | `FixRequest` 195 | a split is settled among whom its lists name |
+| `FixRequest` 196 | no version of something kept in that collection |
+| `FixRequest` 197 | a request longer than a record |
+| `FixRequest` 198 | the pass is another program's |
+| `FixRequest` 199 | a session hears of 256 collections |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
@@ -211,4 +272,11 @@ notices fetch only those of policies and lists.
 | `sd7`, `sd8` | the limit, H6 |
 | `a_code_lets_somebody_in_and_the_links_hear_of_it` | joining, and commands that get lost |
 | `a_departure_is_told_again_when_the_links_lost_it` | join.md SL3a |
+| `what_the_links_held_back_is_asked_for_at_once` | §6a: `Notices::ways_changed` |
 | `va1`–`va5` | H11: offline, too long, a full disk, a restart, sealed |
+| `rc1`, `rc2` | §7b: the answers are the core's own, values of that collection only; who is taken in |
+| `cl1`–`cl3`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
+| `what_is_told_and_not_read_has_an_end` | K5 |
+
+In `ndn-data-client/src/tests.rs`: every record, cut and changed; `cl17` for each call against a
+silent service; a request given up.

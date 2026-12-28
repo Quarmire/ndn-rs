@@ -55,9 +55,20 @@ pub enum Event {
     },
 }
 
+/// A program of the person on this device that may use the collections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct App {
+    /// The process the pass was given to.
+    pub pid: u32,
+}
+
 /// The person's agent.
 pub trait Agent: Send + Sync {
     fn me(&self) -> Me;
+
+    /// Which program the agent gave `pass`, once. Refused for a pass it didn't give or that was
+    /// used, and for a program that may not use everything the person keeps.
+    fn who<'a>(&'a self, pass: &'a [u8; 16]) -> BoxFuture<'a, Result<App, Refused>>;
 
     /// Signs as this device.
     fn signer(&self) -> Arc<dyn PacketSigner>;

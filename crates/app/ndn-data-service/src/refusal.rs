@@ -58,6 +58,51 @@ pub(crate) fn agent_unfit(why: impl Display) -> Refused {
     of(NextStep::FixLocal, 195, format!("{why}; {what}"))
 }
 
+/// `RetryLater` 192: the agent doesn't say who a program is.
+pub(crate) fn agent_silent() -> Refused {
+    let why = "your agent did not say in time which program this is; try again, and restart the \
+               agent if this stays so";
+    of(NextStep::RetryLater, 192, why.into())
+}
+
+/// `RetryLater` 194: a program asked for more than it has room for.
+pub(crate) fn no_room() -> Refused {
+    let why = "too much is asked for at once: read the answers that are on their way, then ask \
+               again";
+    of(NextStep::RetryLater, 194, why.into())
+}
+
+/// `Upgrade` 192: a program of another version.
+pub(crate) fn other_version(e: impl Display) -> Refused {
+    let why = format!(
+        "this program and the one that keeps your collections are of different versions ({e}); \
+         restart ndn-data, then this program"
+    );
+    of(NextStep::Upgrade, 192, why)
+}
+
+/// `FixRequest` 196: a version of another collection, or none.
+pub(crate) fn not_in_it(v: &Name) -> Refused {
+    let why = format!(
+        "{v} is no version of something kept in this collection; read what stands there, and ask \
+         for one of those"
+    );
+    of(NextStep::FixRequest, 196, why)
+}
+
+/// `FixRequest` 198: a pass of another program.
+pub(crate) fn not_its_pass() -> Refused {
+    let why = "the agent gave this pass to another program; get one of your own from the agent, \
+               and use it from the program that asked for it";
+    of(NextStep::FixRequest, 198, why.into())
+}
+
+/// `FixRequest` 199: too many collections in one session.
+pub(crate) fn too_many_open() -> Refused {
+    let why = "one session is told of 256 collections at most; use a second session for more";
+    of(NextStep::FixRequest, 199, why.into())
+}
+
 /// `FixRequest` 193: a private collection has one person.
 pub(crate) fn private() -> Refused {
     let why = "only you can be in a private collection, so nobody is invited to it; make a \

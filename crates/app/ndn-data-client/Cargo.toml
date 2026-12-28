@@ -1,0 +1,33 @@
+[package]
+name = "ndn-data-client"
+description = "What a program needs to use the shared collections another program of the person's keeps on this device: the records between the two, and the data core over them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "spec"
+
+[dependencies]
+ndn-channel  = { path = "../ndn-channel" }
+ndn-policy   = { path = "../ndn-policy" }
+ndn-object   = { path = "../ndn-object" }
+ndn-signer   = { path = "../../security/ndn-signer" }
+ndn-refusal  = { path = "../../core/ndn-refusal" }
+ndn-app      = { workspace = true }
+ndn-packet   = { workspace = true, features = ["std"] }
+ndn-tlv      = { workspace = true, features = ["std"] }
+ndn-transport = { workspace = true }
+async-trait  = { workspace = true }
+bytes        = { workspace = true, features = ["std"] }
+parking_lot  = { workspace = true }
+tokio        = { workspace = true, features = ["sync", "macros", "time", "rt", "io-util"] }
+tokio-util   = { workspace = true }
+tracing      = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "test-util"] }
+
+[lints]
+workspace = true

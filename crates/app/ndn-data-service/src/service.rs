@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ use crate::duties::{Split, Splits};
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
 use crate::refusal;
+use crate::session::Budgets;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
 use crate::values::Disk;
@@ -80,7 +82,12 @@ pub(crate) struct Surroundings {
     pub(crate) svs: SvsConfig,
     pub(crate) joins: ndn_join::Config,
     pub(crate) disk: Disk,
+    /// How many octets the values on their way to one program may have together.
+    pub(crate) room: u64,
 }
+
+/// What a program of the person's may have on the way: two of the longest values.
+pub(crate) const ROOM: u64 = 128 << 20;
 
 /// Keeps the collections of one person on this device.
 pub struct Service {
@@ -110,9 +117,12 @@ pub(crate) struct Parts {
     /// Ticks when everybody was looked after.
     pub(crate) rounds: watch::Sender<u64>,
     pub(crate) splits: Splits,
-    feed: Arc<Feed>,
+    pub(crate) feed: Arc<Feed>,
     pub(crate) alerts: Alerts,
     pub(crate) disk: Disk,
+    pub(crate) budgets: Budgets,
+    /// How often this device got another certificate.
+    pub(crate) renewals: AtomicU64,
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// What the agent carries, held while that and the followed collections change.
@@ -200,6 +210,7 @@ impl Service {
                 measure: Box::new(measure),
                 keep_free: cfg.keep_free,
             },
+            room: ROOM,
         };
         Self::over(ds, agent, of).await
     }
@@ -324,6 +335,8 @@ impl Service {
         let parts = Arc::new(Parts {
             alerts: Alerts::new(me.clone()),
             disk: of.disk,
+            budgets: Budgets::new(of.room),
+            renewals: AtomicU64::new(0),
             me,
             agent,
             ds,
@@ -454,6 +467,24 @@ impl Service {
     /// The data core with a queue of its own, for one [`Channels`](ndn_channel::Channels).
     pub fn core(&self) -> Arc<FeedCore> {
         self.parts.feed.core()
+    }
+
+    /// Speak with a program of this person's that connected to this device's socket for the
+    /// collections (`ndn-data-client`), until it or this service ends. One of another user gets
+    /// no answer.
+    #[cfg(unix)]
+    pub fn accept(&self, socket: tokio::net::UnixStream) {
+        let mine = tokio::net::UnixStream::pair().and_then(|(a, _)| a.peer_cred());
+        let (Ok(theirs), Ok(mine)) = (socket.peer_cred(), mine) else {
+            return;
+        };
+        if theirs.uid() != mine.uid() {
+            tracing::warn!(uid = theirs.uid(), "another user asked for the collections");
+            return;
+        }
+        let pid = theirs.pid().and_then(|pid| u32::try_from(pid).ok());
+        let parts = Arc::clone(&self.parts);
+        self.parts.run(parts.attend_to(socket, pid));
     }
 
     /// What a person should have heard of so far, and what comes.
@@ -796,8 +827,18 @@ impl Parts {
         while let Some(event) = stop.run_until_cancelled(events.recv()).await {
             let Some(me) = me.upgrade() else { return };
             let done = match event {
-                Some(Event::Marks(now)) => mark(&me.validator, &me.marks, me.clock, &now),
-                Some(Event::Chain) => me.renewed().await,
+                Some(Event::Marks(now)) => {
+                    let done = mark(&me.validator, &me.marks, me.clock, &now);
+                    // A mark ticks nowhere, and the programs' sessions tell at a tick.
+                    me.feed.turn();
+                    done
+                }
+                Some(Event::Chain) => {
+                    let done = me.renewed().await;
+                    me.renewals.fetch_add(1, Ordering::SeqCst);
+                    me.feed.turn();
+                    done
+                }
                 Some(Event::Address(at)) => {
                     *me.hosted.address.lock() = at;
                     Ok(())

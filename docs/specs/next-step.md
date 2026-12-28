@@ -216,7 +216,20 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-join` | `Upgrade` 160 | an unknown critical field in an answer |
 | `ndn-data-service` | `RetryLater` 192 | the program that keeps the collections is ending, or the forwarder takes no name: ask again |
 | `ndn-data-service` | `FixLocal` 192 | another program of this person has the store: use it, or close it |
-| `ndn-data-service` | `FixLocal` 193 | 32 collections of other people are followed: leave one |
+| `ndn-data-service` | `RetryLater` 194 | too much is on its way to this program: read it, then ask again |
+| `ndn-data-service` | `RetryLater` 197 | nobody gives a trust context as it is now |
+| `ndn-data-service` | `RetryLater` 198 | a split was settled otherwise: look who is in |
+| `ndn-data-client` | `RetryLater` 134 | the program that keeps the collections ended: open them again, then read again |
+| `ndn-data-client` | `RetryLater` 192 | the program that keeps the collections doesn't answer |
+| `ndn-data-client` | `RetryLater` 199 | whether a key stands isn't known here |
+| `ndn-data-service`, `ndn-data-client` | `Upgrade` 192 | the program and the one that keeps the collections are of different versions |
+| `ndn-data-service` | `FixRequest` 193 | a private collection invites nobody |
+| `ndn-data-service` | `FixRequest` 195 | a split is settled among whom its lists name |
+| `ndn-data-service` | `FixRequest` 196 | no version of something kept in that collection |
+| `ndn-data-client` | `FixRequest` 197 | more is named than one request may |
+| `ndn-data-service` | `FixRequest` 198 | the pass is another program's |
+| `ndn-data-service` | `FixRequest` 199 | one session hears of 256 collections at most |
+| `ndn-data-service` | `FixLocal` 193 | 256 collections are followed, or their names are too long together: leave one |
 | `ndn-data-service` | `FixLocal` 194 | the store can't be opened, read or synced |
 | `ndn-data-service` | `FixLocal` 195 | the agent lacks its person's trust context or this device's certificate: restart it, else pair again |
 | `ndn-surface` | `FixRequest` 224 | the links' table lacks a command before this one: tell it everything anew |

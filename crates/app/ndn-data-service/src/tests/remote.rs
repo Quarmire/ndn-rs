@@ -1,0 +1,356 @@
+//! Another program of the person's, over a socket.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::StreamExt;
+use ndn_channel::{Core, Got, Notice, Select};
+use ndn_data_client::RemoteCore;
+use ndn_data_client::wire::{self, Ask, Hello};
+use ndn_object::VersionName;
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::{NextStep, Refused};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+use super::world::{Dev, World, clock, oid, until};
+use super::{heads, is};
+use crate::{Agent as _, Event};
+
+const MIB: usize = 1 << 20;
+const EVERYBODY: &[&str] = &["alice", "bob", "carol"];
+
+/// A pass for this process, from the agent of `d`.
+fn pass(d: &Dev, pid: u32) -> [u8; 16] {
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    let pass = [LAST.fetch_add(1, Ordering::SeqCst); 16];
+    d.kept.agent().passes.lock().insert(pass, pid);
+    pass
+}
+
+fn socket(d: &Dev) -> UnixStream {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    d.service.accept(theirs);
+    ours
+}
+
+async fn remote(d: &Dev, before: Option<&RemoteCore>) -> Arc<RemoteCore> {
+    let pass = pass(d, std::process::id());
+    let core = RemoteCore::connect(socket(d), pass, "case", before).await;
+    core.unwrap()
+}
+
+async fn shared(w: &World) -> (Dev, Dev, PolicyId) {
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let p = alice.create("notes", &[w.ns("bob")]).await.unwrap();
+    let want = heads(&alice, &p).await;
+    let done = bob.service.follow(&p, &want, &alice.device()).await;
+    done.unwrap();
+    until(30, async || heads(&bob, &p).await == want).await;
+    (alice, bob, p)
+}
+
+/// The copy of `v` that `d` holds.
+fn packet(d: &Dev, v: &VersionName) -> Bytes {
+    let store = d.service.parts().objects.store();
+    store.fetch(v.name()).unwrap().unwrap()
+}
+
+/// Over the socket each call answers as the core itself does, in a plain and in a sealed
+/// collection, and a short one doesn't wait for a long one.
+#[tokio::test(start_paused = true)]
+async fn rc1_the_answers_are_the_cores_own() {
+    let w = World::new().await;
+    let (alice, bob, plain) = shared(&w).await;
+    let sealed = alice.create("sealed", &[]).await.unwrap();
+    alice.list(&sealed, &[w.ns("bob")]).await.unwrap();
+    let short = alice.put(&plain, "/short", &[], "hi").await.unwrap();
+    let long = alice.put(&plain, "/long", &[], &"l".repeat(3 * MIB)).await;
+    let secret = alice.seal(&sealed, "/s", &"s".repeat(MIB)).await;
+    let theirs = bob.put(&plain, "/b", &[], "of bob").await.unwrap();
+    let long = long.unwrap();
+    until(30, async || !alice.stands(&plain, "/b").await.is_empty()).await;
+
+    let far = remote(&alice, None).await;
+    let near = alice.service.core();
+    assert_eq!(far.me(), near.me());
+    assert_eq!(far.chain(), near.chain());
+    assert_eq!(
+        far.stands(&far.me().unwrap()),
+        near.stands(&near.me().unwrap())
+    );
+    for p in [&plain, &sealed] {
+        assert_eq!(far.parties(p).await, near.parties(p).await);
+        assert_eq!(far.epoch_of(p)(), near.epoch_of(p)());
+        assert_eq!(far.may_read(p).await, near.may_read(p).await);
+        assert_eq!(far.objects(p, None).await, near.objects(p, None).await);
+    }
+    let some = [short.pid(), oid(&plain, "/none").pid(), theirs.pid()];
+    let (a, b) = (
+        far.objects(&plain, Some(&some)).await.unwrap().unwrap(),
+        near.objects(&plain, Some(&some)).await.unwrap().unwrap(),
+    );
+    assert_eq!((a.objects.len(), a.later), (b.objects.len(), b.later));
+    assert_eq!(
+        far.together(&plain, &some).await,
+        near.together(&plain, &some).await
+    );
+    let secrets = far.value(&sealed, &secret, false).await.unwrap();
+    assert_eq!(secrets.len(), MIB);
+    let two = tokio::join!(
+        far.value(&plain, &long, false),
+        far.value(&plain, &short, false)
+    );
+    assert_eq!(
+        (two.0.unwrap().len(), &two.1.unwrap()[..]),
+        (3 * MIB, &b"hi"[..])
+    );
+
+    let wire = packet(&alice, &theirs);
+    let signer = far.authenticate(&wire, &[]).await.unwrap();
+    assert_eq!(Ok(&signer), near.authenticate(&wire, &[]).await.as_ref());
+    assert_eq!(far.stands(&signer), near.stands(&signer));
+
+    // What the core opens for whoever asks is given of the collection named alone.
+    for (p, v) in [(&plain, &secret), (&sealed, &short)] {
+        let e = far.value(p, v, true).await.unwrap_err();
+        assert!(is(&e, NextStep::FixRequest, 196), "{e}");
+    }
+    let policy = VersionName::parse(heads(&alice, &plain).await.remove(0)).unwrap();
+    let e = far.value(&plain, &policy, false).await.unwrap_err();
+    assert!(is(&e, NextStep::FixRequest, 196), "{e}");
+}
+
+/// Only who was given a pass is taken in, once, and only the program it was given to.
+#[tokio::test(start_paused = true)]
+async fn rc2_a_pass_is_for_one_program_and_once() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let connects = async |pass| RemoteCore::connect(socket(&alice), pass, "case", None).await;
+    assert!(connects([255; 16]).await.is_err());
+    let other = pass(&alice, std::process::id() + 1);
+    let e = connects(other).await.unwrap_err();
+    assert!(is(&e, NextStep::FixRequest, 198), "{e}");
+    let mine = pass(&alice, std::process::id());
+    let _core = connects(mine).await.unwrap();
+    assert!(connects(mine).await.is_err(), "used");
+
+    let mut old = socket(&alice);
+    let hello = Hello {
+        version: 7,
+        pass: pass(&alice, std::process::id()),
+        label: "old".into(),
+    };
+    let hello = wire::record(wire::HELLO, 0, &hello.encode());
+    old.write_all(&hello).await.unwrap();
+    let no = wire::read_record(&mut old).await.unwrap().unwrap();
+    let e = wire::decode_refused(&no.body).unwrap();
+    assert!(is(&e, NextStep::Upgrade, 192), "{e}");
+
+    let mut mute = socket(&alice);
+    let begun = tokio::time::Instant::now();
+    assert_eq!(mute.read(&mut [0]).await.unwrap(), 0);
+    assert!(begun.elapsed() < Duration::from_secs(6));
+}
+
+/// cl1: an epoch only ever rises, also when the service was started again and counts from
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn cl1_epochs_rise_over_a_restart() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    let first = remote(&alice, None).await;
+    let epoch = first.epoch_of(&p);
+    let (_, one) = first.parties(&p).await.unwrap();
+    alice.let_write(&p, &w.ns("bob")).await.unwrap();
+    let (_, two) = first.parties(&p).await.unwrap();
+    assert!(one < two && two <= epoch());
+    let kept = alice.kept.clone();
+    alice.service.close().await.unwrap();
+    first.ended().await;
+    drop(alice);
+    let again = kept.open().await.unwrap();
+    let second = remote(&again, Some(&first)).await;
+    let (who, three) = second.parties(&p).await.unwrap();
+    assert!(
+        three > epoch() && epoch() > two,
+        "{two} {} {three}",
+        epoch()
+    );
+    assert!(who.writers.contains(&w.ns("bob")));
+    assert_eq!(second.epoch_of(&p)(), three);
+}
+
+/// cl2: whoever has any answer from after a change has its epoch too: nothing is sealed for
+/// who was let go before it was asked.
+#[tokio::test(start_paused = true)]
+async fn cl2_an_answer_comes_after_the_epoch_it_was_made_in() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    let far = remote(&alice, None).await;
+    let near = alice.service.core();
+    let (mut told, now) = (far.epoch_of(&p), near.epoch_of(&p));
+    far.may_read(&p).await.unwrap();
+    for who in ["bob", "carol"] {
+        alice.let_write(&p, &w.ns(who)).await.unwrap();
+        far.may_read(&p).await.unwrap();
+        assert_eq!(told(), now(), "{who} may write");
+        alice.lets_go(&p, &w.ns(who)).await;
+        far.may_read(&p).await.unwrap();
+        assert_eq!(told(), now(), "{who} may not");
+        let (parties, at) = far.parties(&p).await.unwrap();
+        assert!(!parties.writers.contains(&w.ns(who)));
+        assert_eq!(at, told());
+        told = far.epoch_of(&p);
+    }
+    // Of a mark nothing tells but the epoch.
+    let key = w.ns("bob").append("member").append("phone");
+    let key = key.append("KEY").append("1");
+    let before = now();
+    let me = alice.service.parts();
+    me.validator.suspect(&key, clock()).unwrap();
+    assert_eq!((told(), now()), (before, before + 1));
+    far.may_read(&p).await.unwrap();
+    assert_eq!(told(), now(), "a key is marked");
+}
+
+/// cl3: a key that is marked, and one that no longer is, stands so here within a moment.
+#[tokio::test(start_paused = true)]
+async fn cl3_who_stands_is_told() {
+    let w = World::new().await;
+    let (alice, bob, p) = shared(&w).await;
+    let v = bob.put(&p, "/b", &[], "of bob").await.unwrap();
+    until(30, async || !alice.stands(&p, "/b").await.is_empty()).await;
+    let far = remote(&alice, None).await;
+    let mut moved = far.moved();
+    let signer = far.authenticate(&packet(&alice, &v), &[]).await.unwrap();
+    assert!(far.stands(&signer).is_ok());
+    let mut other = signer.clone();
+    other.key_digest = [9; 32];
+    assert!(far.stands(&other).is_err(), "nobody told of it");
+    let tx = alice.kept.agent().events.lock().clone().unwrap();
+    moved.borrow_and_update();
+    for marked in [true, false, true] {
+        let marks = match marked {
+            true => vec![(signer.key.clone(), clock())],
+            false => Vec::new(),
+        };
+        tx.send(Event::Marks(marks)).await.unwrap();
+        let told = async {
+            while far.stands(&signer).is_err() != marked {
+                moved.changed().await.unwrap();
+            }
+        };
+        let within = tokio::time::timeout(Duration::from_secs(1), told).await;
+        within.unwrap();
+    }
+}
+
+/// cl16: a program that asks for a value larger than its room and reads nothing loses its
+/// session after 10 s, and the next one's large value comes.
+#[tokio::test(start_paused = true)]
+async fn cl16_a_large_value_nobody_reads_holds_up_no_other() {
+    let w = World::new().await;
+    let mut kept = w.kept("alice", "admin/laptop", EVERYBODY).await;
+    kept.room = MIB as u64;
+    let alice = kept.open().await.unwrap();
+    let p = alice.create("notes", &[]).await.unwrap();
+    let v = alice
+        .put(&p, "/long", &[], &"l".repeat(3 * MIB))
+        .await
+        .unwrap();
+    let mut lazy = socket(&alice);
+    let hello = Hello {
+        version: wire::VERSION,
+        pass: pass(&alice, std::process::id()),
+        label: "lazy".into(),
+    };
+    let hello = wire::record(wire::HELLO, 0, &hello.encode());
+    lazy.write_all(&hello).await.unwrap();
+    let welcome = wire::read_record(&mut lazy).await.unwrap().unwrap();
+    assert_eq!(welcome.typ, wire::WELCOME);
+    let ask = Ask::Value {
+        of: p.clone(),
+        version: v.clone(),
+        fetch: false,
+    };
+    let (typ, body) = ask.encode();
+    let ask = wire::record(typ, 1, &body);
+    lazy.write_all(&ask).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let far = remote(&alice, None).await;
+    let begun = tokio::time::Instant::now();
+    let got = far.value(&p, &v, false).await.unwrap();
+    assert_eq!(got.len(), 3 * MIB);
+    let waited = begun.elapsed().as_secs();
+    assert!((8..=11).contains(&waited), "{waited} s");
+    let mut rest = Vec::new();
+    lazy.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.len() < 3 * MIB, "its session ended");
+}
+
+/// cl17: a stream over the program's own channels, asked for before the service ended, gives
+/// what it had, says that it ended, and ends; one asked for anew gives everything.
+#[tokio::test(start_paused = true)]
+async fn cl17_live_channels_end_with_the_service() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    alice.put(&p, "/a", &[], "one").await.unwrap();
+    let all = || Select::Prefix(Name::root());
+    let channels = async |d: &Dev, core: &Arc<RemoteCore>| {
+        let agent = d.kept.agent();
+        let conn = agent.connection().await.unwrap();
+        core.channels(agent.signer(), conn, clock).await.unwrap()
+    };
+    let value = |got: Option<Result<Got, Notice>>| match got {
+        Some(Ok(Got::Kept(k))) => k.value.unwrap(),
+        got => panic!("{got:?}"),
+    };
+    let first = remote(&alice, None).await;
+    let live = channels(&alice, &first).await;
+    let mut read = live.at(&p).get(all()).await.unwrap();
+    assert_eq!(value(read.next().await), "one");
+    alice.put(&p, "/b", &[], "two").await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), read.next()).await;
+    assert_eq!(value(next.unwrap()), "two");
+
+    let begun = live.at(&p).get(all()).await.unwrap();
+    let kept = alice.killed().await;
+    let ends = async |mut of: ndn_channel::Items| {
+        let mut had = Vec::new();
+        loop {
+            match of.next().await.unwrap() {
+                Ok(Got::Kept(k)) => had.push(k),
+                Err(Notice::KeptEnded { why }) => {
+                    assert!(is(&why, NextStep::RetryLater, 134), "{why}");
+                    break;
+                }
+                Err(Notice::SenderEnded { .. }) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(of.next().await.is_none());
+        had.len()
+    };
+    let both = async { (ends(read).await, ends(begun).await) };
+    let both = tokio::time::timeout(Duration::from_secs(1), both).await;
+    assert_eq!(both.unwrap().0, 0);
+    let again: Result<_, Refused> = live.at(&p).get(all()).await;
+    assert!(is(&again.unwrap_err(), NextStep::RetryLater, 134));
+    drop(live);
+
+    let alice = kept.open().await.unwrap();
+    let second = remote(&alice, Some(&first)).await;
+    let live = channels(&alice, &second).await;
+    let mut read = live.at(&p).get(all()).await.unwrap();
+    let mut had = [value(read.next().await), value(read.next().await)];
+    had.sort();
+    assert_eq!(had, ["one", "two"]);
+}

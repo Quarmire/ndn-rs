@@ -198,6 +198,47 @@ async fn a_departure_is_told_again_when_the_links_lost_it() {
     }
 }
 
+/// What the links let nothing of through is asked for again as soon as they do, and not after
+/// the pause it had come to.
+#[tokio::test(start_paused = true)]
+async fn what_the_links_held_back_is_asked_for_at_once() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", &["alice"]).await;
+    let bob = w.device("bob", "member/phone", &["bob"]).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    let code = alice.service.invite(&p, Offer::default()).await.unwrap();
+    bob.service.join(&code.text).await.unwrap();
+    until(30, async || bob.put(&p, "/a", &[], "hi").await.is_ok()).await;
+    // Made while Bob is off, and gone before he is there again.
+    let kept = bob.kept.clone();
+    bob.service.close().await.unwrap();
+    drop(bob);
+    let v = alice.put(&p, "/b", &[], "late").await.unwrap();
+    let store = |d: &Dev| d.service.parts().objects.store().fetch(v.name()).unwrap();
+    let wire = store(&alice).unwrap();
+    let from = alice.device();
+    let _off = alice.killed().await;
+
+    let bob = kept.open().await.unwrap();
+    let agent = Arc::clone(bob.kept.agent());
+    let want = [v.name().clone()];
+    bob.service.follow(&p, &want, &from).await.unwrap();
+    let q = bob.create("own", &[]).await.unwrap();
+    let open = bob.service.invite(&q, Offer::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert!(store(&bob).is_none());
+    let before = agent.commands.load(Ordering::SeqCst);
+    let took = Arc::clone(&agent);
+    let when = move || took.commands.load(Ordering::SeqCst) > before;
+    let _there = w.gives(wire, when).await;
+    // The links lose everything, and are told again.
+    agent.no_links.store(1, Ordering::SeqCst);
+    bob.service.close_code(&open.id).await.unwrap();
+    until(10, async || agent.commands.load(Ordering::SeqCst) > before).await;
+    // An ask that is on its way to nobody when they do is waited for, and made once more.
+    until(15, async || store(&bob).is_some()).await;
+}
+
 /// A departure a peer tells of is taken only of a collection joined here.
 #[tokio::test(start_paused = true)]
 async fn a_departure_nobody_can_say_is_refused() {

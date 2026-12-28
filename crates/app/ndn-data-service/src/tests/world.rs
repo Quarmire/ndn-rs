@@ -39,7 +39,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::service::Surroundings;
 use crate::values::Disk as Room;
-use crate::{Agent, Event, Me, Service, Serving};
+use crate::{Agent, App, Event, Me, Service, Serving};
 
 thread_local! {
     /// The clock of marks and policies (ms). Every case runs in a thread of its own.
@@ -176,6 +176,8 @@ pub(crate) struct Kept {
     disk: Arc<Disk>,
     /// How many octets go on its disk.
     space: Arc<AtomicU64>,
+    /// How many octets may be on their way to one program.
+    pub(crate) room: u64,
     agent: Arc<TestAgent>,
 }
 
@@ -224,6 +226,10 @@ pub(crate) struct TestAgent {
     pub(crate) table: Table,
     pub(crate) no_links: AtomicU64,
     pub(crate) entries: Mutex<Vec<Entry>>,
+    /// How many commands it took.
+    pub(crate) commands: AtomicU64,
+    /// The programs it gave a pass.
+    pub(crate) passes: Mutex<BTreeMap<[u8; 16], u32>>,
     /// Ends the connections of the program that has the role.
     faces: Mutex<CancellationToken>,
     _dir: tempfile::TempDir,
@@ -260,6 +266,13 @@ fn unfit(why: &str) -> Refused {
 impl Agent for TestAgent {
     fn me(&self) -> Me {
         self.me.clone()
+    }
+    fn who<'a>(&'a self, pass: &'a [u8; 16]) -> BoxFuture<'a, Result<App, Refused>> {
+        let pid = self.passes.lock().remove(pass);
+        Box::pin(async move {
+            let pid = pid.ok_or_else(|| no(9, "no such pass"))?;
+            Ok(App { pid })
+        })
     }
     fn signer(&self) -> Arc<dyn PacketSigner> {
         Arc::new(LocalSigner::new(Arc::new(self.key.signer())))
@@ -379,6 +392,7 @@ impl Agent for TestAgent {
             }
             let entries = self.table.apply(command)?;
             self.entries.lock().extend(entries);
+            self.commands.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -504,6 +518,27 @@ impl World {
         (node, guard, up.drop_guard())
     }
 
+    /// Somebody has the packet `wire`, and gives it once `when`.
+    pub(crate) async fn gives(
+        &self,
+        wire: Bytes,
+        when: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> (Node, ServeGuard, DropGuard) {
+        let name = Data::decode(wire.clone()).unwrap().name.as_ref().clone();
+        let up = CancellationToken::new();
+        let node = Node::from_connection(self.engine.app_face(up.clone()).connection);
+        let serve = node.serve(name, move |_, reply| {
+            let answer = when().then(|| wire.clone());
+            async move {
+                if let Some(wire) = answer {
+                    reply.respond_bytes(wire).await.unwrap();
+                }
+            }
+        });
+        let guard = serve.await.unwrap();
+        (node, guard, up.drop_guard())
+    }
+
     /// The device `at` (`<role>/<device>`) of `who`, whose agent keeps the contexts of `knows`.
     pub(crate) async fn kept(&self, who: &str, at: &str, knows: &[&str]) -> Kept {
         let person = &self.people[who];
@@ -554,6 +589,8 @@ impl World {
             table,
             no_links: AtomicU64::new(0),
             entries: Mutex::default(),
+            commands: AtomicU64::new(0),
+            passes: Mutex::default(),
             faces: Mutex::default(),
             key,
             _dir: dir,
@@ -562,6 +599,7 @@ impl World {
             person: person.ns.clone(),
             disk: Arc::default(),
             space: Arc::new(AtomicU64::new(100 << 30)),
+            room: crate::service::ROOM,
             agent: Arc::new(agent),
         }
     }
@@ -622,6 +660,7 @@ impl Kept {
                 measure: Box::new(measure),
                 keep_free: None,
             },
+            room: self.room,
         };
         Ok(Dev {
             service: Service::over(ds, agent, of).await?,
