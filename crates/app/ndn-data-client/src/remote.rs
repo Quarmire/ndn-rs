@@ -112,7 +112,7 @@ impl RemoteCore {
         let greeted = async {
             let hello = wire::record(wire::HELLO, 0, &hello.encode());
             to.write_all(&hello).await?;
-            wire::read_record(&mut from).await
+            wire::read_record(&mut from, wire::RECORD_MAX).await
         };
         let greeted = tokio::time::timeout(WELCOME_WITHIN, greeted).await;
         let answer = greeted
@@ -282,7 +282,7 @@ impl Link {
 
     /// Take in what the service tells, until it ends.
     async fn read(&self, from: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-        while let Some(record) = wire::read_record(from).await? {
+        while let Some(record) = wire::read_record(from, wire::RECORD_MAX).await? {
             self.take(record).map_err(broken)?;
         }
         Ok(())

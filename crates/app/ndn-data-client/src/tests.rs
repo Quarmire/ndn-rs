@@ -234,23 +234,31 @@ fn a_greeting_of_another_version_is_told_from_a_broken_one() {
 #[tokio::test]
 async fn a_record_too_long_is_not_read() {
     let mut whole = &wire::record(7, 9, b"body")[..];
-    let read = wire::read_record(&mut whole).await.unwrap().unwrap();
+    let read = wire::read_record(&mut whole, wire::RECORD_MAX);
+    let read = read.await.unwrap().unwrap();
     assert_eq!(
         (read.typ, read.request, &read.body[..]),
         (7, 9, &b"body"[..])
     );
-    assert_eq!(wire::read_record(&mut whole).await.unwrap(), None);
+    let next = wire::read_record(&mut whole, wire::RECORD_MAX).await;
+    assert_eq!(next.unwrap(), None);
     for len in [0, 4, wire::RECORD_MAX as u32 + 1, u32::MAX] {
         let head = [&len.to_be_bytes()[..], &[7, 0, 0, 0, 9]].concat();
-        assert!(wire::read_record(&mut &head[..]).await.is_err(), "{len}");
+        let read = wire::read_record(&mut &head[..], wire::RECORD_MAX).await;
+        assert!(read.is_err(), "{len}");
     }
+}
+
+async fn next_of(of: &mut (impl tokio::io::AsyncRead + Unpin)) -> wire::Record {
+    let next = wire::read_record(of, wire::RECORD_MAX).await;
+    next.unwrap().unwrap()
 }
 
 /// A core whose service is this case.
 async fn scripted(before: Option<&RemoteCore>) -> (Arc<RemoteCore>, DuplexStream) {
     let (ours, mut theirs) = tokio::io::duplex(1 << 20);
     let greets = async {
-        let hello = wire::read_record(&mut theirs).await.unwrap().unwrap();
+        let hello = next_of(&mut theirs).await;
         assert_eq!(hello.typ, wire::HELLO);
         let welcome = wire::record(wire::WELCOME, 0, &mine().encode());
         theirs.write_all(&welcome).await.unwrap();
@@ -319,13 +327,13 @@ async fn a_request_given_up_is_taken_back() {
     let p = policy();
     let gone = tokio::time::timeout(Duration::from_secs(1), core.may_read(&p)).await;
     assert!(gone.is_err());
-    let ask = wire::read_record(&mut theirs).await.unwrap().unwrap();
-    let stop = wire::read_record(&mut theirs).await.unwrap().unwrap();
+    let ask = next_of(&mut theirs).await;
+    let stop = next_of(&mut theirs).await;
     assert_eq!((stop.typ, stop.request), (wire::STOP, ask.request));
     let late = wire::record(wire::DONE, ask.request, &Done::Whole(Bytes::new()).encode());
     theirs.write_all(&late).await.unwrap();
     let answers = async {
-        let ask = wire::read_record(&mut theirs).await.unwrap().unwrap();
+        let ask = next_of(&mut theirs).await;
         for part in [&Done::InParts(2).encode()[..], b"a", b"b", b""] {
             let typ = match part.len() {
                 0 | 1 => wire::PART,

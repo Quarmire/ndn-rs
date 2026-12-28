@@ -31,6 +31,8 @@ use crate::service::Parts;
 const SESSIONS_MAX: usize = 64;
 /// How long a program may take to say who it is.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// The connections at once that have not said so yet.
+const GREETING_MAX: usize = 16;
 /// The collections one session hears of.
 const OPEN_MAX: usize = 256;
 /// The signers one session hears of; past them, the one named longest ago is forgotten.
@@ -47,6 +49,7 @@ const UNIT: u64 = 1024;
 /// What the programs take up.
 pub(crate) struct Budgets {
     sessions: Arc<Semaphore>,
+    greeting: Semaphore,
     /// By process.
     programs: Mutex<HashMap<u32, Weak<Program>>>,
     /// The one value at a time that is larger than a program's room.
@@ -71,6 +74,7 @@ impl Budgets {
     pub(crate) fn new(octets: u64) -> Budgets {
         Budgets {
             sessions: Arc::new(Semaphore::new(SESSIONS_MAX)),
+            greeting: Semaphore::new(GREETING_MAX),
             programs: Mutex::default(),
             large: Arc::new(Semaphore::new(1)),
             units: u32::try_from(octets / UNIT).unwrap_or(u32::MAX),
@@ -344,12 +348,23 @@ impl Parts {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (mut from, mut to) = tokio::io::split(socket);
-        let greets = tokio::time::timeout(HELLO_WITHIN, wire::read_record(&mut from)).await;
-        let Ok(Ok(Some(hello))) = greets else {
+        let (Ok(greeting), Ok(_place)) = (
+            self.budgets.greeting.try_acquire(),
+            Arc::clone(&self.budgets.sessions).try_acquire_owned(),
+        ) else {
+            tracing::warn!(
+                ?pid,
+                "too many programs are connected; another one is turned away"
+            );
             return;
         };
+        let hello = wire::read_record(&mut from, wire::HELLO_MAX);
+        let Ok(Ok(Some(hello))) = tokio::time::timeout(HELLO_WITHIN, hello).await else {
+            return;
+        };
+        drop(greeting);
         let taken = self.take_in(&hello, pid).await;
-        let (session, label, _place) = match taken {
+        let (session, label) = match taken {
             Ok(taken) => taken,
             Err(e) => {
                 tracing::info!(?pid, why = %e.why, "a program is not taken in");
@@ -366,7 +381,7 @@ impl Parts {
         let out = Arc::clone(&session.out);
         let (records, next) = mpsc::channel(1);
         let reads = async {
-            while let Some(record) = wire::read_record(&mut from).await? {
+            while let Some(record) = wire::read_record(&mut from, wire::RECORD_MAX).await? {
                 if records.send(record).await.is_err() {
                     break;
                 }
@@ -391,7 +406,7 @@ impl Parts {
         self: &Arc<Self>,
         hello: &Record,
         pid: Option<u32>,
-    ) -> Result<(Session, String, OwnedSemaphorePermit), Refused> {
+    ) -> Result<(Session, String), Refused> {
         if hello.typ != wire::HELLO {
             return Err(refusal::other_version("it does not greet"));
         }
@@ -403,8 +418,6 @@ impl Parts {
                 wire::VERSION
             )));
         }
-        let place = Arc::clone(&self.budgets.sessions).try_acquire_owned();
-        let place = place.map_err(|_| refusal::no_room())?;
         let who = tokio::time::timeout(HELLO_WITHIN, self.agent.who(&hello.pass)).await;
         let app = who.map_err(|_| refusal::agent_silent())??;
         if pid != Some(app.pid) {
@@ -424,7 +437,7 @@ impl Parts {
             rights,
             asked: HashMap::new(),
         };
-        Ok((session, hello.label, place))
+        Ok((session, hello.label))
     }
 
     /// Answer `ask`; what is long takes its room first.

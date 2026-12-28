@@ -172,8 +172,9 @@ the store. `ndn_data_client::RemoteCore` is that `Core` (ndn-channel.md), over a
 service (`Service::accept`).
 
 **Who.** The peer must be of the same user, else it is closed without a word. It greets within
-5 s with a pass its agent gave it; `Agent::who` says which process that was, and it must be the
-peer's (`FixRequest` 198). At most 64 sessions.
+5 s, in at most 4 KiB, with a pass its agent gave it; `Agent::who` says which process that was,
+and it must be the peer's (`FixRequest` 198). At most 64 connections, of them at most 16 that
+haven't greeted yet; one more is closed.
 
 **The records.** Length (u32) of what follows, type (u8), number of the request (u32, 0 for none),
 body; at most 1 MiB. Bodies are fields as `ndn_packet::fields` reads them: an unknown odd type is
@@ -216,9 +217,9 @@ and let every other record pass.
   the core opens whatever it is asked for.
 - **Room.** The answers on their way to one process, read ones no more, have 128 MiB together; a
   sealed value counts twice while it is opened. A value's room is taken before it is read; without
-  room a request waits, and the
-  33rd that would is `RetryLater` 194. A value larger than all of it goes alone, one such at a time in
-  the service. A session that takes up room and takes no octet for 10 s is closed.
+  room a request waits, and the 33rd that would is `RetryLater` 194. A value larger than all of it
+  goes alone, one such at a time in the service. A session that takes up room and takes no octet
+  for 10 s is closed.
 - At most 32 requests of a session run, and those that run and the answers it hasn't read are fewer
   than 64 together, or it is closed.
 
@@ -277,7 +278,7 @@ and let every other record pass.
 | `a_departure_is_told_again_when_the_links_lost_it` | join.md SL3a |
 | `what_the_links_held_back_is_asked_for_at_once` | §6a: `Notices::ways_changed` |
 | `va1`–`va5` | H11: offline, too long, a full disk, a restart, sealed |
-| `rc1`, `rc2` | §7b: the answers are the core's own, values of that collection only; who is taken in |
+| `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
 | `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
 | `what_is_told_and_not_read_has_an_end` | K5 |
 

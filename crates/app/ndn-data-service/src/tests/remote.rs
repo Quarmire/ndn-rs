@@ -37,6 +37,11 @@ fn socket(d: &Dev) -> UnixStream {
     ours
 }
 
+async fn next_of(of: &mut UnixStream) -> wire::Record {
+    let next = wire::read_record(of, wire::RECORD_MAX).await;
+    next.unwrap().unwrap()
+}
+
 async fn remote(d: &Dev, before: Option<&RemoteCore>) -> Arc<RemoteCore> {
     let pass = pass(d, std::process::id());
     let core = RemoteCore::connect(socket(d), pass, "case", before).await;
@@ -147,7 +152,7 @@ async fn rc2_a_pass_is_for_one_program_and_once() {
     };
     let hello = wire::record(wire::HELLO, 0, &hello.encode());
     old.write_all(&hello).await.unwrap();
-    let no = wire::read_record(&mut old).await.unwrap().unwrap();
+    let no = next_of(&mut old).await;
     let e = wire::decode_refused(&no.body).unwrap();
     assert!(is(&e, NextStep::Upgrade, 192), "{e}");
 
@@ -155,6 +160,35 @@ async fn rc2_a_pass_is_for_one_program_and_once() {
     let begun = tokio::time::Instant::now();
     assert_eq!(mute.read(&mut [0]).await.unwrap(), 0);
     assert!(begun.elapsed() < Duration::from_secs(6));
+}
+
+/// Whoever hasn't said who it is gets little: no more memory than a greeting takes, and no more
+/// connections than a few at once.
+#[tokio::test(start_paused = true)]
+async fn rc3_nobody_takes_much_before_they_greet() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let mut long = socket(&alice);
+    let head = [
+        &(wire::RECORD_MAX as u32).to_be_bytes()[..],
+        &[wire::HELLO, 0, 0, 0, 0],
+    ];
+    long.write_all(&head.concat()).await.unwrap();
+    let begun = tokio::time::Instant::now();
+    assert_eq!(long.read(&mut [0]).await.unwrap(), 0, "at once");
+    assert!(begun.elapsed() < Duration::from_secs(1));
+
+    let mut mute: Vec<UnixStream> = (0..100).map(|_| socket(&alice)).collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut there = 0;
+    for m in &mut mute {
+        let read = tokio::time::timeout(Duration::from_millis(1), m.read(&mut [0])).await;
+        there += usize::from(read.is_err());
+    }
+    assert!((1..=16).contains(&there), "{there}");
+    // They are gone after 5 s, and whoever greets is taken in.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let _core = remote(&alice, None).await;
 }
 
 /// cl1: an epoch only ever rises, also when the service was started again and counts from
@@ -295,7 +329,7 @@ async fn greeted(d: &Dev, mut socket: UnixStream, pid: u32) -> UnixStream {
     };
     let hello = wire::record(wire::HELLO, 0, &hello.encode());
     socket.write_all(&hello).await.unwrap();
-    let welcome = wire::read_record(&mut socket).await.unwrap().unwrap();
+    let welcome = next_of(&mut socket).await;
     assert_eq!(welcome.typ, wire::WELCOME);
     socket
 }
@@ -359,7 +393,7 @@ async fn cl8_a_program_that_reads_nothing_takes_its_room_and_no_more() {
         other.write_all(&ask).await.unwrap();
         let mut got = 0;
         loop {
-            let part = wire::read_record(&mut other).await.unwrap().unwrap();
+            let part = next_of(&mut other).await;
             got += part.body.len();
             if part.typ == wire::PART && part.body.is_empty() {
                 break;

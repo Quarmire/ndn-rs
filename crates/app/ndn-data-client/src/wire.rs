@@ -23,6 +23,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const VERSION: u64 = 1;
 /// The most octets of a record behind its length.
 pub const RECORD_MAX: usize = 1024 * 1024;
+/// The same of a [`HELLO`], which anybody may send.
+pub const HELLO_MAX: usize = 4 * 1024;
 /// The most octets of an answer that go in one record; a longer one goes in parts of this size,
 /// so that nothing else waits for it.
 pub const PART_MAX: usize = 256 * 1024;
@@ -102,9 +104,12 @@ pub fn record(typ: u8, request: u32, body: &[u8]) -> Bytes {
     out.freeze()
 }
 
-/// The next record; `None` where the other side ended between two. A length no record can have
-/// is an error.
-pub async fn read_record(from: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Record>> {
+/// The next record, of at most `max` octets behind its length; `None` where the other side ended
+/// between two. A length no record can have is an error.
+pub async fn read_record(
+    from: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> io::Result<Option<Record>> {
     let mut head = [0; HEAD];
     if from.read(&mut head[..1]).await? == 0 {
         return Ok(None);
@@ -112,7 +117,7 @@ pub async fn read_record(from: &mut (impl AsyncRead + Unpin)) -> io::Result<Opti
     from.read_exact(&mut head[1..]).await?;
     let [a, b, c, d, typ, e, f, g, h] = head;
     let len = u32::from_be_bytes([a, b, c, d]) as usize;
-    if !(HEAD - 4..=RECORD_MAX).contains(&len) {
+    if !(HEAD - 4..=max).contains(&len) {
         return Err(broken(format_args!("a record of {len} octets")));
     }
     let mut body = BytesMut::zeroed(len + 4 - HEAD);
