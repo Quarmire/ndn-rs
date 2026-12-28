@@ -538,13 +538,14 @@ impl Host for TestHost {
         &'a self,
         p: &'a PolicyId,
         want: &'a [Name],
+        by: &'a Name,
     ) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
             self.told.lock().followed.push((p.clone(), want.to_vec()));
             let notices = self.notices.lock().upgrade();
             let notices = notices.ok_or_else(|| unwilling("closed"))?;
             notices.join(p).await?;
-            notices.want(p, want);
+            notices.want_from(p, want, by);
             Ok(())
         })
     }

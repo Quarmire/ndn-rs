@@ -147,7 +147,9 @@ closed begins nothing.
 - **IJ7** The inviter's person is judged as in step 5 (`AskInviter` 164), adopted, and the
   answer's signature checked again by what is held then.
 - **IJ8** The join is written down, synced; then the inviter's link is granted and the
-  collection followed; the link of another device that had let this person into it before ends.
+  collection followed (`Host::follow(p, want, by)`: `by`, the inviting device, is asked first for
+  what is wanted, as it alone surely has it); the link of another device that had let this person
+  into it before ends.
   The same code again starts here and asks nobody, unless the policy held
   here removes this person: then the record is dropped, and a code asks anew.
 - **IJ9** `join` returns once it is true, or after 60 s with `RetryLater` 163 naming what is

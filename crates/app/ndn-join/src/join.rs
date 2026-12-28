@@ -408,7 +408,7 @@ impl Inner {
             let mut unfollowed = None;
             if again {
                 let most = left(until).min(rt::ANSWERS_WITHIN);
-                let follow = self.parts.host.follow(p, &want);
+                let follow = self.parts.host.follow(p, &want, &rec.inviter);
                 unfollowed = (rt::within(most, "this device's service", follow).await).err();
                 asked = Some((want.clone(), Instant::now()));
             }

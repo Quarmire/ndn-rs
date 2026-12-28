@@ -139,12 +139,13 @@ pub trait Host: Send + Sync {
     /// Fetch `person`'s trust context fresh, and the certificate of the encryption key it lists
     /// if that isn't held; then tell `Policy::refreshed` and `Access::refreshed`.
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<(), Refused>>;
-    /// Follow `p`: mark its group on the forwarder, `Notices::join`, and `Notices::want` of
-    /// `want`. May be called again and again.
+    /// Follow `p`: mark its group on the forwarder, `Notices::join`, and `Notices::want_from` of
+    /// `want`, which the device `by` told of. May be called again and again.
     fn follow<'a>(
         &'a self,
         p: &'a PolicyId,
         want: &'a [Name],
+        by: &'a Name,
     ) -> BoxFuture<'a, Result<(), Refused>>;
     /// Everyone in any collection here, each time the whole set: those the forwarder does not
     /// hold it carries in transit. Each is named by their own key, so that nobody else's names

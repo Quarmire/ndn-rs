@@ -463,7 +463,7 @@ impl Surface {
         let mut changes = i.parts.notices.changes();
         let until = Instant::now() + i.cfg.ready;
         let want = [v.name().clone()];
-        let follow = i.parts.host.follow(&p, &want);
+        let follow = i.parts.host.follow(&p, &want, from);
         rt::within(rt::ANSWERS_WITHIN, "this device's service", follow).await?;
         while !i.parts.policy.is_of(&p, v.name()) {
             if Instant::now() >= until {
