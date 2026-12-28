@@ -1,18 +1,17 @@
 //! The commands that keep a [`Table`](crate::Table) (`docs/specs/join.md`, Told to another
 //! process). Their types are of one octet and local to them, so none is registered.
 //!
-//! Fields come in the order given. Odd types are critical, even ones reserved for additive
-//! fields: an unknown even one is passed over, an unknown odd one is `Upgrade` 224. Everything
-//! else that breaks the shape is `FixRequest` 225.
+//! They are read by `ndn_packet::fields`: an unknown odd type is `Upgrade` 224, everything else
+//! that breaks the shape is `FixRequest` 225.
 
 use std::collections::BTreeSet;
-use std::iter::Peekable;
-use std::vec::IntoIter;
 
 use bytes::Bytes;
-use ndn_packet::Name;
+use ndn_packet::fields::{
+    FieldError, Fields, array, read_name, write_flag, write_name, write_names,
+};
 use ndn_refusal::Refused;
-use ndn_tlv::{TlvReader, TlvWriter};
+use ndn_tlv::TlvWriter;
 
 use crate::refusal::{malformed, upgrade};
 use crate::rows::owner_of;
@@ -81,20 +80,6 @@ pub(crate) fn part(number: u64, last: bool, octets: &[u8]) -> Bytes {
     w.finish()
 }
 
-fn write_name(w: &mut TlvWriter, typ: u64, name: &Name) {
-    w.write_tlv(typ, &name.encode_to_tlv());
-}
-
-fn write_names<'a>(w: &mut TlvWriter, typ: u64, of: impl IntoIterator<Item = &'a Name>) {
-    of.into_iter().for_each(|x| write_name(w, typ, x));
-}
-
-fn write_flag(w: &mut TlvWriter, typ: u64, set: bool) {
-    if set {
-        w.write_tlv(typ, &[]);
-    }
-}
-
 fn write_change(w: &mut TlvWriter, change: &LinkChange) {
     match change {
         LinkChange::Reset => w.write_tlv(RESET, &[]),
@@ -161,34 +146,52 @@ pub(crate) struct Part {
     pub(crate) octets: Bytes,
 }
 
+fn refused(e: FieldError) -> Refused {
+    match e {
+        FieldError::Shape(why) => malformed(why),
+        FieldError::Unknown(typ) => upgrade(typ),
+    }
+}
+
+fn shape(why: impl std::fmt::Display) -> FieldError {
+    FieldError::Shape(why.to_string())
+}
+
 pub(crate) fn command(wire: &Bytes) -> Result<Part, Refused> {
-    let mut f = Fields::read(wire.clone())?;
-    let part = Part {
-        number: f.number(NUMBER)?,
-        octets: f.one(OCTETS)?,
-        last: f.flag(LAST)?,
-    };
-    f.end()?;
+    let part = read_part(wire).map_err(refused)?;
     if part.octets.is_empty() {
         return Err(malformed("a command says nothing"));
     }
     Ok(part)
 }
 
-pub(crate) fn changes(body: Bytes) -> Result<Vec<LinkChange>, Refused> {
-    let all = Fields::read(body)?;
-    all.0.map(|(typ, v)| change(typ, v)).collect()
+fn read_part(wire: &Bytes) -> Result<Part, FieldError> {
+    let mut f = Fields::read(wire.clone())?;
+    let part = Part {
+        number: f.number(NUMBER)?,
+        octets: f.one(OCTETS)?,
+        last: f.flag(LAST)?,
+    };
+    f.end(NUMBER..=OWNED)?;
+    Ok(part)
 }
 
-fn change(typ: u64, value: Bytes) -> Result<LinkChange, Refused> {
+pub(crate) fn changes(body: Bytes) -> Result<Vec<LinkChange>, Refused> {
+    let mut all = Fields::read(body).map_err(refused)?;
+    std::iter::from_fn(|| all.any())
+        .map(|(typ, v)| change(typ, v).map_err(refused))
+        .collect()
+}
+
+fn change(typ: u64, value: Bytes) -> Result<LinkChange, FieldError> {
     // Of a change nobody knows here, nor are the fields.
     let mut f = match typ {
         RESET..=DEPARTURE => Fields::read(value)?,
-        _ => return Err(upgrade(typ)),
+        _ => return Err(FieldError::Unknown(typ)),
     };
     let out = match typ {
         RESET => LinkChange::Reset,
-        COLLECTION => LinkChange::Collection(f.collection()?),
+        COLLECTION => LinkChange::Collection(collection(&mut f)?),
         GONE => LinkChange::Gone(f.name(FOLDER)?),
         KNOWN => LinkChange::Known {
             folder: f.name(FOLDER)?,
@@ -199,12 +202,12 @@ fn change(typ: u64, value: Bytes) -> Result<LinkChange, Refused> {
             while let Some(v) = f.maybe(JOINED) {
                 let mut j = Fields::read(v)?;
                 joined.push(InviterRoutes {
-                    inviter: j.digest(KEY)?,
+                    inviter: j.array(KEY)?,
                     owner: j.name(OWNER)?,
                     owned: j.names(OWNED)?,
                     persons: j.names(PERSON)?,
                 });
-                j.end()?;
+                j.end(NUMBER..=OWNED)?;
             }
             LinkChange::Routes(Routes {
                 joined,
@@ -213,136 +216,61 @@ fn change(typ: u64, value: Bytes) -> Result<LinkChange, Refused> {
         }
         OPEN_UNTIL => LinkChange::OpenUntil(f.number(UNTIL)?),
         GRANT => LinkChange::Entry(Entry::Grant(Grant {
-            key: f.digest(KEY)?,
+            key: f.array(KEY)?,
             person: f.name(PERSON)?,
             folder: f.name(FOLDER)?,
             write: f.flag(WRITE)?,
         })),
         REVOKE => LinkChange::Entry(Entry::Revoke {
-            key: f.digest(KEY)?,
+            key: f.array(KEY)?,
             folder: f.name(FOLDER)?,
         }),
         DEPARTURE => LinkChange::Entry(Entry::Departure(Departure {
-            key: f.digest(KEY)?,
+            key: f.array(KEY)?,
             person: f.name(PERSON)?,
             folder: f.name(FOLDER)?,
             version: f.name(VERSION)?,
             payload: f.maybe(PAYLOAD).map(|v| array(PAYLOAD, &v)).transpose()?,
             until_ms: f.number(UNTIL)?,
         })),
-        _ => return Err(upgrade(typ)),
+        _ => return Err(FieldError::Unknown(typ)),
     };
-    f.end()?;
+    f.end(NUMBER..=OWNED)?;
     Ok(out)
 }
 
-fn marks(v: &Bytes) -> Result<Vec<Mark>, Refused> {
+fn marks(v: &Bytes) -> Result<Vec<Mark>, FieldError> {
     match v.as_chunks() {
         (marks, []) => Ok(marks.to_vec()),
-        _ => Err(malformed("the marks of what is known are not of 16 octets")),
+        _ => Err(shape("the marks of what is known are not of 16 octets")),
     }
 }
 
-fn array<const N: usize>(typ: u64, v: &[u8]) -> Result<[u8; N], Refused> {
-    let n = v.len();
-    v.try_into()
-        .map_err(|_| malformed(format_args!("field {typ:#04x} has {n} octets, not {N}")))
-}
-
-/// The fields of a value that are to be read, in their order.
-struct Fields(Peekable<IntoIter<(u64, Bytes)>>);
-
-impl Fields {
-    fn read(value: Bytes) -> Result<Fields, Refused> {
-        let mut r = TlvReader::new(value);
-        let mut all = Vec::new();
-        while !r.is_empty() {
-            let (typ, v) = r
-                .read_tlv()
-                .map_err(|e| malformed(format_args!("a command is no TLV ({e:?})")))?;
-            if typ & 1 == 1 {
-                all.push((typ, v));
-            }
+fn collection(f: &mut Fields) -> Result<Collection, FieldError> {
+    let folder = f.name(FOLDER)?;
+    let owner = owner_of(&folder)
+        .ok_or_else(|| shape(format_args!("{folder} is no collection's name")))?;
+    let mut under = |typ| {
+        let name = f.name(typ)?;
+        match name.has_prefix(&owner) && name.len() == owner.len() + 2 {
+            true => Ok(name),
+            false => Err(shape(format_args!("{name} is not {owner}'s to have"))),
         }
-        Ok(Fields(all.into_iter().peekable()))
-    }
-
-    fn maybe(&mut self, typ: u64) -> Option<Bytes> {
-        self.0.next_if(|f| f.0 == typ).map(|f| f.1)
-    }
-
-    fn one(&mut self, typ: u64) -> Result<Bytes, Refused> {
-        self.maybe(typ)
-            .ok_or_else(|| malformed(format_args!("field {typ:#04x} is not where it should be")))
-    }
-
-    fn flag(&mut self, typ: u64) -> Result<bool, Refused> {
-        match self.maybe(typ) {
-            Some(v) => array::<0>(typ, &v).map(|_| true),
-            None => Ok(false),
-        }
-    }
-
-    fn number(&mut self, typ: u64) -> Result<u64, Refused> {
-        array(typ, &self.one(typ)?).map(u64::from_be_bytes)
-    }
-
-    fn digest(&mut self, typ: u64) -> Result<[u8; 32], Refused> {
-        array(typ, &self.one(typ)?)
-    }
-
-    fn name(&mut self, typ: u64) -> Result<Name, Refused> {
-        read_name(typ, self.one(typ)?)
-    }
-
-    fn names<C: FromIterator<Name>>(&mut self, typ: u64) -> Result<C, Refused> {
-        std::iter::from_fn(|| self.maybe(typ))
-            .map(|v| read_name(typ, v))
-            .collect()
-    }
-
-    fn collection(&mut self) -> Result<Collection, Refused> {
-        let folder = self.name(FOLDER)?;
-        let owner = owner_of(&folder)
-            .ok_or_else(|| malformed(format_args!("{folder} is no collection's name")))?;
-        let mut under = |typ| {
-            let name = self.name(typ)?;
-            match name.has_prefix(&owner) && name.len() == owner.len() + 2 {
-                true => Ok(name),
-                false => Err(malformed(format_args!("{name} is not {owner}'s to have"))),
-            }
-        };
-        let (list, keys, group) = (under(LIST)?, under(KEYS)?, under(GROUP)?);
-        Ok(Collection {
-            folder,
-            owner,
-            list,
-            keys,
-            group,
-            writers: self.names::<BTreeSet<_>>(WRITER)?,
-            removed: self.names(REMOVED)?,
-            readers: self.names(READER)?,
-            write: self.flag(WRITE)?,
-            inviter: match self.maybe(INVITER) {
-                Some(v) => Some((read_name(INVITER, v)?, self.digest(KEY)?)),
-                None => None,
-            },
-        })
-    }
-
-    fn end(&mut self) -> Result<(), Refused> {
-        match self.0.peek() {
-            None => Ok(()),
-            Some((typ, _)) if (NUMBER..=OWNED).contains(typ) => Err(malformed(format_args!(
-                "field {typ:#04x} is not where it should be"
-            ))),
-            Some((typ, _)) => Err(upgrade(*typ)),
-        }
-    }
-}
-
-fn read_name(typ: u64, v: Bytes) -> Result<Name, Refused> {
-    let name = Name::decode_from_tlv(v.clone()).ok();
-    name.filter(|n| n.encode_to_tlv() == v)
-        .ok_or_else(|| malformed(format_args!("field {typ:#04x} is not one Name")))
+    };
+    let (list, keys, group) = (under(LIST)?, under(KEYS)?, under(GROUP)?);
+    Ok(Collection {
+        folder,
+        owner,
+        list,
+        keys,
+        group,
+        writers: f.names::<BTreeSet<_>>(WRITER)?,
+        removed: f.names(REMOVED)?,
+        readers: f.names(READER)?,
+        write: f.flag(WRITE)?,
+        inviter: match f.maybe(INVITER) {
+            Some(v) => Some((read_name(INVITER, v)?, f.array(KEY)?)),
+            None => None,
+        },
+    })
 }

@@ -18,6 +18,7 @@ pub mod data;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod encode;
 pub mod error;
+pub mod fields;
 #[cfg(any(feature = "std", feature = "std-wasm"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "std-wasm"))))]
 pub mod fragment;
