@@ -91,6 +91,14 @@ impl Budgets {
         new
     }
 
+    /// How many octets of room the process `pid` takes up.
+    #[cfg(test)]
+    pub(crate) fn taken(&self, pid: u32) -> u64 {
+        let of = self.programs.lock().get(&pid).and_then(Weak::upgrade);
+        let free = of.map_or(self.units as usize, |p| p.room.available_permits());
+        (self.units as usize - free) as u64 * UNIT
+    }
+
     /// Room for `octets` of `of`, once there is some. What is larger than all of its room gets
     /// in when nothing else of it is on the way, and nobody's else that is so large.
     async fn take(&self, of: &Program, octets: u64) -> Result<Room, Refused> {
@@ -151,12 +159,23 @@ struct Out {
 
 #[derive(Default)]
 struct Queued {
-    /// Each with the room it takes, and how many octets of it nobody asked for.
-    records: VecDeque<(Bytes, Option<Room>, usize)>,
+    /// Each with how many octets of it nobody asked for.
+    records: VecDeque<(Line, usize)>,
     told: usize,
     long: VecDeque<Long>,
     /// How many of all these take up room.
     rooms: usize,
+    /// The answers not written to their end.
+    answers: usize,
+}
+
+/// The next record to write.
+struct Line {
+    record: Bytes,
+    /// Freed once it is written.
+    room: Option<Room>,
+    /// An answer ends with it.
+    ends: bool,
 }
 
 /// An answer in parts.
@@ -175,21 +194,32 @@ impl Out {
             return Err(broken("it reads nothing of what it is told"));
         }
         let octets = record.len();
-        st.records.push_back((record, None, octets));
+        let line = Line {
+            record,
+            room: None,
+            ends: false,
+        };
+        st.records.push_back((line, octets));
         self.ready.notify_one();
         Ok(())
     }
 
+    /// How many answers aren't read yet.
+    fn unread(&self) -> usize {
+        self.st.lock().answers
+    }
+
     fn answer(&self, request: u32, answer: Result<Answer, Refused>) {
         let mut st = self.st.lock();
-        let (record, room) = match answer {
+        st.answers += 1;
+        let (record, room, ends) = match answer {
             Err(e) => {
                 let record = wire::record(wire::REFUSED, request, &wire::encode_refused(&e));
-                (record, None)
+                (record, None, true)
             }
             Ok(Answer { octets, room }) if octets.len() <= PART_MAX => {
                 let done = Done::Whole(octets).encode();
-                (wire::record(wire::DONE, request, &done), room)
+                (wire::record(wire::DONE, request, &done), room, true)
             }
             Ok(Answer { octets, room }) => {
                 let done = Done::InParts(octets.len() as u64).encode();
@@ -199,11 +229,11 @@ impl Out {
                     left: octets,
                     room,
                 });
-                (wire::record(wire::DONE, request, &done), None)
+                (wire::record(wire::DONE, request, &done), None, false)
             }
         };
         st.rooms += usize::from(room.is_some());
-        st.records.push_back((record, room, 0));
+        st.records.push_back((Line { record, room, ends }, 0));
         self.ready.notify_one();
     }
 
@@ -214,40 +244,46 @@ impl Out {
         st.long.retain(|l| {
             let stays = l.request != request;
             st.rooms -= usize::from(!stays && l.room.is_some());
+            st.answers -= usize::from(!stays);
             stays
         });
     }
 
-    /// The next record, with the room it frees once it is written.
-    fn next(&self) -> Option<(Bytes, Option<Room>)> {
+    fn next(&self) -> Option<Line> {
         let mut st = self.st.lock();
-        if let Some((record, room, told)) = st.records.pop_front() {
+        if let Some((line, told)) = st.records.pop_front() {
             st.told -= told;
-            st.rooms -= usize::from(room.is_some());
-            return Some((record, room));
+            st.rooms -= usize::from(line.room.is_some());
+            return Some(line);
         }
         let mut long = st.long.pop_front()?;
         let part = long.left.split_to(long.left.len().min(PART_MAX));
         let record = wire::record(wire::PART, long.request, &part);
-        if part.is_empty() {
-            st.rooms -= usize::from(long.room.is_some());
-            return Some((record, long.room));
-        }
-        st.long.push_back(long);
-        Some((record, None))
+        let ends = part.is_empty();
+        let room = match ends {
+            true => {
+                st.rooms -= usize::from(long.room.is_some());
+                long.room
+            }
+            false => {
+                st.long.push_back(long);
+                None
+            }
+        };
+        Some(Line { record, room, ends })
     }
 
     /// Write what there is, for ever.
     async fn write(&self, to: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         loop {
-            let Some((record, room)) = self.next() else {
+            let Some(line) = self.next() else {
                 self.ready.notified().await;
                 continue;
             };
-            let mut left = &record[..];
+            let mut left = &line.record[..];
             while !left.is_empty() {
                 let some = to.write(left);
-                let holds = room.is_some() || self.st.lock().rooms > 0;
+                let holds = line.room.is_some() || self.st.lock().rooms > 0;
                 let n = match holds {
                     true => tokio::time::timeout(READS_WITHIN, some)
                         .await
@@ -258,6 +294,9 @@ impl Out {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
                 left = &left[n..];
+            }
+            if line.ends {
+                self.st.lock().answers -= 1;
             }
         }
     }
@@ -412,11 +451,11 @@ impl Parts {
                 wire::encode_standing(stands.as_ref())
             }
         };
-        let room = match octets.len() > PART_MAX {
-            true => Some(self.budgets.take(program, octets.len() as u64).await?),
-            false => None,
-        };
-        Ok(Came::Answer(Answer { octets, room }))
+        let room = self.budgets.take(program, octets.len() as u64).await?;
+        Ok(Came::Answer(Answer {
+            octets,
+            room: Some(room),
+        }))
     }
 
     async fn value(
@@ -501,7 +540,12 @@ impl Session {
             return Ok(());
         }
         let ask = Ask::decode(record.typ, &record.body).map_err(broken)?;
-        if request == 0 || self.asked.contains_key(&request) || self.asked.len() >= wire::ASKS_MAX {
+        // One whose answer it just read may be counted as unread for a moment still.
+        if request == 0
+            || self.asked.contains_key(&request)
+            || self.asked.len() >= wire::ASKS_MAX
+            || self.asked.len() + self.out.unread() >= 2 * wire::ASKS_MAX
+        {
             return Err(broken("it asks more, or otherwise, than was agreed"));
         }
         if let Some(p) = ask.of()
@@ -641,7 +685,7 @@ mod tests {
         for _ in 0..TOLD_MAX / one {
             out.told(&push).unwrap();
         }
-        assert!(out.next().is_some());
+        assert!(out.next().is_some_and(|line| !line.ends));
         out.told(&push).unwrap();
         assert!(out.told(&push).is_err());
     }

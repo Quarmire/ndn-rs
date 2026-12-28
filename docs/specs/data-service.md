@@ -214,10 +214,13 @@ and let every other record pass.
   `RemoteCore::channels` end with it, after they gave what they had.
 - **A value** is given only if it is of the collection named and an object's (`FixRequest` 196):
   the core opens whatever it is asked for.
-- **Room.** The values on their way to one process have 128 MiB together; a sealed one counts twice
-  while it is opened. It is taken before the value is read; without room a request waits, and the
+- **Room.** The answers on their way to one process, read ones no more, have 128 MiB together; a
+  sealed value counts twice while it is opened. A value's room is taken before it is read; without
+  room a request waits, and the
   33rd that would is `RetryLater` 194. A value larger than all of it goes alone, one such at a time in
   the service. A session that takes up room and takes no octet for 10 s is closed.
+- At most 32 requests of a session run, and those that run and the answers it hasn't read are fewer
+  than 64 together, or it is closed.
 
 ## 8. Ending
 
@@ -275,7 +278,7 @@ and let every other record pass.
 | `what_the_links_held_back_is_asked_for_at_once` | §6a: `Notices::ways_changed` |
 | `va1`–`va5` | H11: offline, too long, a full disk, a restart, sealed |
 | `rc1`, `rc2` | §7b: the answers are the core's own, values of that collection only; who is taken in |
-| `cl1`–`cl3`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
+| `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
 | `what_is_told_and_not_read_has_an_end` | K5 |
 
 In `ndn-data-client/src/tests.rs`: every record, cut and changed; `cl17` for each call against a

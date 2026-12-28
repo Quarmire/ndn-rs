@@ -136,6 +136,10 @@ impl Person {
         (self.enc, self.enc_cert) = Self::encryption_key(&self.ns, &self.root, n).await;
     }
 
+    pub(crate) fn enc_cert(&self) -> Bytes {
+        self.enc_cert.clone()
+    }
+
     pub(crate) fn enc_key(&self) -> Name {
         self.enc.name.clone()
     }

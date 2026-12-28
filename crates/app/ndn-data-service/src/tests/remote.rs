@@ -265,16 +265,7 @@ async fn cl16_a_large_value_nobody_reads_holds_up_no_other() {
         .put(&p, "/long", &[], &"l".repeat(3 * MIB))
         .await
         .unwrap();
-    let mut lazy = socket(&alice);
-    let hello = Hello {
-        version: wire::VERSION,
-        pass: pass(&alice, std::process::id()),
-        label: "lazy".into(),
-    };
-    let hello = wire::record(wire::HELLO, 0, &hello.encode());
-    lazy.write_all(&hello).await.unwrap();
-    let welcome = wire::read_record(&mut lazy).await.unwrap().unwrap();
-    assert_eq!(welcome.typ, wire::WELCOME);
+    let mut lazy = greeted(&alice, socket(&alice), std::process::id()).await;
     let ask = Ask::Value {
         of: p.clone(),
         version: v.clone(),
@@ -293,6 +284,91 @@ async fn cl16_a_large_value_nobody_reads_holds_up_no_other() {
     let mut rest = Vec::new();
     lazy.read_to_end(&mut rest).await.unwrap();
     assert!(rest.len() < 3 * MIB, "its session ended");
+}
+
+/// Says hello for a program that then does what a case makes it do.
+async fn greeted(d: &Dev, mut socket: UnixStream, pid: u32) -> UnixStream {
+    let hello = Hello {
+        version: wire::VERSION,
+        pass: pass(d, pid),
+        label: "case".into(),
+    };
+    let hello = wire::record(wire::HELLO, 0, &hello.encode());
+    socket.write_all(&hello).await.unwrap();
+    let welcome = wire::read_record(&mut socket).await.unwrap().unwrap();
+    assert_eq!(welcome.typ, wire::WELCOME);
+    socket
+}
+
+/// cl8: a program that asks and asks and reads nothing is given up, whatever it asks for; what
+/// it has on the way stays within its room, and another one is answered all the while.
+#[tokio::test(start_paused = true)]
+async fn cl8_a_program_that_reads_nothing_takes_its_room_and_no_more() {
+    let w = World::new().await;
+    let mut kept = w.kept("alice", "admin/laptop", EVERYBODY).await;
+    kept.room = 4 * MIB as u64;
+    let alice = kept.open().await.unwrap();
+    let p = alice.create("notes", &[]).await.unwrap();
+    let store = alice.service.parts().objects.store();
+    store.insert(w.people["alice"].enc_cert()).unwrap();
+    alice.list(&p, &[]).await.unwrap();
+    let v = alice.seal(&p, "/a", &"a".repeat(MIB)).await;
+
+    // Short answers.
+    let mut lazy = greeted(&alice, socket(&alice), std::process::id()).await;
+    let (typ, body) = Ask::MayRead(p.clone()).encode();
+    let asks = async {
+        for n in 1..1_000_000u32 {
+            if lazy.write_all(&wire::record(typ, n, &body)).await.is_err() {
+                return n;
+            }
+        }
+        panic!("it goes on for ever");
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(60), asks).await;
+    assert!(asked.unwrap() < 100_000);
+
+    // Long ones, over many sessions.
+    let ask = Ask::Value {
+        of: p.clone(),
+        version: v.clone(),
+        fetch: false,
+    };
+    let (typ, body) = ask.encode();
+    let mut sessions = Vec::new();
+    for _ in 0..8 {
+        let mut s = greeted(&alice, socket(&alice), std::process::id()).await;
+        for n in 1..=4 {
+            s.write_all(&wire::record(typ, n, &body)).await.unwrap();
+        }
+        sessions.push(s);
+    }
+    let parts = Arc::clone(alice.service.parts());
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let other = std::process::id() + 1;
+    tokio::spawn(Arc::clone(&parts).attend_to(theirs, Some(other)));
+    let mut other = greeted(&alice, ours, other).await;
+    for n in 1..=100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let taken = parts.budgets.taken(std::process::id());
+        assert!(
+            (2 * MIB as u64..=4 * MIB as u64).contains(&taken),
+            "{taken}"
+        );
+        let ask = wire::record(typ, n, &body);
+        other.write_all(&ask).await.unwrap();
+        let mut got = 0;
+        loop {
+            let part = wire::read_record(&mut other).await.unwrap().unwrap();
+            got += part.body.len();
+            if part.typ == wire::PART && part.body.is_empty() {
+                break;
+            }
+        }
+        assert!(got > MIB);
+    }
+    // Each is given up 10 s after it got its room, and in the end all of that is free again.
+    until(100, async || parts.budgets.taken(std::process::id()) == 0).await;
 }
 
 /// cl17: a stream over the program's own channels, asked for before the service ended, gives
