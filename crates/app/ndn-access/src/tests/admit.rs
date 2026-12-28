@@ -19,7 +19,7 @@ use super::world::*;
 use crate::wire::{key_list_prefix, lid_of, list_prefix};
 use crate::{Admission, ListName, Opened, Reader, Sealed};
 
-fn writer(person: &Name) -> Admission {
+pub(super) fn writer(person: &Name) -> Admission {
     Admission {
         person: person.clone(),
         write: true,
@@ -35,7 +35,7 @@ fn reader(person: &Name) -> Admission {
 }
 
 /// How many versions this device ever stored: a call that signs nothing leaves it.
-fn stored(d: &Dev) -> u64 {
+pub(super) fn stored(d: &Dev) -> u64 {
     d.objects.admitted_since(u64::MAX).1
 }
 
@@ -50,7 +50,7 @@ fn sorted(xs: impl IntoIterator<Item = Name>) -> Vec<Name> {
 }
 
 /// The one list of the one head of `p`, and whom it lists.
-async fn the_list(d: &Dev, p: &PolicyId) -> (Name, Vec<Name>) {
+pub(super) async fn the_list(d: &Dev, p: &PolicyId) -> (Name, Vec<Name>) {
     d.head(p).await;
     let a = d.acls(p).await.remove(0).expect("a list");
     let of = sorted(listed(d, &a).await);
@@ -64,7 +64,7 @@ async fn writers(d: &Dev, p: &PolicyId) -> Vec<Name> {
 }
 
 impl World {
-    fn all(&self, xs: &[&str]) -> Vec<Name> {
+    pub(super) fn all(&self, xs: &[&str]) -> Vec<Name> {
         sorted(xs.iter().map(|x| self.ns(x)))
     }
 }
@@ -278,7 +278,7 @@ async fn ja2_who_was_let_go_comes_back_only_by_the_removals_named() {
 }
 
 /// The laptop and the tablet of Alice with `photos`, whose list names `first`.
-async fn two_devices(w: &World, first: &[&str]) -> (Dev, Dev, PolicyId, Name) {
+pub(super) async fn two_devices(w: &World, first: &[&str]) -> (Dev, Dev, PolicyId, Name) {
     let laptop = w.device("alice", "laptop").await;
     let tablet = w.device("alice", "tablet").await;
     let (p, _) = laptop.create("photos", &[]).await;
@@ -590,7 +590,7 @@ async fn ja10_mergeable_says_what_admit_would_and_to_whom() {
 
 /// Run `a` up to its `k`-th stop, then `b` as far as it comes alone, then both to their ends.
 /// Whether `a` was through before `b` began.
-async fn stopped_at<A, B>(
+pub(super) async fn stopped_at<A, B>(
     k: usize,
     a: impl Future<Output = A>,
     b: impl Future<Output = B>,

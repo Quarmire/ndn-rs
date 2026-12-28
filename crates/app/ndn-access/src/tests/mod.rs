@@ -7,6 +7,7 @@ mod lists;
 mod opener;
 mod rekey;
 mod seal;
+mod stopped;
 mod wire;
 mod world;
 

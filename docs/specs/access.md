@@ -85,8 +85,14 @@ tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`
 **One at a time.** `create_list`, `change_list`, `let_go`, `admit`, `wrap_pending`, `reissue` and
 `reversion` take turns on one device: each reads who was let go and who may read, and signs
 later, so a removal that finished in between would be followed by a list or a key packet for the
-person let go. A change the host signs itself (`Policy::change`, `ratify`) takes no turn: it makes
-none while one of these calls runs.
+person let go. A change the host signs itself takes no turn, and neither does one that arrives. So
+right before a call signs the policy version that names a new list, it looks at the heads again:
+if one of them, or the merged body, leaves a removal of a listed reader standing, it answers
+`RetryLater` 68 and signs no policy version; the list stays unnamed. What the host may sign
+directly with `Policy`, at any time: `create`, `ratify`, and a `change` that keeps `P_ACL`, lifts
+no removal and removes nobody. It removes with `let_go`, lets back with `admit`, and changes
+lists here: a removal it signs itself while the policy version of such a call is at the signer is
+seen by nobody.
 
 - **L1 `create_list(p, readers)`**: this device's person is `p`'s `O` (else `AskOwner` 65),
   `p` has no `P_ACL`, and this device holds its person's current code-3 key (else `RetryLater`
@@ -96,8 +102,11 @@ none while one of these calls runs.
   key (else `RetryLater` 2). A fresh CK and tag key; `A`'s parents are those list versions (so
   a merge passes P1); `O_POLICY` an in-force head. One packet per reader whose key
   `PersonKeys::current` resolves and `reader_tag_for` accepts, and one to `O`'s current key.
-  Signed in `put_many` batches of ≤ 64: the list version, the packets, the policy change last
-  (`P_ACL` = `A`), so `P_ACL` never names a list whose packets are unsigned.
+  Signed in `put_many` batches of ≤ 64: the list version, its packets, the policy change
+  (`P_ACL` = `A`), so `P_ACL` never names a list whose packets are unsigned, and the history (L4)
+  last: its packets open lists that stand already, so before the policy change they would give
+  those keys to somebody nobody has let in. What stops the history is told in `pending`, for the
+  change is made; `wrap_pending` makes what is missing, after a crash too.
 - **L3 pending**: a reader whose key does not resolve (`Unproven` → `RetryLater` 67, an
   `enc-*` refusal, a bad point `FixRequest` 14, a wrap failure) gets no packet and is listed
   in `Changed.pending`, and in `A_READERS` with the listed code-3 Name when known, else an
@@ -172,7 +181,8 @@ none while one of these calls runs.
      made from must be held and open here (`RetryLater` 67). Then the readers are L5's `agreed` and
      `confirm`: whom either side added stays, whom either dropped stays out. The person is added
      with `A_FROM` = current, whom any head removes is taken out, and the person's current key
-     must resolve (`RetryLater` 67). Then as `change_list`, the policy version last.
+     must resolve (`RetryLater` 67). Then as `change_list`: the list version, its packets, the
+     policy version, the history.
 
   What it signs replaces all it was built on by one, so it never signs twice over the same heads.
   `mergeable(p)` says beforehand whether step 4 could: 65, 67 or 68 as `admit` would answer.

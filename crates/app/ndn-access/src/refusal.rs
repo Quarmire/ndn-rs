@@ -175,6 +175,18 @@ pub(crate) fn removal_not_mergeable(person: &ndn_packet::Name, pid: &ndn_packet:
     )
 }
 
+/// `RetryLater` 68: `person` was let go while the list that names them was being made.
+pub(crate) fn let_go_meanwhile(person: &ndn_packet::Name, pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        68,
+        format!(
+            "{person} was let go from {pid} while the new list was being made, so no policy \
+             version names it; look at who is let go now, then try again"
+        ),
+    )
+}
+
 /// `RetryLater` 66: the list is stale (`seal`).
 pub(crate) fn stale(why: impl std::fmt::Display) -> Refused {
     refused(

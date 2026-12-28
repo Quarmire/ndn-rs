@@ -165,7 +165,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-access` | `RetryLater` 65 | the in-force heads name different lists (`seal`), in a way only a person can merge (`admit`, `mergeable`): the owner's devices are told to merge with `change_list`, others to wait |
 | `ndn-access` | `RetryLater` 66 | the list is stale (`seal`) |
 | `ndn-access` | `RetryLater` 67 | something the call needs is not held yet (a reader's context or key certificate, the policy), or a reader's context not refreshed within `REFRESH`; a pending reader's reason |
-| `ndn-access` | `RetryLater` 68 | no version of the policy may be merged yet, or not the one whose removal `admit` is to lift: refresh first |
+| `ndn-access` | `RetryLater` 68 | no version of the policy may be merged yet, or not the one whose removal `admit` is to lift: refresh first; or a reader was let go while the list that names them was being made |
 | `ndn-access` | `RetryLater` 69 | `let_go` would lose versions of the person not judged or not held yet: fetch them, or have the owner agree by name |
 | `ndn-access` | `RetryLater` 70 | a call that gives a key (`create_list`, `change_list`, `let_go`, `admit`, `wrap_pending`, `reversion`) while the policy is on hold |
 | `ndn-access` | `AskOwner` 64 | `seal-not-a-reader` |

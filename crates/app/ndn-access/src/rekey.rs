@@ -406,10 +406,7 @@ impl Access {
                 break;
             }
             last = now.len();
-            let (_, mut body) = self.policy.merge_base(p).await?;
-            body.acl = Some(a.name().clone());
-            let claim = self.claim(&p.pid).await?;
-            self.policy.change(&claim, p, body).await?;
+            self.name_list(p, &a, readers, |_| Ok(())).await?;
         }
         Ok(first)
     }

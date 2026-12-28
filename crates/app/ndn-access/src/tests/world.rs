@@ -891,10 +891,11 @@ impl KeyOpener for Counting {
 }
 
 /// Where a device's signer, person keys and key opener stop once before they answer, as real
-/// ones wait; and whose key they do not find.
+/// ones wait; whose key they do not find; and how many signatures the signer still gives.
 #[derive(Default)]
 pub(crate) struct Stops {
     on: AtomicBool,
+    signs: parking_lot::Mutex<Option<u64>>,
     hidden: parking_lot::Mutex<Option<Name>>,
 }
 
@@ -907,9 +908,25 @@ impl Stops {
         *self.hidden.lock() = person;
     }
 
+    /// The signer answers `n` more asks and refuses each after them; `None`: it answers all.
+    pub(crate) fn sign_only(&self, n: Option<u64>) {
+        *self.signs.lock() = n;
+    }
+
     async fn stop(&self) {
         if self.on.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
+        }
+    }
+
+    fn may_sign(&self) -> Result<(), Refused> {
+        match &mut *self.signs.lock() {
+            Some(0) => Err(crate::refusal::local("the agent is locked")),
+            Some(n) => {
+                *n -= 1;
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 }
@@ -929,6 +946,7 @@ impl PacketSigner for Stopping<LocalSigner<Ed25519Signer>> {
     ) -> BoxFuture<'a, Result<Bytes, Refused>> {
         Box::pin(async move {
             self.stops.stop().await;
+            self.stops.may_sign()?;
             self.inner.sign(data).await
         })
     }
@@ -938,6 +956,7 @@ impl PacketSigner for Stopping<LocalSigner<Ed25519Signer>> {
     ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
         Box::pin(async move {
             self.stops.stop().await;
+            self.stops.may_sign()?;
             self.inner.sign_many(data).await
         })
     }
