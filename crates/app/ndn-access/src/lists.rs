@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use ndn_object::{Draft, KIND_ACL, KIND_KEY, ObjectRoot, Oid, Value, VersionName};
 use ndn_packet::{Name, NameComponent};
-use ndn_policy::{CutBound, Fetching, PolicyBody, PolicyId, Removal, Verdict};
+use ndn_policy::{CutBound, Fetching, FromPos, PolicyBody, PolicyId, Readmit, Removal, Verdict};
 use ndn_refusal::{NextStep, Refused};
 use ndn_security::{ContentKey, PersonEncKey, RecipientKey, reader_tag_for};
 use ndn_signer::OpenedKey;
@@ -68,7 +68,23 @@ pub struct Readers {
     pub agreed: Vec<Reader>,
     /// Added by only some of them: for the person to confirm (never counted as readers).
     pub confirm: Vec<Reader>,
+    /// Named by some current list, and in neither of the others: dropped by one of them, or
+    /// added further back than its last step.
+    pub elsewhere: Vec<Reader>,
 }
+
+/// Whom [`Access::admit`] lets in, and as what.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    pub person: Name,
+    /// A writer; else a reader, which only a collection with a list has.
+    pub write: bool,
+    /// The removals of them it may lift, by `rid`: no other.
+    pub readmit: Vec<[u8; 16]>,
+}
+
+/// What a person let in is offered of what was written before (`A_FROM`): what stands now.
+const ADMIT_FROM: From = From::Current;
 
 /// One reader's packet to write: the person, its tag and key.
 struct Packet {
@@ -446,6 +462,244 @@ impl Access {
         Ok(LetGo::Listed(changed))
     }
 
+    /// The mirror of [`let_go`](Self::let_go): the version of `p` that lists `a`'s person, as a
+    /// writer or a reader, signed only if one it builds on doesn't list them yet or gives them
+    /// no packet for the key they have now. So it may be called again and again.
+    ///
+    /// Heads the owner's devices made apart become one by it, as long as each side changed the
+    /// list once since a list both had ([`mergeable`](Self::mergeable)): whom either added stays,
+    /// whom either dropped stays out. A deeper split is a person's to settle (`RetryLater` 65).
+    ///
+    /// Whom a head's removal names comes back only if [`Admission::readmit`] names every such
+    /// removal (else `AskOwner` 69), and from above everything of theirs known here. Before
+    /// anything is signed: on hold `RetryLater` 70, nothing to build on 68, their key or a list
+    /// not held here 67, a reader of a collection without a list `FixRequest` 66.
+    pub async fn admit(&self, p: &PolicyId, a: &Admission) -> Result<VersionName, Refused> {
+        self.owner_only(p)?;
+        let _turn = self.turn.lock().await;
+        self.no_hold(p).await?;
+        let base = self.base(p).await?;
+        let plain = base.iter().all(|(_, b)| b.acl.is_none());
+        if plain && !a.write {
+            return Err(refusal::no_readers_here(&p.pid));
+        }
+        if self.is_in(&base, a).await?
+            && let Some((v, _)) = base.first()
+        {
+            return Ok(v.clone());
+        }
+        let (_, merged) = self.policy.merge_base(p).await?;
+        for (_, b) in self.heads(p).await? {
+            for e in standing(&b, &a.person) {
+                if !a.readmit.contains(&e.rid) {
+                    return Err(refusal::was_let_go(&a.person));
+                }
+                // Only a version that carries the removal can lift it.
+                if !(merged.removes.iter()).any(|x| x.person == e.person && x.rid == e.rid) {
+                    return Err(refusal::removal_not_mergeable(&a.person, &p.pid));
+                }
+            }
+        }
+        // What the policy change would be refused for is known before a list is signed.
+        let mut body = merged;
+        self.let_in(p, a, &mut body)?;
+        PolicyBody::decode(&body.encode(), p)?;
+        if plain {
+            let claim = self.claim(&p.pid).await?;
+            return self.policy.change(&claim, p, body).await;
+        }
+        let mut readers = self.kept_readers(p, &base).await?;
+        let removed = self.policy.removed(p).await?;
+        readers.retain(|r| r.person == a.person || !removed.contains(&r.person));
+        if !readers.iter().any(|r| r.person == a.person) {
+            readers.push(Reader {
+                person: a.person.clone(),
+                from: ADMIT_FROM,
+            });
+        }
+        match self.keys.current(&a.person).await {
+            KeyAnswer::Key(_) => {}
+            KeyAnswer::Unproven(want) => return Err(refusal::not_held(&want)),
+            KeyAnswer::Refused(e) => return Err(refusal::no_key_yet(&a.person, &e.why)),
+        }
+        let own = self.own_current().await?;
+        let parents = self.open_heads_lists(&base).await?;
+        let edit = |b: &mut PolicyBody| self.let_in(p, a, b);
+        let changed = self
+            .change_with(p, &base, &readers, own, parents, None, edit)
+            .await?;
+        // Their key changed while the list was made: the next call goes on.
+        match changed.pending.into_iter().find(|(x, _)| *x == a.person) {
+            Some((_, e)) => Err(e),
+            None => Ok(changed.policy),
+        }
+    }
+
+    /// Whether every version of `base` lets `a`'s person in as `a` says: none removes them, each
+    /// lists them as a writer if they are to be one, and all name one list that names them and
+    /// gives a packet for the key they have now, or none names a list.
+    async fn is_in(
+        &self,
+        base: &[(VersionName, PolicyBody)],
+        a: &Admission,
+    ) -> Result<bool, Refused> {
+        let lets = |b: &PolicyBody| {
+            standing(b, &a.person).next().is_none() && (!a.write || b.writers.contains(&a.person))
+        };
+        if !base.iter().all(|(_, b)| lets(b)) {
+            return Ok(false);
+        }
+        let list = match Access::acls(base).as_slice() {
+            [None] => return Ok(true),
+            [Some(l)] => ListName::parse(l)?,
+            _ => return Ok(false),
+        };
+        // What doesn't open here is looked at again where a list is to be made.
+        let Ok(Got::Yes((_, _, rl))) = self.open_list(&list, |_| refusal::grant_missing("")).await
+        else {
+            return Ok(false);
+        };
+        let KeyAnswer::Key(k) = self.keys.current(&a.person).await else {
+            return Ok(false);
+        };
+        let tag = reader_tag_for(rl.t.expose(), &k.public)?;
+        Ok(rl.readers.iter().any(|e| e.person == a.person)
+            && !self.objects.store().held(&list.key_prefix(&tag)).is_empty())
+    }
+
+    /// Let `a`'s person into `b`: every standing removal of them is lifted, for each stream of
+    /// theirs held here or named by its cut from one above the highest position in either. A
+    /// stream left out would be lifted from 1, and with it what they wrote while they were
+    /// out. A removal lifted already keeps its `FROM`: raised, it would refuse for good what
+    /// they wrote since.
+    fn let_in(&self, p: &PolicyId, a: &Admission, b: &mut PolicyBody) -> Result<(), Refused> {
+        let lift: Vec<Removal> = standing(b, &a.person).cloned().collect();
+        if !lift.is_empty() {
+            let held: BTreeMap<_, u64> = (self.policy.positions(p, &a.person).into_iter())
+                .map(|(s, at)| ((s.key_digest, s.lane), at))
+                .collect();
+            for e in lift {
+                if !a.readmit.contains(&e.rid) {
+                    return Err(refusal::was_let_go(&a.person));
+                }
+                let mut top = held.clone();
+                for c in &e.cuts {
+                    let at = top.entry((c.stream.key_digest, c.stream.lane)).or_default();
+                    *at = c.runs.iter().map(|(_, to)| *to).fold(*at, u64::max);
+                }
+                let from = (top.into_iter())
+                    .map(|((key_digest, lane), at)| FromPos {
+                        key_digest,
+                        lane,
+                        wseq: at + 1,
+                    })
+                    .collect();
+                b.readmits.push(Readmit {
+                    person: e.person,
+                    rid: e.rid,
+                    from,
+                });
+            }
+            b.readmits
+                .sort_by(|x, y| (&x.person, x.rid).cmp(&(&y.person, y.rid)));
+        }
+        if a.write && !b.writers.contains(&a.person) {
+            b.writers.push(a.person.clone());
+            b.writers.sort();
+        }
+        Ok(())
+    }
+
+    /// Whether [`admit`](Self::admit) could make one list of those the heads of `p` name: else
+    /// `RetryLater` 65 for a split a person must settle with `change_list`
+    /// ([`readers`](Self::readers) shows whom), 67 for a list still to be fetched, 68 when no
+    /// version may be merged yet.
+    pub async fn mergeable(&self, p: &PolicyId) -> Result<(), Refused> {
+        let base = self.base(p).await?;
+        if base.iter().any(|(_, b)| b.acl.is_some()) {
+            self.kept_readers(p, &base).await?;
+        }
+        Ok(())
+    }
+
+    /// The readers a new list over those `base` names keeps without asking anyone. One list, the
+    /// others being what it was made from: its own. Several: each must have been made from the
+    /// same ones, so that whom each side added and dropped can be read off exactly; then those
+    /// all name, and those one added.
+    async fn kept_readers(
+        &self,
+        p: &PolicyId,
+        base: &[(VersionName, PolicyBody)],
+    ) -> Result<Vec<Reader>, Refused> {
+        let split = |why: &str| {
+            let own = p.owner == *self.person();
+            Err(refusal::lists_disagree(
+                format_args!("the policy {}: {why}", p.pid),
+                own,
+            ))
+        };
+        let acls = Access::acls(base);
+        if acls.contains(&None) {
+            return split("one of its heads names a list and another none");
+        }
+        let mut made: Vec<(Name, BTreeSet<Name>)> = Vec::new();
+        for a in acls.into_iter().flatten() {
+            let Some(env) = self.envelope_of(&a)? else {
+                return Err(refusal::not_held(&[a]));
+            };
+            made.push((a, env.parents.into_iter().collect()));
+        }
+        let tops: Vec<&(Name, BTreeSet<Name>)> = (made.iter())
+            .filter(|(a, _)| !made.iter().any(|(_, from)| from.contains(a)))
+            .collect();
+        if tops.iter().any(|(_, from)| *from != tops[0].1) {
+            return split("its heads name lists that were not made from the same one");
+        }
+        let mut sets = Vec::with_capacity(tops.len());
+        let mut added = BTreeSet::new();
+        for (a, _) in &tops {
+            self.opened(a).await?;
+            match self
+                .list_readers(&ListName::parse(a)?, |_| refusal::grant_missing(""))
+                .await?
+            {
+                Got::Yes((set, add)) => {
+                    sets.push(set);
+                    added.extend(add);
+                }
+                Got::Want(want) => return Err(refusal::not_held(&want)),
+            }
+        }
+        if tops.len() > 1 {
+            for from in &tops[0].1 {
+                let emptied = self.opened(from).await?.readers.is_empty();
+                let older = self
+                    .envelope_of(from)?
+                    .is_some_and(|e| !e.parents.is_empty());
+                // A list of nobody made from others stands for them: whom one side added again
+                // and whom the other dropped look alike.
+                if emptied && older {
+                    return split("its heads name lists made from one that names nobody");
+                }
+            }
+        }
+        let r = intersect(&sets, &added);
+        Ok([r.agreed, r.confirm].concat())
+    }
+
+    /// The reader list of the list version `a`, or `RetryLater` 67.
+    async fn opened(&self, a: &Name) -> Result<ReaderList, Refused> {
+        let none = |_: &[[u8; 16]]| refusal::not_opened(a, "no key packet of this person is held");
+        match self.open_list(&ListName::parse(a)?, none).await {
+            Ok(Got::Yes((_, _, rl))) => Ok(rl),
+            Ok(Got::Want(want)) => Err(refusal::not_held(&want)),
+            Err(e) if matches!(e.reason.next(), NextStep::RetryLater | NextStep::FixLocal) => {
+                Err(e)
+            }
+            Err(e) => Err(refusal::not_opened(a, &e.why)),
+        }
+    }
+
     /// Whom every list the heads of `p` name lists, and whom any of them or of `base`'s lists,
     /// both without those a head removes and none lifted; the readers of a list that does not
     /// open here are not known, so they are nobody.
@@ -751,10 +1005,10 @@ impl Access {
             [Some(a)] => a.clone(),
             [None] | [] => return Err(refusal::no_list(format_args!("{}", p.pid))),
             _ => {
-                return Err(refusal::lists_disagree(format_args!(
-                    "the heads of {} name different lists",
-                    p.pid
-                )));
+                return Err(refusal::lists_disagree(
+                    format_args!("the heads of {} name different lists", p.pid),
+                    true,
+                ));
             }
         };
         let pv = heads[0].0.clone();
@@ -844,10 +1098,10 @@ impl Access {
         })
     }
 
-    /// L5: the intersection of the readers every current list names, and additions only
-    /// some name (to confirm): a reader one list adds over its own `O_PARENT` lists. A
-    /// reader a concurrent change removed is in neither. A list this device cannot open is
-    /// an error (fail closed).
+    /// L5: the intersection of the readers every current list names; additions only some name
+    /// (to confirm): a reader one list adds over its own `O_PARENT` lists; and everybody else
+    /// some list names, whom a concurrent change dropped, or who was added further back. A list
+    /// this device cannot open is an error (fail closed).
     pub async fn readers(&self, p: &PolicyId) -> Result<Readers, Refused> {
         self.readers_of(&self.heads(p).await?).await
     }
@@ -1035,7 +1289,12 @@ impl Access {
     }
 }
 
-/// L5's intersection, and the additions (`added`) not in it, to confirm.
+/// The removals of `person` that `b` carries and does not lift.
+fn standing<'a>(b: &'a PolicyBody, person: &'a Name) -> impl Iterator<Item = &'a Removal> {
+    (b.removes.iter()).filter(move |e| e.person == *person && !b.lifts(e))
+}
+
+/// L5's intersection, the additions (`added`) not in it, to confirm, and everybody else.
 pub(crate) fn intersect(sets: &[BTreeMap<Name, From>], added: &BTreeSet<Name>) -> Readers {
     let Some(first) = sets.first() else {
         return Readers::default();
@@ -1055,12 +1314,16 @@ pub(crate) fn intersect(sets: &[BTreeMap<Name, From>], added: &BTreeSet<Name>) -
             });
         }
     }
-    let confirm = all
+    let (confirm, elsewhere) = all
         .into_iter()
-        .filter(|(p, _)| added.contains(p) && !agreed.iter().any(|r| &r.person == p))
+        .filter(|(p, _)| !sets.iter().all(|s| s.contains_key(p)))
         .map(|(person, from)| Reader { person, from })
-        .collect();
-    Readers { agreed, confirm }
+        .partition(|r| added.contains(&r.person));
+    Readers {
+        agreed,
+        confirm,
+        elsewhere,
+    }
 }
 
 /// A key packet draft at `/<O>/32=key/<lid>/<A vd>/<B>`.

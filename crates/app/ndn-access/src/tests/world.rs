@@ -668,6 +668,11 @@ impl Dev {
         h[0].clone()
     }
 
+    /// The first of the in-force heads of `p`.
+    pub(crate) async fn head_of(&self, p: &PolicyId) -> VersionName {
+        self.policy.policy_heads(p).await.unwrap()[0].clone()
+    }
+
     /// The `P_ACL`s the in-force heads of `p` name.
     pub(crate) async fn acls(&self, p: &PolicyId) -> Vec<Option<Name>> {
         let mut out = Vec::new();

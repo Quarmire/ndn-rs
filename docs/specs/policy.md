@@ -463,6 +463,11 @@ impl Policy {
     pub async fn members(&self, p) -> Result<Members, Refused>;
     pub async fn removed(&self, p) -> Result<BTreeSet<Name>, Refused>;  // members' `removed`, also during a hold
     pub fn signers(&self, p) -> Vec<Signer>;  // of its held versions, each key once
+    // Whether `name` is the full name of a version of `p` held or kept as a tombstone, or of a piece of its value, with or
+    // without an implicit digest: a few lookups in the index, no store read, no walk. False for a prefix, for another
+    // policy's, and for what the store has and this layer never took.
+    pub fn is_of(&self, p, name: &Name) -> bool;
+    pub fn positions(&self, p, person: &Name) -> BTreeMap<StreamKey, u64>;  // their streams held here, the highest position of each
     pub fn copies(&self, name: &Name) -> Vec<[u8; 32]>;  // those taken here, by implicit digest
     pub async fn removal_cut(&self, p, person, bound: CutBound) -> Result<RemovalCut, Refused>;
     pub async fn revocation_cut(&self, key, bound: RecordBound) -> Result<Vec<Cut>, Refused>;
@@ -493,7 +498,8 @@ guest or a node. `Trust::certified_until(signer)` is `stands`' look at the certi
 `Trust::marked(digest)` reads the durable
 suspect mark's own digests (`SuspectMarks::suspected_digest`), so a restart keeps it. Records
 (`records`, local, never served) live under
-`/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone), `vset` (the
+`/localhost/ndn-policy/<kind>/<Name TLV>`: `idx` (each held version or tombstone; one written
+before it told a value in pieces is completed from its envelope at the next open), `vset` (the
 verified-Name set), `tomb` (a tombstone counted against its (`O`, key, kind) cap; listed ones are
 not), `chain` (the per-stream chain index), `held` (a hold ended), `flag` and
 `tainted` (the root report), `done` (a `ratify` run done for a policy), `cursor` (the
@@ -590,6 +596,6 @@ Unit tests in `src/tests/` (wire pw1–pw2, judge pj1–pj8, authority pa1–pa8
 sticky removal ps1–ps4, cuts pk1–pk5, sources rv1–rv6, heads ph1–ph7 with proptest under fixed
 seeds; stage 4's pw3, pj9, pj10, pa58, pa59 in `sealed.rs`; stage 5's pa62–pa65 in
 `revoked.rs`, pc1–pc5 and pc7 in `changes.rs`, pc6 and pc8 in `lapse.rs`, pc9 (what waits, wakes
-and is kept at the edges of both) in `review.rs`; stage 6's pc10–pc12 in `standing.rs`) and the
-frozen corpus c1 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2, ndf_6/ndf_7 halves) is stage 3
-commit 7.
+and is kept at the edges of both) in `review.rs`; stage 6's pc10–pc12 in `standing.rs`, jp1 in
+`is_of.rs`) and the frozen corpus c1 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2,
+ndf_6/ndf_7 halves) is stage 3 commit 7.

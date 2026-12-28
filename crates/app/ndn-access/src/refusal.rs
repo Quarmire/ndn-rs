@@ -113,12 +113,65 @@ pub(crate) fn few_proofs(why: impl std::fmt::Display) -> Refused {
     )
 }
 
-/// `RetryLater` 65: the in-force heads name different lists (`seal`).
-pub(crate) fn lists_disagree(why: impl std::fmt::Display) -> Refused {
+/// `RetryLater` 65: the in-force heads name different lists. `own`: this device is one of the
+/// owner's, whose person can settle it.
+pub(crate) fn lists_disagree(why: impl std::fmt::Display, own: bool) -> Refused {
+    let what = if own {
+        "your devices changed the list in different ways; merge them with change_list (readers \
+         says who is in everywhere, and who only here or there)"
+    } else {
+        "the owner's devices disagree on the list; wait for their merge"
+    };
+    refused(NextStep::RetryLater, 65, format!("{why}; {what}"))
+}
+
+/// `FixRequest` 66: a reader of a collection without a list.
+pub(crate) fn no_readers_here(pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        66,
+        format!(
+            "the policy {pid} has no access list: anyone may read, and nobody can be let in to \
+             read only; let them in as a writer, or give the collection a list first"
+        ),
+    )
+}
+
+/// `RetryLater` 67: the list version `a` is not readable here (yet).
+pub(crate) fn not_opened(a: &ndn_packet::Name, why: &str) -> Refused {
     refused(
         NextStep::RetryLater,
-        65,
-        format!("{why}; the owner's devices disagree on the list; wait for their merge"),
+        67,
+        format!(
+            "the list {a} does not open here ({why}), so nobody can tell whom each side added and \
+             dropped; fetch it and its key packets, or do this on a device that reads it"
+        ),
+    )
+}
+
+/// `RetryLater` 67: no key to wrap a list's key to.
+pub(crate) fn no_key_yet(person: &ndn_packet::Name, why: &str) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        67,
+        format!(
+            "{person}'s encryption key can't be used ({why}), so they would be let in and read \
+             nothing; fetch their current trust context and key certificate, then try again"
+        ),
+    )
+}
+
+/// `RetryLater` 68: a head that removes `person` may not be merged yet, and beside it nothing
+/// lifts what it says.
+pub(crate) fn removal_not_mergeable(person: &ndn_packet::Name, pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        68,
+        format!(
+            "a version of the policy {pid} that let {person} go may not be merged yet, as it \
+             arrived after the owner's trust context was last fetched; fetch it fresh, tell \
+             Policy::refreshed, then try again"
+        ),
     )
 }
 

@@ -155,25 +155,25 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-signer` `OpenedKey::open` | `FixRequest` 67 | `seal-tampered`: the sealed value does not open (ndn-access's number, passed through) |
 | `ndn-access` | `FixRequest` 64 | `unwrap-not-key-packet`: not a key packet (U0) |
 | `ndn-access` | `FixRequest` 65 | a key packet and its list version of different owners or policies (U3) |
-| `ndn-access` | `FixRequest` 66 | a malformed `ACL`, `A_READERS`, `WRAPPED` or `HELD`, or a bound broken |
+| `ndn-access` | `FixRequest` 66 | a malformed `ACL`, `A_READERS`, `WRAPPED` or `HELD`, or a bound broken; `admit` of a reader to a collection without a list |
 | `ndn-access` | `FixRequest` 67 | `seal-tampered` |
 | `ndn-access` | `FixRequest` 69 | `forget` not allowed (a head's payload, inline, non-data kind, or not `Heads`) |
 | `ndn-access` | `FixRequest` 70 | `reversion` without a rotated key ("rotate first") |
 | `ndn-access` | `FixRequest` 71 | RK6's readmission (`readmits`) would not fit one trust-context version: too many `pol`/`acl` versions signed by the lost key; nothing signed |
 | `ndn-access` | `Upgrade` 64 | an unknown critical field in `ACL` |
 | `ndn-access` | `RetryLater` 64 | not enough fresh hold proofs |
-| `ndn-access` | `RetryLater` 65 | the in-force heads name different lists (`seal`) |
+| `ndn-access` | `RetryLater` 65 | the in-force heads name different lists (`seal`), in a way only a person can merge (`admit`, `mergeable`): the owner's devices are told to merge with `change_list`, others to wait |
 | `ndn-access` | `RetryLater` 66 | the list is stale (`seal`) |
 | `ndn-access` | `RetryLater` 67 | something the call needs is not held yet (a reader's context or key certificate, the policy), or a reader's context not refreshed within `REFRESH`; a pending reader's reason |
-| `ndn-access` | `RetryLater` 68 | no version of the policy may be merged yet: refresh first (`change_list`) |
+| `ndn-access` | `RetryLater` 68 | no version of the policy may be merged yet, or not the one whose removal `admit` is to lift: refresh first |
 | `ndn-access` | `RetryLater` 69 | `let_go` would lose versions of the person not judged or not held yet: fetch them, or have the owner agree by name |
-| `ndn-access` | `RetryLater` 70 | a call that gives a key (`create_list`, `change_list`, `let_go`, `wrap_pending`, `reversion`) while the policy is on hold |
+| `ndn-access` | `RetryLater` 70 | a call that gives a key (`create_list`, `change_list`, `let_go`, `admit`, `wrap_pending`, `reversion`) while the policy is on hold |
 | `ndn-access` | `AskOwner` 64 | `seal-not-a-reader` |
 | `ndn-access` | `AskOwner` 65 | a list change by a device whose person is not the policy's owner |
 | `ndn-access` | `AskOwner` 66 | no access list (`seal`) |
 | `ndn-access` | `AskOwner` 67 | `confirm`: a reader only some merged lists carry (L5, RK5) |
 | `ndn-access` | `AskOwner` 68 | a listed reader whose recorded key is empty or no longer current; `change_list` lists them again (L3) |
-| `ndn-access` | `AskOwner` 69 | a reader who was let go: lift the removal (readmit them) before listing them |
+| `ndn-access` | `AskOwner` 69 | a reader who was let go: lift the removal (readmit them) before listing them; `admit` without leave to lift it |
 | `ndn-access` | `RetryLater` 2, `UseOtherDevice` 1 | ndn-security's `enc-grant-missing` (L1, L2) and a history list version no key here opens (L4) |
 | `ndn-access` | `FixLocal` 64 | this device failed: its random source, its own store, or it holds no context of its own person |
 | `ndn-notice` | `FixRequest` 96 | a malformed `NOTICE` or notice Name, or a bound broken |

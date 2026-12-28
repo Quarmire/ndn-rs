@@ -130,11 +130,14 @@ impl Access {
                 )));
             }
             _ => {
-                return Err(refusal::lists_disagree(format_args!(
-                    "the in-force heads of {} and {} do not all name one list",
-                    p.pid,
-                    pv.name()
-                )));
+                return Err(refusal::lists_disagree(
+                    format_args!(
+                        "the in-force heads of {} and {} do not all name one list",
+                        p.pid,
+                        pv.name()
+                    ),
+                    p.owner == *self.person(),
+                ));
             }
         };
         let list = ListName::parse(&a)?;

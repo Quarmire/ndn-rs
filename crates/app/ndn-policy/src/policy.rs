@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_object::{
     Draft, KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Objects, Oid, VERSION_DIGEST,
-    Value, VersionName, envelope,
+    Value, VersionName, envelope, pieces_base,
 };
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
@@ -211,6 +211,8 @@ pub(crate) struct Ver {
     /// A data-kind version's `ACL_REF` (sealed; `None`: plain), or a `pol` version's
     /// `P_ACL`, kept in its tombstone (J1 reads it).
     pub acl: Option<Name>,
+    /// SHA-256 of its value when that is in pieces, which their names carry.
+    pub payload: Option<[u8; 32]>,
     /// Step 2 as last re-run, and the trust generation it ran at.
     pub auth: Authentic,
     pub auth_gen: u64,
@@ -278,6 +280,7 @@ impl Ver {
             at,
             body,
             acl,
+            payload: env.blob.map(|(_, digest)| digest),
             auth: Authentic::Passed,
             auth_gen: 0,
             step2: None,
@@ -311,6 +314,7 @@ impl Ver {
         if let Some(a) = &self.acl {
             w = w.name(12, a);
         }
+        w = w.bytes(13, self.payload.as_ref().map_or(&[], |d| &d[..]));
         w = stream_w(w, 8, &self.stream);
         w = signer_w(w, &self.signer);
         for (i, s) in &self.copies {
@@ -327,7 +331,8 @@ impl Ver {
         .finish()
     }
 
-    fn from_record(name: &Name, v: &Bytes) -> Result<Ver, Refused> {
+    /// The version `v` records, and whether it says if the value is in pieces.
+    fn from_record(name: &Name, v: &Bytes) -> Result<(Ver, bool), Refused> {
         let r = R::of(v, name)?;
         let bad = || refusal::local(format_args!("the index record of {name} is damaged"));
         let vn = VersionName::parse(r.name(1).ok_or_else(bad)?).map_err(|_| bad())?;
@@ -341,7 +346,7 @@ impl Ver {
             Some(3) => Body::Unread,
             _ => return Err(bad()),
         };
-        Ok(Ver {
+        let ver = Ver {
             kind: r.u64(2).ok_or_else(bad)?,
             parents: r.names(3),
             policy: r.name(4),
@@ -363,11 +368,13 @@ impl Ver {
                 .collect(),
             body,
             acl: r.name(12),
+            payload: r.d32(13),
             v: vn,
             auth: Authentic::Passed,
             auth_gen: 0,
             step2: None,
-        })
+        };
+        Ok((ver, r.one(13).is_some()))
     }
 }
 
@@ -534,6 +541,8 @@ pub(crate) struct State {
     pub lists: HashMap<PolicyId, BTreeMap<[u8; 32], PolKey>>,
     /// Per list version, the held key packets naming it by `<A vd>` (A4's references).
     pub packets: HashMap<Name, BTreeSet<Name>>,
+    /// Per policy and base of piece names, how many versions have their value there.
+    pub pieces: HashMap<(PolicyId, Name), usize>,
     pub auth: HashMap<PolicyId, Auth>,
     pub cache: HashMap<Name, Cached>,
     pub chain: HashMap<Name, BTreeSet<[u8; 32]>>,
@@ -698,7 +707,13 @@ impl Policy {
         };
         let ds = &*records;
         for (name, v) in scan(ds, "idx")? {
-            let ver = Ver::from_record(&name, &v)?;
+            let (mut ver, knows) = Ver::from_record(&name, &v)?;
+            // A record that doesn't say is completed from the envelope, once.
+            if !knows && let Ok(wire) = objects.store().fetch(&name) {
+                let env = wire.and_then(|w| envelope(&w).ok());
+                ver.payload = env.and_then(|e| e.blob).map(|(_, digest)| digest);
+                ds.insert(key("idx", Some(&name)), ver.record());
+            }
             st.at = st.at.max(ver.at);
             index(&mut st, ver);
         }
@@ -2709,6 +2724,33 @@ impl Policy {
             .collect()
     }
 
+    /// Whether `name` is the full name of a version of `p` held or kept as a tombstone here, or
+    /// of a piece of its value, with or without an implicit digest at its end. Never for a
+    /// prefix of one, nor for a packet the store has and this layer never took. A few lookups
+    /// in memory, however many versions there are.
+    pub fn is_of(&self, p: &PolicyId, name: &Name) -> bool {
+        let name = bare(name);
+        let st = self.st();
+        if let Some(v) = st.vers.get(&name) {
+            return v.policy_id().as_ref() == Some(p);
+        }
+        base_of_piece(&name).is_some_and(|base| st.pieces.contains_key(&(p.clone(), base)))
+    }
+
+    /// Per stream of `person`'s versions under `p`, the highest position held here, whether they
+    /// count or not.
+    pub fn positions(&self, p: &PolicyId, person: &Name) -> BTreeMap<StreamKey, u64> {
+        let st = self.st();
+        let mut out = BTreeMap::new();
+        for v in (st.members.get(p).into_iter().flatten()).filter_map(|n| st.vers.get(n)) {
+            if v.signer.person == *person && v.v.writer() == *person {
+                let top: &mut u64 = out.entry(v.stream.clone()).or_default();
+                *top = (*top).max(v.wseq);
+            }
+        }
+        out
+    }
+
     /// Who signed the held versions of `p`, each key once, removed and revoked ones included.
     pub fn signers(&self, p: &PolicyId) -> Vec<Signer> {
         (self.st().signers.get(p).into_iter().flatten())
@@ -3650,9 +3692,11 @@ pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
     if let Some(old) = st.vers.remove(&name) {
         pol_key(st, &old, false);
         list_key(st, &old, false);
+        piece_key(st, &old, false);
     }
     pol_key(st, &v, true);
     list_key(st, &v, true);
+    piece_key(st, &v, true);
     st.vers.insert(name, v);
     unverified
 }
@@ -3761,6 +3805,34 @@ fn list_key(st: &mut State, v: &Ver, add: bool) {
             st.packets.remove(&a);
         }
     }
+}
+
+/// Count `v`, whose value is in pieces, into (or out of) those of its policy at their base.
+fn piece_key(st: &mut State, v: &Ver, add: bool) {
+    let (Some(digest), Some(p)) = (&v.payload, v.policy_id()) else {
+        return;
+    };
+    let at = (p, pieces_base(&v.v.object_prefix(), digest));
+    if add {
+        *st.pieces.entry(at).or_default() += 1;
+    } else if let Some(n) = st.pieces.get_mut(&at) {
+        *n -= 1;
+        if *n == 0 {
+            st.pieces.remove(&at);
+        }
+    }
+}
+
+/// The base of the piece name `n` (`…/seg=<i>` or `…/32=manifest/seg=<k>`), as
+/// [`pieces_base`] makes it, if it is one.
+fn base_of_piece(n: &Name) -> Option<Name> {
+    let (last, c) = n.components().split_last()?;
+    let node = |c: &NameComponent| c.typ == tlv_type::KEYWORD && c.value.as_ref() == b"manifest";
+    let c = match c.split_last() {
+        Some((x, base)) if node(x) => base,
+        _ => c,
+    };
+    (last.typ == tlv_type::SEGMENT).then(|| Name::from_components(c.iter().cloned()))
 }
 
 /// Count `v` into (or out of) its policy's signers and, a `pol` version, per-key index.
@@ -3925,6 +3997,7 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
     }
     pol_key(st, &v, false);
     list_key(st, &v, false);
+    piece_key(st, &v, false);
     for q in &v.parents {
         if let Some(c) = st.children.get_mut(q) {
             c.remove(name);

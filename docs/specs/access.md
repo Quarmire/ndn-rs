@@ -82,7 +82,7 @@ own lane per policy from the `Objects`' ledger, signs versions through `Objects`
 and `HELD` answers and proof asks through `signer`. It never holds a person private key:
 tags for others come from `t`, and every CK it reuses comes from its `KeyOpener`.
 
-**One at a time.** `create_list`, `change_list`, `let_go`, `wrap_pending`, `reissue` and
+**One at a time.** `create_list`, `change_list`, `let_go`, `admit`, `wrap_pending`, `reissue` and
 `reversion` take turns on one device: each reads who was let go and who may read, and signs
 later, so a removal that finished in between would be followed by a list or a key packet for the
 person let go. A change the host signs itself (`Policy::change`, `ratify`) takes no turn: it makes
@@ -112,10 +112,12 @@ none while one of these calls runs.
   every earlier held version of the list. ≤ 4,096 per call, the rest in `history_pending`. An
   earlier version this device cannot open is named in `pending` with `UseOtherDevice` 1.
 - **L5 `readers(p)`**: the intersection of the reader lists of every `P_ACL` the heads name
-  (`Readers.agreed`; a concurrent removal is never undone) and the additions only some carry
-  (`Readers.confirm`, never counted as readers). `agreed(p)` is the first part as names, memoised as
-  HP1 says and empty while a list doesn't open here; whom `Policy::removed` names is its caller's
-  to leave out.
+  (`Readers.agreed`; a concurrent removal is never undone); the additions only some carry
+  (`Readers.confirm`, never counted as readers): whom a list names over the ones it was made from,
+  so its last step alone; and everybody else some list names (`Readers.elsewhere`): dropped by one
+  side, or added further back. The three together are whom a person chooses from to settle a split.
+  `agreed(p)` is the first part as names, memoised as HP1 says and empty while a list doesn't open
+  here; whom `Policy::removed` names is its caller's to leave out.
 - **L6 `serve_prefixes()`**: `/<O>/32=key/<lid>` and `/<O>/32=acl/<lid>` of each list of each
   policy this person owns or writes under; none for one it only reads, since a device that
   answers for a list shows that its person reads it.
@@ -142,6 +144,38 @@ none while one of these calls runs.
   change carries the removal alone (`LetGo::Plain`), with no list version, no key packet and no
   need for `O`'s encryption key. If only some name one, it stays sealed (`LetGo::Listed`). RK5
   passes a plain collection by.
+- **`admit(p, { person, write, readmit })`**, `let_go`'s mirror: the policy version that lists
+  the person, with a list version when the collection is sealed. In this order, everything that can
+  refuse before anything is signed:
+  1. `O` only (`AskOwner` 65); not on hold (`RetryLater` 70); built on `Policy::merge_base`
+     (`RetryLater` 68 when nothing may be merged). A reader (`write` false) of a collection without
+     a list is `FixRequest` 66: the policy has no place to say it.
+  2. *In already*, judged over the versions it would build on: none removes the person, each lists
+     them as a writer if `write`, and all name one list that names them and holds a packet for the
+     key they have **now**, or none names a list. Then the first of these is the answer and nothing
+     is signed: every call may be repeated. A head that may not be merged yet is left out here, as
+     signing again wouldn't change it.
+  3. *Let go:* a removal of them that any head leaves standing, mergeable or not, and whose `rid`
+     `readmit` doesn't name is `AskOwner` 69: so a leave to come back lifts only the removals
+     that stood when it was given. One it names, in a head that may not be merged yet, is
+     `RetryLater` 68, since only a version that carries a removal lifts it. Each other one gets a
+     `P_READMIT` with a `FROM` for **every** stream of theirs held here (`Policy::positions`) or
+     named by its cut, one above the highest position in either: a stream left out would be
+     lifted from 1, and with it what they wrote on a fresh lane while they were out. A removal the
+     merged body lifts already keeps its `FROM`.
+  4. *The list.* Of the lists these versions name, those another was made from fall away. One
+     left: its readers. Several: each must have been made in one step from the same ones
+     (`O_PARENT`), as only a list's last step tells whom it added. Else `RetryLater` 65: a
+     person merges with `change_list`. The same goes for a version that names a list beside one
+     that names none, and for lists made from one that names nobody but was itself made from
+     others. The lists they were
+     made from must be held and open here (`RetryLater` 67). Then the readers are L5's `agreed` and
+     `confirm`: whom either side added stays, whom either dropped stays out. The person is added
+     with `A_FROM` = current, whom any head removes is taken out, and the person's current key
+     must resolve (`RetryLater` 67). Then as `change_list`, the policy version last.
+
+  What it signs replaces all it was built on by one, so it never signs twice over the same heads.
+  `mergeable(p)` says beforehand whether step 4 could: 65, 67 or 68 as `admit` would answer.
 - **No key is given while the policy is on hold** ([policy.md](policy.md) §6): a removal the
   revoked device made is out of force until the checkpoint that restates it is here, so nobody
   can tell whom it let go. `create_list`, `change_list`, `let_go`, `wrap_pending` and RK5 answer
@@ -258,14 +292,15 @@ envelopes, inline values and `pol`/`acl`/`key`/`cap` versions stay (D4.9).
 ## 9. Reasons (64–95 of each class)
 
 `FixRequest` 64 not a key packet; 65 key packet and list of different owners or policies; 66
-malformed access wire or a bound broken; 67 `seal-tampered`; 69 `forget` not allowed; 70
-`reversion` without a rotated key; 71 RK6's readmission too large. `Upgrade` 64 unknown
+malformed access wire or a bound broken, or a reader let into a collection without a list; 67
+`seal-tampered`; 69 `forget` not allowed; 70 `reversion` without a rotated key; 71 RK6's readmission too large. `Upgrade` 64 unknown
 critical `ACL` field. `RetryLater` 64 too few fresh proofs; 65 heads name different lists; 66
 stale list; 67 not held yet (or a reader not refreshed); 68 nothing may be merged yet
 ([policy.md](policy.md) A2): a change of a list goes below a head that may not be merged, and
 names what that one was made from; 69 `let_go` would lose versions the owner didn't agree to.
 `AskOwner` 64 `seal-not-a-reader`; 65 not the owner; 66 no list; 67 confirm; 68 recorded key
 not current; 69 the reader was let go: lift the removal first. `FixLocal` 64 this device failed.
+`RetryLater` 65 tells the owner's devices to merge with `change_list`, and anyone else to wait.
 Passed through: ndn-security's `enc-*`,
 `unwrap-*` (`AskOwner` 8, `FixRequest` 14, 15, `RetryLater` 2, `UseOtherDevice` 1) and M4's
 refusals ([next-step.md](next-step.md) §6).

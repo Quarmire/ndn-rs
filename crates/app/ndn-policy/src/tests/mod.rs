@@ -20,6 +20,7 @@ mod changes;
 mod checkpoint;
 mod cut;
 mod heads;
+mod is_of;
 mod judge;
 mod lapse;
 mod review;

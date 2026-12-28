@@ -393,11 +393,12 @@ impl Access {
                 .collect();
             if todo.is_empty() || now.len() >= last {
                 let why = |h: &Name| {
-                    refusal::lists_disagree(format_args!(
+                    let what = format_args!(
                         "the head {h} of {} could not be merged and names another list than {}",
                         p.pid,
                         a.name()
-                    ))
+                    );
+                    refusal::lists_disagree(what, true)
                 };
                 first
                     .pending
