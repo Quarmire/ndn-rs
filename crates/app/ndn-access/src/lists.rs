@@ -618,7 +618,7 @@ impl Access {
                     .map(|((key_digest, lane), at)| FromPos {
                         key_digest,
                         lane,
-                        wseq: at + 1,
+                        wseq: at.saturating_add(1),
                     })
                     .collect();
                 b.readmits.push(Readmit {

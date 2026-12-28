@@ -92,9 +92,7 @@ if one of them, or the merged body, leaves a removal of a listed reader standing
 directly with `Policy`, at any time: `create`, `ratify`, and a `change` that keeps `P_ACL`, lifts
 no removal and removes nobody. It removes with `let_go`, lets back with `admit`, and changes
 lists here: a removal it signs itself while the policy version of such a call is at the signer is
-seen by nobody. The turn is one for every collection of the device and has no time limit: a
-signer or opener that never answers holds up all these calls until the caller drops the one that
-waits.
+seen by nobody.
 
 **A signature that fails** or is dropped locks nothing. The positions reserved for it stay open in
 the ledger, which has room for 4 per claim ([object.md](object.md)): the claim is released before
@@ -337,6 +335,12 @@ refusals ([next-step.md](next-step.md) §6).
   (forward-only); `History` gives a new reader every earlier CK; the escrow kit opens everything
   sealed to the person; every reader can name its co-readers (R4e). Bounded by a new CK per list
   version, RK5, L7 and stage 7's rotation on a revoked `read`.
+- **One turn, no time limit** (§4): a signer or opener that never answers holds up `let_go` and
+  every other of these calls, in every collection of the device, until its caller drops the call
+  that waits. `admit` keeps the turn while it judges the collection's held versions.
+- **A list no policy names**: a call stopped before its policy version leaves a list and its
+  packets. Whoever it was to let in can open it and read whom it names, but no value: nobody
+  seals under it.
 - **Key-packet serving**: any holder serves what it holds; list versions and packets show the
   list, the owner and the reader count, never who reads; a holder may serve forged packets,
   refused at U1/U2 at the cost of a fetch.

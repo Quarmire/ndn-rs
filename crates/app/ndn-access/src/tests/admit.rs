@@ -289,6 +289,38 @@ async fn ja2_who_was_let_go_comes_back_only_by_the_removals_named() {
     assert_eq!(the_list(&laptop, &q).await.1, w.all(&["bob", "carol"]));
 }
 
+/// A removal that keeps a stream to its very end can be lifted.
+#[tokio::test]
+async fn ja2_a_cut_that_ends_at_the_last_number_there_is() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let bob = w.ns("bob");
+    let (p, _) = laptop.create("photos", &[]).await;
+    let (_, mut body) = laptop.policy.merge_base(&p).await.unwrap();
+    body.removes.push(ndn_policy::Removal {
+        person: bob.clone(),
+        rid: [7; 16],
+        cuts: vec![ndn_policy::Cut {
+            stream: StreamKey {
+                key_digest: [9; 32],
+                pid: p.pid.clone(),
+                lane: 0,
+            },
+            runs: vec![(1, u64::MAX)],
+            tips: Vec::new(),
+        }],
+    });
+    let claim = laptop.claim(&p.pid).await;
+    laptop.policy.change(&claim, &p, body).await.unwrap();
+    let a = Admission {
+        readmit: vec![[7; 16]],
+        ..writer(&bob)
+    };
+    let v = let_in(&laptop.access, &p, &a).await.unwrap();
+    let body = laptop.policy.body(&v).await.unwrap();
+    assert_eq!(body.readmits[0].from[0].wseq, u64::MAX);
+}
+
 /// The laptop and the tablet of Alice with `photos`, whose list names `first`.
 pub(super) async fn two_devices(w: &World, first: &[&str]) -> (Dev, Dev, PolicyId, Name) {
     let laptop = w.device("alice", "laptop").await;
