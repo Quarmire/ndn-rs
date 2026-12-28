@@ -354,9 +354,9 @@ impl Inner {
             let i = Arc::clone(self);
             rt::spawn(async move { i.run_look(p, look).await });
         }
-        while let Some((p, person, d, what)) = self.next_owed() {
+        while let Some((p, person, d, (what, news))) = self.next_owed() {
             let i = Arc::clone(self);
-            rt::spawn(async move { i.run_owed(p, person, d, what).await });
+            rt::spawn(async move { i.run_owed(p, person, d, what, news).await });
         }
     }
 
@@ -901,8 +901,9 @@ impl Group {
 }
 
 impl Inner {
-    /// The next owed name to ask for: persons in turn, and a person's devices in turn.
-    fn next_owed(&self) -> Option<(PolicyId, Name, Name, Owe)> {
+    /// The next owed name to ask for, and whether for the first time: persons in turn, and a
+    /// person's devices in turn.
+    fn next_owed(&self) -> Option<(PolicyId, Name, Name, (Owe, bool))> {
         let mut st = self.st.lock();
         let st = &mut *st;
         if st.asks.owed >= OWED_MAX {
@@ -944,10 +945,10 @@ impl Inner {
         Some((p, person, d, what))
     }
 
-    async fn run_owed(self: Arc<Self>, p: PolicyId, person: Name, d: Name, what: Owe) {
+    async fn run_owed(self: Arc<Self>, p: PolicyId, person: Name, d: Name, what: Owe, news: bool) {
         let round = match &what {
             Owe::Notice(seq, digest) => self.fetch_notice(&p, &d, *seq, *digest).await,
-            Owe::Version(name) => self.fetch_version(&p, &person, &d, name).await,
+            Owe::Version(name) => self.fetch_version(&p, &person, &d, name, news).await,
             Owe::Value(name) => self.fetch_value(&p, name).await,
             Owe::Cert(key) => self.fetch_certificate(&p, &person, key).await,
         };
@@ -1018,13 +1019,15 @@ impl Inner {
         Round::Again
     }
 
-    /// Fetch the version `name`: a full name of `announcer`'s notice, or a version's own Name.
+    /// Fetch the version `name`: a full name of `announcer`'s notice, or a version's own Name;
+    /// `news`: it wasn't asked for before.
     async fn fetch_version(
         &self,
         p: &PolicyId,
         person: &Name,
         announcer: &Name,
         name: &Name,
+        news: bool,
     ) -> Round {
         let (at, digest) = match version_of(name) {
             Some((v, d)) => (v.name().clone(), Some(d)),
@@ -1048,7 +1051,7 @@ impl Inner {
         for (turn, source) in (self.sources_for(p, from, name).into_iter()).enumerate() {
             let got = match &source {
                 // Who gave the notice may still be fetching what it names.
-                Some(h) if turn == 0 && digest.is_some() => {
+                Some(h) if news && turn == 0 && digest.is_some() => {
                     self.copy_of_news(p, h, &at, digest).await
                 }
                 _ => self.brought(p, &source, &at, digest).await,

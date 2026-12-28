@@ -112,12 +112,12 @@ impl Queue {
         !self.ready.is_empty()
     }
 
-    /// The next thing to ask for.
-    pub(crate) fn start(&mut self) -> Option<Owe> {
+    /// The next thing to ask for, and whether it is for the first time.
+    pub(crate) fn start(&mut self) -> Option<(Owe, bool)> {
         let ((_, what), ()) = self.ready.pop_first()?;
         let i = self.items.get_mut(&what)?;
         i.state = Where::Asking;
-        Some(what)
+        Some((what, i.tries == 0))
     }
 
     /// `what` was asked for and is still owed. Only of the ask in flight: one owed anew since

@@ -424,6 +424,41 @@ async fn nf14_a_copy_is_asked_again_soon() {
     assert!((5..=9).contains(&more), "{more} asks in 16 s");
 }
 
+/// A version nobody has is asked for a few times in its first round only: later it is no news,
+/// and whoever passed its notice on has done nothing to be asked more.
+#[tokio::test(start_paused = true)]
+async fn nf14_an_absent_version_is_asked_once_a_round() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    follows(&c, &p, &pv).await;
+    until("she knows the laptop", LONG, async || {
+        c.notices.devices(&p).contains(&o.device())
+    })
+    .await;
+    w.hub.lose(&n("/bob"));
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    let gone = absent(&w.pp.bob, 0..1);
+    let wire = bob.write(gone.clone());
+    let at = Notice::name_of(&w.pp.bob.device(), &gid_of(&p), 1);
+    w.hub.lie(&o.device(), &at, wire);
+    w.hub.clear();
+    bob.tell();
+    secs(90).await;
+    let asked = c.asked();
+    let of = |from: Option<Name>| {
+        let of_it = asked.iter().filter(|a| a.name == gone[0] && a.of == from);
+        of_it.count()
+    };
+    let (rounds, giver) = (of(None), of(Some(o.device())));
+    assert!(rounds >= 3, "{rounds}");
+    // The round under way may have asked the giver already, and the name not yet.
+    assert!(
+        (4..=rounds + 4).contains(&giver),
+        "{giver} in {rounds} rounds"
+    );
+}
+
 /// A device tells what it has when a path to the group comes up, and so hears what it missed
 /// at once; however often one comes and goes, once a second at most.
 #[tokio::test(start_paused = true)]

@@ -108,7 +108,7 @@ TLV ‖ `pid`'s Name TLV)[..16].
   Everybody hears of a notice at once, so who is asked for a copy may still be fetching it, and
   says nothing: while nothing was looked for in vain, that copy is asked for again after 0.25,
   0.75 and 1.75 s, the first ask staying open. So is a version a notice names, of the device that
-  gave the notice. The look ends with the copy or with what the names bring, whichever is accepted
+  gave the notice, in its first round of sources only. The look ends with the copy or with what the names bring, whichever is accepted
   first.
   Devices not vouched for share 4 looks per group, the one not looked at for longest first.
 - **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
