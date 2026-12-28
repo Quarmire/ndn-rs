@@ -78,6 +78,9 @@ pub struct RevocationPlan {
     /// the cut manifest's packets, which the root publishes with the
     /// version.
     pub cut: Option<CutFile>,
+    /// When the owner says the keys were lost (ms since the Unix epoch): what the cut of a
+    /// device key without a time of its own says. `None`: the moment signing began.
+    pub lost: Option<u64>,
 }
 
 /// A cut file given with a revocation, and when the owner says the key was
@@ -182,6 +185,7 @@ pub fn plan_revocation(
             .and_then(|()| given.file.check_manifest())
             .map_err(RevocationError::Refused)?;
     }
+    let lost = cut.as_ref().map(|c| c.lost);
     let cut = cut.map(GivenCut::into_signed_file);
     let cuts: Vec<RevocationCut> = cut.iter().map(|f| f.cut.clone()).collect();
     check_cuts(&root.context, &adding, &cuts).map_err(RevocationError::Refused)?;
@@ -190,6 +194,7 @@ pub fn plan_revocation(
         keys,
         adding,
         cut,
+        lost,
     })
 }
 

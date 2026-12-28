@@ -622,6 +622,75 @@ async fn a_revocation_with_a_tip_cut_signs_without_a_manifest() {
     );
 }
 
+/// lt1: a version that newly revokes a device key says when the key was lost, though no cut was
+/// given and no certificate of the key is held: what the person said, else the moment signing
+/// began. The cut it says it in accepts nothing. Ending keys says it too.
+#[tokio::test]
+async fn lt1_a_revoked_device_key_says_when_it_was_lost() {
+    let (_dir, pib) = two_roots().await;
+    let secrets = Secrets::new(b"unused");
+    let cut_of = |key: &Name| {
+        let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
+        held.revocation_cut(key).cloned().unwrap()
+    };
+
+    let phone = n("/a/member/phone/KEY/k");
+    let mut planned = revoke::plan(&pib, None, &phone, None, None).unwrap();
+    planned.lost = Some(1_234);
+    let none = end_keys::Ending::none();
+    revoke::revoke(planned, &phone, none, &pib, &Device::NotRunning, &secrets)
+        .await
+        .unwrap();
+    let cut = cut_of(&phone);
+    assert_eq!(cut.lost_at(), Some(1_234));
+    assert!(cut.names_nothing());
+    assert_eq!(cut.key_digest(), None);
+
+    let tablet = n("/a/member/tablet/KEY/k");
+    let ending = desk_ending(&pib, now_ms());
+    let desk = ending.keys()[0].0.key.clone();
+    let before = now_ms();
+    let planned = revoke::plan(&pib, None, &tablet, None, None).unwrap();
+    revoke::revoke(
+        planned,
+        &tablet,
+        ending,
+        &pib,
+        &Device::NotRunning,
+        &secrets,
+    )
+    .await
+    .unwrap();
+    for key in [&tablet, &desk] {
+        let at = cut_of(key).lost_at().unwrap();
+        assert!((before..=now_ms()).contains(&at), "{key}: {at}");
+    }
+    assert_eq!(cut_of(&phone).lost_at(), Some(1_234), "carried on");
+}
+
+/// lt1: `end-keys` says when each key it ends was lost.
+#[tokio::test]
+async fn lt1_an_ended_key_says_when_it_was_lost() {
+    let (_dir, pib) = two_roots().await;
+    let secrets = Secrets::new(b"unused");
+    let ending = desk_ending(&pib, now_ms());
+    let desk = ending.keys()[0].0.key.clone();
+    let pibf = FilePib::open(&pib, None).unwrap();
+    let plan = end_keys::EndPlan {
+        root: ndn_cert::root_device(&pibf, Some(&n("/a")), "test").unwrap(),
+        ending,
+        without_cut: Vec::new(),
+    };
+    let before = now_ms();
+    end_keys::end(plan, &pib, &Device::NotRunning, &secrets)
+        .await
+        .unwrap();
+    let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
+    let cut = held.revocation_cut(&desk).unwrap();
+    assert!((before..=now_ms()).contains(&cut.lost_at().unwrap()));
+    assert_eq!(cut.tips().len(), 1, "what the cut accepts stays");
+}
+
 /// R29: `revoke --lost "2026-12-02 14:00"` on a namespace from
 /// `root::init` signs that loss time into the key's cut. After a restart
 /// (a participant rebuilt from the same PIB), the held context's cut names
@@ -1100,6 +1169,7 @@ async fn a_recovery_is_refused_only_where_the_namespace_root_is_held() {
         old_root: OldRoot::Destroyed,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
+        lost: None,
         from: recover::RecoverFrom::Held,
         from_held: false,
         root: RootStoreChoice::File,

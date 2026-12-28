@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::{
-    ApprovalPolicy, BumpError, EncRotation, KeysToEnd, NewRootStore, OldRoot, PersistedNamespace,
-    RecoveryError, RecoveryPlan, RecoverySeed, RootStore, add_recovery_anchor,
+    ApprovalPolicy, BumpError, EncRotation, KeysToEnd, LostKeys, NewRootStore, OldRoot,
+    PersistedNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RootStore, add_recovery_anchor,
     bump_context_readmitting, bump_context_revoking, bump_context_schema, device_log_of,
     init_namespace_in_pib, namespace_schema, read_stored_context, recertify_cut_keys,
     recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_version,
@@ -179,6 +179,9 @@ async fn revoke_with(root_dev: &RootDevice, held: &Data, key: &Name, cut: &Revoc
     .data
 }
 
+/// When the keys a recovery revokes were lost.
+const LOST_AT: u64 = 1_700_000_000_000;
+
 /// A recovery plan installing `new_root`, keeping no other kit.
 fn recovery_plan<'a>(
     new_root: &'a Certificate,
@@ -191,6 +194,7 @@ fn recovery_plan<'a>(
         old_root,
         kept_kits: &[],
         cuts,
+        lost_at: LOST_AT,
         at: None,
     }
 }
@@ -605,9 +609,14 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
             .unwrap();
         for version in [&next.context, &after.context] {
             assert_eq!(version.revocation_cut(&phone()), Some(&cut), "{old_root}");
+            // As given, and saying when the key was lost.
+            let mut signed = cuts.first().cloned();
+            if let Some(cut) = &mut signed {
+                cut.set_lost_at(LOST_AT);
+            }
             assert_eq!(
                 version.revocation_cut(&admin_key),
-                cuts.first(),
+                signed.as_ref(),
                 "{old_root}"
             );
             assert!(
@@ -712,7 +721,7 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         "spare",
         OldRoot::Compromised,
         &[],
-        &[],
+        LostKeys::at(LOST_AT),
         &NewRootStore::File,
         None,
         None,

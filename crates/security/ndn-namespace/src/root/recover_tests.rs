@@ -145,6 +145,21 @@ impl Line {
         self.versions.push(next.data);
     }
 
+    /// The next version, recording `<ns>/admin/desk/KEY/d` as a key of the root device; that key.
+    async fn record_root_device(&mut self) -> Name {
+        let key: Name = format!("{}/admin/desk/KEY/d", self.ns).parse().unwrap();
+        let held = open(self.versions.last().unwrap());
+        let version = held.version() + 1;
+        let next = held
+            .with_key_role(ndn_security::KeyRole::ROOT_DEVICE, key.clone())
+            .with_version(version)
+            .sign_into_data_async(self.genesis.as_ref())
+            .await
+            .unwrap();
+        self.versions.push(next);
+        key
+    }
+
     /// The next version, without the kit.
     async fn remove_kit(&mut self) {
         let next = ndn_cert::remove_recovery_anchor(
@@ -275,18 +290,27 @@ const WRITTEN: u64 = 1_765_000_000;
 /// to be walked to an anchor), a version of `line` (its self-certifying
 /// namespace taken from its genesis).
 async fn validates(line: &Line, ctx: SignedTrustContext, laptop: &Laptop) -> bool {
+    walks(line, ctx, laptop, true).await
+}
+
+/// [`validates`], the laptop's certificate known only when `held`; by the walk for links and by
+/// the one for kept data, which must agree.
+async fn walks(line: &Line, ctx: SignedTrustContext, laptop: &Laptop, held: bool) -> bool {
     let keyring = Arc::new(Keyring::new());
     let genesis = ndn_security::self_certifying::Genesis::open_stored(&line.versions[0])
         .await
         .unwrap();
     keyring.adopt_genesis(&genesis, Arc::new(ctx)).unwrap();
     let certs = Arc::new(ndn_security::CertCache::new());
-    certs.insert_unverified(laptop.cert.clone());
+    if held {
+        certs.insert_unverified(laptop.cert.clone());
+    }
     let validator = ndn_security::Validator::with_keyring(keyring, certs, None, 8);
-    matches!(
-        validator.validate_chain_cached(&laptop.data).await.0,
-        ndn_security::ValidationResult::Valid(_)
-    )
+    let valid = |r| matches!(r, ndn_security::ValidationResult::Valid(_));
+    let kept = valid(validator.validate_durable_cached(&laptop.data).await.0);
+    let live = valid(validator.validate_chain_cached(&laptop.data).await.0);
+    assert_eq!(kept, live);
+    live
 }
 
 fn open(data: &Data) -> SignedTrustContext {
@@ -503,6 +527,7 @@ fn request(pib: &Path, kit: KitSpec, namespace: Option<Name>, from: RecoverFrom)
         old_root: OldRoot::Compromised,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
+        lost: None,
         from,
         from_held: false,
         root: RootStoreChoice::File,
@@ -607,6 +632,106 @@ async fn recover_into_empty_pib_from_hub() {
             .is_some()
     );
     device.stop().await;
+}
+
+/// lt1, lt3: a recovery says when the old root device's key was lost, though this computer
+/// holds no certificate of it: from the network onto an empty computer, from the kit's own
+/// copy, and from what this device holds; as the person said, else the moment it began. Nobody
+/// is asked to certify that key again, for its cut accepts nothing, and the version after the
+/// recovery's carries the cut on.
+#[tokio::test]
+async fn lt1_lt3_a_recovery_says_when_the_old_root_device_was_lost() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum At {
+        Network,
+        Kit,
+        Held,
+    }
+    for (at, lost) in [
+        (At::Network, None),
+        (At::Network, Some(1_234)),
+        (At::Kit, None),
+        (At::Kit, Some(1_234)),
+        (At::Held, None),
+        (At::Held, Some(1_234)),
+    ] {
+        let mut line = Line::new(4).await;
+        let desk = line.record_root_device().await;
+        let (other, b) = dirs();
+        let (kit, from, hub) = match at {
+            At::Network => {
+                line.keep_in(other.path(), 5);
+                (KitSpec::Words, via_hub(), Some(other.path()))
+            }
+            At::Kit => {
+                let kit = KitSpec::File(line.kit_file(other.path(), 5));
+                (kit, else_kit(Some(5)), None)
+            }
+            At::Held => (KitSpec::Words, RecoverFrom::Held, None),
+        };
+        let device = Device::new(b.path(), hub).await;
+        if at == At::Held {
+            let Reach::Running(session) = device.reach().await.unwrap() else {
+                panic!("the device runs");
+            };
+            let adoption = Adoption::Lineage {
+                namespace: &line.ns,
+                lineage: &ndn_cert::kit_lineage(&line.versions),
+            };
+            session.adopt(&adoption).await.unwrap();
+        }
+        let mut asked = request(b.path(), kit, Some(line.ns.clone()), from);
+        asked.lost = lost;
+        asked.from_held = at == At::Held;
+        asked.recertify = Recertify::Ask(Box::new(|cuts| panic!("asked about {cuts:?}")));
+        let now = || super::enc::now_ms();
+        let before = now();
+        let done = recover(asked, &device, &secrets(&line))
+            .await
+            .unwrap_or_else(|e| panic!("{at:?}: {:?}", e.refusal));
+        for ctx in [
+            &done.recovered.version.bump.context,
+            &done.recovered.root_version.context,
+        ] {
+            assert!(ctx.is_revoked(&desk));
+            let cut = ctx.revocation_cut(&desk).unwrap();
+            assert!(cut.names_nothing());
+            match (lost, cut.lost_at().unwrap()) {
+                (Some(said), signed) => assert_eq!(signed, said),
+                (None, signed) => assert!((before..=now()).contains(&signed)),
+            }
+        }
+        device.stop().await;
+    }
+}
+
+/// lt2: a cut that says only when its key was lost accepts nothing the key signed, whether or
+/// not the cut names the public key, and whether or not the reader holds the certificate.
+#[tokio::test]
+async fn lt2_a_cut_with_only_a_time_accepts_nothing() {
+    let line = Line::new(3).await;
+    let (key, laptop) = line.laptop_key().await;
+    assert!(validates(&line, open(&line.versions[2]), &laptop).await);
+    let digest = ndn_security::public_key_digest(&laptop.cert.public_key);
+    for digest in [None, Some(digest)] {
+        let cuts = ndn_cert::with_loss_times(
+            &open(&line.versions[2]),
+            std::slice::from_ref(&key),
+            Vec::new(),
+            u64::MAX,
+            |_| digest,
+        );
+        let [cut] = &cuts[..] else {
+            panic!("{cuts:?}");
+        };
+        assert_eq!(cut.key_digest(), digest.as_ref());
+        for held in [true, false] {
+            let ctx = open(&line.versions[2])
+                .with_revocation(key.clone())
+                .with_revocation_cut(cut.clone());
+            assert!(!walks(&line, ctx, &laptop, held).await, "{held}");
+        }
+    }
 }
 
 /// Review F1 (R52): the device adopted the namespace from the network but

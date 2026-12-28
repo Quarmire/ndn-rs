@@ -201,7 +201,7 @@ pub(crate) fn store_manifest(
 /// stored; an ending key or cut the held version refuses), the secret's and
 /// `root-not-unlocked`, `version-not-taken` (nothing changed) and
 /// `hand-over-unknown` (params `keys`, `name`, `ended` when keys were
-/// ended, and with a cut `lost`, the loss time signed into it in RFC 3339:
+/// ended, and when the owner gave one `lost`, the loss time signed in RFC 3339:
 /// asking again once the device is idle, with exactly that `--lost`,
 /// settles it).
 pub async fn revoke(
@@ -217,12 +217,13 @@ pub async fn revoke(
         keys,
         adding,
         cut,
+        lost,
     } = planned;
     if adding.is_empty() {
         return Err(nothing_to_revoke(root.context.version()));
     }
     let mut params = vec![("name", name.to_string())];
-    if let Some(ms) = cut.as_ref().and_then(|c| c.cut.lost_at()) {
+    if let Some(ms) = lost {
         params.push(("lost", format_when(ms)));
     }
     // The revocation's own cut decides its key; a key it names without
@@ -231,7 +232,7 @@ pub async fn revoke(
     let (bump, handed_over, enc) = sign_revoking(
         &root,
         &keys,
-        cut.as_ref(),
+        (cut.as_ref(), lost),
         &ending,
         VersionChange::Revoke { name: name.clone() },
         params,
@@ -269,7 +270,9 @@ pub(super) type Target<'a> = (&'a Path, &'a dyn RunningDevice, &'a dyn SecretSou
 
 /// The one way a version of `root` revokes keys: `keys` (with `cut`, the
 /// cut of one of them) and `ending` ([`super::end_keys::prepare`]) in ONE
-/// version, signed after the running device is checked, every manifest is
+/// version, each device key's cut saying when it was lost (`lost`, else the
+/// moment this began; [`ndn_cert::with_loss_times`]), signed after the running device is checked,
+/// every manifest is
 /// stored and the person encryption key's rotation is made
 /// ([`super::enc::rotation_for`]), by the root unlocked for `change`; the
 /// rotation's packets kept for publishing, then handed over
@@ -280,13 +283,14 @@ pub(super) type Target<'a> = (&'a Path, &'a dyn RunningDevice, &'a dyn SecretSou
 pub(super) async fn sign_revoking(
     root: &RootDevice,
     keys: &[Name],
-    cut: Option<&CutFile>,
+    (cut, lost): (Option<&CutFile>, Option<u64>),
     ending: &Ending,
     change: VersionChange,
     params: Vec<(&'static str, String)>,
     (pib_dir, device, secrets): Target<'_>,
 ) -> Result<(ContextBump, HandedOver, Option<super::enc::EncRotated>), RootError> {
     let held_version = root.context.version();
+    let lost_at = lost.unwrap_or_else(super::enc::now_ms);
     check_device(device, pib_dir).await?;
     if let Some(cut) = cut {
         store_manifest(pib_dir, root.context.namespace(), cut)?;
@@ -296,6 +300,10 @@ pub(super) async fn sign_revoking(
     revoking.extend(to_end.keys);
     let mut cuts: Vec<_> = cut.iter().map(|c| c.cut.clone()).collect();
     cuts.extend(to_end.cuts);
+    let record = super::end_keys::ca_record(pib_dir, root.context.namespace())?;
+    let cuts = ndn_cert::with_loss_times(&root.context, &revoking, cuts, lost_at, |key| {
+        record.key_digest(key)
+    });
     let pib = super::root_pib(pib_dir, root)?;
     let rotation = super::enc::rotation_for(&pib, &root.context, &revoking).await?;
     let signer = unlock_root(&root.store, secrets, change, ending).await?;

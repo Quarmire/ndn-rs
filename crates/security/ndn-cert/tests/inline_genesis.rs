@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::{
-    AdoptError, AnchorLink, CaExchange, CertError, NewRootStore, OldRoot, RecoverySeed,
+    AdoptError, AnchorLink, CaExchange, CertError, LostKeys, NewRootStore, OldRoot, RecoverySeed,
     add_recovery_anchor, adopt_anchor_link, adopt_introduced, anchor_fingerprint, confirm_lineage,
     rdr_metadata_name, recover_namespace_in_pib, recovery_anchor,
 };
@@ -88,7 +88,7 @@ impl Line {
             "phone",
             OldRoot::Compromised,
             &[],
-            &[],
+            LostKeys::at(1),
             &NewRootStore::File,
             None,
             None,

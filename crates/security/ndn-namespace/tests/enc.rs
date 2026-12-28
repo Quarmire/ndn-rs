@@ -2139,6 +2139,7 @@ fn recover_request(
         old_root,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
+        lost: None,
         from: RecoverFrom::Held,
         from_held: true,
         root: RootStoreChoice::File,

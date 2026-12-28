@@ -342,6 +342,7 @@ async fn a_recovery_signs_at_the_version_asked() {
         old_root: OldRoot::Compromised,
         kept_kits: &[],
         cuts: &[],
+        lost_at: 1,
         at,
     };
     let kit = bob.seed.signer(&n("/home/bob"));

@@ -82,7 +82,7 @@ use std::path::{Path, PathBuf};
 
 use ndn_cert::report::code;
 use ndn_cert::{
-    CutFile, CutKeyCertificates, FileKit, GivenCut, KitAloneMark, NewRootStore, OldRoot,
+    CutFile, CutKeyCertificates, FileKit, GivenCut, KitAloneMark, LostKeys, NewRootStore, OldRoot,
     RecoveredNamespace, RootStore, anchor_fingerprint, kit_anchor, read_stored_context,
     recertify_cut_keys_in_pib, recover_namespace_in_pib,
 };
@@ -186,6 +186,10 @@ pub struct RecoverRequest {
     /// [`ndn_cert::CutFile::check_manifest`]; `cut-refused` otherwise). None
     /// from the kit's own copy.
     pub cuts: Vec<GivenCut>,
+    /// When the person says the old root device was lost (ms since the Unix epoch), signed for
+    /// each device key `N+1` newly revokes whose cut says no time
+    /// ([`ndn_cert::with_loss_times`]). `None`: the moment the recovery began.
+    pub lost: Option<u64>,
     /// Where the newest version comes from.
     pub from: RecoverFrom,
     /// Nothing answers: the person vouches for the held version, that no
@@ -393,6 +397,7 @@ pub async fn recover(
         old_root,
         kept_kits,
         cuts,
+        lost,
         from,
         from_held,
         root: root_choice,
@@ -401,6 +406,7 @@ pub async fn recover(
         key_store,
         without_escrow,
     } = request;
+    let lost_at = lost.unwrap_or_else(super::enc::now_ms);
     // A cut file is checked before anything is asked: bounded at or before
     // the loss time, so it cannot accept what a thief wrote after it, and
     // carrying its manifest or its tips.
@@ -521,7 +527,10 @@ pub async fn recover(
         &device_name,
         old_root,
         &kept_kits,
-        &cuts,
+        LostKeys {
+            cuts: &cuts,
+            lost_at,
+        },
         at,
         &cut_files,
         without_escrow,
@@ -581,7 +590,8 @@ pub async fn recover(
     // N+1 is taken: with the old root compromised, the keys it revokes with
     // a cut are certified again by the new CA — once the person has seen
     // the cuts carried and confirmed.
-    let cut_keys = v_cuts(&recovered);
+    let n1 = &recovered.version.bump.context;
+    let cut_keys: Vec<RevocationCut> = ndn_cert::revoked_cuts(n1).cloned().collect();
     let confirmed = old_root == OldRoot::Compromised
         && !cut_keys.is_empty()
         && match &recertify_choice {
@@ -986,7 +996,7 @@ async fn prepare(
     device_name: &str,
     old_root: OldRoot,
     kept_kits: &[Name],
-    cuts: &[RevocationCut],
+    lost: LostKeys<'_>,
     at: Option<u64>,
     cut_files: &[CutFile],
     without_escrow: bool,
@@ -1075,7 +1085,7 @@ async fn prepare(
         device_name,
         old_root,
         kept_kits,
-        cuts,
+        lost,
         &root,
         at,
         rotation.as_ref().map(|(r, _)| r),
@@ -1131,16 +1141,6 @@ pub fn dismiss_kit_line(pib_dir: &Path, namespace: &Name) -> Result<bool, RootEr
     Ok(ndn_cert::remove_kit_alone_mark(pib_dir, namespace)?)
 }
 
-/// The cuts of keys `N+1` revokes (what re-certification considers).
-fn v_cuts(recovered: &RecoveredNamespace) -> Vec<RevocationCut> {
-    let ctx = &recovered.version.bump.context;
-    ctx.revocation_cuts()
-        .iter()
-        .filter(|c| ctx.revocations().contains(c.key()))
-        .cloned()
-        .collect()
-}
-
 /// On the root device of `namespace` (else the only namespace whose root
 /// the PIB at `pib_dir` holds): certify again, with the namespace CA's key,
 /// every key the held version revokes with a cut naming its public key
@@ -1168,7 +1168,8 @@ pub async fn recertify(
 
 /// The cuts re-certification on the root device of `namespace` (else the
 /// only namespace whose root the PIB at `pib_dir` holds) considers — those
-/// of keys the held version revokes — for a host to show before it asks to
+/// of keys the held version revokes that name something
+/// ([`ndn_cert::revoked_cuts`]) — for a host to show before it asks to
 /// [`recertify`]; with the namespace.
 pub fn cut_keys(
     pib_dir: &Path,
@@ -1178,11 +1179,6 @@ pub fn cut_keys(
     let pib = super::open_pib(pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace, "keys are re-certified")?;
     let ctx = &root.context;
-    let cuts = ctx
-        .revocation_cuts()
-        .iter()
-        .filter(|c| ctx.revocations().contains(c.key()))
-        .cloned()
-        .collect();
+    let cuts = ndn_cert::revoked_cuts(ctx).cloned().collect();
     Ok((ctx.namespace().clone(), cuts))
 }

@@ -554,11 +554,16 @@ On the root device: `ndn-fwd revoke /<ns>/<role>/<dev> [--cut <file>]
    so every device that holds the version, after a restart too, can show
    when the key was said to be lost: the devices list's `revoked` state
    carries it as `lost_at` (mgmt-trust.md), the TUI's Members view reads
-   "removed in version N, lost 2 Dec 2026, 14:00 UTC". It is display data
-   only: what the key's packets are judged by is the cut, never this time.
+   "removed in version N, lost 2 Dec 2026, 14:00 UTC". Asked nothing, the
+   root signs the moment it began to revoke, for each device key the
+   version newly revokes (`revoke`, `end-keys` and `recover` alike; a key
+   without a cut gets one that only says this time). What the key's packets
+   are judged by is the cut, never this time; the data layer counts from it
+   what the key wrote in collections that a person must look at.
    `--lost` takes RFC 3339, the same to the minute (`2026-12-02 14:00`,
-   UTC), `<n> <unit> ago` or `now`. `recover --lost` signs it into each
-   cut it is given the same way.
+   UTC), `<n> <unit> ago` or `now`, with or without `--cut`.
+   `recover --lost` signs it into the cut of each device key it revokes the
+   same way.
    **Tips cut** (`ndn-heap cut <key> <file> --held-before <ms> --tips`,
    then `ndn-fwd revoke <key> --cut <file> --lost <ms>`; `CutBound.tips`,
    `Node::revocation_cut`): per log of the key the cut names one tip, the

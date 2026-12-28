@@ -1074,7 +1074,7 @@ mod tests {
             "phone",
             ndn_cert::OldRoot::Compromised,
             &[],
-            &[],
+            ndn_cert::LostKeys::at(1),
             &ndn_cert::NewRootStore::File,
             None,
             None,

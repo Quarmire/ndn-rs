@@ -642,7 +642,8 @@ pub fn revocations_to_add(
 /// (CutManifest: the digest of every entry the ranges accept). A cut of
 /// tips alone needs no manifest: a tip names the signed-region digest of
 /// one entry per log, and the ends bind what lies below it by chain
-/// ancestry. Needs no key: a caller checks a cut with it before unlocking
+/// ancestry. A cut that names nothing ([`RevocationCut::names_nothing`])
+/// needs neither: it accepts nothing. Needs no key: a caller checks a cut with it before unlocking
 /// the root ([`bump_context_revoking`] applies the same checks).
 pub fn check_cut(
     ctx: &SignedTrustContext,
@@ -664,7 +665,7 @@ pub fn check_cut(
         });
     }
     check_cut_names(ctx.namespace(), cut)?;
-    if cut.key_digest().is_none() {
+    if cut.key_digest().is_none() && !cut.names_nothing() {
         return Err(BumpError::CutWithoutKeyDigest {
             key: key.to_string(),
         });
@@ -675,6 +676,41 @@ pub fn check_cut(
         });
     }
     Ok(())
+}
+
+/// The cuts of a version after `ctx` that adds `adding` to its revocations: `cuts`, saying of
+/// every device key ([`crate::roles::parse_device_key`]) it newly revokes when it was lost
+/// ([`RevocationCut::lost_at`]). A cut that says so already keeps its time, another gets
+/// `lost_at`; a key without a cut gets one that names nothing, so accepts nothing, with the
+/// digest of its public key where `digest_of` knows it. Every reader's data layer counts the
+/// suspicion of the key's data from that time.
+pub fn with_loss_times(
+    ctx: &SignedTrustContext,
+    adding: &[Name],
+    mut cuts: Vec<RevocationCut>,
+    lost_at: u64,
+    digest_of: impl Fn(&Name) -> Option<[u8; 32]>,
+) -> Vec<RevocationCut> {
+    for key in adding {
+        if ctx.is_revoked(key) || crate::roles::parse_device_key(ctx.namespace(), key).is_none() {
+            continue;
+        }
+        let at = match cuts.iter().position(|c| c.key() == key) {
+            Some(at) => at,
+            None => {
+                let mut cut = RevocationCut::new(key.clone());
+                if let Some(digest) = digest_of(key) {
+                    cut.set_key_digest(digest);
+                }
+                cuts.push(cut);
+                cuts.len() - 1
+            }
+        };
+        if cuts[at].lost_at().is_none() {
+            cuts[at].set_lost_at(lost_at);
+        }
+    }
+    cuts
 }
 
 /// Refuse `cut` unless every name it lists (range prefixes, exact names,

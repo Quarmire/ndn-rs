@@ -85,6 +85,7 @@ pub use context_update::{
     bump_context_schema, check_cut, check_cuts, confirm_lineage, device_log_of, follow_versions,
     key_name_of, link_narrowing, open_context_update, orphan_cuts, readmissions_to_add,
     refresh_context, relay_narrowing, revocations_to_add, schema_change, split_full_name,
+    with_loss_times,
 };
 pub use cut_file::{CutFile, CutFileError};
 pub use devices::{DeviceEntry, DeviceState, DeviceStates, RevokedBy};
@@ -131,11 +132,11 @@ pub use protocol::{
 };
 pub use recovery::{
     CutKeyCertificates, DroppedCut, EscrowListing, FileKit, KitFormat, KitPublic, KitRefreshed,
-    OldRoot, RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RecoveryVersion,
-    YubikeyKit, add_recovery_anchor, kit_anchor, kit_lineage, kit_public, kit_written_date,
-    recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor,
-    recovery_key_name, recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor,
-    seal_file_kit,
+    LostKeys, OldRoot, RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed,
+    RecoveryVersion, YubikeyKit, add_recovery_anchor, kit_anchor, kit_lineage, kit_public,
+    kit_written_date, one_key_digest, recertify_cut_keys, recertify_cut_keys_in_pib,
+    recover_namespace_in_pib, recovery_anchor, recovery_key_name, recovery_version,
+    refresh_file_kit, reissue_version, remove_recovery_anchor, revoked_cuts, seal_file_kit,
 };
 pub use renewal::{
     RENEWAL_CHALLENGE, RenewalError, issuing_ca_prefix, renew_certificate, renewal_proof_message,

@@ -189,10 +189,12 @@ pub const CUT_TIP: u64 = 0x0404;
 pub const CUT_TIP_DIGEST: u64 = 0x0406;
 
 /// In [`REVOCATION_CUT`], at most one: a NonNegativeInteger, the time (ms
-/// since the Unix epoch) the owner said the revoked key was lost when the
-/// root revoked it (`revoke --lost <when>`, the loss time the cut was
-/// checked against). Display data only: no rule reads it, acceptance rests
-/// on the cut's key, ranges, tips and exact entries alone. Covered by the
+/// since the Unix epoch) the revoked key was lost: as the owner said
+/// (`revoke --lost <when>`, the loss time the cut was checked against),
+/// else when the root began to revoke it. Every version that newly revokes
+/// a device key says it. Acceptance rests on the cut's key, ranges, tips
+/// and exact entries alone; the data layer counts from this time what the
+/// key wrote that is suspect. Covered by the
 /// context's signature like every field. Non-critical (even), numbered
 /// below the trust-context block: an old node skips it.
 pub const CUT_LOST_AT: u64 = 0x040A;

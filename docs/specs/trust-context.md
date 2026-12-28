@@ -114,9 +114,9 @@ evolvability rule: a type is *critical* iff `type <= 31` or `type` is odd.
 | `0x042A` | CutRange | no | in RevocationCut | 0..n | a complete Name TLV (a prefix) + 1..n CutRun |
 | `0x042C` | CutRun | no | in CutRange | 1..n | two SequenceNumNameComponents (`0x3A`): first, last |
 | `0x042E` | CutExact | no | in RevocationCut | 0..n | a complete Name TLV whose last component is an ImplicitSha256DigestComponent |
-| `0x0430` | CutKeyDigest | no | in RevocationCut | 0..1 (REQUIRED in a new cut) | 32 octets: SHA-256 of the revoked key's public key (§3.3.12) |
+| `0x0430` | CutKeyDigest | no | in RevocationCut | 0..1 (REQUIRED in a new cut that names something) | 32 octets: SHA-256 of the revoked key's public key (§3.3.12) |
 | `0x0432` | CutManifest | no | in RevocationCut | 0..1 (REQUIRED in a new cut with a CutRange) | a complete Name TLV ending in an ImplicitSha256DigestComponent: the cut manifest's root packet (§3.3.12) |
-| `0x040A` | CutLostAt | no | in RevocationCut | 0..1 | NonNegativeInteger: when the owner said the key was lost, ms since the Unix epoch; display data only (§3.3.12) |
+| `0x040A` | CutLostAt | no | in RevocationCut | 0..1 | NonNegativeInteger: when the key was lost, ms since the Unix epoch (§3.3.12) |
 | `0x0404` | CutTip | no | in RevocationCut | 0..n (one per prefix) | a complete Name TLV (a log prefix), a SequenceNumNameComponent (the tip's seq) and a CutTipDigest (§3.3.12) |
 | `0x0406` | CutTipDigest | no | in CutTip | 1 | 32 octets: SHA-256 of the signed region of the tip's entry (§3.3.12) |
 | `0x0434` | DataRequiresCut | no | in TrustContext | 0..n | UTF-8 role name (§3.3.13) |
@@ -175,7 +175,7 @@ RevocationCut  = 0x0428 TLV-LENGTH Name [CutKeyDigest] [CutManifest] [CutLostAt]
                                                               ; Name = the revoked key
 CutKeyDigest   = 0x0430 32 32OCTET                            ; SHA-256 of the key's public key
 CutManifest    = 0x0432 TLV-LENGTH Name                       ; ends in an ImplicitSha256DigestComponent
-CutLostAt      = 0x040A TLV-LENGTH NonNegativeInteger         ; ms since the Unix epoch; display only
+CutLostAt      = 0x040A TLV-LENGTH NonNegativeInteger         ; ms since the Unix epoch
 CutRange       = 0x042A TLV-LENGTH Name 1*CutRun              ; Name = a prefix
 CutRun         = 0x042C TLV-LENGTH SequenceNumNameComponent SequenceNumNameComponent
                                                               ; first, last; first <= last
@@ -574,19 +574,24 @@ most one entry per key.
   (TLV-TYPE `0x01`, 32 octets). The manifest lists the digest of every
   packet the ranges accept ([below](#cut-manifest)). At most one.
 - **CutLostAt** (`0x040A`): a NonNegativeInteger (1, 2, 4 or 8 octets,
-  §1), the time the owner said the key was lost, in ms since the Unix
-  epoch: the loss time the root checked the cut's bound against
+  §1), the time the key was lost, in ms since the Unix epoch: as the owner
+  said, the loss time the root checked the cut's bound against
   (`revoke --lost <when>`, `recover --lost <when>`; personal-namespace.md
-  F4). Written after CutManifest, before the ranges. **Display data
-  only:** no rule of this spec reads it. What a cut accepts rests on its
+  F4), else the moment the root began to revoke it. **Every version that
+  newly revokes a device key says it**, a recovery's too: a device key
+  revoked with no cut gets one that names nothing, so accepts nothing, and
+  carries this time (with the CutKeyDigest when the root knows the key's
+  certificate; such a cut needs none). The data layer counts from it what the key
+  wrote that is suspect (policy.md RK3). Written after CutManifest, before the ranges.
+  No rule of this spec reads it: what a cut accepts rests on its
   key, key digest, manifest, ranges, exact entries and tips alone, and
   continuity (§3.3.12 rules) does not compare it. It is in the context's
   Content, so the context signature covers it like every field. A later
   version carries it with the cut, verbatim. A cut without it (every cut
   made before R29) reads as having no stated loss time. At most one. Only
   the root writes it: a cut file that carries one is refused when it is
-  read (`ndn_cert::CutFileError::LossTimeInFile`), so no path, `end-keys`
-  included, signs a loss time nobody gave.
+  read (`ndn_cert::CutFileError::LossTimeInFile`), so whoever wrote the
+  file never chooses it.
 - **CutRange** (`0x042A`): a prefix `P` (a complete `0x07` TLV) and one or
   more runs. **CutRun** (`0x042C`): two SequenceNumNameComponent TLVs
   (TLV-TYPE `0x3A`, value a NonNegativeInteger, §1), the first and the last
@@ -731,7 +736,7 @@ every cut it holds (§7.3).
    duplicates; then CutTip entries in canonical order of their prefixes,
    one per prefix, after every CutExact; NonNegativeIntegers in their
    shortest form.
-4. MUST give every new cut a CutKeyDigest, computed from the certificate
+4. MUST give every new cut that names something a CutKeyDigest, computed from the certificate
    whose public key verified the packets the cut lists, and MUST refuse to
    make the cut when those packets verify under two different public keys
    of the one key name. MUST give every new cut that has a CutRange a

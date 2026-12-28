@@ -1313,10 +1313,29 @@ pub struct RecoveryPlan<'a> {
     /// over whatever this is, except those [`RecoveryVersion::dropped_cuts`]
     /// lists.
     pub cuts: &'a [RevocationCut],
+    /// When the device keys `N+1` newly revokes were lost (ms since the Unix epoch), for the
+    /// ones whose cut says no time ([`crate::with_loss_times`]).
+    pub lost_at: u64,
     /// The version signed: `None`, `N+1`; else this one, after `N` — a
     /// recovery that jumps (recovery-kit.md §6.6), so a holder of a version
     /// between whose anchors still list the kit takes it directly.
     pub at: Option<u64>,
+}
+
+/// What a recovery says of the keys it newly revokes.
+#[derive(Debug, Clone, Copy)]
+pub struct LostKeys<'a> {
+    /// As [`RecoveryPlan::cuts`].
+    pub cuts: &'a [RevocationCut],
+    /// As [`RecoveryPlan::lost_at`].
+    pub lost_at: u64,
+}
+
+impl LostKeys<'_> {
+    /// Lost at `lost_at` (ms since the Unix epoch), nothing of theirs kept.
+    pub fn at(lost_at: u64) -> Self {
+        Self { cuts: &[], lost_at }
+    }
 }
 
 /// Version `N+1` made by a recovery key.
@@ -1479,7 +1498,8 @@ fn check_recovery_cuts(
 /// [`RecoveryPlan::kept_kits`] are removed and revoked — nothing the old
 /// root could have installed keeps the power to sign the next version —
 /// and [`RecoveryPlan::cuts`] are added beside those revocations (each the
-/// cut of a key revoked here, else refused before anything is signed).
+/// cut of a key revoked here, else refused before anything is signed), each
+/// device key's saying when it was lost ([`crate::with_loss_times`]).
 /// Schema, CA endpoints, earlier revocations and their cuts are carried
 /// over. The person encryption key is rotated by `enc` (stage 1d rule 5:
 /// `revoke` for a compromised old root, retired for a destroyed one, else
@@ -1502,6 +1522,7 @@ pub async fn recovery_version(
     let (newly, old_root_device_keys, root_device_keys_unrecorded) =
         compromised_revocations(&ctx, plan.old_root, &split);
     check_recovery_cuts(&ctx, plan.old_root, &newly, plan.cuts)?;
+    let cuts = crate::with_loss_times(&ctx, &newly, plan.cuts.to_vec(), plan.lost_at, |_| None);
     let AnchorSplit {
         old_root_keys,
         kept_kits,
@@ -1553,7 +1574,7 @@ pub async fn recovery_version(
                 }
             }
         }
-        for cut in plan.cuts {
+        for cut in &cuts {
             next = next.with_revocation_cut(cut.clone());
         }
     }
@@ -1564,7 +1585,7 @@ pub async fn recovery_version(
     // carried; its key, if revoked, is then revoked without a cut.
     let dropped_cuts = carried_cut_faults(&ctx);
     let next = next.without_revocation_cuts(|c| {
-        dropped_cuts.iter().any(|d| &d.key == c.key()) && !plan.cuts.contains(c)
+        dropped_cuts.iter().any(|d| &d.key == c.key()) && !cuts.contains(c)
     });
     let bump = finish(recovery, &ctx, next).await?;
     Ok(RecoveryVersion {
@@ -1676,13 +1697,22 @@ async fn certify_cut_keys<'a>(
     Ok(out)
 }
 
+/// The digest of the public key every one of `certs`, certificates of one key name, is for;
+/// none when there are none, or they are for different public keys.
+pub fn one_key_digest<'a>(certs: impl IntoIterator<Item = &'a Certificate>) -> Option<[u8; 32]> {
+    let mut digests = certs.into_iter().map(|c| public_key_digest(&c.public_key));
+    let first = digests.next()?;
+    digests.all(|d| d == first).then_some(first)
+}
+
 /// The cuts of `context` re-certification considers: those of keys it
-/// revokes (an orphan cut, [`crate::orphan_cuts`], is never one).
-fn revoked_cuts(context: &SignedTrustContext) -> impl Iterator<Item = &RevocationCut> {
+/// revokes (an orphan cut, [`crate::orphan_cuts`], is never one) that name
+/// something: a cut that names nothing accepts nothing to verify.
+pub fn revoked_cuts(context: &SignedTrustContext) -> impl Iterator<Item = &RevocationCut> {
     context
         .revocation_cuts()
         .iter()
-        .filter(|c| context.revocations().contains(c.key()))
+        .filter(|c| !c.names_nothing() && context.revocations().contains(c.key()))
 }
 
 /// A certificate, issued by the CA key `ca`, for every key `context`
@@ -1899,7 +1929,7 @@ fn remove_recovered(
 ///
 /// 1. the kit's key must be a recovery anchor of `N` ([`kit_anchor`]), every
 ///    kit in `kept_kits` too (with the old root compromised; see
-///    [`RecoveryPlan::kept_kits`]), each of `cuts` the cut of a key `N+1`
+///    [`RecoveryPlan::kept_kits`]), each cut of `lost` that of a key `N+1`
 ///    newly revokes ([`RecoveryPlan::cuts`]), and the PIB must hold no root
 ///    and no CA identity of the namespace (those of other namespaces may
 ///    stay) — checked before anything is written or signed;
@@ -1941,7 +1971,7 @@ pub async fn recover_namespace_in_pib(
     device: &str,
     old_root: OldRoot,
     kept_kits: &[Name],
-    cuts: &[RevocationCut],
+    lost: LostKeys<'_>,
     root: &NewRootStore,
     at: Option<u64>,
     enc: Option<&EncRotation>,
@@ -1959,7 +1989,16 @@ pub async fn recover_namespace_in_pib(
     let recovery_key = kit_anchor(&ctx, &recovery.public_key().unwrap_or_default())?;
     let split = split_anchors(&ctx, &recovery_key, old_root, kept_kits)?;
     let (newly, _, _) = compromised_revocations(&ctx, old_root, &split);
-    check_recovery_cuts(&ctx, old_root, &newly, cuts)?;
+    check_recovery_cuts(&ctx, old_root, &newly, lost.cuts)?;
+    let mut digests = Vec::new();
+    for key in &newly {
+        if let Some(digest) = one_key_digest(&pib.certs(key)?) {
+            digests.push((key, digest));
+        }
+    }
+    let cuts = crate::with_loss_times(&ctx, &newly, lost.cuts.to_vec(), lost.lost_at, |key| {
+        digests.iter().find(|(k, _)| *k == key).map(|(_, d)| *d)
+    });
     if let Some(store) = RootStore::open_for(pib, &namespace)? {
         return Err(RecoveryError::AlreadyRootDevice {
             pib: pib.root().display().to_string(),
@@ -2015,7 +2054,8 @@ pub async fn recover_namespace_in_pib(
                 new_root_device_keys: &[ca_key.clone(), device_key.clone()],
                 old_root,
                 kept_kits,
-                cuts,
+                cuts: &cuts,
+                lost_at: lost.lost_at,
                 at,
             },
             enc,

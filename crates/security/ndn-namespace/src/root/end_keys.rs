@@ -155,6 +155,12 @@ pub(super) struct CaRecord {
 }
 
 impl CaRecord {
+    /// The digest of the public key the CA certified for `key`, when it still keeps a
+    /// certificate of it.
+    pub(super) fn key_digest(&self, key: &Name) -> Option<[u8; 32]> {
+        ndn_cert::one_key_digest(self.issued.iter().filter(|c| c.key_name() == *key))
+    }
+
     /// What revokes a certificate besides `ctx`'s entries for it or its
     /// key: `ctx` revoking a key on its issuer chain, else the CA's record
     /// revoking it or any certificate of its key.
@@ -452,7 +458,7 @@ pub async fn end(
     let (bump, handed_over, enc) = sign_revoking(
         &root,
         &[],
-        None,
+        (None, None),
         &ending,
         VersionChange::EndKeys {
             namespace: namespace.clone(),
@@ -477,7 +483,8 @@ pub async fn end(
 /// `part` `ending`) unless `ending` was planned against the version `root`
 /// holds — so every check of [`plan`] holds for it — and its cuts'
 /// manifest packets (a cut that has some) are stored beside the contexts
-/// first, so the running device serves them with the version. The held
+/// first, so the running device serves them with the version. Each cut says
+/// its key was lost now ([`ndn_cert::with_loss_times`]). The held
 /// version re-checks every key and cut as it signs.
 pub(super) fn prepare(
     pib_dir: &Path,
@@ -506,6 +513,9 @@ pub(super) fn prepare(
         to_end.keys.push(key.key.clone());
         to_end.cuts.push(file.cut.clone());
     }
+    let now = super::enc::now_ms();
+    to_end.cuts =
+        ndn_cert::with_loss_times(&root.context, &to_end.keys, to_end.cuts, now, |_| None);
     Ok(to_end)
 }
 

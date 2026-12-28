@@ -1025,6 +1025,7 @@ mod tests {
             old_root: ndn_cert::OldRoot::Destroyed,
             kept_kits: &[],
             cuts: &[],
+            lost_at: 1,
             at: None,
         };
         let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)
@@ -1125,6 +1126,7 @@ mod tests {
             old_root: ndn_cert::OldRoot::Destroyed,
             kept_kits: &[],
             cuts: &[],
+            lost_at: 1,
             at: None,
         };
         let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)

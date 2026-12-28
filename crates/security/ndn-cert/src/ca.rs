@@ -1317,8 +1317,9 @@ impl CaState {
     /// `<ns>/CA`), revoke here every certificate it issued that `ctx`
     /// revokes, and record that in the store: never certified or renewed
     /// again, device name free. Certificates of a key `ctx` revokes without
-    /// a cut are no longer served; those of a key it revokes with a cut stay
-    /// served (a reader verifies the packets the cut accepts with them).
+    /// a cut, or with one that names nothing, are no longer served; those of
+    /// another key it revokes with a cut stay served (a reader verifies the
+    /// packets the cut accepts with them).
     /// Idempotent: certificates revoked already are skipped, so following
     /// the same version again changes nothing. `None` when this is not the
     /// CA of `ctx`'s namespace.
@@ -1328,7 +1329,7 @@ impl CaState {
         }
         // A cut is never withdrawn (later versions carry it), so the set
         // only grows.
-        for cut in ctx.revocation_cuts() {
+        for cut in ctx.revocation_cuts().iter().filter(|c| !c.names_nothing()) {
             self.cut_keys.insert(cut.key().to_string());
         }
         let mut followed = CaRevocation::default();

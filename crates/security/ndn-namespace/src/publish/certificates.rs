@@ -260,15 +260,17 @@ impl OwnCertificates {
 
 /// Whether a device stops serving the certificate `cert`, issued by
 /// `issuer`, once it holds `ctx`: `ctx` revokes it (its key, or the
-/// certificate itself) without a revocation cut for its key, or revokes its
-/// issuer's key (another key's). A key revoked with a cut keeps its
+/// certificate itself) without a revocation cut for its key that names
+/// something, or revokes its issuer's key (another key's). A key revoked with such a cut keeps its
 /// certificates served — they authorize only the packets the cut accepts —
 /// but never one under a revoked issuer, which authorizes nothing and, held
 /// by a peer, would hide a re-certification under a new issuer.
 fn stops_serving(ctx: &SignedTrustContext, cert: &Name, issuer: Option<&Name>) -> bool {
     let issuer_revoked = issuer
         .is_some_and(|issuer| key_name_of(issuer) != key_name_of(cert) && ctx.is_revoked(issuer));
-    issuer_revoked || (ctx.is_revoked(cert) && ctx.revocation_cut(&key_name_of(cert)).is_none())
+    let accepts = |c: &ndn_security::RevocationCut| !c.names_nothing();
+    issuer_revoked
+        || (ctx.is_revoked(cert) && !ctx.revocation_cut(&key_name_of(cert)).is_some_and(accepts))
 }
 
 /// The certificate Data the engine's key store caches for `key`: every

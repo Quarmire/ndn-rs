@@ -21,9 +21,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_cert::{
     AdoptError, AnchorLink, CaExchange, CatchUpStop, CertError, ContextRefresh, GenesisCheck,
-    GenesisKey, MAX_CATCH_UP_VERSIONS, NamespaceInitError, NamespacePolicies, NewRootStore,
-    OldRoot, PersistedNamespace, RecoveryPlan, RecoverySeed, RootStore, Unfetched, VersionSource,
-    add_recovery_anchor, adopt_anchor_link, adopt_by_name, anchor_fingerprint,
+    GenesisKey, LostKeys, MAX_CATCH_UP_VERSIONS, NamespaceInitError, NamespacePolicies,
+    NewRootStore, OldRoot, PersistedNamespace, RecoveryPlan, RecoverySeed, RootStore, Unfetched,
+    VersionSource, add_recovery_anchor, adopt_anchor_link, adopt_by_name, anchor_fingerprint,
     bump_context_revoking, follow_versions, init_namespace_in_pib_with,
     init_self_certifying_in_pib_with, load_persisted_contexts, persist_adoption, rdr_metadata_name,
     recover_namespace_in_pib, recovery_anchor, recovery_version, refresh_context, reissue_version,
@@ -451,7 +451,7 @@ async fn the_name_survives_a_recovery_after_a_compromise() {
         "phone",
         OldRoot::Compromised,
         &[],
-        &[],
+        LostKeys::at(1),
         &NewRootStore::File,
         None,
         None,
@@ -532,7 +532,7 @@ async fn an_inline_later_version_of_a_namespace_not_held_is_reached_from_its_gen
         "phone",
         OldRoot::Compromised,
         &[],
-        &[],
+        LostKeys::at(1),
         &NewRootStore::File,
         None,
         None,
@@ -601,6 +601,7 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         old_root: OldRoot::Destroyed,
         kept_kits: &[],
         cuts: &[],
+        lost_at: 1,
         at: None,
     };
     let v4 = recovery_version(&seed.signer(&ns), &v3, &plan, None)
@@ -670,7 +671,7 @@ async fn a_long_line_after_a_recovery_is_followed_whatever_its_length() {
         "phone",
         OldRoot::Compromised,
         &[],
-        &[],
+        LostKeys::at(1),
         &NewRootStore::File,
         None,
         None,

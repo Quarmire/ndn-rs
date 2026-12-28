@@ -885,15 +885,15 @@ impl RevocationCut {
         self.manifest.as_ref()
     }
 
-    /// Record when the owner said the key was lost (ms since the Unix
-    /// epoch): the loss time the root checked the cut against. Display
-    /// data only, see [`tlv::CUT_LOST_AT`]. Replaces a time set before.
+    /// Record when the key was lost (ms since the Unix epoch), see
+    /// [`tlv::CUT_LOST_AT`]. Replaces a time set before.
     pub fn set_lost_at(&mut self, ms: u64) {
         self.lost_at = Some(ms);
     }
 
-    /// When the owner said the key was lost (ms since the Unix epoch), if
-    /// the root recorded it. For display only: never decide acceptance by it.
+    /// When the key was lost (ms since the Unix epoch), as the owner said or, where they said
+    /// nothing, when the root began to revoke it. Never decide by it whether to accept a packet:
+    /// the data layer counts from it what the key wrote that a person must look at.
     pub fn lost_at(&self) -> Option<u64> {
         self.lost_at
     }
@@ -979,6 +979,12 @@ impl RevocationCut {
     /// The accepted ranges, by prefix in canonical order.
     pub fn ranges(&self) -> &[CutRange] {
         &self.ranges
+    }
+
+    /// Whether this cut names no packet at all (no range, exact entry or tip): it accepts
+    /// nothing, and says only when its key was lost.
+    pub fn names_nothing(&self) -> bool {
+        self.ranges.is_empty() && self.exact.is_empty() && self.tips.is_empty()
     }
 
     /// The exactly re-admitted Data, full names in canonical order.
