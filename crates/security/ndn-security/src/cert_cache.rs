@@ -2,6 +2,7 @@ use crate::TrustError;
 use crate::validator::now_ns;
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
+use ndn_packet::meta_info::ContentType;
 use ndn_packet::tlv_type;
 use ndn_packet::{Data, Name, SignatureType};
 use ndn_tlv::TlvReader;
@@ -25,11 +26,25 @@ pub struct Certificate {
 impl Certificate {
     /// Decode a certificate from a Data packet per NDN Certificate Format v2.
     ///
+    /// Only Data of ContentType KEY is a certificate
+    /// ([`TrustError::NotACertificate`]), as for ndn-cxx, ndnd and NDNts: a
+    /// key that signs ordinary Data for others must not certify by it,
+    /// whatever its name and Content.
+    ///
     /// `Content` body is the DER SubjectPublicKeyInfo; for Ed25519 we unwrap
     /// the 32-byte key, other algorithms get SPKI bytes through unchanged.
     /// `ValidityPeriod` lives inside `SignatureInfo` and carries 15-byte
     /// ASCII `YYYYMMDDTHHMMSS` `NotBefore` / `NotAfter` strings.
     pub fn decode(data: &Data) -> Result<Self, TrustError> {
+        let content_type = data
+            .meta_info()
+            .map_or(ContentType::Blob, |m| m.content_type);
+        if content_type != ContentType::Key {
+            return Err(TrustError::NotACertificate {
+                name: data.name.to_string(),
+                content_type: content_type.code(),
+            });
+        }
         let content = data.content().ok_or(TrustError::InvalidKey)?;
 
         let public_key: Bytes = match crate::spki::unwrap_ed25519(content) {
@@ -707,6 +722,9 @@ mod tests {
             w.write_tlv(0x08, b"k1");
         });
 
+        signed.write_nested(tlv_type::META_INFO, |w| {
+            w.write_tlv(tlv_type::CONTENT_TYPE, &[2]); // KEY
+        });
         signed.write_tlv(0x15, pk);
 
         let nb = crate::iso8601::format_iso_basic(valid_from);

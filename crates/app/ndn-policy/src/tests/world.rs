@@ -108,11 +108,11 @@ impl Key {
 
     fn certified_wire(&self, issuer: &Key, v: u64) -> Certificate {
         let name = self.name.clone().append("NA").append_version(v);
-        let wire = DataBuilder::new(name, &self.raw()).sign_sync(
-            SignatureType::SignatureEd25519,
-            Some(&issuer.name),
-            |r| issuer.signer().sign_now_region(r),
-        );
+        let wire = DataBuilder::new(name, &self.raw())
+            .content_type(ndn_packet::meta_info::ContentType::Key)
+            .sign_sync(SignatureType::SignatureEd25519, Some(&issuer.name), |r| {
+                issuer.signer().sign_now_region(r)
+            });
         Certificate::decode(&ndn_packet::Data::decode(wire).unwrap()).unwrap()
     }
 }

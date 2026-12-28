@@ -616,6 +616,9 @@ mod tests {
         } else {
             pk.to_vec()
         };
+        signed.write_nested(ndn_packet::tlv_type::META_INFO, |w| {
+            w.write_tlv(ndn_packet::tlv_type::CONTENT_TYPE, &[2]); // KEY
+        });
         signed.write_tlv(0x15, &spki);
         signed.write_nested(0x16, |w| {
             w.write_tlv(0x1b, &[5u8]);

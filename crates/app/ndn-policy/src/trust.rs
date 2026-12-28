@@ -393,6 +393,7 @@ pub(crate) fn map(name: &Name, e: &TrustError) -> Refused {
     match e {
         TrustError::InvalidSignature
         | TrustError::InvalidKey
+        | TrustError::NotACertificate { .. }
         | TrustError::UntrustedSelfSigned { .. }
         | TrustError::ChainCycle { .. }
         | TrustError::ChainTooDeep { .. } => refusal::bad_signature(name, e),

@@ -79,11 +79,13 @@ impl Key {
     /// This key's certificate (version `v`), issued by `issuer`.
     fn certified_by_v(&self, issuer: &Key, v: u64) -> Certificate {
         let name = self.name.clone().append("NA").append_version(v);
-        let wire = DataBuilder::new(name, &self.raw()).sign_sync(
-            SignatureType::SignatureEd25519,
-            Some(&issuer.name),
-            |region| issuer.signer.sign_sync(region).unwrap(),
-        );
+        let wire = DataBuilder::new(name, &self.raw())
+            .content_type(ndn_packet::meta_info::ContentType::Key)
+            .sign_sync(
+                SignatureType::SignatureEd25519,
+                Some(&issuer.name),
+                |region| issuer.signer.sign_sync(region).unwrap(),
+            );
         Certificate::decode(&Data::decode(wire).unwrap()).unwrap()
     }
 

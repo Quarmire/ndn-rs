@@ -2729,6 +2729,95 @@ mod tests {
         fetches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Data of `kind` that is a certificate in all else: named as one of the
+    /// key `of`, holding its public key, signed by `by`.
+    fn shaped_like_a_certificate(
+        of: &Ed25519Signer,
+        by: &Ed25519Signer,
+        kind: ndn_packet::meta_info::ContentType,
+    ) -> Data {
+        use crate::SignWith;
+        let name = of.key_name().clone().append("NA").append_version(1);
+        let spki = crate::spki::wrap_ed25519(&of.public_key_bytes());
+        let wire = ndn_packet::encode::DataBuilder::new(name, &spki)
+            .content_type(kind)
+            .sign_with_sync(by)
+            .unwrap();
+        Data::decode(wire).unwrap()
+    }
+
+    /// A device's key signs ordinary Data for whoever may ask it to. Such
+    /// Data shaped like a certificate makes nobody else's key good: not
+    /// fetched as a link of the chain, not carried in, not as an anchor. The
+    /// same packet of ContentType KEY is a certificate.
+    #[tokio::test]
+    async fn only_content_type_key_is_a_certificate() {
+        use ndn_packet::meta_info::ContentType;
+        let device = Ed25519Signer::from_seed(&[43; 32], n("/lab/d/KEY/k"));
+        let guest = Ed25519Signer::from_seed(&[44; 32], n("/lab/d/x/KEY/g"));
+        let photo = data_signed_by("/lab/d/x/photo", &guest);
+        for (kind, good) in [
+            (ContentType::Key, true),
+            (ContentType::Blob, false),
+            (ContentType::Link, false),
+        ] {
+            let packet = shaped_like_a_certificate(&guest, &device, kind);
+            let validator = Validator::new(wildcard_schema());
+            assert!(validator.add_trust_anchor(Certificate {
+                name: Arc::new(device.key_name().clone()),
+                public_key: Bytes::copy_from_slice(&device.public_key_bytes()),
+                valid_from: 0,
+                valid_until: u64::MAX,
+                issuer: None,
+                signed_region: None,
+                sig_value: None,
+                sig_type: SignatureType::SignatureEd25519,
+            }));
+            let fetches = serve_on_fetch(&validator, packet.raw().clone());
+            let judged = validator.validate_chain(&photo).await;
+            assert_eq!(
+                matches!(judged, ValidationResult::Valid(_)),
+                good,
+                "{kind:?} fetched: {judged:?}"
+            );
+            assert_eq!(fetch_count(&fetches), 1);
+
+            // What every holder of a carried certificate or an anchor's asks.
+            let decoded = Certificate::decode(&packet);
+            assert_eq!(decoded.is_ok(), good, "{kind:?}: {decoded:?}");
+            if let Err(e) = decoded {
+                let why = e.to_string();
+                assert!(
+                    why.contains(&packet.name.to_string()) && why.contains("ContentType"),
+                    "{why}"
+                );
+            }
+        }
+
+        // An anchor of a trust context, as it arrives.
+        let blob = shaped_like_a_certificate(&guest, &guest, ContentType::Blob);
+        let ctx = crate::SignedTrustContext::hierarchical(n("/lab"));
+        ctx.add_anchor(Certificate {
+            name: Arc::clone(&blob.name),
+            public_key: Bytes::copy_from_slice(&guest.public_key_bytes()),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: Some(Bytes::copy_from_slice(blob.signed_region())),
+            sig_value: Some(Bytes::copy_from_slice(blob.sig_value())),
+            sig_type: SignatureType::SignatureEd25519,
+        });
+        let taken = crate::SignedTrustContext::decode_content(&ctx.encode_content(), 1);
+        assert!(
+            matches!(
+                taken,
+                Err(crate::trust_context::SignedTrustContextError::BadAnchor(_))
+            ),
+            "{:?}",
+            taken.err()
+        );
+    }
+
     /// `accept_signed`: a self-signed certificate verifies itself — without a
     /// fetch of its own key, which on a forwarder would be answered by this
     /// very certificate, parked waiting for it — and Data signed by that key

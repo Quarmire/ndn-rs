@@ -6,6 +6,13 @@ pub enum TrustError {
     InvalidSignature,
     #[error("invalid key encoding")]
     InvalidKey,
+    /// The packet `name` is no certificate: its ContentType is not KEY, so
+    /// its signer never said it certifies the key it holds.
+    #[error(
+        "{name} is no certificate: its ContentType is {content_type}, not KEY (2); have its \
+         issuer sign it as a certificate"
+    )]
+    NotACertificate { name: String, content_type: u64 },
     #[error("certificate not found: {name}")]
     CertNotFound { name: String },
     #[error("certificate chain too deep (limit: {limit})")]

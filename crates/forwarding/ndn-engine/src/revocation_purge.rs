@@ -261,6 +261,7 @@ mod tests {
                 self.name.clone().append("NA").append_version(1),
                 &self.signer.public_key_bytes(),
             )
+            .content_type(ndn_packet::meta_info::ContentType::Key)
             .sign_sync(
                 SignatureType::SignatureEd25519,
                 Some(&issuer.name),
@@ -839,6 +840,7 @@ mod tests {
                 subject.name.clone().append(issuer_id).append_version(1),
                 &subject.signer.public_key_bytes(),
             )
+            .content_type(ndn_packet::meta_info::ContentType::Key)
             .sign_sync(
                 SignatureType::SignatureEd25519,
                 Some(&issuer.name),

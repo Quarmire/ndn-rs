@@ -1113,10 +1113,7 @@ fn revoked_signer(
 /// still rejects a self-signed certificate that is not an anchor (it signs
 /// itself: a cycle).
 pub(super) fn own_certificate(data: &Data, key_name: &Name) -> Option<Certificate> {
-    let is_cert = data
-        .meta_info()
-        .is_some_and(|m| m.content_type == ndn_packet::meta_info::ContentType::Key);
-    if !is_cert || !crate::cert_cache::resolves_to(key_name, &data.name) {
+    if !crate::cert_cache::resolves_to(key_name, &data.name) {
         return None;
     }
     Certificate::decode(data).ok()

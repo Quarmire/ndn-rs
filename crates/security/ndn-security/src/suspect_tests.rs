@@ -107,11 +107,13 @@ impl Key {
 
     /// This key's certificate, issued by `issuer`.
     fn certified_by(&self, issuer: &Key) -> Certificate {
-        let wire = DataBuilder::new(self.cert_name(), &self.signer.public_key_bytes()).sign_sync(
-            SignatureType::SignatureEd25519,
-            Some(&issuer.name),
-            |region| issuer.signer.sign_sync(region).unwrap(),
-        );
+        let wire = DataBuilder::new(self.cert_name(), &self.signer.public_key_bytes())
+            .content_type(ndn_packet::meta_info::ContentType::Key)
+            .sign_sync(
+                SignatureType::SignatureEd25519,
+                Some(&issuer.name),
+                |region| issuer.signer.sign_sync(region).unwrap(),
+            );
         Certificate::decode(&Data::decode(wire).unwrap()).unwrap()
     }
 

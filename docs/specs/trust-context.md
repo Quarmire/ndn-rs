@@ -231,6 +231,9 @@ complete Data TLV (`0x06`), concatenated. A decoder MUST skip any element
 whose TLV-TYPE is not `0x06`. It MUST reject the context when an element of
 TLV-TYPE `0x06` does not decode as a Data or as a certificate.
 
+A Data whose ContentType is not KEY (2) is no certificate, here or anywhere
+in a chain, whatever its name and Content.
+
 ndn-rs reads these parts of each certificate:
 
 - **Name** — `…/KEY/<key-id>/<issuer-id>/<version>`. An anchor's *key name*
