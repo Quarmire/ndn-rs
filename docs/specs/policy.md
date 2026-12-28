@@ -343,7 +343,8 @@ the checkpoint Names of its revocation.
 - **K3** `revocation_cut(key, bound)` returns K2's cuts for publication at pin 9.
 - **K4 `ContextRevocations`**: a key the context governing `W` revokes is `Revoked { cuts: [],
   exact }`; the log-keyed `CutRange`/`CutTip` are not read until pin 9 (R3d). `exact`
-  re-admits data only. `manifest(W)` = the `exact` Names under `/<W>/32=pol/`.
+  keeps the content of `pol` and `acl` versions (RK6), puts none in force, and names no data
+  version: `check_cut_names` refuses one. `manifest(W)` = the `exact` Names under `/<W>/32=pol/`.
 - **K5** Policy removals are not a revocation source; they are S2.
 - **K6** Sources are kept apart, and all must pass.
 
