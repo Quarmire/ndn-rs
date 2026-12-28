@@ -129,6 +129,14 @@ pub(crate) fn settle_it(person: &Name) -> Refused {
     ))
 }
 
+/// `RetryLater` 162, as the owner sees it: the list can't be made whole without `person`'s key.
+pub(crate) fn no_key_here(person: &Name) -> Refused {
+    not_now(format_args!(
+        "somebody let in can't read yet: the list is made anew for them once the key of {person} \
+         is here, which comes when a device of theirs can be reached"
+    ))
+}
+
 /// What a joiner is told of a split.
 pub(crate) const SPLIT: &str =
     "its owner's devices disagree on who is in it, and have yet to settle it";

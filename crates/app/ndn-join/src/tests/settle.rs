@@ -768,6 +768,62 @@ async fn two_apart(lowest_hears: bool, other_hears: bool, merges: usize) {
     assert_eq!([waits(&laptop), waits(&tablet)], [[false], [false]]);
 }
 
+/// The tablet merges while nobody gives it Bob's key: its list names him without one. The laptop,
+/// which let him in, makes the list anew once it has everybody's key, and not before.
+#[tokio::test(start_paused = true)]
+async fn js5_a_list_that_left_somebody_without_a_key() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let tablet = follower(&w, "tablet", &laptop, &p).await;
+    let by = [(&laptop, "bob", "phone"), (&tablet, "carol", "d")];
+    let joined = apart(&w, &by, &p).await;
+    let (bob, carol) = (n("/bob"), n("/carol"));
+    w.hub.hide(&bob);
+    tablet.take_raw(&laptop, &p.owner).await;
+    until("merged", Duration::from_secs(60), async || {
+        tablet.heads(&p).await.len() == 1
+    })
+    .await;
+    assert_eq!(tablet.access.keyless(&p).await, Ok(vec![bob.clone()]));
+
+    // Hers is what the laptop lacks: his alone would take hers away.
+    w.hub.hide(&carol);
+    let signed = [laptop.signed(&p), tablet.signed(&p)];
+    laptop.take_raw(&tablet, &p.owner).await;
+    secs(120).await;
+    assert_eq!([laptop.signed(&p), tablet.signed(&p)], signed);
+    let why = laptop.joins.codes()[0].waiting.clone().unwrap().why;
+    assert!(why.contains(&carol.to_string()), "{why}");
+
+    [&bob, &carol].iter().for_each(|x| w.hub.show(x));
+    let all = [&laptop, &tablet, &joined[0], &joined[1]];
+    all.iter().for_each(|d| w.hub.online(&d.name(), true));
+    until(
+        "one list opens for all",
+        Duration::from_secs(400),
+        async || {
+            let head = laptop.heads(&p).await;
+            for d in all {
+                if d.heads(&p).await != head || d.access.keyless(&p).await != Ok(Vec::new()) {
+                    return false;
+                }
+            }
+            head.len() == 1
+        },
+    )
+    .await;
+    one_again(&all, &p, &[bob, carol]).await;
+    secs(600).await;
+    let more = [laptop.signed(&p), tablet.signed(&p)];
+    assert_eq!(waits(&laptop), [false]);
+    secs(600).await;
+    assert_eq!(
+        [laptop.signed(&p), tablet.signed(&p)],
+        more,
+        "and that is all"
+    );
+}
+
 /// Splits that only a person settles: nothing is signed, and each code says so.
 #[tokio::test(start_paused = true)]
 async fn js5_a_deeper_split_stays() {

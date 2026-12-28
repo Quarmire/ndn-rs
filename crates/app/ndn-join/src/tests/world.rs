@@ -141,6 +141,10 @@ impl Hub {
         self.st.lock().hidden.insert(person.clone());
     }
 
+    pub(crate) fn show(&self, person: &Name) {
+        self.st.lock().hidden.remove(person);
+    }
+
     pub(crate) fn bend(&self, how: impl FnMut(&Name, Bytes) -> Option<Bytes> + Send + 'static) {
         self.st.lock().bend = Some(Box::new(how));
     }

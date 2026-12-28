@@ -27,7 +27,7 @@ use crate::{Collection, Departure, Grant, Inner, Role, refusal};
 const MERGE_AFTER: Duration = Duration::from_secs(5);
 const MERGE_AFTER_MAX: Duration = Duration::from_secs(300);
 /// How long a merge waits for the keys of those another device let in; whose key doesn't come
-/// is listed without one.
+/// is listed without one, until the device that let them in has everybody's.
 const KEYS_WITHIN: Duration = Duration::from_secs(10);
 /// How often everything is looked at when nothing happens: codes are forgotten by the clock.
 const IDLE: Duration = Duration::from_secs(3_600);
@@ -39,8 +39,9 @@ enum Told {
     Gone,
 }
 
-/// A split this device is to merge. It is kept once healed: two devices that merge at once
-/// split it again, and find their way only by pauses that go on growing.
+/// A split this device is to merge, or a list that names somebody it let in without a key. It is
+/// kept once healed: two devices that merge at once split it again, and find their way only by
+/// pauses that go on growing.
 struct Merge {
     stands: bool,
     /// The heads it was last seen between.
@@ -246,7 +247,11 @@ impl Inner {
         let Some(now) = now else {
             return Ok(old.cloned());
         };
-        self.settle_split(p, used, &now);
+        let keyless = match used.is_empty() {
+            true => Vec::new(),
+            false => (self.parts.access.keyless(p).await).unwrap_or_default(),
+        };
+        self.settle_split(p, used, &now, &keyless);
         if now.readers.is_some() {
             self.settled.lock().seen.insert(p.clone(), at);
         }
@@ -387,9 +392,10 @@ impl Inner {
         self.settled.lock().joined.insert(p.clone(), next);
     }
 
-    /// A split of `p` in which somebody this device let in has a part: this device merges it at
-    /// once if the lowest-named head is its own, else after a pause.
-    fn settle_split(&self, p: &PolicyId, used: &[CodeRecord], now: &Now) {
+    /// A split of `p` in which somebody this device let in has a part, or a list that names them
+    /// among `keyless`: this device makes one list for all at once if the lowest-named head is
+    /// its own, else after a pause.
+    fn settle_split(&self, p: &PolicyId, used: &[CodeRecord], now: &Now, keyless: &[Name]) {
         let people =
             (used.iter()).filter_map(|r| Some((r.token, r.claim.as_ref()?.person.clone())));
         let all: Vec<([u8; 16], Name)> = people.collect();
@@ -398,7 +404,7 @@ impl Inner {
         let people: Vec<([u8; 16], Name)> =
             people.filter(|(_, x)| now.is_in(x) == Some(true)).collect();
         let persons: Vec<Name> = people.iter().map(|(_, x)| x.clone()).collect();
-        if persons.is_empty() || !now.splits(&persons) {
+        if !now.splits(&persons) && !persons.iter().any(|x| keyless.contains(x)) {
             // A merge of this device's own says itself what it came to.
             let healed = {
                 let mut s = self.settled.lock();
@@ -523,10 +529,15 @@ impl Inner {
             };
             self.wait_for(token, waiting.map(in_words));
         }
-        let heads = self.parts.policy.policy_heads(&p).await;
+        let one = match self.parts.policy.policy_heads(&p).await {
+            Ok(h) => h.len() == 1,
+            Err(_) => false,
+        };
+        let keyless = self.parts.access.keyless(&p).await.unwrap_or_default();
+        let lacks = |(_, a): &([u8; 16], Admission)| keyless.contains(&a.person);
         if let Some(m) = self.settled.lock().merges.get_mut(&p) {
             m.under_way = false;
-            m.stands = heads.map_or(true, |h| h.len() > 1);
+            m.stands = !one || admissions.iter().any(lacks);
             m.due = Instant::now() + m.pause;
             m.pause = (m.pause * 2).min(MERGE_AFTER_MAX);
         }
@@ -537,6 +548,9 @@ impl Inner {
     /// merged already needs no more: two devices that each made one more version would split it
     /// again. What the person lacks in the new list, if anything.
     ///
+    /// One head whose list names them without a key is made anew too, but only once everybody's
+    /// key is here: so it takes nobody's away, and no other device has anything to mend in it.
+    ///
     /// Who is in is looked at again: a device of the owner's may have dropped them since.
     pub(crate) async fn merge_for(
         &self,
@@ -544,8 +558,18 @@ impl Inner {
         a: &Admission,
     ) -> Result<Option<Refused>, Refused> {
         let now = self.now_in(p).await?;
-        if !now.is_some_and(|n| n.heads.len() > 1 && n.is_in(&a.person) == Some(true)) {
+        let Some(now) = now.filter(|n| n.is_in(&a.person) == Some(true)) else {
             return Ok(None);
+        };
+        if now.heads.len() == 1 {
+            if !self.parts.access.keyless(p).await?.contains(&a.person) {
+                return Ok(None);
+            }
+            for x in now.readers.iter().flatten() {
+                if let KeyAnswer::Unproven(_) = self.parts.keys.current(x).await {
+                    return Ok(Some(refusal::no_key_here(x)));
+                }
+            }
         }
         self.admit(p, a).await.map(|(_, lacks)| lacks)
     }

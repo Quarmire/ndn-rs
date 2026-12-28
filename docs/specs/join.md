@@ -183,8 +183,11 @@ a join here. It is read off the heads; no mark is kept.
   that the person is still in. If the split leaves nobody to admit, the code says that a person
   must settle it. The
   pause outlives the healing, so that two devices that merged at once do not go on meeting; it is
-  5 s again after 5 quiet minutes. A failed refresh signs nothing. A split deeper than one step,
-  or one that three devices merged differently, stays, and each code's `waiting` says so (Ri4).
+  5 s again after 5 quiet minutes. A failed refresh signs nothing. A merge that lacks a reader's
+  key lists them without one, which `wrap_pending` doesn't mend: the device that let them in
+  makes the list anew, at the same pace, once it has the key of everybody the list names. A split
+  deeper than one step, or one that three devices merged differently, stays, and each code's
+  `waiting` says so (Ri4).
 - **IS5** A claimed code whose person is in counts as used, however they came in: a crash
   between the admission and the record of the use loses nothing.
 
@@ -290,8 +293,7 @@ join is mended by joining again.
 - **Ri6** Only the device that typed the code links with the inviter, and only with the device
   that made it.
 - **Ri7** A value sealed by a member who hadn't heard of the joiner yet uses the list before
-  them; it opens after the next `wrap_pending`. So does a merged list for a reader whose key
-  didn't come in time.
+  them; it opens after the next `wrap_pending`.
 - **Ri8** Each admission makes a list version and one key packet per reader.
 - **Ri9** A co-writer whose person isn't self-certifying and isn't held here gets no route.
 - **Ri10** An NFD on the path carries at most 8,800 octets: a person with a long key history
