@@ -481,7 +481,7 @@ impl Notices {
                         g.owed.values_mut().for_each(Queue::unpark);
                         let theirs = |d: &Name| d.has_prefix(context.namespace());
                         (g.claims.iter_mut().filter(|(d, _)| theirs(d)))
-                            .for_each(|(_, c)| c.again());
+                            .for_each(|(_, c)| c.afresh());
                     }
                 }
                 i.wake.notify_one();

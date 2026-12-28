@@ -104,6 +104,7 @@ TLV ‖ `pid`'s Name TLV)[..16].
   `t + 1` is asked whatever is claimed, so a false number hides nothing. If what the name brings
   is not accepted, the device's own held copy is asked. A miss pauses the device 1 s, doubling
   to 16 s; only an accepted notice, or a trust context of its person adopted, ends the pause.
+  A context ends the look under way too, which may still wait for a source that says nothing.
   Devices not vouched for share 4 looks per group, the one not looked at for longest first.
 - **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
   then its Names; only then is it kept. A second genuine notice at one number is kept too, at

@@ -233,6 +233,30 @@ async fn nf2_a_writer_is_looked_at_once_their_context_is_here() {
     until("his notice", most, async || held(&c, &me, &p) == 1).await;
 }
 
+/// Also when it comes while a look still waits for somebody who says nothing.
+#[tokio::test(start_paused = true)]
+async fn nf2_a_context_that_comes_ends_the_look_under_way() {
+    let w = World::new().await;
+    let (_o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let lacks = Opts {
+        strangers: vec!["bob"],
+        ..Opts::default()
+    };
+    let c = w.device_with(&w.pp.carol, lacks).await;
+    follows(&c, &p, &pv).await;
+    let me = w.pp.bob.device();
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    bob.say(absent(&w.pp.bob, 0..1));
+    until("the host is asked", LONG, async || {
+        !c.host.wants.lock().is_empty()
+    })
+    .await;
+    sleep(Duration::from_millis(100)).await;
+    c.keyring.adopt(Arc::new(w.pp.context("bob", 1))).unwrap();
+    let most = Duration::from_millis(500);
+    until("his notice", most, async || held(&c, &me, &p) == 1).await;
+}
+
 /// Of two persons one of whom is named under the other, a device is the nearer one's.
 #[tokio::test(start_paused = true)]
 async fn nf2_a_device_is_of_the_nearest_person_above_it() {

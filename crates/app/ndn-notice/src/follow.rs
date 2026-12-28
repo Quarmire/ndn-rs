@@ -15,6 +15,7 @@ use ndn_refusal::{NextStep, Refused};
 use ndn_security::cert_name::{is_cert_name, is_key_name, key_name_of};
 use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
 use ndn_security::{Certificate, check_fetchable};
+use tokio_util::sync::CancellationToken;
 
 use crate::log::{self, digest_of};
 use crate::owed::{Owe, Queue, Rank, doubled};
@@ -50,6 +51,8 @@ pub(crate) struct Claim {
     asking: bool,
     /// When it was last looked at (a count).
     turn: u64,
+    /// Ends the look under way.
+    over: CancellationToken,
 }
 
 impl Claim {
@@ -57,6 +60,12 @@ impl Claim {
     pub(crate) fn again(&mut self) {
         self.tries = 0;
         self.until = None;
+    }
+
+    /// The same for the look under way: it goes on without it, whoever it still waits for.
+    pub(crate) fn afresh(&mut self) {
+        self.again();
+        self.over.cancel();
     }
 }
 
@@ -366,6 +375,8 @@ struct Look {
     high: Option<u64>,
     /// Another announcing device, or the device itself, asked for a held copy.
     other: Option<Name>,
+    /// What it lacks came: the next look begins at once.
+    over: CancellationToken,
 }
 
 impl Inner {
@@ -410,6 +421,7 @@ impl Inner {
             let c = g.claims.get_mut(&device)?;
             c.asking = true;
             c.turn = st.asks.turn;
+            c.over = CancellationToken::new();
             let first = c.tries == 0 || !counts;
             let look = Look {
                 next,
@@ -422,6 +434,7 @@ impl Inner {
                     (!others.is_empty())
                         .then(|| others[c.tries as usize / 2 % others.len()].clone())
                 },
+                over: c.over.clone(),
                 device,
             };
             st.asks.group = Some(p.clone());
@@ -432,13 +445,37 @@ impl Inner {
     }
 
     async fn run_look(self: Arc<Self>, p: PolicyId, look: Look) {
+        let had = tokio::select! {
+            had = self.look_at(&p, &look) => had,
+            () = look.over.cancelled() => false,
+        };
+        {
+            let mut st = self.st.lock();
+            st.asks.looks -= 1;
+            if let Some(g) = st.groups.get_mut(&p)
+                && let Some(x) = g.claims.get_mut(&look.device)
+            {
+                x.asking = false;
+                if had {
+                    x.again();
+                } else if !look.over.is_cancelled() {
+                    x.until = Some(Instant::now() + doubled(LOOK, x.tries, LOOK_MAX));
+                    x.tries += 1;
+                }
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    /// Whether a look brings a notice that is accepted.
+    async fn look_at(&self, p: &PolicyId, look: &Look) -> bool {
         let own = look.device == self.device;
-        let gid = crate::wire::gid_of(&p);
+        let gid = crate::wire::gid_of(p);
         // One ask: whether it brought a notice that is accepted, and one that waits for a
         // certificate.
         let one = |from: Source, seq: u64| {
             let at = Notice::name_of(&look.device, &gid, seq);
-            let (i, p, device) = (&self, &p, &look.device);
+            let (i, device) = (self, &look.device);
             async move {
                 let Some(w) = i.brought(p, &from, &at, None).await else {
                     return (false, None, false);
@@ -455,7 +492,6 @@ impl Inner {
         };
         let of = |seq: u64| {
             let one = &one;
-            let look = &look;
             async move {
                 if own {
                     // Only members have what this device lost.
@@ -495,7 +531,7 @@ impl Inner {
             // At most one per ask above; the first accepted ends the look, so that a forgery
             // naming a key nobody has delays nothing.
             let searches = waiting.into_iter().map(|(key, (w, from))| {
-                let (i, p, device) = (&self, &p, &look.device);
+                let (i, device) = (self, &look.device);
                 Box::pin(async move {
                     if i.seek(p, device, key, w, &from).await {
                         Ok(())
@@ -506,23 +542,7 @@ impl Inner {
             });
             had = futures::future::select_ok(searches).await.is_ok();
         }
-        {
-            let mut st = self.st.lock();
-            st.asks.looks -= 1;
-            if let Some(g) = st.groups.get_mut(&p)
-                && let Some(x) = g.claims.get_mut(&look.device)
-            {
-                x.asking = false;
-                if had {
-                    x.tries = 0;
-                    x.until = None;
-                } else {
-                    x.until = Some(Instant::now() + doubled(LOOK, x.tries, LOOK_MAX));
-                    x.tries += 1;
-                }
-            }
-        }
-        self.wake.notify_one();
+        had
     }
 
     /// The packet `name` as `from` gives it.
