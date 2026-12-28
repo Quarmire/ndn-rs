@@ -1,6 +1,9 @@
 //! The announce: a sender says in a collection's sync group that it sends there, and in which modes.
 //! It is unsigned and decides nothing: a listener that hears one asks, and judges the answer.
 //!
+//! Who begins to listen says so too, with an announce that names nobody, and every sender that hears
+//! it announces again: otherwise the listener would wait up to 30 s for the next.
+//!
 //! Anybody can write one, so what it can make a listener do is bounded ([`Hearing`]): one ask of one
 //! instance for one mode it has no session of; every [`KNOWN_EVERY`] for an instance that answered
 //! before, and from one budget of the collection for all the others together.
@@ -9,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Interest, Name};
 use ndn_policy::PolicyId;
@@ -20,7 +24,7 @@ use super::names;
 use super::refusal;
 use super::task::Hub;
 use super::wire::{ANNOUNCE_MAX, Announce, ChannelMode};
-use crate::rt::Instant;
+use crate::rt::{self, Instant};
 
 /// How long an announce lives.
 const ANNOUNCE_LIFETIME: Duration = Duration::from_secs(1);
@@ -34,6 +38,16 @@ const KNOWN_EVERY: Duration = Duration::from_secs(10);
 /// The asks a collection's announces of other instances may cause: at once, then a second.
 const OTHERS_BURST: f64 = 8.0;
 const OTHERS_PER_SEC: f64 = 1.0;
+
+/// How long after it began to listen a process asks a second time who sends: the first may have come
+/// before a forwarder knew the group. Longer than an announce lives, for two of one name within that
+/// time are one to a forwarder.
+const WHO_AGAIN: Duration = Duration::from_secs(2);
+
+/// How long a sender that is asked waits at most, so that not all answer at once, and how often it
+/// says so in a collection.
+const SAID_WITHIN_MS: u32 = 100;
+const SAID_EVERY: Duration = Duration::from_secs(1);
 
 /// The most asks of one collection's senders that wait at a time.
 const WAITING_MAX: usize = 32;
@@ -59,6 +73,8 @@ pub(crate) struct Hearing {
     known: HashMap<Wanted, Instant>,
     /// By collection, what its other announces may still cause.
     others: HashMap<PolicyId, Bucket>,
+    /// By collection, when this process last announced because it was asked who sends.
+    said: HashMap<PolicyId, Instant>,
     /// Why an instance cannot be heard, as its readers were told.
     told: HashMap<(PolicyId, Name), Reason>,
 }
@@ -124,10 +140,30 @@ impl Hearing {
         self.told.insert(of, why) != Some(why)
     }
 
+    /// Whether to announce in `policy` at `now` because somebody asks who sends, which counts as
+    /// announced.
+    fn may_say(&mut self, policy: &PolicyId, now: Instant) -> bool {
+        let last = self.said.get(policy);
+        if last.is_some_and(|at| now.saturating_duration_since(*at) < SAID_EVERY) {
+            return false;
+        }
+        self.said.insert(policy.clone(), now);
+        true
+    }
+
     /// Somebody begins to listen in `policy`: he was told nothing yet.
     pub(crate) fn listens(&mut self, policy: &PolicyId) {
         self.told.retain(|(p, _), _| p != policy);
     }
+}
+
+/// The Interest that says `record` in `policy`'s sync group.
+fn written(policy: &PolicyId, record: &Announce) -> Bytes {
+    InterestBuilder::new(names::announce_in(ndn_notice::group_of(policy)))
+        .lifetime(ANNOUNCE_LIFETIME)
+        .hop_limit(ANNOUNCE_HOPS)
+        .app_parameters(record.encode())
+        .build()
 }
 
 impl Hub {
@@ -164,16 +200,39 @@ impl Hub {
             sender: self.me.clone(),
             modes,
         };
-        let name = names::announce_in(ndn_notice::group_of(policy));
-        let wire = InterestBuilder::new(name)
-            .lifetime(ANNOUNCE_LIFETIME)
-            .hop_limit(ANNOUNCE_HOPS)
-            .app_parameters(record.encode())
-            .build();
+        let wire = written(policy, &record);
         // The connection may have no room: the task waits for nothing.
         let conn = Arc::clone(&self.conn);
         self.tasks.spawn(async move {
             let _ = conn.send(wire).await;
+        });
+    }
+
+    /// This process begins to listen in `policy`: ask who sends there.
+    pub(crate) fn who_sends(self: &Arc<Self>, policy: &PolicyId) {
+        let (hub, policy) = (Arc::clone(self), policy.clone());
+        self.tasks.spawn(async move {
+            let _ = hub.conn.send(written(&policy, &Announce::Who)).await;
+            rt::sleep(WHO_AGAIN).await;
+            if hub.rx.wanted(&policy) {
+                let _ = hub.conn.send(written(&policy, &Announce::Who)).await;
+            }
+        });
+    }
+
+    /// Somebody asks who sends in `policy`.
+    fn who(self: &Arc<Self>, policy: PolicyId) {
+        if !self.channels.sends_in(&policy) || !self.hearing.lock().may_say(&policy, Instant::now())
+        {
+            return;
+        }
+        let mut random = [0u8; 4];
+        getrandom::getrandom(&mut random).expect("the operating system's randomness");
+        let ms = u32::from_be_bytes(random) % (SAID_WITHIN_MS + 1);
+        let hub = Arc::clone(self);
+        self.tasks.spawn(async move {
+            rt::sleep(Duration::from_millis(ms.into())).await;
+            hub.announce(&policy);
         });
     }
 
@@ -195,8 +254,10 @@ impl Hub {
         if params.len() > ANNOUNCE_MAX || !names::digest_holds(&interest) {
             return;
         }
-        if let Ok(Announce::Sender { sender, modes }) = Announce::decode(params.clone()) {
-            self.heard(policy, sender, modes, ingress);
+        match Announce::decode(params.clone()) {
+            Ok(Announce::Sender { sender, modes }) => self.heard(policy, sender, modes, ingress),
+            Ok(Announce::Who) => self.who(policy),
+            Err(_) => {}
         }
     }
 

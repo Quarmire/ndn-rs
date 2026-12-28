@@ -244,9 +244,13 @@ impl Live {
         if self.hub.is_closed() {
             return Err(refusal::closed());
         }
+        let begins = !self.hub.rx.wanted(&self.policy);
         let sink = Arc::new(Sink::new(self.policy.clone(), what));
         self.hub.rx.add_sink(Arc::clone(&sink));
         self.hub.hearing.lock().listens(&self.policy);
+        if begins {
+            self.hub.who_sends(&self.policy);
+        }
         Ok(Items::new(Arc::clone(&self.hub), sink))
     }
 }

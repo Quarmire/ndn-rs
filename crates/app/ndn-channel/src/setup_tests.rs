@@ -1198,6 +1198,88 @@ async fn announces_of_programs_nobody_knows_share_one_budget() {
     assert!(hears.conn.take_packets().is_empty());
 }
 
+/// The announces among what was sent.
+fn announces(packets: Vec<Packet>) -> Vec<Announce> {
+    let group = group_of(&policy());
+    let read = |p| match p {
+        Packet::Interest(_, i) if i.name.has_prefix(&group) => {
+            Some(Announce::decode(i.app_parameters().unwrap().clone()).unwrap())
+        }
+        _ => None,
+    };
+    packets.into_iter().filter_map(read).collect()
+}
+
+/// Who begins to listen asks who sends, at once and again two seconds later, and not after that; a
+/// stream that is gone by then asks nothing.
+#[tokio::test(start_paused = true)]
+async fn who_begins_to_listen_asks_who_sends_there() {
+    let [me, bob, _] = people();
+    let peer = Peer::open(&bob, &[&me, &bob], &[], &Signatures::default()).await;
+    let everything = || Select::Prefix(Name::root());
+    let items = peer.live.get(everything()).await.unwrap();
+    after(5).await;
+    assert_eq!(announces(peer.conn.take_packets()), [Announce::Who]);
+    after(1_990).await;
+    assert!(peer.conn.take_packets().is_empty());
+    after(10).await;
+    assert_eq!(announces(peer.conn.take_packets()), [Announce::Who]);
+    after(60_000).await;
+    assert!(peer.conn.take_packets().is_empty());
+    drop(items);
+    drop(peer.live.get(everything()).await.unwrap());
+    after(5_000).await;
+    assert_eq!(announces(peer.conn.take_packets()), [Announce::Who]);
+}
+
+/// A sender that is asked says so again within 100 ms, once a second however many ask; who sends
+/// nothing there says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_sender_that_is_asked_who_sends_announces_at_most_once_a_second() {
+    let w = Alone::new().await;
+    let ask = async |ms: u64| {
+        for _ in 0..50 {
+            w.alice.conn.arrive(announce(&Announce::Who), 7);
+        }
+        after(ms).await;
+        announces(w.alice.conn.take_packets())
+    };
+    after(5_000).await;
+    let _ = w.alice.conn.take_packets();
+    let says = [sends(&w.sender, ChannelMode::Latest)];
+    assert_eq!(ask(101).await, says);
+    assert!(ask(500).await.is_empty());
+    after(400).await;
+    assert_eq!(ask(200).await, says);
+
+    let [me, bob, _] = people();
+    let silent = Peer::open(&bob, &[&me, &bob], &[], &Signatures::default()).await;
+    let _items = silent.live.get(Select::Prefix(Name::root())).await.unwrap();
+    after(5_000).await;
+    let _ = silent.conn.take_packets();
+    silent.conn.arrive(announce(&Announce::Who), 7);
+    after(200).await;
+    assert!(silent.conn.take_packets().is_empty());
+}
+
+/// Who begins to listen long after the sender's channel began hears it at once, and not at its next
+/// announce.
+#[tokio::test(start_paused = true)]
+async fn a_late_listener_hears_a_sender_at_once() {
+    let [me, bob, _] = people();
+    let all = Signatures::default();
+    let alice = Peer::open(&me, &[&me, &bob], &[], &all).await;
+    let peer = Peer::open(&bob, &[&me, &bob], &[], &all).await;
+    let _switch = switch(vec![Arc::clone(&alice.conn), Arc::clone(&peer.conn)]);
+    alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
+    after(35_000).await;
+    let mut items = peer.live.get(Select::Prefix(Name::root())).await.unwrap();
+    after(300).await;
+    alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
+    after(50).await;
+    assert_eq!(told(&mut items).len(), 1);
+}
+
 /// However often an announce comes while its ask waits, it makes no other.
 #[tokio::test(start_paused = true)]
 async fn an_announce_repeated_while_its_ask_waits_makes_no_other() {
