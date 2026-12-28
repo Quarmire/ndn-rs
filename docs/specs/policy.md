@@ -428,13 +428,14 @@ with `oid` = `ObjectRoot` ‖ readable components.
   read between two equal numbers is of one state. Revocations and marks have counters of their own
   (`Keyring::generation`, `SuspectMarks::epoch`). The generation by which verdicts are cached (A5) is
   another number: a list or a packet admitted judges no version again.
-- **Durable before told.** A version this device signed is indexed, so in the heads, the
-  authority, `changes`, `take_changed` and what a notice may name, only once the store has
-  synced it: a device never takes back after a power loss what somebody acted on. `create`,
+- **Durable before told.** A `pol`, `acl`, `key` or `cap` version this device signed is indexed,
+  so in the heads, the authority, `changes` and `take_changed`, only once the store has synced
+  it: a device never takes back after a power loss what somebody acted on. `create`,
   `change` and `ratify` return once what they signed is durable, by one sync, and are refused
   (`FixLocal` 1) when that fails. A restart signs at new positions, as a position is durably
-  reserved before it is used ([object.md](object.md), L3). A `put` of data is indexed by the
-  next `refresh`, one sync for all of them, or by `admit` of its stored copy, one sync each.
+  reserved before it is used ([object.md](object.md), L3). Data is told of on this device at
+  once, and elsewhere once it is durable: a notice is synced together with what it names
+  ([notice.md](notice.md) §4), and nothing unsynced is served.
   The policy's own records are not synced: the index is read again from the store, but a power
   loss may take back the root report, the end of a hold and that a `ratify` run is done.
 - **`changes()`** ticks whenever any policy's authority moved and whenever an object changed as

@@ -1115,6 +1115,21 @@ impl World {
         dev
     }
 
+    /// A device whose objects and policy records lie in `ds`.
+    pub(crate) async fn device_in(&self, p: &str, d: &str, ds: [Arc<dyn DataStore>; 2]) -> Dev {
+        let dev = self.device(p, d).await;
+        let mut spec = dev.spec.clone();
+        drop(dev);
+        let store = Store::open(Arc::clone(&ds[0])).unwrap();
+        for person in self.persons.values() {
+            for c in &person.certs {
+                store.insert(c.clone()).unwrap();
+            }
+        }
+        [spec.ds, spec.records] = ds;
+        Dev::build(spec).await
+    }
+
     /// A device whose objects and policy records lie on `disks`, as the process `life`.
     pub(crate) async fn device_on_disks(
         &self,

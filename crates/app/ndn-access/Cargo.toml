@@ -34,7 +34,7 @@ getrandom  = { workspace = true, features = ["js"] }
 [dev-dependencies]
 tokio         = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 ed25519-dalek = { version = "2" }
-ndn-sync      = { workspace = true, features = ["test-kit"] }
+ndn-sync      = { workspace = true, features = ["test-kit", "store-fjall"] }
 tempfile      = "3.20"
 
 [lints]

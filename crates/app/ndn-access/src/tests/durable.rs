@@ -176,9 +176,19 @@ async fn watched<T>(
     .await
 }
 
-/// A version the policy knows is one the disk keeps, at every step of every call that signs,
-/// also while the host refreshes beside it: so no feed tells of it, no head is it and no
-/// notice names it sooner.
+/// The policy versions, lists and key packets a power loss would take back, but for data, which
+/// this device alone hears of until a notice names it.
+fn at_risk(s: &Scene) -> Vec<VersionName> {
+    let unsynced = s.disks[0].unsynced();
+    (unsynced.iter().filter(|n| is_version(n)))
+        .map(|full| VersionName::parse(bare(full)).unwrap())
+        .filter(|v| v.keyword() != b"obj")
+        .collect()
+}
+
+/// Such a version is one the disk keeps once the policy knows it, at every step of every call
+/// that signs, also while the host refreshes beside it: so no feed tells of it, no head is it
+/// and no notice names it sooner.
 #[tokio::test]
 async fn nobody_sees_what_is_not_on_the_disk_yet() {
     for act in ACTS {
@@ -195,15 +205,13 @@ async fn nobody_sees_what_is_not_on_the_disk_yet() {
         let mut steps = 0;
         let check = || {
             steps += 1;
-            for full in s.disks[0].unsynced().iter().filter(|n| is_version(n)) {
-                let v = VersionName::parse(bare(full)).unwrap();
+            for v in at_risk(&s) {
                 assert!(!s.d.policy.known(&v), "{act:?}, step {steps}: {v:?}");
             }
         };
         watched(s.act(act), refresh, check).await.unwrap();
         assert!(before.has_changed().unwrap(), "{act:?} is told");
-        let unsynced = s.disks[0].unsynced();
-        assert!(!unsynced.iter().any(is_version), "{act:?}: {unsynced:?}");
+        assert_eq!(at_risk(&s), Vec::new(), "{act:?}");
     }
 }
 
@@ -276,10 +284,67 @@ async fn a_power_loss_at_any_write_takes_back_nothing_said() {
     }
 }
 
+/// What the calls take on a real disk: median and 99th percentile over 200 collections.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement; run in release: cargo test --release -p ndn-access --lib -- --ignored --nocapture what_the_calls_take"]
+async fn what_the_calls_take() {
+    use std::time::{Duration, Instant};
+    let w = World::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let open = |which: &str| -> Arc<dyn ndn_sync::DataStore> {
+        Arc::new(ndn_sync::BackendStore::open_fjall(dir.path().join(which)).unwrap())
+    };
+    let ds = [open("objects"), open("records")];
+    let d = w.device_in("alice", "laptop", ds).await;
+    let bob = w.ns("bob");
+    let mut took: Vec<(&str, Vec<Duration>)> = Vec::new();
+    let mut note = |what: &'static str, since: Instant| {
+        let t = since.elapsed();
+        match took.iter_mut().find(|(w, _)| *w == what) {
+            Some((_, v)) => v.push(t),
+            None => took.push((what, vec![t])),
+        }
+    };
+    for i in 0..200 {
+        let t = Instant::now();
+        let (p, _) = d.create(&format!("plain{i}"), &[]).await;
+        note("create, and a claim", t);
+        let t = Instant::now();
+        d.access.admit(&p, &writer(&bob)).await.unwrap();
+        note("admit, no list, and a claim", t);
+        let t = Instant::now();
+        let r = d.access.let_go(&p, &bob, nothing_of(&p), &[]).await;
+        note("let_go, no list", t);
+        r.unwrap();
+
+        let (p, _) = d.create(&format!("sealed{i}"), &[]).await;
+        let t = Instant::now();
+        let c = d.access.create_list(&p, Vec::new()).await.unwrap();
+        note("create_list, and a claim", t);
+        let t = Instant::now();
+        d.put_sealed(&c.policy, b"a value").await;
+        note("seal and put", t);
+        d.policy.refresh().await.unwrap();
+        let t = Instant::now();
+        let a = d.access.admit(&p, &writer(&bob)).await.unwrap();
+        note("admit, with history", t);
+        assert!(a.pending.is_empty());
+        let t = Instant::now();
+        let r = d.access.let_go(&p, &bob, nothing_of(&p), &[]).await;
+        note("let_go", t);
+        r.unwrap();
+    }
+    for (what, mut v) in took {
+        v.sort();
+        let ms = |i: usize| v[i].as_secs_f64() * 1e3;
+        println!("| {what} | {:.2} | {:.2} |", ms(100), ms(197));
+    }
+}
+
 /// A disk that syncs no more: the call is refused, and nobody sees what it signed.
 #[tokio::test]
 async fn a_sync_that_fails_is_a_refusal() {
-    for act in [Act::Create, Act::Change, Act::Put] {
+    for act in [Act::Create, Act::Change] {
         let s = Scene::new(act).await;
         let heads = s.d.policy.policy_heads(&s.p).await.unwrap();
         // Claimed and with positions to give: the ledger syncs nothing for this call.
@@ -288,15 +353,12 @@ async fn a_sync_that_fails_is_a_refusal() {
             (s.d.objects.ledger().reserve(&claim, 1).await).unwrap();
         }
         s.life.fail_sync(true);
-        let r = s.act(act).await;
-        // A put is only handed to the store; that it isn't told of is what counts.
-        if act != Act::Put {
-            let e = r.expect_err("not durable");
-            assert_eq!(e.reason.next(), NextStep::FixLocal, "{act:?}: {e:?}");
-        }
+        let e = s.act(act).await.expect_err("not durable");
+        assert_eq!(e.reason.next(), NextStep::FixLocal, "{act:?}: {e:?}");
         assert_eq!(s.d.policy.policy_heads(&s.p).await.unwrap(), heads);
-        for full in s.disks[0].unsynced().iter().filter(|n| is_version(n)) {
-            let v = VersionName::parse(bare(full)).unwrap();
+        let signed = at_risk(&s);
+        assert!(!signed.is_empty());
+        for v in signed {
             assert!(!s.d.policy.known(&v), "{act:?}: {v:?}");
         }
     }

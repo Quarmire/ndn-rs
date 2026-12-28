@@ -1484,11 +1484,12 @@ impl Policy {
             .inner
             .objects
             .admit_authenticated(wire, &signer.key_digest)?;
-        // From here on the index, the heads and the change feeds tell of it. What this device
-        // signed is durable by then, or it would sign another in its place after a power loss
-        // that somebody saw this one before. Whatever was stored before it is covered too.
+        // From here on the index, the heads and the change feeds tell of it. What decides who
+        // may write and read is durable by then, or a power loss would take back what somebody
+        // acted on. Whatever was stored before it is covered too. A data version is told of on
+        // this device alone until a notice names it, which is synced with it.
         let store = self.inner.objects.store();
-        if store.is_unsynced(&name) {
+        if env.kind < KIND_DATA_MIN && store.is_unsynced(&name) {
             store.barrier().await?;
         }
         let body = if env.kind == KIND_POL {
