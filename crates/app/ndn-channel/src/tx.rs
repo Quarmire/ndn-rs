@@ -1013,6 +1013,12 @@ impl TxChannel {
         self.state.lock().ckpt.key.is_some()
     }
 
+    /// What the channel seals its frames with, for as long as it is kept.
+    #[cfg(test)]
+    pub(crate) fn sealed_by(&self) -> std::sync::Weak<FrameCipher> {
+        Arc::downgrade(&self.state.lock().cipher)
+    }
+
     /// How many checkpoints wait in the stream's FIFO.
     #[cfg(test)]
     pub(crate) fn checkpoints_queued(&self) -> u32 {

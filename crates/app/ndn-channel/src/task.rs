@@ -387,7 +387,7 @@ impl Hub {
         key: &SendKey,
         me: Signer,
     ) -> Arc<TxChannel> {
-        self.tx.get_or_make(policy, mode, key.id, || {
+        let tx = self.tx.get_or_make(policy, mode, key.id, || {
             self.route.opened(key.id);
             let keys = HubKeys {
                 hub: Arc::downgrade(self),
@@ -414,7 +414,12 @@ impl Hub {
                 self.pool.clone(),
                 Arc::clone(&self.tx.big),
             )
-        })
+        });
+        // The end of the connection cut the senders it found: one made beside it cuts itself.
+        if let Some(Over::ConnectionEnded) = self.ended() {
+            tx.cut();
+        }
+        tx
     }
 
     /// Hold what `answer`, which was judged, gives: a session installed or renewed at `now`, with

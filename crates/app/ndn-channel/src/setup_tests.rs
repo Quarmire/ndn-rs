@@ -17,6 +17,7 @@ use ndn_security::confidentiality::{RecipientKey, Sealed, wrap_secret_to};
 use ndn_signer::PacketSigner;
 
 use crate::api::{Mode, Select};
+use crate::channels::Opening;
 use crate::core::table::Signatures;
 use crate::kit::*;
 use crate::rt::Instant;
@@ -1566,7 +1567,8 @@ async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused
         [device]
     );
     let mine = hub.tx.all().remove(0);
-    assert!(mine.holds_checkpoint_key());
+    let sealed_by = mine.sealed_by();
+    assert!(mine.holds_checkpoint_key() && sealed_by.strong_count() > 0);
     let _ = hears.conn.take();
     let _ = hears.conn.take_packets();
 
@@ -1585,11 +1587,34 @@ async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused
     ended_by_the_connection(live.get(everything()).await);
     assert!(hub.channels.count() == 0 && hub.sessions.all().is_empty());
     assert!(hub.tx.all().is_empty() && !mine.holds_checkpoint_key());
+    assert_eq!(sealed_by.strong_count(), 0, "what sealed frames is kept");
     after(10_000).await;
     assert!(hears.conn.take().is_empty() && hears.conn.take_packets().is_empty());
     // Closing them after it says nothing else, and does not wait.
     hears.channels.close().await;
     ended_by_the_connection(live.emit(&n("/a"), x(), Mode::Latest).await);
+}
+
+/// A sender that is made while the connection ends keeps no key either.
+#[tokio::test(start_paused = true)]
+async fn a_sender_made_as_the_connection_ends_keeps_no_key() {
+    let me = alice();
+    let world = World::of(&World::core(&[&me], &[]), &me);
+    let hub = &world.hub;
+    let epoch = hub.core.epoch_of(&policy());
+    let opening = Opening {
+        judged: epoch(),
+        epoch,
+        task: Arc::clone(&hub.wake),
+        until: Instant::now() + Duration::from_secs(3_600),
+        sender: hub.me.clone(),
+    };
+    let mode = ChannelMode::Latest;
+    let opened = hub.channels.open(&policy(), mode, opening, Instant::now());
+    let key = opened.unwrap();
+    hub.connection_ended();
+    let tx = hub.tx_for(&policy(), mode, &key, me.clone());
+    assert!(!tx.holds_checkpoint_key());
 }
 
 /// A stream that has not begun when the connection ends gives what is kept, though its value takes a
