@@ -39,6 +39,8 @@ struct Waiting {
     /// All packets.
     len: usize,
     spare: Vec<VecDeque<InboundPacket>>,
+    /// The face found to have the most when a packet was lost last.
+    had_most: Option<FaceId>,
     closed: bool,
 }
 
@@ -155,17 +157,26 @@ impl Waiting {
 
     /// The face that has the most packets here; `me`, which brings another, if none has more than
     /// it would.
-    fn has_most(&self, me: FaceId) -> FaceId {
+    fn has_most(&mut self, me: FaceId) -> FaceId {
         let mine = self.of.get(&me).map_or(0, VecDeque::len) + 1;
+        let part = self.len / self.of.len().max(1);
         // Over its part of all: somebody else may have more, but it is not `me` who lacks room.
-        if mine > self.len / self.of.len().max(1) + 1 {
+        if mine > part + 1 {
             return me;
         }
-        (self.of.iter())
+        // Who had the most and is still over its part loses again: a flood costs others no search.
+        if let Some(face) = self.had_most
+            && let Some(queue) = self.of.get(&face)
+            && queue.len() > mine.max(part)
+        {
+            return face;
+        }
+        let most = (self.of.iter())
             .map(|(face, queue)| (queue.len(), *face))
             .filter(|(len, _)| *len > mine)
-            .max_by_key(|(len, _)| *len)
-            .map_or(me, |(_, face)| face)
+            .max_by_key(|(len, _)| *len);
+        self.had_most = most.map(|(_, face)| face);
+        self.had_most.unwrap_or(me)
     }
 
     /// The newest packet of `face`, which has more than one, is lost.
@@ -259,6 +270,20 @@ mod tests {
         let all = taken(&inbox, 64).await;
         assert_eq!(all.len(), 64);
         assert!(all.contains(&(9, 0)));
+    }
+
+    /// Having had the most once is not held against a face that has little now.
+    #[tokio::test]
+    async fn who_had_the_most_loses_no_more_once_it_has_little() {
+        let inbox = Inbox::new(16);
+        let put = |face, times| (0..times).map(|n| inbox.put(packet(face, n))).last();
+        put(1, 10);
+        put(2, 6);
+        assert_eq!(put(3, 1), Some(Put::Lost(FaceId(1))));
+        // 1 has one left, and 2 fills the room.
+        taken(&inbox, TURN).await;
+        put(2, TURN as u64);
+        assert_eq!(put(4, 1), Some(Put::Lost(FaceId(2))));
     }
 
     #[tokio::test]
