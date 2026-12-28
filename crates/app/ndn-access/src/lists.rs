@@ -430,8 +430,8 @@ impl Access {
     ///
     /// The list names nobody a head's removal names or a head's list lacks, also of a head that
     /// may not be merged: whoever was let go there gets no new key. Every reader some head's
-    /// list names and the new one doesn't, but for those let go, is in `Changed::pending`
-    /// (`AskOwner` 67), for the next `change_list`.
+    /// list names and the new one doesn't, but for those the new version leaves removed, is in
+    /// `Changed::pending` (`AskOwner` 67), for the next `change_list`.
     pub async fn let_go(
         &self,
         p: &PolicyId,
@@ -477,7 +477,11 @@ impl Access {
         let mut readers = self.readers_of(&heads).await?.agreed;
         let (everywhere, mut told) = self.heads_readers(p, &heads).await?;
         readers.retain(|r| &r.person != person && everywhere.contains(&r.person));
-        told.retain(|x| x != person && !readers.iter().any(|r| r.person == *x));
+        let (all, (_, body)) = (self.heads(p).await?, self.policy.merge_base(p).await?);
+        told.retain(|x| {
+            let stays = readers.iter().any(|r| r.person == *x);
+            x != person && !stays && !left_removed(&all, &body, x)
+        });
         let mut changed = self
             .change_with(p, &heads, &readers, own, parents, Vec::new(), edit)
             .await?;
@@ -731,9 +735,9 @@ impl Access {
         }
     }
 
-    /// Whom every list the heads of `p` name lists, and whom any of them or of `base`'s lists,
-    /// both without those a head removes and none lifted; the readers of a list that does not
-    /// open here are not known, so they are nobody.
+    /// Whom every list the heads of `p` name lists, without those a head removes and doesn't
+    /// lift; and whom any of them or of `base`'s lists, removed or not. The readers of a list
+    /// that does not open here are not known, so they are nobody.
     async fn heads_readers(
         &self,
         p: &PolicyId,
@@ -766,7 +770,6 @@ impl Access {
         let removed = self.policy.removed(p).await?;
         let mut every = every.unwrap_or_default();
         every.retain(|r| !removed.contains(r));
-        any.retain(|r| !removed.contains(r));
         Ok((every, any))
     }
 

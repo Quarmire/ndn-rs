@@ -161,8 +161,9 @@ that is gone would be keys for somebody not let in.
   head's list names, and nobody a head's removal names, also of a head that may not be merged
   yet ([policy.md](policy.md) A2) or whose list doesn't open here: whoever was let go there gets
   no new key. Every reader some head's list names and the new one doesn't, but for `person` and
-  those a removal names, is in `Changed.pending` (`AskOwner` 67), so nobody loses reading
-  unnoticed; a head without a list lists nobody. Whom a list names that doesn't open here isn't
+  those the new version leaves removed, is in `Changed.pending` (`AskOwner` 67), so nobody loses
+  reading unnoticed, also whom one side brought back while another still carries their removal; a
+  head without a list lists nobody. Whom a list names that doesn't open here isn't
   known.
   When no version the change builds on names a list, the collection is plain and stays so: the
   change carries the removal alone (`LetGo::Plain`), with no list version, no key packet and no

@@ -420,6 +420,50 @@ async fn ja3_who_one_side_has_back_stays() {
     }
 }
 
+/// Letting somebody go over two heads leaves out whom only one of them lists, and names each of
+/// them for the owner to confirm: also whom one side brought back while the other still carries
+/// their removal; but nobody the new version leaves removed.
+#[tokio::test]
+async fn ja3_letting_go_names_whom_only_one_side_lists() {
+    let w = World::new().await;
+    let (alice, bob, dave) = (w.ns("alice"), w.ns("bob"), w.ns("dave"));
+    let (laptop, tablet, p, _) = two_devices(&w, &["bob", "carol", "mallory"]).await;
+    let access = &laptop.access;
+    let none = || nothing_of(&p);
+    access.let_go(&p, &bob, none(), &[]).await.unwrap();
+    tablet.take(&laptop, &alice).await;
+    let head = laptop.head(&p).await;
+    let rid = laptop.policy.body(&head).await.unwrap().removes[0].rid;
+    let back = Admission {
+        readmit: vec![rid],
+        ..writer(&bob)
+    };
+    access.admit(&p, &back).await.unwrap();
+    tablet.access.admit(&p, &writer(&dave)).await.unwrap();
+    let mallory = w.ns("mallory");
+    let gone = tablet.access.let_go(&p, &mallory, none(), &[]).await;
+    gone.unwrap();
+    laptop.take(&tablet, &alice).await;
+    let crate::LetGo::Listed(c) = access
+        .let_go(&p, &w.ns("carol"), none(), &[])
+        .await
+        .unwrap()
+    else {
+        panic!("the collection has a list")
+    };
+    let told: Vec<&Name> = c.pending.iter().map(|(x, _)| x).collect();
+    assert_eq!(told, [&bob, &dave]);
+    for (_, why) in &c.pending {
+        assert_eq!((why.reason.next(), why.reason.n()), (AskOwner, 67));
+    }
+    assert_eq!(the_list(&laptop, &p).await.1, Vec::<Name>::new());
+    assert_eq!(writers(&laptop, &p).await, w.all(&["bob", "dave"]));
+    // Confirmed, he reads again.
+    let both = readers(&[bob.clone(), dave]);
+    access.change_list(&p, both).await.unwrap();
+    assert_eq!(the_list(&laptop, &p).await.1, w.all(&["bob", "dave"]));
+}
+
 /// The common list names nobody, and what lies below it does: whom one side added again and
 /// whom the other dropped look alike, so a person settles it.
 #[tokio::test]
