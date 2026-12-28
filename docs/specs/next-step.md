@@ -186,11 +186,13 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-join` | `FixRequest` 162 | an offer this device or collection can't make, no such code, or a departure that isn't one |
 | `ndn-join` | `FixRequest` 163 | the joiner's name or credentials conflict with what the inviter trusts |
 | `ndn-join` | `FixLocal` 160 | the records of codes and joins can't be read or synced |
-| `ndn-join` | `FixLocal` 161 | this device can't show who it is, or the forwarder doesn't take its name for asks |
+| `ndn-join` | `FixLocal` 161 | this device can't show who it is |
+| `ndn-join` | `FixLocal` 162 | the forwarder doesn't take this device's name for asks |
 | `ndn-join` | `RetryLater` 160 | this device has no address others can reach |
 | `ndn-join` | `RetryLater` 161 | the inviter doesn't answer |
 | `ndn-join` | `RetryLater` 162 | the inviter can't let anyone in just now |
 | `ndn-join` | `RetryLater` 163 | let in, and not usable here yet: what is missing |
+| `ndn-join` | `RetryLater` 164 | a part of this device didn't answer in time, its joins are closed, or a version told of hasn't come |
 | `ndn-join` | `AskOwner` 160 | the collection is another person's |
 | `ndn-join` | `AskInviter` 160, 161, 162 | the code was used, expired, closed |
 | `ndn-join` | `AskInviter` 163 | what answered isn't the person the code names |

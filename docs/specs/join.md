@@ -66,9 +66,11 @@ fingerprint of the anchor of `O`, whole for a self-certifying person, else keyed
   `RetryLater` 162); `Read` on a collection without a list, a time outside 60 s to 7 days, a 65th
   open code, or a split that a person must settle first (`FixRequest` 162); a chain, context,
   lineage or link key this device can't show (`FixLocal` 161).
-- **II4** The record is synced before the code is returned. The code's text is kept nowhere.
-- **II5** `close_code` takes the same turn as an ask. If the person of its claim is in by then,
-  the code counts as used. Closing again changes nothing.
+- **II4** The record, and before it the collection it is for, is synced before the code is
+  returned. The code's text is kept nowhere.
+- **II5** `close_code` takes the same turn as an ask. If the person of its claim is known to be
+  in by then, the code counts as used; else it is closed, even while nobody can say so. Closing
+  again changes nothing.
 - **II6** `codes()` lists the id (the token), collection, role, end, one state (open, used by a
   person, expired, closed) and what the last ask is waiting for. Never the secret.
 - **II7** A code that ended unused is forgotten 24 h after; until then its holder is told how it
@@ -87,27 +89,36 @@ In this order; from step 3 on one ask at a time, whatever its code (the **turn**
    Then, before anything is adopted: the lineage reaches the context, and the encryption
    certificate is the one the context lists (else `FixRequest` 163); the key may sign its
    person's versions (else `UseOtherDevice` 160).
-3. **Whose the code is.** Used by this key: the same answer again, or `AskInviter` 165 if a head
-   removes the person. Claimed by this key: go on. Another key's, the same person's included:
-   `AskInviter` 160.
-4. **Open.** Closed `AskInviter` 162; past its end `AskInviter` 161, unless the person of this
-   key's claim is in already.
+   A key is the one that signed: its name and digest as verified, never what else was shown under
+   the same name. Of the certificates shown, only the person's own from that key to the anchor
+   are kept, as ones that vouch for nothing.
+3. **Whose the code is.** Used by this key: the same answer again, or `AskInviter` 165 if the
+   person is known to be in no more. Claimed by this key: go on. Another key's, the same
+   person's included: `AskInviter` 160.
+4. **Open.** Closed `AskInviter` 162; past its end `AskInviter` 161. A claim of this key goes on
+   if its person is in already; while that can't be told it is `RetryLater` 162.
 5. **The person** is not the root, a reserved or shared name, this person or above or below it,
-   nor above or below one trusted here, nor one trusted under another anchor (`FixRequest` 163).
-   No head removes them (`AskInviter` 165). None of these spends the code.
+   nor above or below one trusted here or about to be (a standing claim's, or one the host was
+   asked to take in and hasn't answered of), nor one trusted under another anchor
+   (`FixRequest` 163). This is asked again once the person is taken in. No head removes them
+   (`AskInviter` 165). None of these spends the code.
 6. **Claim**, synced: the key's name and digest, the person, whether they were held here before.
 7. **Adopt** (`Host::adopt`, at most 5 s). A refusal that is the joiner's to mend drops the claim
-   and answers `FixRequest` 163; any other keeps it: `RetryLater` 162.
+   and answers `FixRequest` 163; any other keeps it: `RetryLater` 162. A call given up on MUST
+   take in nobody afterwards.
 8. **Again, by what is held now**: step 2 under the held context. A failure drops the claim only
    if the person was held before it; else the claim stays, so that one code never brings in a
-   second person.
+   second person. The record keeps that this was passed: without it nobody gets a link.
 9. **`Access::admit`**, repeatable. A hold, a split or trouble of its own keeps the claim and
    answers `RetryLater` 162, with the cause in the code's `waiting`; so does a person listed but
    left without a key, whom the next ask gives one. A removal by any head, mergeable or not,
    is looked for once more: `AskInviter` 165.
-10. **Use**, synced; the link is granted; the answer.
+10. **Use**, synced after the version it rests on; the link is granted; the answer.
 
-An inviter MUST NOT answer anything as done before its record is synced.
+An inviter MUST NOT answer anything as done before its record is synced. It waits at most 10 s
+for the host, and for one signature, and 30 s for an admission; giving up on one is safe, and the
+next ask goes on from what is stored. An ask still waiting for its turn when the joins are
+closed begins nothing.
 
 ## 4. Joining
 
@@ -128,7 +139,8 @@ An inviter MUST NOT answer anything as done before its record is synced.
 - **IJ7** The inviter's person is judged as in step 5 (`AskInviter` 164), adopted, and the
   answer's signature checked again by what is held then.
 - **IJ8** The join is written down, synced; then the inviter's link is granted and the
-  collection followed. The same code again starts here and asks nobody, unless the policy held
+  collection followed; the link of another device that had let this person into it before ends.
+  The same code again starts here and asks nobody, unless the policy held
   here removes this person: then the record is dropped, and a code asks anew.
 - **IJ9** `join` returns once it is true, or after 60 s with `RetryLater` 163 naming what is
   missing. To write: the heads count this person as a writer, and with a list a value seals here
@@ -142,7 +154,11 @@ a join here. It is read off the heads; no mark is kept.
 
 - **IS1** On hold, or with no version held, everything stays as it was: the link that would be
   cut may be the one that brings the end of the hold. After a restart the links are told again
-  what the records say.
+  what   the records say, and carry what the persons they name need.
+- **IS1a** Whether a person is in has one answer: a removal by any head says no; a head that
+  lists them as a writer, or every list, or one that added them, says yes; one of several lists
+  that names them while the others dropped them says nothing, and so does a list that doesn't
+  open here. While nothing is said, the grant stays as it was and nobody is admitted.
 - **IS2** Whom a head lists may link, with the role the policy gives now.
 - **IS3** Whom a head removes, or a single head lists neither as writer nor as reader, is let go:
   `Host::departure` names the version that says so, then the grant ends. They are told for 7
@@ -153,10 +169,14 @@ a join here. It is read off the heads; no mark is kept.
   lacks (at most 10 s), and calls `admit` again: at once if the lowest-named head is its own,
   else after 5 s, doubling at each try to 5 minutes. It MUST look just before each `admit` that
   there is still more than one head: `admit` also signs over a single one in which the person has
-  no key, and two devices that each lack the other joiner's would split it again without end. The
+  no key, and two devices that each lack the other joiner's would split it again without end; and
+  that the person is still in. If the split leaves nobody to admit, the code says that a person
+  must settle it. The
   pause outlives the healing, so that two devices that merged at once do not go on meeting; it is
   5 s again after 5 quiet minutes. A failed refresh signs nothing. A split deeper than one step,
   or one that three devices merged differently, stays, and each code's `waiting` says so (Ri4).
+- **IS5** A claimed code whose person is in counts as used, however they came in: a crash
+  between the admission and the record of the use loses nothing.
 
 ## 6. What a link carries
 
@@ -193,7 +213,8 @@ The names under the peer's own device are the link layer's to add.
   other writer of any collection of theirs. `X` and `W` only if they are held here or named by their
   own key, and lie neither above nor below this device's person or one held.
 - **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
-  24 h ago, and carries only `/<D>/32=intro/<digest>`. A used code counts until its time is over.
+  24 h ago, and carries only `/<D>/32=intro/<digest>`. A used code counts until its time is over,
+  and 24 h more.
 - **Let go.** The link carries only the policy version that says so, its pieces and `O`'s trust
   context and certificates. The person's device takes it as any version
   (`Surface::take_departure`) if the teller is a device of `O` and the version is one of a
@@ -207,7 +228,7 @@ follows from it is done.
 
 | Key | Holds |
 |---|---|
-| `/localhost/ndn-join/code/<token>` | the collection, role, end, secret; then the claim, the version that let its person in, when they were let go, when it was closed |
+| `/localhost/ndn-join/code/<token>` | the collection, role, end, secret; then the claim (the key, the person, whether they were held before it, whether step 8 was passed), the version that let its person in, when they were let go, when it was closed |
 | `/localhost/ndn-join/in/<O's Name TLV>/<pid's Name TLV>` | the token, role, inviting device and its key's digest, the admitting version |
 
 A record that can't be read costs its own code or join and no other (`FixLocal` 160). A damaged
@@ -222,11 +243,13 @@ join is mended by joining again.
 | `FixRequest` 162 | an offer this device or collection can't make; no such code; a departure that isn't one | |
 | `FixRequest` 163 | the joiner's name or credentials conflict with what the inviter trusts | yes |
 | `FixLocal` 160 | the records can't be read or synced | |
-| `FixLocal` 161 | this device can't show who it is, or the forwarder doesn't take its name | |
+| `FixLocal` 161 | this device can't show who it is | |
+| `FixLocal` 162 | the forwarder doesn't take this device's name for asks | |
 | `RetryLater` 160 | no address others can reach | |
 | `RetryLater` 161 | the inviter doesn't answer | |
 | `RetryLater` 162 | the inviter can't let anyone in just now | yes |
 | `RetryLater` 163 | let in, and not usable here yet: what is missing | |
+| `RetryLater` 164 | a part of this device (its service, the keeper of its key) didn't answer in time, its joins are closed, or a version told of hasn't come | |
 | `AskOwner` 160 | the collection is another person's | |
 | `AskInviter` 160, 161, 162 | the code was used, expired, closed | yes |
 | `AskInviter` 163 | what answered isn't the person the code names | |
@@ -241,7 +264,10 @@ join is mended by joining again.
   keys come from the code alone: someone who recorded the exchange and finds the code later
   learns the person, the collection and the role.
 - **Ri2** The secret of an open code lies in the store as plainly as the collection's data. A
-  store restored from before a use lets one more holder of the code in until it expires.
+  store restored from before a use lets one more holder of the code in until it expires. A used
+  code's secret lies there as long as its record, so that its holder can be told again. In memory
+  the secret and the code's text are wiped when done with; the octets of a record on its way to
+  the store are not.
 - **Ri4** A split deeper than one step, or merged differently by three devices, needs a person:
   `Access::readers` shows who is in everywhere and who only here or there, `change_list` settles
   it. Until then nobody seals and no code lets anybody in. A split in which nobody this device
