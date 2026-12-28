@@ -113,7 +113,9 @@ The service is the host of `Joins` (join.md §4):
 - **H5** The person as shown to others is asked of the agent at the start and when a context
   changes; the address is what the agent said last; reaching an inviter is the agent's.
 - The links are told by `Agent::links` what `ndn_join::Telling` finds (join.md §6a), at each
-  change. A command that isn't taken: after 1 s, doubling to 60 s, everything again.
+  change. A command that isn't taken: after 1 s, doubling to 60 s, everything again. Once they
+  took what is in a collection, what brought nothing so far is asked for again
+  (`Notices::ways_changed`).
 - **H6** This person's private collection (its `pid` ends with `private`) invites nobody:
   `FixRequest` 193.
 

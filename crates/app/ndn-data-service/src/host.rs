@@ -86,6 +86,10 @@ impl Parts {
                 }
                 let Some(e) = refused else {
                     pause = PAUSE;
+                    // What the links did not let through until now is asked for again.
+                    if (told.iter()).any(|c| matches!(c, LinkChange::Collection(_))) {
+                        me.notices.ways_changed();
+                    }
                     tokio::select! {
                         r = views.changed() => if r.is_err() { return },
                         r = ticks.changed() => if r.is_err() { return },
