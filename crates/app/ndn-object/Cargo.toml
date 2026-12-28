@@ -37,6 +37,7 @@ tokio      = { workspace = true, features = ["sync"] }
 [dev-dependencies]
 tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 ndn-signer     = { path = "../../security/ndn-signer", features = ["test-kit"] }
+ndn-sync       = { workspace = true, features = ["test-kit"] }
 # The tests' Ed25519 `PacketSigner` (a fixed seed), without ndn-security.
 ed25519-dalek  = { version = "2" }
 # An in-process face pair: `Net` over two `Node`s and a hand-driven link (p6).

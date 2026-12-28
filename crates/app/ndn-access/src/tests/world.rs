@@ -28,6 +28,7 @@ use ndn_security::{
     SuspectStore, TrustSchema, Validator,
 };
 use ndn_signer::{BoxFuture, Claim, KeyOpener, LocalSigner, OpenFuture, PacketSigner, Unwrapped};
+use ndn_sync::test_kit::{Disk, Life};
 use ndn_sync::{DataStore, MemoryStore, StoreOp};
 use sha2::{Digest, Sha256};
 
@@ -1046,6 +1047,30 @@ impl Crash {
     }
 }
 
+impl DevSpec {
+    fn mount(&mut self, disks: &[Arc<Disk>; 2], life: &Arc<Life>) {
+        // The objects' syncs take a while, so that something may happen meanwhile.
+        self.ds = disks[0].mount(life, true);
+        self.records = disks[1].mount(life, false);
+    }
+
+    /// Everything written so far is durable.
+    pub(crate) fn sync(&self) {
+        self.ds.sync().unwrap();
+        self.records.sync().unwrap();
+    }
+}
+
+impl Dev {
+    /// The power is cut, and the device started again as the process `life`.
+    pub(crate) async fn after_power_loss(self, disks: &[Arc<Disk>; 2], life: &Arc<Life>) -> Dev {
+        let mut spec = self.spec.clone();
+        drop(self);
+        spec.mount(disks, life);
+        Dev::build(spec).await
+    }
+}
+
 impl DataStore for Crash {
     fn insert(&self, name: Name, wire: Bytes) {
         if self.live() {
@@ -1088,6 +1113,28 @@ impl World {
             }
         }
         dev
+    }
+
+    /// A device whose objects and policy records lie on `disks`, as the process `life`.
+    pub(crate) async fn device_on_disks(
+        &self,
+        p: &str,
+        d: &str,
+        disks: &[Arc<Disk>; 2],
+        life: &Arc<Life>,
+    ) -> Dev {
+        let dev = self.device(p, d).await;
+        let mut spec = dev.spec.clone();
+        drop(dev);
+        spec.mount(disks, life);
+        for person in self.persons.values() {
+            let store = Store::open(Arc::clone(&spec.ds)).unwrap();
+            for c in &person.certs {
+                store.insert(c.clone()).unwrap();
+            }
+        }
+        spec.sync();
+        Dev::build(spec).await
     }
 
     /// The next context of `p` revoking the device key `d`, with a cut re-admitting `exact`

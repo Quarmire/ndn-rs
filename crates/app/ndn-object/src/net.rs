@@ -85,7 +85,8 @@ impl Net {
     }
 
     /// Answer Interests under `prefix` from `store` until `cancel`. A `CanBePrefix` Interest
-    /// is answered only by a copy at exactly its name.
+    /// is answered only by a copy at exactly its name. A version of this writer's own is given
+    /// once it is durable: nobody holds what a power loss here would take back.
     pub async fn serve(
         &self,
         store: Store,
@@ -96,7 +97,15 @@ impl Net {
             .node
             .serve(prefix.clone(), move |interest, responder| {
                 let reply = answer(&store, &interest);
+                let early = (reply.is_some() && store.is_unsynced(&interest.name))
+                    .then(|| store.clone());
                 async move {
+                    if let Some(store) = early
+                        && let Err(e) = store.barrier().await
+                    {
+                        tracing::warn!(why = %e.why, "not durable, so not given");
+                        return;
+                    }
                     if let Some(wire) = reply {
                         let _ = responder.respond_bytes(wire).await;
                     }

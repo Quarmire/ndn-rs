@@ -1,6 +1,7 @@
 use ndn_refusal::{NextStep, Reason, Refused};
 
 mod admit;
+mod durable;
 mod held;
 mod keys;
 mod lists;

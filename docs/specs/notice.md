@@ -64,7 +64,8 @@ TLV ‖ `pid`'s Name TLV)[..16].
    never a `cap`. A list change so announces the list, its packets, then the policy version.
 2. **Order.** Sign number `last + 1` with `N_PREV`; store it; sync the store; tell the group;
    record how far the store was covered. What comes meanwhile goes into the next notice. A
-   failed sync announces nothing, is `FixLocal` 96, and is tried again after 1 s, doubling to
+   failed sync announces nothing (that one sync covers the versions it names too, so a `put` is
+   heard of only once it is durable), is `FixLocal` 96, and is tried again after 1 s, doubling to
    64 s. An own notice is given to nobody before it is announced.
 3. **Restart.** The next number is one above the highest own notice held. A device with a new
    key goes on above the last own notice without a hole from the first on.

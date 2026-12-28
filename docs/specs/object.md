@@ -334,7 +334,9 @@ Rules:
      forgery (only this writer signs there), so it moves behind, and the last copy is dropped
      past the bound of 4. Each displaced copy raises `Alert::Equivocation`.
    - `Ok` means handed to the store, which survives kill -9. The version is durable across
-     power loss at the next `Store::sync`.
+     power loss at the next `Store::sync`. Until then `Store::is_unsynced` says so, and nobody
+     else learns of it: `serve` syncs before it gives such a version (and gives nothing while
+     that fails), and so does whoever tells of it ([policy.md](policy.md), [notice.md](notice.md)).
    - Natively, the store's blocking `sync` runs on `spawn_blocking` unless
      `sync_is_immediate()`; on wasm32 it runs inline.
    - A signer refusal passes through unchanged.

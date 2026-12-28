@@ -783,7 +783,12 @@ impl Objects {
             None
         };
         let admitted = match self.inner.store.insert(wire.clone())? {
-            Inserted::New => Admitted::New(v.clone()),
+            Inserted::New => {
+                if own.is_some() {
+                    self.inner.store.note_unsynced(v.name());
+                }
+                Admitted::New(v.clone())
+            }
             Inserted::Same => Admitted::Same(v.clone()),
             Inserted::Equivocation { first } => {
                 self.alert(Alert::Equivocation {

@@ -1327,6 +1327,43 @@ async fn pa43_open_replays_own_versions_through_admission() {
     );
 }
 
+/// The checkpoints `ratify` names are on the disk when it answers, all by one sync, and the
+/// policy knows none sooner.
+#[tokio::test]
+async fn pa43_a_checkpoint_is_durable_once_it_is_named() {
+    use ndn_sync::test_kit::{Disk, Life};
+    let f = flow().await;
+    let (disk, life) = (Arc::<Disk>::default(), Arc::<Life>::default());
+    let ds = disk.mount(&life, false);
+    let mut root = Device::on_store(&f.pp, &f.pp.o_root, ds.clone()).await;
+    let more = body(&[&f.pp.bob, &f.pp.carol, &f.pp.mallory]);
+    let p2 = f.laptop.change(&f.p, more).await;
+    set_clock(2_000);
+    root.take(&[f.w(&f.pv), f.w(&p2)]).await;
+    set_clock(6_000);
+    let claim = root.claim(&f.p.pid).await;
+    root.mark(&f.pp.k1, 5_000);
+    ds.sync().unwrap();
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    let run = [(f.pp.k1.digest(), bound)];
+    let r = root.policy.ratify(&claim, &f.p, &run).await.unwrap();
+    let life = Arc::<Life>::default();
+    root.ds = disk.mount(&life, false);
+    let certs = root.certs.clone();
+    let root = root.restart(certs).await;
+    assert_eq!(root.policy.policy_heads(&f.p).await.unwrap(), r.checkpoints);
+    assert_eq!(r.checkpoints.len(), 1);
+    assert!(
+        root.objects
+            .store()
+            .fetch(r.checkpoints[0].name())
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// A device killed at any write of a put knows, when `Policy::open` returns, every version its
 /// store holds: a call that asks who is in must not sign it a second time.
 #[tokio::test]

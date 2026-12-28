@@ -435,6 +435,47 @@ async fn p6_damaged_piece_and_net_fetch() {
     srv.await.unwrap().unwrap();
 }
 
+/// An own version is given to whoever asks once it is durable, and not at all while the disk
+/// syncs nothing; what others signed and what is durable already waits for no sync.
+#[tokio::test]
+async fn no1_what_is_not_durable_is_not_given() {
+    use ndn_sync::test_kit::{Disk, Life};
+    let (disk, life) = (Arc::<Disk>::default(), Arc::<Life>::default());
+    let s = Store::open(disk.mount(&life, false)).unwrap();
+    let a = alice(&s);
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let is_there = |v: &VersionName| disk.unsynced().iter().any(|x| x.has_prefix(v.name()));
+    assert!(s.is_unsynced(p.name()) && is_there(&p));
+    let (node, face) = node();
+    let serving = Net::new(node, Duration::from_millis(300));
+    let cancel = CancellationToken::new();
+    let srv = {
+        let (s, cancel) = (s.clone(), cancel.clone());
+        tokio::spawn(async move { serving.serve(s, &n(WRITER), cancel).await })
+    };
+    let ask = async |v: &VersionName| {
+        let i = ndn_packet::encode::InterestBuilder::new(v.name().clone()).build();
+        face.send_bytes(i).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(300), face.recv_bytes());
+        got.await.ok().map(|r| r.unwrap())
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(ask(&p).await.is_some());
+    assert!(!is_there(&p) && !s.is_unsynced(p.name()), "synced first");
+    // The positions reserved cover this one: nothing is synced for it.
+    let d = data_draft(&a, "d", &p, b"d".to_vec()).await;
+    a.put(d.clone()).await.unwrap();
+    s.sync().unwrap();
+    let v = a.put(d).await.unwrap();
+    life.fail_sync(true);
+    assert_eq!(ask(&v).await, None);
+    assert!(ask(&p).await.is_some(), "durable already");
+    life.fail_sync(false);
+    assert!(ask(&v).await.is_some());
+    cancel.cancel();
+    srv.await.unwrap().unwrap();
+}
+
 /// A writer-signed envelope whose `O_BLOB` names a payload digest its own tree does not hold:
 /// every piece checks against the root, and `value` still refuses it (the payload check is
 /// made as the payload is joined, never skipped).

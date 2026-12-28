@@ -5,7 +5,7 @@
 //! `store.rs`: one kind component, then the keyed name as one component holding its Name TLV,
 //! so one kind's scan never lists another name's records).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -224,6 +224,8 @@ struct Plan {
     displaced: Vec<Displaced>,
     /// Versions stored for the first time at their Name and digest, in order.
     admitted: Vec<Name>,
+    /// This writer's own versions among the batch.
+    own: Vec<Name>,
 }
 
 impl Plan {
@@ -276,6 +278,8 @@ struct Shared {
     adm: Mutex<u64>,
     /// That number again, for those who wait for the next admission.
     admitted: watch::Sender<u64>,
+    /// This writer's own versions stored since the last sync: a power loss takes them back.
+    unsynced: Mutex<HashSet<Name>>,
 }
 
 /// `adm/<seq u64>`: the version Name stored at admission sequence `seq`.
@@ -337,6 +341,7 @@ impl Store {
                 write: Mutex::new(()),
                 adm: Mutex::new(adm),
                 admitted: watch::Sender::new(adm),
+                unsynced: Mutex::default(),
             }),
         })
     }
@@ -429,6 +434,9 @@ impl Store {
         }
         ops.extend(plan.records);
         ops.extend(extra);
+        if !plan.own.is_empty() {
+            self.inner.unsynced.lock().extend(plan.own);
+        }
         if !ops.is_empty() {
             ds.apply(ops);
         }
@@ -487,6 +495,7 @@ impl Store {
             for d in earlier {
                 plan.displaced.push((name.clone(), digest, d));
             }
+            plan.own.push(name);
             return Ok(Inserted::New);
         }
         if list.contains(&digest) {
@@ -739,11 +748,39 @@ impl Store {
 
     /// The durability barrier (blocking); a failure is `FixLocal` 1.
     pub fn sync(&self) -> Result<(), Refused> {
+        // Under the write lock, so that what is noted here is written.
+        let covered = {
+            let _w = self.inner.write.lock();
+            self.inner.unsynced.lock().clone()
+        };
         self.inner.ds.sync().map_err(|e| {
             refusal::local(format_args!(
                 "the store failed to make its writes durable ({e}); repair the storage and reopen"
             ))
-        })
+        })?;
+        if !covered.is_empty() {
+            self.inner.unsynced.lock().retain(|n| !covered.contains(n));
+        }
+        Ok(())
+    }
+
+    /// Whether `name` (with or without an implicit digest) is a version of this writer's own
+    /// that a power loss would take back: whoever tells of it or gives it away awaits
+    /// [`barrier`](Self::barrier) first.
+    pub fn is_unsynced(&self, name: &Name) -> bool {
+        let own = self.inner.unsynced.lock();
+        !own.is_empty()
+            && match name.components().split_last() {
+                Some((c, rest)) if c.typ == tlv_type::IMPLICIT_SHA256 => {
+                    own.contains(&Name::from_components(rest.iter().cloned()))
+                }
+                _ => own.contains(name),
+            }
+    }
+
+    /// `name`, a version of this writer's own, was stored by another way than `put`.
+    pub(crate) fn note_unsynced(&self, name: &Name) {
+        self.inner.unsynced.lock().insert(name.clone());
     }
 }
 

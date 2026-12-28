@@ -1484,6 +1484,13 @@ impl Policy {
             .inner
             .objects
             .admit_authenticated(wire, &signer.key_digest)?;
+        // From here on the index, the heads and the change feeds tell of it. What this device
+        // signed is durable by then, or it would sign another in its place after a power loss
+        // that somebody saw this one before. Whatever was stored before it is covered too.
+        let store = self.inner.objects.store();
+        if store.is_unsynced(&name) {
+            store.barrier().await?;
+        }
         let body = if env.kind == KIND_POL {
             match self.read_body(&env.name, env.inline.as_ref()).await {
                 Ok(b) => b,
@@ -3087,7 +3094,8 @@ impl Policy {
             )));
         }
         let b = PolicyBody::decode(&body.encode(), &p)?;
-        self.sign(claim, &p, Vec::new(), &b, false).await?;
+        let v = self.put_pol(claim, &p, Vec::new(), &b).await?;
+        self.show(&p, &[], &[v], false).await?;
         Ok(p)
     }
 
@@ -3095,11 +3103,26 @@ impl Policy {
     /// (`RetryLater` 38) while versions of `p` are or may come in force and none may be merged,
     /// (34) when it does not carry them (D3.4), (36) when it does not encode, and (49) when the
     /// parents name different lists and its `P_ACL` does not supersede them (P1).
+    ///
+    /// Once this returns the version is durable, and nobody was told of it before.
     pub async fn change(
         &self,
         claim: &Claim,
         p: &PolicyId,
         body: PolicyBody,
+    ) -> Result<VersionName, Refused> {
+        self.change_over(claim, p, body, &[]).await
+    }
+
+    /// As [`change`](Self::change), when `body` rests on `with`: lists and key packets this
+    /// device put and has not admitted yet. They become known here together with the change,
+    /// once all of it is durable by one sync.
+    pub async fn change_over(
+        &self,
+        claim: &Claim,
+        p: &PolicyId,
+        body: PolicyBody,
+        with: &[VersionName],
     ) -> Result<VersionName, Refused> {
         // First: a body made from what `merge_base` answered then is refused for what it lacks.
         let (parents, _) = self.merge_base(p).await?;
@@ -3115,8 +3138,10 @@ impl Policy {
                 carries(&b, qb)?;
             }
         }
-        self.lists_merge(&parents, b.acl.as_ref())?;
-        self.sign(claim, p, parents, &b, false).await
+        self.lists_merge(&parents, b.acl.as_ref(), with)?;
+        let v = self.put_pol(claim, p, parents, &b).await?;
+        self.show(p, with, std::slice::from_ref(&v), false).await?;
+        Ok(v)
     }
 
     /// Whether a held version of `p` is in force or may come to be: `p` is on hold, or one is
@@ -3139,8 +3164,20 @@ impl Policy {
     }
 
     /// P1: where `parents` name different `P_ACL`s (a missing one counting as different),
-    /// `acl` must name a held list version superseding every one they name.
-    fn lists_merge(&self, parents: &[VersionName], acl: Option<&Name>) -> Result<(), Refused> {
+    /// `acl` must name a held list version superseding every one they name. The lists among
+    /// `with` are held and not indexed yet.
+    fn lists_merge(
+        &self,
+        parents: &[VersionName],
+        acl: Option<&Name>,
+        with: &[VersionName],
+    ) -> Result<(), Refused> {
+        let mut new: HashMap<&Name, Vec<Name>> = HashMap::new();
+        for v in with.iter().filter(|v| v.keyword() == b"acl") {
+            if let Some(w) = self.inner.objects.store().fetch(v.name())? {
+                new.insert(v.name(), envelope(&w)?.parents);
+            }
+        }
         let st = self.st();
         let lists: BTreeSet<Option<&Name>> = parents
             .iter()
@@ -3154,7 +3191,8 @@ impl Policy {
             return Err(refusal::lists_differ("the version names no list"));
         };
         let named = crate::lineage::to_reach(a.name(), &lists);
-        if supersedes(a.name(), &named, |x| list_parents(&st, &a, x)) {
+        let parents_of = |x: &Name| list_parents(&st, &a, x).or_else(|| new.get(x).cloned());
+        if supersedes(a.name(), &named, parents_of) {
             Ok(())
         } else {
             Err(refusal::lists_differ(format_args!(
@@ -3166,17 +3204,15 @@ impl Policy {
         }
     }
 
-    /// Sign and index one `pol` version.
-    async fn sign(
+    /// Sign and store one `pol` version, for [`show`](Self::show) to tell of.
+    async fn put_pol(
         &self,
         claim: &Claim,
         p: &PolicyId,
         parents: Vec<VersionName>,
         b: &PolicyBody,
-        own_ratify: bool,
     ) -> Result<VersionName, Refused> {
-        let v = self
-            .inner
+        self.inner
             .objects
             .put(Draft {
                 oid: Some(oid_of(&p.pid)?),
@@ -3187,10 +3223,25 @@ impl Policy {
                 value: Value::Plain(b.encode()),
                 path: None,
             })
-            .await?;
-        self.index_stored(v.name(), own_ratify).await?;
-        self.ensure_auth(p).await?;
-        Ok(v)
+            .await
+    }
+
+    /// Index what this device stored for one change of `p`: `with`, then its `pol` versions.
+    /// The first of them awaits the sync that covers all.
+    async fn show(
+        &self,
+        p: &PolicyId,
+        with: &[VersionName],
+        pols: &[VersionName],
+        own_ratify: bool,
+    ) -> Result<(), Refused> {
+        for v in with {
+            self.index_stored(v.name(), false).await?;
+        }
+        for v in pols {
+            self.index_stored(v.name(), own_ratify).await?;
+        }
+        self.ensure_auth(p).await
     }
 
     /// D3.9: restate what the keys `revoking` signed before their bounds, under this
@@ -3397,8 +3448,9 @@ impl Policy {
                     .collect(),
                 Of::Merge(i, j) => vec![names[*i].clone(), names[*j].clone()],
             };
-            names.push(self.sign(claim, p, parents, u, true).await?);
+            names.push(self.put_pol(claim, p, parents, u).await?);
         }
+        self.show(p, &[], &names, true).await?;
         out.checkpoints = tops.iter().map(|&i| names[i].clone()).collect();
         out.checkpoints.sort();
         // Not adopted: what a key in 𝒦 signed outside Kpre, a source no checkpoint can

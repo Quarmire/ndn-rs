@@ -153,6 +153,7 @@ impl Access {
                 work.push((self.top_outside(&p, &run).await?, packets));
             }
         }
+        let mut made = Vec::new();
         for (pv, packets) in work {
             // Here, not above: a claim for another policy may end this one's.
             let claim = self.claim(&pv.pid()).await?;
@@ -165,10 +166,10 @@ impl Access {
                 value: Value::Plain(inline),
                 path: None,
             });
-            let made = self.put(drafts.collect()).await?;
-            out.resigned
-                .extend(made.into_iter().map(|v| v.name().clone()));
+            made.extend(self.put(drafts.collect()).await?);
         }
+        self.show(&made).await?;
+        out.resigned = made.into_iter().map(|v| v.name().clone()).collect();
         out.not_adopted.sort();
         // RK4 is done: the root may now reduce the run keys' acl and key bodies (A4).
         self.policy
@@ -282,17 +283,20 @@ impl Access {
                 .iter()
                 .map(|n| VersionName::parse(n.clone()))
                 .collect::<Result<_, _>>()?;
+            let mut links = Vec::new();
             while parents.len() > PARENTS {
                 let mut next = Vec::new();
                 for group in parents.chunks(PARENTS) {
                     let plan = self.plan(&[], new_own.clone()).await?;
-                    let (link, _) = self.write_version(&p, &pv, group.to_vec(), plan).await?;
+                    let (link, _) = self
+                        .write_version(&p, &pv, group.to_vec(), plan, &mut links)
+                        .await?;
                     next.push(link);
                 }
                 parents = next;
             }
             let mut changed = self
-                .rekey_list(&p, &heads, &readers.agreed, new_own, parents)
+                .rekey_list(&p, &heads, &readers.agreed, new_own, parents, links)
                 .await?;
             changed.pending.extend(
                 readers
@@ -370,17 +374,12 @@ impl Access {
         readers: &[Reader],
         new_own: &PersonEncKey,
         parents: Vec<VersionName>,
+        links: Vec<VersionName>,
     ) -> Result<Changed, Refused> {
         let mut first = self
-            .change_with(
-                p,
-                heads,
-                readers,
-                new_own.clone(),
-                parents,
-                None,
-                |_| Ok(()),
-            )
+            .change_with(p, heads, readers, new_own.clone(), parents, links, |_| {
+                Ok(())
+            })
             .await?;
         let a = first.version.clone();
         let mut last = heads.len() + 1;
@@ -405,7 +404,7 @@ impl Access {
                 break;
             }
             last = now.len();
-            self.name_list(p, &a, readers, |_| Ok(())).await?;
+            self.name_list(p, &a, readers, &[], |_| Ok(())).await?;
         }
         Ok(first)
     }

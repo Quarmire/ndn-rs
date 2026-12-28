@@ -99,6 +99,12 @@ the ledger, which has room for 4 per claim ([object.md](object.md)): the claim i
 the next is taken. Claims are asked for right before signing and never kept, as an instance holds
 16 and a person may have more collections.
 
+**Durable before told.** Each of these calls returns once what it signed is on the disk, and
+nobody hears of it before ([policy.md](policy.md) §7a): the list, its packets and the policy
+version by one sync, however many there are, and a history (L4) by a second. The two stay apart
+as a power loss may keep a later write and lose an earlier one: the history of a policy version
+that is gone would be keys for somebody not let in.
+
 - **L1 `create_list(p, readers)`**: this device's person is `p`'s `O` (else `AskOwner` 65),
   `p` has no `P_ACL`, and this device holds its person's current code-3 key (else `RetryLater`
   2 `enc-grant-missing`); then L2's version with no parents and the policy change.

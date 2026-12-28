@@ -144,19 +144,22 @@ impl Access {
         Ok(out)
     }
 
-    /// `Policy::change` under this device's claim.
+    /// `Policy::change_over` under this device's claim: `with` is what [`put`](Self::put) gave
+    /// for it.
     pub(crate) async fn change(
         &self,
         p: &PolicyId,
         body: PolicyBody,
+        with: &[VersionName],
     ) -> Result<VersionName, Refused> {
         let c = self.claim(&p.pid).await?;
-        self.signing([&c].into_iter(), self.policy.change(&c, p, body))
-            .await
+        let change = self.policy.change_over(&c, p, body, with);
+        self.signing([&c].into_iter(), change).await
     }
 
-    /// Sign `drafts` in order, in batches of ≤ 64, store them and admit each into the policy
-    /// (its own versions are judged like any other). Their claims are the last this took.
+    /// Sign `drafts` in order, in batches of ≤ 64, and store them. Nobody is told of them, nor
+    /// are they durable, before [`change`](Self::change) or [`show`](Self::show) took them:
+    /// so a call syncs once, however many there are. Their claims are the last this took.
     pub(crate) async fn put(&self, drafts: Vec<Draft>) -> Result<Vec<VersionName>, Refused> {
         let mut out = Vec::with_capacity(drafts.len());
         let mut it = drafts.into_iter().peekable();
@@ -164,15 +167,21 @@ impl Access {
             let batch: Vec<Draft> = it.by_ref().take(BATCH).collect();
             let claims: Vec<Claim> = batch.iter().map(|d| d.claim.clone()).collect();
             let put = self.objects.put_many(batch);
-            for v in self.signing(claims.iter(), put).await? {
-                let wire = self.wire(v.name())?.ok_or_else(|| {
-                    refusal::local(format_args!("{} was put and is not held", v.name()))
-                })?;
-                self.policy.admit(wire).await?;
-                out.push(v);
-            }
+            out.extend(self.signing(claims.iter(), put).await?);
         }
         Ok(out)
+    }
+
+    /// Admit what [`put`](Self::put) stored into the policy, durable by then: its own versions
+    /// are judged like any other.
+    pub(crate) async fn show(&self, made: &[VersionName]) -> Result<(), Refused> {
+        for v in made {
+            let wire = self.wire(v.name())?.ok_or_else(|| {
+                refusal::local(format_args!("{} was put and is not held", v.name()))
+            })?;
+            self.policy.admit(wire).await?;
+        }
+        Ok(())
     }
 
     /// The held copy of the version Name `n`.

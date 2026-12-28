@@ -261,13 +261,15 @@ impl Access {
     }
 
     /// Write list version `A` of `p` (parents `parents`, `O_POLICY` = `pv`) and its packets;
-    /// readers whose wrap fails join `pending`. Returns `A` and the plan's CK.
+    /// readers whose wrap fails join `pending`. Returns `A` and the plan's CK; everything put
+    /// joins `made`.
     pub(crate) async fn write_version(
         &self,
         p: &PolicyId,
         pv: &VersionName,
         parents: Vec<VersionName>,
         mut plan: Plan,
+        made: &mut Vec<VersionName>,
     ) -> Result<(VersionName, Plan), Refused> {
         let lid = lid_of(p);
         let me = self.person().clone();
@@ -294,6 +296,7 @@ impl Access {
             }])
             .await?
             .remove(0);
+        made.push(a.clone());
         let list = ListName::parse(a.name())?;
         // The packets: O's first (its failure fails the change), then the readers'.
         let mut drafts = Vec::with_capacity(plan.packets.len() + 1);
@@ -311,7 +314,7 @@ impl Access {
                 Err(e) => plan.pending.push((pk.person.clone(), e)),
             }
         }
-        self.put(drafts).await?;
+        made.extend(self.put(drafts).await?);
         Ok((a, plan))
     }
 
@@ -345,7 +348,7 @@ impl Access {
         // A head that may not be merged yet may name a list all the same.
         let added_again = self.added_again(p, &readers).await?;
         let changed = self
-            .change_with(p, &heads, &readers, own, Vec::new(), None, |_| Ok(()))
+            .change_with(p, &heads, &readers, own, Vec::new(), Vec::new(), |_| Ok(()))
             .await?;
         Ok(Changed {
             added_again,
@@ -402,7 +405,7 @@ impl Access {
         let parents = self.open_heads_lists(&heads).await?;
         let added_again = self.added_again(p, &readers).await?;
         let changed = self
-            .change_with(p, &heads, &readers, own, parents, None, |_| Ok(()))
+            .change_with(p, &heads, &readers, own, parents, Vec::new(), |_| Ok(()))
             .await?;
         Ok(Changed {
             added_again,
@@ -466,7 +469,7 @@ impl Access {
         if heads.iter().all(|(_, b)| b.acl.is_none()) {
             let (_, mut body) = self.policy.merge_base(p).await?;
             edit(&mut body)?;
-            let v = self.change(p, body).await?;
+            let v = self.change(p, body, &[]).await?;
             return Ok(LetGo::Plain(v));
         }
         let own = self.own_current().await?;
@@ -476,7 +479,7 @@ impl Access {
         readers.retain(|r| &r.person != person && everywhere.contains(&r.person));
         told.retain(|x| x != person && !readers.iter().any(|r| r.person == *x));
         let mut changed = self
-            .change_with(p, &heads, &readers, own, parents, None, edit)
+            .change_with(p, &heads, &readers, own, parents, Vec::new(), edit)
             .await?;
         let confirm = told.into_iter().map(|x| {
             let why = refusal::confirm(&x);
@@ -533,7 +536,7 @@ impl Access {
         self.let_in(p, a, &mut body)?;
         PolicyBody::decode(&body.encode(), p)?;
         if plain {
-            return Ok(Admitted::at(self.change(p, body).await?));
+            return Ok(Admitted::at(self.change(p, body, &[]).await?));
         }
         let mut readers = self.kept_readers(p, &base).await?;
         let removed = self.policy.removed(p).await?;
@@ -553,7 +556,7 @@ impl Access {
         let parents = self.open_heads_lists(&base).await?;
         let edit = |b: &mut PolicyBody| self.let_in(p, a, b);
         let changed = self
-            .change_with(p, &base, &readers, own, parents, None, edit)
+            .change_with(p, &base, &readers, own, parents, Vec::new(), edit)
             .await?;
         Ok(Admitted {
             policy: changed.policy,
@@ -809,7 +812,12 @@ impl Access {
 
     /// L2's body: the list version, its packets, the policy change setting `P_ACL` (with `edit`
     /// applied to the merged body), and then history (L4). What goes wrong with the history is
-    /// told in `pending`, as the change is made by then.
+    /// told in `pending`, as the change is made by then. `made`: list versions put for it
+    /// before.
+    ///
+    /// The list, its packets and the policy version are synced and told of together, the
+    /// history after them: so nobody gets a key the policy doesn't give them, on whatever a
+    /// power loss leaves.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn change_with(
         &self,
@@ -818,7 +826,7 @@ impl Access {
         readers: &[Reader],
         own: PersonEncKey,
         parents: Vec<VersionName>,
-        acl_for: Option<&VersionName>,
+        mut made: Vec<VersionName>,
         edit: impl FnOnce(&mut PolicyBody) -> Result<(), Refused>,
     ) -> Result<Changed, Refused> {
         let pv = heads
@@ -832,19 +840,18 @@ impl Access {
         let plan = self.plan(readers, own).await?;
         // Whoever only some head's list names lacks what was sealed beside it.
         let (previous, _) = self.heads_readers(p, heads).await?;
-        let (a, plan) = self.write_version(p, &pv, parents, plan).await?;
+        let (a, plan) = self.write_version(p, &pv, parents, plan, &mut made).await?;
         let list = ListName::parse(a.name())?;
         let mut pending = plan.pending.clone();
         // After the packets, so P_ACL never names a list whose packets are unsigned.
-        let policy = self
-            .name_list(p, acl_for.unwrap_or(&a), readers, edit)
-            .await?;
+        let policy = self.name_list(p, &a, readers, &made, edit).await?;
         // L4: history for readers newly added with Current or History. After the policy change:
         // these packets are of lists that stand already, so before it they would give the lists'
         // keys to somebody nobody has let in.
         let mut budget = HISTORY_MAX;
         let mut history_pending = 0u32;
         let mut stopped: Option<Refused> = None;
+        let mut history = Vec::new();
         for e in &plan.entries {
             if e.from == From::Now || previous.contains(&e.person) || e.key.is_empty() {
                 continue;
@@ -852,8 +859,8 @@ impl Access {
             let r = match &stopped {
                 Some(e) => Err(e.clone()),
                 None => {
-                    self.wrap_history(p, &policy, &list, e, &mut budget, &mut pending)
-                        .await
+                    let told = (&mut budget, &mut pending, &mut history);
+                    self.wrap_history(p, &policy, &list, e, told).await
                 }
             };
             match r {
@@ -863,6 +870,9 @@ impl Access {
                     stopped = Some(why);
                 }
             }
+        }
+        if let Err(why) = self.show(&history).await {
+            pending.push((a.name().clone(), why));
         }
         Ok(Changed {
             version: a,
@@ -881,6 +891,7 @@ impl Access {
         p: &PolicyId,
         a: &VersionName,
         readers: &[Reader],
+        made: &[VersionName],
         edit: impl FnOnce(&mut PolicyBody) -> Result<(), Refused>,
     ) -> Result<VersionName, Refused> {
         let heads = self.heads(p).await?;
@@ -894,7 +905,7 @@ impl Access {
         if let Some(x) = gone {
             return Err(refusal::let_go_meanwhile(x, &p.pid));
         }
-        self.change(p, body).await
+        self.change(p, body, made).await
     }
 
     /// H1's heads among `p`'s held data versions: `Valid`, and no `Valid` held version of the
@@ -958,15 +969,15 @@ impl Access {
     }
 
     /// Wrap the CKs of `e`'s history versions to their key (≤ the budget); returns the count
-    /// left. None for whom a head removes by now: they are named in `pending`.
+    /// left. None for whom a head removes by now: they are named in `pending`. What is put
+    /// joins the last, for [`show`](Self::show).
     async fn wrap_history(
         &self,
         p: &PolicyId,
         pv: &VersionName,
         list: &ListName,
         e: &ReaderEntry,
-        budget: &mut usize,
-        pending: &mut Vec<(Name, Refused)>,
+        (budget, pending, made): (&mut usize, &mut Vec<(Name, Refused)>, &mut Vec<VersionName>),
     ) -> Result<u32, Refused> {
         let public = match self.keys.current(&e.person).await {
             KeyAnswer::Key(k) if k.key == e.key => k.public,
@@ -1011,7 +1022,7 @@ impl Access {
             drafts.push(key_draft(&old, old.lid, &tag, &w, pv, &claim));
             *budget -= 1;
         }
-        self.put(drafts).await?;
+        made.extend(self.put(drafts).await?);
         Ok(left)
     }
 
@@ -1119,7 +1130,7 @@ impl Access {
             }
         }
         drop(ck);
-        self.put(drafts).await?;
+        let mut made = self.put(drafts).await?;
         let mut budget = HISTORY_MAX;
         let mut history_pending = 0;
         for e in listed {
@@ -1132,10 +1143,10 @@ impl Access {
                 }
                 continue;
             }
-            history_pending += self
-                .wrap_history(p, &pv, &list, e, &mut budget, &mut pending)
-                .await?;
+            let told = (&mut budget, &mut pending, &mut made);
+            history_pending += self.wrap_history(p, &pv, &list, e, told).await?;
         }
+        self.show(&made).await?;
         Ok(Changed {
             version: VersionName::parse(a)?,
             policy: pv,

@@ -428,6 +428,15 @@ with `oid` = `ObjectRoot` ‖ readable components.
   read between two equal numbers is of one state. Revocations and marks have counters of their own
   (`Keyring::generation`, `SuspectMarks::epoch`). The generation by which verdicts are cached (A5) is
   another number: a list or a packet admitted judges no version again.
+- **Durable before told.** A version this device signed is indexed, so in the heads, the
+  authority, `changes`, `take_changed` and what a notice may name, only once the store has
+  synced it: a device never takes back after a power loss what somebody acted on. `create`,
+  `change` and `ratify` return once what they signed is durable, by one sync, and are refused
+  (`FixLocal` 1) when that fails. A restart signs at new positions, as a position is durably
+  reserved before it is used ([object.md](object.md), L3). A `put` of data is indexed by the
+  next `refresh`, one sync for all of them, or by `admit` of its stored copy, one sync each.
+  The policy's own records are not synced: the index is read again from the store, but a power
+  loss may take back the root report, the end of a hold and that a `ratify` run is done.
 - **`changes()`** ticks whenever any policy's authority moved and whenever an object changed as
   `take_changed` tells it, whether anybody takes it or not. Several may share one tick.
 
@@ -448,6 +457,7 @@ impl Policy {
     pub async fn judge(&self, v: &VersionName) -> Verdict;  // Valid | Refused | Unproven { want, why }
     pub async fn create(&self, claim, oid, body) -> Result<PolicyId, Refused>;
     pub async fn change(&self, claim, p, body) -> Result<VersionName, Refused>;
+    pub async fn change_over(&self, claim, p, body, with: &[VersionName]) -> Result<VersionName, Refused>;  // `with`: lists and packets put for it and not admitted yet; synced and told of together
     pub async fn merge_base(&self, p) -> Result<(Vec<VersionName>, PolicyBody), Refused>;
     pub async fn ratify(&self, claim, p, revoking: &[([u8; 32], RecordBound)]) -> Result<Ratified, Refused>;
     pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused>;                  // §2a
