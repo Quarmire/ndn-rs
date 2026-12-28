@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Retired-names guard for the ndn-rs tree.
 
-The signal API (ndn-surface, `Node::signal_*`, the `32=signal` name keyword, the
+The signal API (`Node::signal_*`, the `32=signal` name keyword, the
 `ndn-signal/` signature context) was replaced by the channel and deleted. This
 fails if one of those names reappears in a tracked file, so a revert or a
-careless merge cannot bring a retired surface back unnoticed.
+careless merge cannot bring a retired surface back unnoticed. Its crate was
+called ndn-surface; today's crate of that name is another one (what a link may
+carry), so the crate's name is not looked for.
 
 `docs/specs/history/` is exempt: superseded specs keep their old text on
 purpose. This script is exempt because it names the patterns.
@@ -21,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-RETIRED = re.compile(rb"ndn_surface|signal_scope|ndn-signal/|32=signal")
+RETIRED = re.compile(rb"signal_scope|ndn-signal/|32=signal")
 EXEMPT_PREFIX = "docs/specs/history/"
 SELF = "testbed/retired-names-guard.py"
 
