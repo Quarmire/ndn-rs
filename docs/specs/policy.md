@@ -150,7 +150,7 @@ change a verdict, or now while something waits for no Name.
 
 | Why it doesn't count, or may stop counting | Judged again when | Fetched by |
 |---|---|---|
-| `Unproven`: a hold | its last listed Name is held, tombstoned or verified | `wanted` |
+| `Unproven`: a hold | its last listed Name is held with its value, tombstoned or verified | `wanted` |
 | its `Pv` not held | that Name is stored or verified | `wanted` |
 | its `Pv` undecided, or its body not read | that changes (it moves the authority) | `wanted` |
 | step 2 undecided, or refused 33 or 34 | `fetched` of the KeyLocator's certificate; an adoption | `wanted` |
@@ -374,7 +374,8 @@ re-signs nothing new: what is not restated is listed in `not_adopted` for an exp
 **The hold.** A device holding a context revocation whose manifest lists checkpoint Names under
 `p` judges every non-`pol` version under `p` `Unproven { want: [the listed Names not yet held]
 }` and reports nothing from `members(p)` and `heads(p, …)` until every listed Name is held,
-tombstoned or verified. Its end is recorded durably per (revocation, `p`). A mark alone starts
+tombstoned or verified. A `pol` version whose value isn't here yet counts as not held: nobody
+can tell whom it lets go. Its end is recorded durably per (revocation, `p`). A mark alone starts
 no hold; a revocation published without the flow lists nothing (R3e).
 
 **D3.10.** Data naming a `Pv` authenticated as `O` by a key now revoked is judged against the
@@ -430,7 +431,8 @@ with `oid` = `ObjectRoot` ‖ readable components.
   another number: a list or a packet admitted judges no version again.
 - **Durable before told.** A `pol` version of anybody's, and an `acl`, `key` or `cap` version
   this device signed, is indexed, so in the heads, the authority, `changes` and `take_changed`,
-  and able to end a hold, only once the store has synced it: a device never takes back after a
+  and able to end a hold, only once the store has synced it, its value included where that
+  travels in pieces: a device never takes back after a
   power loss what somebody acted on, a removal least of all. So a policy version of another
   device costs one sync. `open` syncs once, for what an earlier process left. `create`,
   `change` and `ratify` return once what they signed is durable, by one sync, and are refused

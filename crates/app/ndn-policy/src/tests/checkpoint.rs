@@ -1451,6 +1451,82 @@ async fn pa43_a_power_loss_ends_no_hold_without_its_checkpoint() {
     }
 }
 
+/// `f`'s policy after the laptop let Mallory go and was revoked, all of it too long to travel
+/// inline: the root's checkpoint that restates the removal, and the context that revokes.
+async fn long_checkpoint(f: &F) -> (VersionName, Arc<SignedTrustContext>) {
+    let mut next = with_removal(body(&[&f.pp.bob]), removal("/mallory", 1, None));
+    next.writers = (0..60).map(super::person).chain([n("/bob")]).collect();
+    next.writers.sort();
+    let p2 = f.laptop.change(&f.p, next).await;
+    set_clock(2_000);
+    f.root.carry(&f.laptop.objects, &p2).await;
+    set_clock(6_000);
+    let (r, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    (r[0].checkpoints[0].clone(), ctx)
+}
+
+/// A checkpoint whose value has not come yet ends no hold: nobody can tell whom it lets go.
+#[tokio::test]
+async fn pa43_a_checkpoint_without_its_pieces_keeps_the_hold() {
+    let f = flow().await;
+    let (cp, ctx) = long_checkpoint(&f).await;
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&[f.w(&f.pv)]).await;
+    d.adopt(ctx);
+    d.policy.refresh().await.unwrap();
+    assert!(d.policy.on_hold(&f.p).await.unwrap());
+    d.take(&[f.root.wire(cp.name())]).await;
+    d.policy.refresh().await.unwrap();
+    assert!(
+        d.policy.on_hold(&f.p).await.unwrap(),
+        "its value is missing"
+    );
+    assert!(!writes(&d, &f.p, "/mallory").await);
+    let wanted = d.policy.wanted(&f.p);
+    assert!(wanted.iter().any(|(x, _)| x == cp.name()), "{wanted:?}");
+    // Nor after a restart.
+    let certs = d.certs.clone();
+    let d = d.restart(certs).await;
+    d.policy.refresh().await.unwrap();
+    assert!(d.policy.on_hold(&f.p).await.unwrap());
+    d.carry(&f.root.objects, &cp).await;
+    d.policy.refresh().await.unwrap();
+    assert!(!d.policy.on_hold(&f.p).await.unwrap());
+    assert_eq!(d.policy.policy_heads(&f.p).await.unwrap(), [cp]);
+    assert!(!writes(&d, &f.p, "/mallory").await);
+}
+
+/// A policy version whose value came after it counts only once the value is durable too.
+#[tokio::test]
+async fn pa43_a_power_loss_takes_back_no_value_that_came_later() {
+    for kept in KEPT {
+        let f = flow().await;
+        let (cp, ctx) = long_checkpoint(&f).await;
+        let disk = Arc::<ndn_sync::test_kit::Disk>::default();
+        let ds = disk.mount(&Arc::default(), false);
+        let d = Device::on_store(&f.pp, &f.pp.k3, ds.clone()).await;
+        d.take(&[f.w(&f.pv)]).await;
+        d.adopt(ctx);
+        d.take(&[f.root.wire(cp.name())]).await;
+        d.policy.refresh().await.unwrap();
+        ds.sync().unwrap();
+        d.carry(&f.root.objects, &cp).await;
+        d.policy.refresh().await.unwrap();
+        assert!(!d.policy.on_hold(&f.p).await.unwrap());
+        let piece = |x: &Name| x.components().iter().any(|c| c.value.as_ref() == b"piece");
+        let lost = disk.unsynced();
+        assert!(!lost.iter().any(piece), "known before it is durable");
+        let d = after_power_loss(d, &disk, kept).await;
+        d.policy.refresh().await.unwrap();
+        assert_eq!(
+            d.policy.policy_heads(&f.p).await.unwrap(),
+            std::slice::from_ref(&cp),
+            "kept {kept:?}"
+        );
+        assert!(!writes(&d, &f.p, "/mallory").await, "kept {kept:?}");
+    }
+}
+
 /// What a killed process stored without a sync is durable before the next one goes by it.
 #[tokio::test]
 async fn pa43_what_a_killed_process_stored_is_durable_once_known() {

@@ -1487,15 +1487,6 @@ impl Policy {
             .inner
             .objects
             .admit_authenticated(wire, &signer.key_digest)?;
-        // From here on the index, the heads and the change feeds tell of it, and a hold may end
-        // by it. What this device signed and every policy version is durable by then, or a power
-        // loss would take back what somebody acted on. Whatever was stored before it is covered
-        // too. A data version is told of on this device alone until a notice names it, which is
-        // synced with it.
-        let store = self.inner.objects.store();
-        if env.kind < KIND_DATA_MIN && store.is_unsynced(&name) {
-            store.barrier().await?;
-        }
         let body = if env.kind == KIND_POL {
             match self.read_body(&env.name, env.inline.as_ref()).await {
                 Ok(b) => b,
@@ -1530,6 +1521,20 @@ impl Policy {
         } else {
             Body::Plain
         };
+        // From here on the index, the heads and the change feeds tell of it, and a hold may end
+        // by it. What this device signed and every policy version is durable by then, or a power
+        // loss would take back what somebody acted on. Whatever was stored before it is covered
+        // too. A data version is told of on this device alone until a notice names it, which is
+        // synced with it.
+        let full = |b: &Body| matches!(b, Body::Full(_));
+        // A policy's value in pieces of their own may have come long after its version.
+        let new_value = env.inline.is_none()
+            && full(&body)
+            && !self.st().vers.get(&name).is_some_and(|v| full(&v.body));
+        let store = self.inner.objects.store();
+        if new_value || env.kind < KIND_DATA_MIN && store.is_unsynced(&name) {
+            store.barrier().await?;
+        }
         // The store keeps a few copies of one Name: only those are the version's, and the one
         // a cut's tip names, by whose digest the cut is walked.
         let mut kept = !self.st().vers.contains_key(&name) || {
@@ -2662,7 +2667,8 @@ impl Policy {
     }
 
     /// D3.9's hold of `p`: the Names a held revocation's manifest lists under `p` not yet
-    /// held, tombstoned or verified; once all are, a durable record ends it for good.
+    /// held with their value, tombstoned or verified; once all are, a durable record ends it for
+    /// good.
     fn hold_of(&self, p: &PolicyId) -> Option<Vec<Name>> {
         let mut prefix = p
             .owner
@@ -2686,7 +2692,12 @@ impl Policy {
             }
             let missing: Vec<Name> = listed
                 .into_iter()
-                .filter(|n| !st.vers.contains_key(n) && !st.verified.contains_key(n))
+                .filter(|n| {
+                    // Unread, it tells nobody yet whom it lets go.
+                    let v = st.vers.get(n);
+                    let read = v.is_some_and(|v| !matches!(v.body, Body::Unread));
+                    !read && !st.verified.contains_key(n)
+                })
                 .collect();
             if missing.is_empty() {
                 st.held_ended.insert((d, p.clone()));
