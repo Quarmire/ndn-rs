@@ -275,6 +275,37 @@ impl<'a> Watch<'a> {
     }
 }
 
+/// Nobody but the owner's devices moves the authority, and they do once by each version.
+#[tokio::test]
+async fn pc12_a_writer_s_list_or_key_and_a_copy_again_move_nothing() {
+    let s = setup().await;
+    let d = &s.d;
+    d.take(&[s.pv_wire()]).await;
+    let owner = Pen::new(&s.pp.k1);
+    let list = owner
+        .put(&s.pv, &lid(&s.p), KIND_ACL, vec![], 1, b"l")
+        .await;
+    let next = s.owner.change(&s.p, body(&[&s.pp.bob, &s.pp.carol])).await;
+    let held = [s.pv_wire(), list.1, s.owner.wire(next.name())];
+    d.take(&held).await;
+    let mut w = Watch::new(&s, d);
+    w.settle().await;
+    for wire in &held {
+        d.admit(wire).await.unwrap();
+        assert!(!w.moved(), "the same copy again");
+    }
+    for (i, kind) in [KIND_ACL, KIND_KEY, ndn_object::KIND_CAP]
+        .into_iter()
+        .enumerate()
+    {
+        let mine = oid(&n("/bob"), &format!("k{i}"));
+        let (_, wire) = s.bob.put(&s.pv, &mine, kind, vec![], 1, b"x").await;
+        let e = d.admit(&wire).await.unwrap_err();
+        assert!(is(&e, NextStep::FixRequest, 43), "{e:?}");
+        assert!(!w.moved(), "a writer's version of kind {kind}");
+    }
+}
+
 #[tokio::test]
 async fn pc12_the_authority_moves_with_what_decides_and_with_nothing_else() {
     let s = setup().await;

@@ -1132,18 +1132,26 @@ impl Policy {
         let env = envelope(&wire)?;
         let name = env.name.name().clone();
         let w = env.name.writer();
-        // D3.6: only a key of the owner's person signs a pol version. A copy whose KeyLocator
-        // names a key outside W's namespace can never be one, whatever it verifies under, so it
-        // is refused here: no authority work, and no pending slot under W's quota (step 2
-        // would park it as a lagging-context copy).
-        if env.kind == KIND_POL
-            && let Ok(data) = ndn_packet::Data::decode(wire.clone())
-            && let Some(key) = data.sig_info().and_then(|s| s.key_locator_name())
-            && !key.has_prefix(&w)
-        {
-            let e = refusal::not_owner(&name);
-            Self::evidence_push(&mut self.st(), name, e.clone());
-            return Err(e);
+        // D3.6: only a key of the owner's person signs a pol, acl, key or cap version, and it is
+        // the owner's own. A copy of another writer's, or whose KeyLocator names a key outside
+        // W's namespace, can never be one, whatever it verifies under, so it is refused here: no
+        // authority work, and no pending slot under W's quota (step 2 would park it as a
+        // lagging-context copy).
+        let owned = env.kind < KIND_DATA_MIN;
+        if owned {
+            let theirs = match &env.policy {
+                Some(pv) if env.kind != KIND_POL => VersionName::parse(pv.clone())?.writer() == w,
+                _ => true,
+            };
+            let data = ndn_packet::Data::decode(wire.clone()).ok();
+            let outside = (data.as_ref())
+                .and_then(|d| d.sig_info()?.key_locator_name())
+                .is_some_and(|key| !key.has_prefix(&w));
+            if !theirs || outside {
+                let e = refusal::not_owner(&name);
+                Self::evidence_push(&mut self.st(), name, e.clone());
+                return Err(e);
+            }
         }
         // A pol body is read now: a malformed one, or one over the wire limit, is refused
         // before storage (FixRequest 36 / 41; A4).
@@ -1219,8 +1227,8 @@ impl Policy {
         read.until = read
             .until
             .or_else(|| self.inner.trust.recheck_at(&env.signer));
-        // D3.6: a pol version not signed by its owner's device costs no authority work.
-        if env.kind == KIND_POL && signer.person != w {
+        // D3.6: such a version not signed by its owner's device costs no authority work.
+        if owned && signer.person != w {
             let e = refusal::not_owner(&name);
             Self::evidence_push(&mut self.st(), name, e.clone());
             return Err(e);
@@ -1524,6 +1532,8 @@ impl Policy {
         st.at += 1;
         let at = st.at;
         let mut upgraded = false;
+        // Whether this copy says anything the index didn't know.
+        let mut news = matches!(admitted, ndn_object::Admitted::New(_));
         let step2 = read.map(|read| Step2 { copy: copy.0, read });
         let auth_gen = read.map_or(0, |r| r.trust_gen);
         let ver = match st.vers.get(&name) {
@@ -1531,13 +1541,16 @@ impl Policy {
                 let mut v = old.clone();
                 if kept && !v.copies.contains(&copy) {
                     v.copies.push(copy);
+                    news = true;
                 }
+                news |= !matches!(v.auth, Authentic::Passed);
                 v.step2 = step2;
                 v.auth = Authentic::Passed;
                 v.auth_gen = auth_gen;
                 if matches!(v.body, Body::Unread | Body::Tomb)
                     && !matches!(body, Body::Unread | Body::Tomb)
                 {
+                    news = true;
                     upgraded = matches!(v.body, Body::Tomb);
                     if let Body::Full(b) = &body {
                         v.acl = b.acl.clone();
@@ -1547,6 +1560,7 @@ impl Policy {
                 v
             }
             None => {
+                news = true;
                 let acl = match &body {
                     Body::Full(b) => b.acl.clone(),
                     _ if env.kind == KIND_POL => None,
@@ -1573,7 +1587,7 @@ impl Policy {
                 .dirty
                 .push(name.clone());
         }
-        if a4_kind(env.kind) {
+        if news && a4_kind(env.kind) {
             changes::moved(&mut st, &p);
         }
         // A new held envelope ends what awaited it.

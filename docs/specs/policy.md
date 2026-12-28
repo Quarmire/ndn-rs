@@ -96,8 +96,10 @@ policy versions.
    with a cut that has tips, `judge` of an unheld `V` (and a pending copy) wants
    `<W>/32=trust-context/v=1` and `<W>/32=trust-context/32=metadata`
    first, adopted by name from the genesis; otherwise nothing of `W` is wanted.
-3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol` version whose
-   signer is not `O` is refused 43 at admission (step 5's rule, before storage).
+3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol`, `acl`, `key` or `cap`
+   version whose writer or signer is not `O`, the owner of the policy it names, is refused 43 at
+   admission (step 5's rule, before storage): it could only fill the store and move the
+   authority (§7a).
 4. **Policy reference** (non-`pol`): `O_POLICY` names `Pv`; `p` = (`Pv`'s `W`, `pid`). During
    the hold (§6) → `Unproven { want: the listed Names not yet held }`. `Pv` unheld (and not a
    verified Name), or its body in pieces not read → `Unproven { want: [Pv] }`; `Pv` undecided
@@ -417,9 +419,11 @@ with `oid` = `ObjectRoot` ‖ readable components.
   writing device `AskOwner` 34; a certificate missing `RetryLater` 37, naming it. For what a key
   signed and is kept, §2 and the cuts decide, not this.
 - **`authority(p)`** is a counter that only rises, readable without a lock. It has moved when `admit`
-  of a `pol`, `acl` or `key` version of `p` returns, before anybody judged it, and after every
+  of a new `pol`, `acl` or `key` version of `p`, or of a body or copy of one not held before,
+  returns, before anybody judged it, and after every
   judgement that changed which of these three kinds are in force or valid, or the hold. It
-  never moves for a data version, nor for another policy's. So whoever keeps an answer about `p`
+  never moves for a data version, nor for another policy's, nor for the same copy again; and nobody
+  but `O` moves it, as those of anyone else are refused. So whoever keeps an answer about `p`
   (who may write, who may read) compares one number to know whether it may be another one; an answer
   read between two equal numbers is of one state. Revocations and marks have counters of their own
   (`Keyring::generation`, `SuspectMarks::epoch`). The generation by which verdicts are cached (A5) is

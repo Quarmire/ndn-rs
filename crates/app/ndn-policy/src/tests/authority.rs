@@ -379,9 +379,9 @@ async fn pa6_owner_kinds_never_pass_a_cut_or_exact() {
     // Mallory's acl-shaped version below her data tip: 43 (not O).
     let mallory = Pen::new(&s.pp.mallory);
     let mo = oid(&n("/mallory"), "m");
-    let (ma, maw) = mallory.put(&s.pv, &mo, KIND_ACL, vec![], 1, b"a").await;
-    d.take(&[maw]).await;
-    refused(&d.judge(&ma).await, FixRequest, 43);
+    let (_, maw) = mallory.put(&s.pv, &mo, KIND_ACL, vec![], 1, b"a").await;
+    let e = d.admit(&maw).await.unwrap_err();
+    assert!(is(&e, FixRequest, 43), "{e:?}");
     // O's K1 acl version below a K1 data tip reached by the revocation cut's tip.
     let k1 = Pen::new(&s.pp.k1);
     let oo = oid(&n("/o"), "doc");

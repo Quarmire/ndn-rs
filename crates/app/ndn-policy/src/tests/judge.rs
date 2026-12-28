@@ -371,8 +371,9 @@ async fn pj5_who_may_sign_this_kind() {
             .put(&s.pv, &oid(&n("/bob"), "k"), kind, Vec::new(), 1, b"x")
             .await;
         assert_eq!(v.keyword(), kw);
-        d.take(&[w]).await;
-        refused(&d.judge(&v).await, FixRequest, 43);
+        let e = d.admit(&w).await.unwrap_err();
+        assert!(is(&e, FixRequest, 43), "{e:?}");
+        assert!(!d.policy.is_of(&s.p, v.name()), "not kept");
     }
     // A pol version under O's policy signed by Bob: refused 43 before storage.
     let pb = body(&[&s.pp.bob, &s.pp.mallory]).encode();

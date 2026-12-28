@@ -440,7 +440,7 @@ async fn pc8c_nothing_signed_after_the_end_is_taken() {
     let again = d.policy.removal_cut(&w.p, &m.person(), all).await.unwrap();
     assert_eq!(again.cuts, w.removal(5).cuts);
 
-    // A list version of hers on the chain passes no cut, and what lies below it waits.
+    // A list version of hers on the chain is never taken, and what lies below it waits.
     let low = sign(m, &link(m, &w.pv, &w.o, 1, None, 1));
     let list = Raw {
         prefix: prefix(&m.person(), b"acl", &lid(&w.p)),
@@ -454,7 +454,7 @@ async fn pc8c_nothing_signed_after_the_end_is_taken() {
     let e = cut_of(m, &w2.p, 0, 3, vec![tip(&top.0, 3, &top.1)]);
     d.take(&[w2.removed(e).await, top.1.clone()]).await;
     let e = d.admit(&list.1).await.unwrap_err();
-    assert!(is(&e, AskOwner, 38), "{e:?}");
+    assert!(is(&e, ndn_refusal::NextStep::FixRequest, 43), "{e:?}");
     match d.admit(&low.1).await.unwrap() {
         Admitted::Pending { want } => assert_eq!(want, vec![list.0.name().clone()]),
         other => panic!("{other:?}"),
