@@ -29,6 +29,8 @@ pub struct Standing {
     pub by: Name,
     /// The device they signed it on.
     pub device: Name,
+    /// The device that said it again for them, when that is who signed `version`.
+    pub said_again_by: Option<Name>,
     /// The heads in rank order, `version` first.
     pub heads: Vec<VersionName>,
     /// Heads left out of `heads`.
@@ -307,6 +309,7 @@ pub(crate) mod table {
                         version: all[0].clone(),
                         by: Name::from_components(device.components()[..1].iter().cloned()),
                         device,
+                        said_again_by: None,
                         heads: all.clone(),
                         omitted: 0,
                     }),

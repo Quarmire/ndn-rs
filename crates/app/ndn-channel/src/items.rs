@@ -625,6 +625,7 @@ impl Items {
                         version: None,
                         by: Name::root(),
                         device: Name::root(),
+                        said_again_by: None,
                         heads: Vec::new(),
                         omitted: 0,
                     }))));

@@ -280,6 +280,11 @@ too.
   One that nobody gave is asked for again after 2 s, then twice as long each time up to 60 s, and when
   something of the collection moves, for as long as somebody reads its path.
 - **K6** What is not known yet, though nothing moves, is looked at again after 2 s.
+- **K7** What stands may be somebody's value said again ([policy.md](policy.md) §7b). It is given as
+  theirs, `said_again_by` naming the device that signed it, if the values are the same: plain ones
+  by their octets, or their size and SHA-256 when in pieces; sealed ones opened, if both are here
+  whole and have at most 4 MiB. Who can't open one of them sees who signed. When that answer
+  changes the path is given once more, with the same `version`.
 
 ## 8. Reasons
 

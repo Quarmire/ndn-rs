@@ -116,6 +116,7 @@ async fn a_value_says_who_wrote_it_and_what_else_stands() {
         version: Some(his.clone()),
         by: n("/bob"),
         device: n("/bob/phone"),
+        said_again_by: None,
         heads: vec![his, mine],
         omitted: 0,
     };
@@ -217,6 +218,7 @@ async fn what_stands_late_or_no_more_is_told() {
         version: None,
         by: Name::root(),
         device: Name::root(),
+        said_again_by: None,
         heads: Vec::new(),
         omitted: 0,
     };

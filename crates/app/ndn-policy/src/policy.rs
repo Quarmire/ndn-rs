@@ -54,6 +54,8 @@ pub(crate) struct Caps {
     pub steps: usize,
     /// (`PolicyId`, oid) pairs queued for `take_changed` (C1).
     pub changed: usize,
+    /// Versions looked at for whose word one is (BY5).
+    pub said_steps: usize,
 }
 
 impl Default for Caps {
@@ -75,6 +77,7 @@ impl Caps {
         budget: 256,
         steps: 65_536,
         changed: 4_096,
+        said_steps: 4_096,
     };
 }
 
@@ -577,6 +580,8 @@ pub(crate) struct State {
     pub walk_steps: u64,
     /// The valid set per (`PolicyId`, oid) (H5).
     pub heads: HashMap<(PolicyId, Name), crate::heads::HeadSet>,
+    /// Whose word the versions that say another one again are.
+    pub said: crate::said_again::Answers,
     /// `take_changed`'s queue (C1).
     pub changed: changes::Queue,
     /// Per policy, what [`Policy::authority`] gives out.
@@ -3793,6 +3798,7 @@ pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
     pol_key(st, &v, true);
     list_key(st, &v, true);
     piece_key(st, &v, true);
+    crate::said_again::moved(st, &v);
     st.vers.insert(name, v);
     unverified
 }
@@ -4083,6 +4089,7 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
     };
     crate::heads::forget(st, &v);
     changes::gone(st, &v);
+    crate::said_again::moved(st, &v);
     st.cache.remove(name);
     disown(st, name, v.policy_id().as_ref(), &v.signer.key_digest);
     if let Some(s) = st.oids.get_mut(&v.v.pid()) {

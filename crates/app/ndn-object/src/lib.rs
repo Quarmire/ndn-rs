@@ -26,9 +26,10 @@ pub use objects::{Admitted, Alert, Draft, Objects, Value};
 pub use pieces::{CHUNK, FANOUT, PieceKind, piece_name, pieces_base};
 pub use store::{Forget, Forgotten, Inserted, KeepPolicy, Store, VERSION_COPIES_MAX};
 pub use wire::{
-    Envelope, INLINE_MAX, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, O_BATCH, O_BLOB,
-    O_INLINE, O_KIND, O_PARENT, O_PATH, O_POLICY, O_SEALED, O_WPREV, O_WSEQ, OBJECT, ObjectRoot,
-    Oid, PARENTS_MAX, VALUE_MAX, VERSION_NAME_MAX, VersionName, envelope, version_digest,
+    Envelope, INLINE_MAX, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, KIND_SAID_AGAIN,
+    O_BATCH, O_BLOB, O_INLINE, O_KIND, O_PARENT, O_PATH, O_POLICY, O_SEALED, O_WPREV, O_WSEQ,
+    OBJECT, ObjectRoot, Oid, PARENTS_MAX, VALUE_MAX, VERSION_NAME_MAX, VersionName, envelope,
+    version_digest,
 };
 
 #[cfg(test)]

@@ -433,7 +433,7 @@ impl Shelf {
             let mut st = self.st.lock();
             let st = &mut *st;
             if let (Some(place), Some(stands)) = (st.at.get_mut(&path), stands) {
-                if (place.stands.as_deref()).is_some_and(|old| old.heads == stands.heads) {
+                if (place.stands.as_deref()).is_some_and(|old| *old == *stands) {
                     continue;
                 }
                 place.stands = Some(stands);
@@ -457,7 +457,7 @@ impl Shelf {
         {
             let stands = st.at.get(&path).and_then(|place| place.stands.as_ref());
             match (stands, r.told.get(&path)) {
-                (Some(stands), Some(told)) if stands.heads == told.heads => {}
+                (Some(stands), Some(told)) if stands == told => {}
                 (Some(stands), _) => return Next::Read(path, Arc::clone(stands)),
                 (None, Some(_)) => {
                     r.told.remove(&path);
@@ -496,6 +496,7 @@ impl Shelf {
             version: Some(stands.version.clone()),
             by: stands.by.clone(),
             device: stands.device.clone(),
+            said_again_by: stands.said_again_by.clone(),
             heads: stands.heads.clone(),
             omitted: stands.omitted,
         })
@@ -515,8 +516,7 @@ impl Shelf {
         let Some(stands) = st.at.get(path).and_then(|place| place.stands.as_ref()) else {
             return false;
         };
-        let untold =
-            |r: &Reader| (r.st.lock().told.get(path)).is_none_or(|told| told.heads != stands.heads);
+        let untold = |r: &Reader| (r.st.lock().told.get(path)).is_none_or(|told| *told != *stands);
         stands.version == *v && (st.readers.iter()).any(|r| r.what.matches(path) && untold(r))
     }
 

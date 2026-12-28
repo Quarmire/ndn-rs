@@ -481,6 +481,7 @@ impl Parts {
             version: Some(stands.version),
             by: stands.by,
             device: stands.device,
+            said_again_by: stands.said_again_by,
             heads: stands.heads,
             omitted: stands.omitted,
         }))

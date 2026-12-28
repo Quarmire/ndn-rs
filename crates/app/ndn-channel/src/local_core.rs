@@ -13,6 +13,7 @@ use ndn_packet::{Data, Name};
 use ndn_policy::{Changed, Policy, PolicyId, Signer};
 use ndn_refusal::{NextStep, Refused};
 use ndn_security::{Certificate, SuspectMarks, Validator};
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::core::{Core, CoreFuture, Epoch, Found, Object, Parties, Standing};
@@ -27,6 +28,11 @@ const TRIES: usize = 8;
 /// The octets of a sealed value of nothing: its nonce and its tag.
 const SEALED_NOTHING: usize = 28;
 
+/// The most octets of a sealed value that is opened to see whether it is another one's, and of
+/// how many versions the outcome is remembered.
+const SAME_MAX: u64 = 4 << 20;
+const SAME_KEPT: usize = 4_096;
+
 /// The data core of this process.
 pub struct LocalCore {
     policy: Arc<Policy>,
@@ -35,6 +41,8 @@ pub struct LocalCore {
     notices: Arc<Notices>,
     validator: Arc<Validator>,
     me: Signer,
+    /// Whether a sealed version has the value of the one it says again: that never changes.
+    same: Mutex<HashMap<Name, bool>>,
 }
 
 impl LocalCore {
@@ -69,6 +77,7 @@ impl LocalCore {
             notices,
             validator,
             me,
+            same: Mutex::default(),
         })
     }
 
@@ -219,13 +228,60 @@ impl LocalCore {
             let now = self.policy.versions(p, Some(&version.pid()));
             now.iter().find(|(v, _)| *v == version).map(|(_, s)| of(s))
         });
-        Ok(known.map(|(by, device)| Standing {
+        let Some((mut by, mut device)) = known else {
+            return Ok(None);
+        };
+        let mut said_again_by = None;
+        if let Some((of, signer)) = self.policy.said_again(p, &version).await?
+            && self.same_value(&version, &of).await?
+        {
+            by = signer.person;
+            said_again_by = Some(std::mem::replace(&mut device, signer.device));
+        }
+        Ok(Some(Standing {
             by,
             device,
+            said_again_by,
             version,
             heads: heads.all,
             omitted: heads.omitted,
         }))
+    }
+
+    /// Whether the value of `v` is that of `of`, compared as they are read, as far as both are
+    /// here (BY4). Sealed twice, one value is different octets each time.
+    async fn same_value(&self, v: &VersionName, of: &VersionName) -> Result<bool, Refused> {
+        let (Some(a), Some(b)) = (self.envelope(v)?, self.envelope(of)?) else {
+            return Ok(false);
+        };
+        if a.acl.is_none() && b.acl.is_none() {
+            return Ok(a.inline == b.inline && a.blob == b.blob);
+        }
+        if a.acl.is_none() || b.acl.is_none() {
+            return Ok(false);
+        }
+        if let Some(known) = self.same.lock().get(v.name()) {
+            return Ok(*known);
+        }
+        let large = |e: &Envelope| e.blob.is_some_and(|(size, _)| size > SAME_MAX);
+        if large(&a) || large(&b) {
+            return Ok(false);
+        }
+        let same = if self.removes(v, &a).await? && self.removes(of, &b).await? {
+            true
+        } else {
+            // Without the key to the other one's list nobody can tell; it may come.
+            match (self.open_value(v).await, self.open_value(of).await) {
+                (Ok(Ok(a)), Ok(Ok(b))) => a == b,
+                _ => return Ok(false),
+            }
+        };
+        let mut all = self.same.lock();
+        if all.len() >= SAME_KEPT {
+            all.clear();
+        }
+        all.insert(v.name().clone(), same);
+        Ok(same)
     }
 
     pub(crate) fn signers<'a>(

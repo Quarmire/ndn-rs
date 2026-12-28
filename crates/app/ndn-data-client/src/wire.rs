@@ -81,7 +81,8 @@ const PASS: u64 = 0xA9;
 const LABEL: u64 = 0xAB;
 const OCTETS: u64 = 0xAD;
 const SIZE: u64 = 0xAF;
-const EVERY: std::ops::RangeInclusive<u64> = COLLECTION..=SIZE;
+const AGAIN_BY: u64 = 0xB1;
+const EVERY: std::ops::RangeInclusive<u64> = COLLECTION..=AGAIN_BY;
 
 /// The octets before a body: length, type, request.
 const HEAD: usize = 9;
@@ -557,6 +558,9 @@ fn write_standing(w: &mut TlvWriter, s: &Standing) {
     let rest = s.heads.iter().filter(|v| **v != s.version);
     rest.for_each(|v| write_name(w, VERSION_NAME, v.name()));
     w.write_tlv(OMITTED, &s.omitted.to_be_bytes());
+    if let Some(device) = &s.said_again_by {
+        write_name(w, AGAIN_BY, device);
+    }
 }
 
 fn standing(f: &mut Fields) -> Result<Standing, FieldError> {
@@ -569,6 +573,11 @@ fn standing(f: &mut Fields) -> Result<Standing, FieldError> {
         version: first.ok_or_else(|| shape("nothing stands where something should"))?,
         heads,
         omitted: u32::from_be_bytes(f.array(OMITTED)?),
+        said_again_by: match f.names::<Vec<Name>>(AGAIN_BY)?.as_slice() {
+            [] => None,
+            [device] => Some(device.clone()),
+            _ => return Err(shape("two devices said one value again")),
+        },
     })
 }
 

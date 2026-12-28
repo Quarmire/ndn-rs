@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_access::LetGo;
+use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN, VersionName};
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{CutBound, PolicyId, Removal};
@@ -475,6 +476,69 @@ async fn every_device_shows_the_same_at_one_path() {
     let got = told(&mut items);
     assert!(got.contains(&"/new holds laptop's".to_string()), "{got:?}");
     assert_eq!(bob.core.value(&p, &gone, false).await.unwrap(), "");
+}
+
+/// by1, by2: Bob's value, said again by one of Alice's devices after another of hers was removed
+/// from beneath it, is shown as Bob's, short or long, plain or sealed, and a removal too; with
+/// any other value it is hers.
+#[tokio::test(start_paused = true)]
+async fn what_is_said_again_is_shown_as_its_writers() {
+    let long = vec![b'x'; 5_000];
+    for sealed in [false, true] {
+        let people = People::new().await;
+        let laptop = people.device(LAPTOP, &[]).await;
+        let phone = people.device(PHONE, &[]).await;
+        let bob = people.device(BOB, &[]).await;
+        let p = laptop.create("notes", &["/bob"]).await;
+        if sealed {
+            let bobs = readers(&["/bob"]);
+            laptop.access.create_list(&p, bobs).await.unwrap();
+        }
+        let put = async |d: &Dev, kind, path: &str, on: &[&VersionName], value: &[u8]| match sealed
+        {
+            true => d.seal_of(kind, &p, Some(path), on, value).await,
+            false => d.put_of(kind, &p, path, on, value).await,
+        };
+        phone.take(&laptop).await;
+        bob.take(&laptop).await;
+        let mut all = Vec::new();
+        for (path, value, said) in [
+            ("/a", &b"his"[..], &b"his"[..]),
+            ("/b", &long[..], &long[..]),
+            ("/c", b"", b""),
+            ("/d", b"his", b"hers"),
+            ("/e", &long[..], &long[1..]),
+            ("/f", b"his", b""),
+            ("/g", b"", b"hers"),
+        ] {
+            let first = put(&bob, KIND_DATA_MIN, path, &[], b"first").await;
+            phone.take(&bob).await;
+            let lost = put(&phone, KIND_DATA_MIN, path, &[&first], b"lost").await;
+            bob.take(&phone).await;
+            let his = put(&bob, KIND_DATA_MIN, path, &[&lost], value).await;
+            all.push((path, said, value == said, first, his));
+        }
+        laptop.take(&bob).await;
+        laptop.adopt(&people.context("alice", 2, &[people.key(PHONE)], &[]));
+        laptop.refresh().await;
+        for (path, said, same, first, his) in &all {
+            let again = put(&laptop, KIND_SAID_AGAIN, path, &[his, first], said).await;
+            laptop.refresh().await;
+            let found = objects(&laptop, &p).await;
+            let at = found.into_iter().find(|o| o.path == n(path)).unwrap();
+            assert_eq!(at.stands.version, again);
+            let shown = (at.stands.by.clone(), at.stands.device.clone());
+            let by = at.stands.said_again_by.clone();
+            match same {
+                true => assert_eq!(
+                    (shown, by),
+                    ((n("/bob"), n(BOB)), Some(n(LAPTOP))),
+                    "{path}"
+                ),
+                false => assert_eq!((shown, by), ((n("/alice"), n(LAPTOP)), None), "{path}"),
+            }
+        }
+    }
 }
 
 /// A stream over the real data core: what is put here is told, what is put elsewhere when it came,

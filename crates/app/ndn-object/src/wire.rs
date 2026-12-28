@@ -55,6 +55,8 @@ pub const KIND_KEY: u64 = 3;
 pub const KIND_CAP: u64 = 4;
 /// The first data kind (keyword `obj`).
 pub const KIND_DATA_MIN: u64 = 16;
+/// A data kind: the version's value is that of its first parent, said again by who signed this.
+pub const KIND_SAID_AGAIN: u64 = 17;
 
 pub(crate) const OBJ: &[u8] = b"obj";
 pub(crate) const POL: &[u8] = b"pol";

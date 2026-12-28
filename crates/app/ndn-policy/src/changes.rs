@@ -131,6 +131,7 @@ pub(crate) fn counts(st: &mut State, v: &Ver, valid: bool) {
             self::moved(st, &p);
         }
         changed(st, &p, v.v.pid());
+        crate::said_again::moved(st, v);
     }
 }
 

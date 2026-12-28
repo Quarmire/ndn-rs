@@ -201,7 +201,9 @@ notices fetch only those of policies and lists.
 - **H11** Of every object in every collection kept here, own or joined, the service fetches the
   value of each version that **stands** and isn't here whole, if it has at most **4 MiB**: so it
   can be read offline, and there is a second copy when a device is lost. A longer one comes when
-  somebody reads it (`Core::value`).
+  somebody reads it (`Core::value`). With a version that says another one again
+  ([policy.md](policy.md) §7b) the value of that one is fetched too, else nobody could see that
+  they are the same.
 - Two at once. The collections take turns, and in each the people who wrote there; of one person's
   in one collection the one that came last is first. So nobody's many values hold up another's.
   One replaced before its turn is dropped. A fetch that

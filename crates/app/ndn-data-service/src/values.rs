@@ -10,7 +10,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use ndn_notice::Changed;
-use ndn_object::{VersionName, envelope};
+use ndn_object::{KIND_SAID_AGAIN, VersionName, envelope};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use tokio::time::Instant;
@@ -60,6 +60,8 @@ struct Owed {
     came: u64,
     next: Instant,
     pause: Duration,
+    /// It is said again by what stands: only with it can be seen that the values are the same.
+    beneath: bool,
 }
 
 /// An object of a collection.
@@ -125,6 +127,15 @@ impl Parts {
 }
 
 impl Parts {
+    /// The version of `p` that `v` says again, if it is one that says another again.
+    fn repeated(&self, p: &PolicyId, v: &VersionName) -> Option<VersionName> {
+        let wire = self.objects.store().fetch(v.name()).ok()??;
+        let envelope = envelope(&wire).ok()?;
+        let of = (envelope.kind == KIND_SAID_AGAIN).then(|| envelope.parents.into_iter().next());
+        let of = of.flatten().filter(|of| self.policy.is_of(p, of))?;
+        VersionName::parse(of).ok()
+    }
+
     /// Of which other person's values there is most here, by collection, and how many octets.
     async fn most_values(&self) -> Option<((PolicyId, Name), u64)> {
         let mut of: HashMap<(PolicyId, Name), u64> = HashMap::new();
@@ -197,7 +208,13 @@ impl Values {
         };
         let mut before = self.owed.remove(&at).unwrap_or_default();
         let mut now = HashMap::new();
+        let mut wanted = Vec::new();
         for v in heads.into_iter().filter(|v| v.keyword() == b"obj") {
+            let of = me.repeated(&at.0, &v);
+            wanted.push((v, false));
+            wanted.extend(of.map(|of| (of, true)));
+        }
+        for (v, beneath) in wanted {
             if let Some(owed) = before.remove(&v) {
                 now.insert(v, owed);
                 continue;
@@ -210,6 +227,7 @@ impl Values {
                         came: self.came,
                         next: Instant::now(),
                         pause: PAUSE,
+                        beneath,
                     };
                     now.insert(v, owed);
                 }
@@ -276,11 +294,18 @@ impl Values {
                 me.alerts.disk_has_room();
             }
             self.takes(&at, &v, size);
+            let beneath = self.owed[&at].get(&v).is_some_and(|o| o.beneath);
+            let policy = beneath.then(|| Arc::clone(&me.policy));
             let (objects, net) = (Arc::clone(&me.objects), me.notices.net(&at.0));
             fetches.push(Box::pin(async move {
                 let got = objects.value(&v, Some(&net)).await;
-                if let Err(e) = &got {
-                    tracing::debug!(version = %v.name(), why = %e.why, "its value is not here yet");
+                match (&got, policy) {
+                    (Ok(_), Some(policy)) => policy.touched(&at.0, &at.1),
+                    (Ok(_), None) => {}
+                    (Err(e), _) => {
+                        let why = &e.why;
+                        tracing::debug!(version = %v.name(), %why, "its value is not here yet");
+                    }
                 }
                 (at, v, got.is_ok())
             }));
@@ -349,6 +374,7 @@ mod tests {
                     came: values.came,
                     next: Instant::now(),
                     pause: PAUSE,
+                    beneath: false,
                 };
                 let of = values.owed.entry((p.clone(), v.pid())).or_default();
                 of.insert(v, owed);

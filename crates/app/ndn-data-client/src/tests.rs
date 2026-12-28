@@ -57,6 +57,7 @@ fn standing() -> Standing {
         version: version(1),
         by: n("/bob"),
         device: n("/bob/member/phone"),
+        said_again_by: Some(n("/alice/admin/laptop")),
         heads: vec![version(1), version(2)],
         omitted: 3,
     }

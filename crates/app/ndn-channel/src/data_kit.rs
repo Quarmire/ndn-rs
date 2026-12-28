@@ -478,6 +478,7 @@ impl Dev {
 
     async fn put_as(
         &self,
+        kind: u64,
         p: &PolicyId,
         oid: Oid,
         parents: &[&VersionName],
@@ -487,7 +488,7 @@ impl Dev {
         let policy = self.head(p).await;
         let draft = Draft {
             oid: Some(oid),
-            kind: KIND_DATA_MIN,
+            kind,
             parents: parents.iter().map(|v| (*v).clone()).collect(),
             claim: self.claim(&policy.pid()).await,
             policy: Some(policy),
@@ -505,6 +506,18 @@ impl Dev {
         parents: &[&VersionName],
         value: &[u8],
     ) -> VersionName {
+        self.put_of(KIND_DATA_MIN, p, path, parents, value).await
+    }
+
+    /// The same, of the data kind `kind`.
+    pub(crate) async fn put_of(
+        &self,
+        kind: u64,
+        p: &PolicyId,
+        path: &str,
+        parents: &[&VersionName],
+        value: &[u8],
+    ) -> VersionName {
         let below = n(path);
         let at = p.pid.components()[1..].iter().chain(below.components());
         let oid = Oid {
@@ -512,12 +525,24 @@ impl Dev {
             readable: at.cloned().collect::<Vec<NameComponent>>(),
         };
         let value = Value::Plain(Bytes::copy_from_slice(value));
-        self.put_as(p, oid, parents, value, None).await
+        self.put_as(kind, p, oid, parents, value, None).await
     }
 
     /// A sealed version at `path` (`None`: at none), of a new object or in place of `parents`.
     pub(crate) async fn seal(
         &self,
+        p: &PolicyId,
+        path: Option<&str>,
+        parents: &[&VersionName],
+        value: &[u8],
+    ) -> VersionName {
+        self.seal_of(KIND_DATA_MIN, p, path, parents, value).await
+    }
+
+    /// The same, of the data kind `kind`.
+    pub(crate) async fn seal_of(
+        &self,
+        kind: u64,
         p: &PolicyId,
         path: Option<&str>,
         parents: &[&VersionName],
@@ -540,6 +565,6 @@ impl Dev {
             root,
             readable: Vec::new(),
         };
-        self.put_as(p, oid, parents, value, path).await
+        self.put_as(kind, p, oid, parents, value, path).await
     }
 }

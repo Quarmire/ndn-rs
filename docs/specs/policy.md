@@ -449,6 +449,35 @@ with `oid` = `ObjectRoot` ‖ readable components.
 - **`changes()`** ticks whenever any policy's authority moved and whenever an object changed as
   `take_changed` tells it, whether anybody takes it or not. Several may share one tick.
 
+## 7b. Somebody's value said again (rules BY)
+
+Once a device is revoked, nothing it wrote counts, and what had been written over its versions
+stands beside older values again. Whoever joins them (the data service of the revoked device's
+person, [data-service.md](data-service.md)) signs the value that stood last once more. The version
+`x` it signs has kind 17 and names the version `h` it repeats **first**. It is judged, counted
+and ranked as any other. Its value is shown as `h`'s signer's only if all of this holds, else as
+`x`'s signer's; the kind alone says nothing.
+
+- **BY1** `h` is held, is of the same object and of kind 16, and counts now under this very policy.
+- **BY2** Every other parent of `x` lies beneath `h`: it is reached from `h` along `O_PARENT`
+  through held versions, whether they count or not; or it is itself of kind 17, names `h` first
+  and fulfils BY2. (A version's name has the digest of its content, so what it names needs no
+  signature looked at. More than eight parents make a row of such versions.)
+- **BY3** No other head of the object has `h` beneath it, but versions of kind 17 of `h` that
+  fulfil BY2. Else `h`'s signer wrote on.
+- **BY4** The value is the same. That is for who reads values ([ndn-channel.md](ndn-channel.md) K7).
+- **BY5** One answer looks at 4,096 versions at most, else it is no. Answers are kept, 4,096 of
+  them, until a version of the object comes, or begins or ceases to count; then `take_changed`
+  tells the object, though its heads may be the same. `touched(p, oid)` has it told when
+  something else came that BY4 needs.
+- **BY6** Some other parent of `x`, held and not of kind 17, lies beneath `h`, and not through
+  versions that count alone. That is the only reason to say anything again; without one a writer
+  could repeat another's value to have it win over a third's.
+
+`said_again(p, v)` answers with `h` and its signer for a `v` that stands. `beneath(v, these)` says
+which of some versions `v` was built on in this sense. A version between that never came proves
+nothing, so what is missing gives nobody another's name.
+
 ## 8. API
 
 ```rust

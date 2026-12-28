@@ -82,6 +82,9 @@ pub struct Kept {
     pub by: Name,
     /// The device it was written on; the empty name with no value.
     pub device: Name,
+    /// The device that said it again, when `version` is not `by`'s own: something it had been
+    /// written over was revoked, and without this older values would show beside it.
+    pub said_again_by: Option<Name>,
     /// Every version nobody has written over, `version` first: more than one when several were
     /// written at the same time. Whoever writes here names them as what it replaces.
     pub heads: Vec<VersionName>,

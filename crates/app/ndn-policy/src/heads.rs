@@ -149,6 +149,16 @@ impl HeadSet {
         self.valid.is_empty()
     }
 
+    /// Whether the version `name` counts.
+    pub(crate) fn counts(&self, name: &Name) -> bool {
+        self.valid.contains_key(name)
+    }
+
+    /// Every head.
+    pub(crate) fn standing(&self) -> impl Iterator<Item = &Name> {
+        self.heads.iter().map(|(_, name)| name)
+    }
+
     /// H2–H4 of the objects whose valid sets are `of`, together, in O(heads) (plus the refused
     /// Names `missing_parents` skips, and a sort when there are several).
     pub(crate) fn read(of: &[&HeadSet], refused: impl Fn(&Name) -> bool) -> Heads {
