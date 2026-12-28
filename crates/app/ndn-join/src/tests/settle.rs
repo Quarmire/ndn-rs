@@ -864,8 +864,17 @@ async fn js5_brought_back_while_another_was_let_in() {
     let all = [&laptop, &tablet, &phone, &daves, &carols[0]];
     all.iter().for_each(|d| w.hub.online(&d.name(), true));
     one_again(&all, &p, &who).await;
-    // The list names him too, and he opens it.
-    assert_eq!(phone.readers(&p).await, who);
+    // The list names him too, and he opens it once his key packet is there.
+    until("he opens it", Duration::from_secs(60), async || {
+        let r = phone.access.readers(&p).await;
+        r.is_ok_and(|r| {
+            r.agreed
+                .into_iter()
+                .map(|r| r.person)
+                .eq(who.iter().cloned())
+        })
+    })
+    .await;
 }
 
 /// Splits that only a person settles: nothing is signed, and each code says so.
