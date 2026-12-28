@@ -32,7 +32,7 @@ pub use held::{HoldProof, Pending};
 pub use keys::{KeyAnswer, PersonKeys, Reader, ValidatorPersonKeys};
 pub use lists::REFRESH;
 pub use lists::{Admission, Admitted, Changed, LetGo, Readers};
-pub use opener::LocalOpener;
+pub use opener::{HeldPersonKeys, LocalOpener, PersonOpen};
 pub use rekey::Reissued;
 pub use seal::{Opened, Placed, Sealed};
 pub use wire::{
@@ -79,17 +79,19 @@ impl std::fmt::Debug for Access {
 impl Access {
     /// Access over this device's `policy` and `objects`; `signer` signs `HELD` answers and
     /// proof asks, `keys` resolves readers' keys, `opener` opens this person's key packets.
+    ///
+    /// `instance` is what this device's claims are made as: the same at each start, and no other
+    /// writer's of it. Another each time would leave a live claim behind and sign on in a lane
+    /// of its own, and a removal can name no more than 64 streams of a person.
     pub fn open(
         policy: Arc<Policy>,
         objects: Arc<Objects>,
         signer: Arc<dyn PacketSigner>,
         keys: Arc<dyn PersonKeys>,
         opener: Arc<dyn KeyOpener>,
-    ) -> Result<Self, Refused> {
-        let mut instance = [0u8; 16];
-        getrandom::getrandom(&mut instance)
-            .map_err(|e| refusal::local(format_args!("the system random source failed ({e})")))?;
-        Ok(Access {
+        instance: [u8; 16],
+    ) -> Self {
+        Access {
             policy,
             objects,
             signer,
@@ -100,7 +102,7 @@ impl Access {
             refreshed: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),
-        })
+        }
     }
 
     /// This device's person (the writer of its versions).

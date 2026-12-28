@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ndn_access::{Access, LocalOpener, PersonKeys, Reader, ValidatorPersonKeys};
+use ndn_access::{Access, HeldPersonKeys, LocalOpener, PersonKeys, Reader, ValidatorPersonKeys};
 use ndn_app::{AppError, Connection, InProcConnection, Node};
 use ndn_face_local::InProcFace;
 use ndn_notice::{Contexts, Notices};
@@ -814,20 +814,21 @@ impl Dev {
             Arc::clone(&objects),
             clock,
         ));
-        let opener = LocalOpener::new(
-            Arc::clone(&policy),
-            Arc::clone(&objects),
+        let held = HeldPersonKeys::new(
             Arc::new(EncKeys::open(Arc::clone(&kept.pib))),
-            Arc::clone(&validator),
+            Arc::clone(&kept.keyring),
+            kept.person.clone(),
             kept.key.name.clone(),
         );
+        let opener = LocalOpener::new(Arc::clone(&policy), Arc::clone(&objects), Arc::new(held));
         let access = Arc::new(Access::open(
             Arc::clone(&policy),
             Arc::clone(&objects),
             Arc::clone(&signer),
             Arc::clone(&keys),
             Arc::new(opener),
-        )?);
+            [0xAC; 16],
+        ));
         let device = kept.key.device();
         let port = |id: u64| {
             let (face, handle) = InProcFace::new(FaceId(id), 1_024);

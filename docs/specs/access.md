@@ -97,7 +97,9 @@ seen by nobody.
 **A signature that fails** or is dropped locks nothing. The positions reserved for it stay open in
 the ledger, which has room for 4 per claim ([object.md](object.md)): the claim is released before
 the next is taken. Claims are asked for right before signing and never kept, as an instance holds
-16 and a person may have more collections.
+16 and a person may have more collections. The instance is the host's to give (`Access::open`): it
+MUST be the same at each start and nobody else's on the device. Another each time takes a new lane
+at each start, and a cut names no more than 64 streams of a person.
 
 **Durable before told.** Each of these calls returns once what it signed is on the disk, and
 nobody hears of it before ([policy.md](policy.md) §7a): the list, its packets and the policy
@@ -256,7 +258,9 @@ unwraps exactly its own packet (one unwrap per call).
 - **U1** not held → `Policy::admit`. **U2** `judge` `Valid`; `Unproven` is returned, not refused.
 - **U3** `A` passes `authenticated_owner` with its value whole (else `Unproven { want: [A] }`)
   and names the key packet's policy; else `FixRequest` 65.
-- **U4–U6** `EncKeys::unwrap` ([trust-context.md](trust-context.md)): candidates current,
+- **U4–U6** run where the person's private keys are (`PersonOpen`: `unwrap` and `tags`), after U0–U3
+  here: in this process (`HeldPersonKeys`) or in the agent's. `EncKeys::unwrap`
+  ([trust-context.md](trust-context.md)): candidates current,
   known, then other held keys of the person; never delivery or escrow keys. No tag matches:
   `RetryLater` 2 on an admin or member device lacking a listed key, `UseOtherDevice` 1 on a
   guest or node device, else `AskOwner` 8. A bad ephemeral `FixRequest` 14; an AEAD failure

@@ -4,25 +4,95 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_object::{KIND_KEY, Objects, VersionName, envelope};
+use ndn_packet::Name;
 use ndn_policy::{Policy, PolicyId, Verdict};
 use ndn_refusal::Refused;
-use ndn_security::{EncHistory, EncKeys, Validator};
+use ndn_security::{ContentKey, EncHistory, EncKeys, Keyring, SignedTrustContext};
 use ndn_signer::{KeyOpener, OpenFuture, OpenedKey, Unwrapped};
 
-use crate::wire::{KeyName, decode_wrapped};
+use crate::wire::{KeyName, WRAPPED_LEN, decode_wrapped};
 use crate::{Got, envelope_of, list_value, refusal, unforgotten};
 
-/// The core's [`KeyOpener`]: over this device's [`Policy`], its person keys ([`EncKeys`]) and
-/// the newest context the validator holds for its own person. U7 (a CAP's `read`) is the
-/// stage-7 agent's; the in-process core has none.
-pub struct LocalOpener {
-    access: AccessView,
+/// This person's private keys, wherever they are: U4 to U6 for a key packet that was judged
+/// already, and the tags its packets lie under.
+pub trait PersonOpen: Send + Sync {
+    /// The content key in `wrapped`, the value of the key packet `name`, whose list version has
+    /// the tag key `t_pub`.
+    fn unwrap<'a>(
+        &'a self,
+        t_pub: &'a [u8; 32],
+        name: &'a Name,
+        wrapped: &'a [u8; WRAPPED_LEN],
+    ) -> OpenFuture<'a, Result<ContentKey, Refused>>;
+
+    /// This person's reader tags under `t_pub`, in U4's order.
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>>;
+}
+
+/// The person keys this device holds itself, by the newest context `keyring` holds for the
+/// person.
+pub struct HeldPersonKeys {
     keys: Arc<EncKeys>,
-    validator: Arc<Validator>,
+    keyring: Arc<Keyring>,
+    person: Name,
     device_key: Name,
 }
 
-use ndn_packet::Name;
+impl HeldPersonKeys {
+    /// `device_key` is this device's key Name (its role and revocation decide U4's wait).
+    pub fn new(
+        keys: Arc<EncKeys>,
+        keyring: Arc<Keyring>,
+        person: Name,
+        device_key: Name,
+    ) -> HeldPersonKeys {
+        HeldPersonKeys {
+            keys,
+            keyring,
+            person,
+            device_key,
+        }
+    }
+
+    /// The newest held own context and its code-3 history.
+    fn own(&self) -> Result<(Arc<SignedTrustContext>, EncHistory), Refused> {
+        let me = &self.person;
+        let ctx = self.keyring.held(me).ok_or_else(|| {
+            refusal::local(format_args!(
+                "this device holds no trust context of its own person {me}"
+            ))
+        })?;
+        let history = EncHistory::from_contexts(std::slice::from_ref(&*ctx));
+        Ok((ctx, history))
+    }
+}
+
+impl PersonOpen for HeldPersonKeys {
+    fn unwrap<'a>(
+        &'a self,
+        t_pub: &'a [u8; 32],
+        name: &'a Name,
+        wrapped: &'a [u8; WRAPPED_LEN],
+    ) -> OpenFuture<'a, Result<ContentKey, Refused>> {
+        Box::pin(async move {
+            let (ctx, history) = self.own()?;
+            let keys = &self.keys;
+            let of = keys.unwrap(&history, &ctx, &self.device_key, name, t_pub, wrapped);
+            of.map(|(_, ck)| ck)
+        })
+    }
+
+    fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
+        Box::pin(async move { self.keys.reader_tags(&self.own()?.1, t_pub) })
+    }
+}
+
+/// The core's [`KeyOpener`]: U0 to U3 over this device's [`Policy`], the rest by the person's
+/// keys.
+pub struct LocalOpener {
+    access: AccessView,
+    keys: Arc<dyn PersonOpen>,
+}
 
 /// What the opener reads: the policy and the store (no signer, no lists).
 struct AccessView {
@@ -33,38 +103,17 @@ struct AccessView {
 impl std::fmt::Debug for LocalOpener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalOpener")
-            .field("device_key", &self.device_key)
+            .field("person", self.access.objects.writer())
             .finish_non_exhaustive()
     }
 }
 
 impl LocalOpener {
-    /// `device_key` is this device's key Name (its role and revocation decide U4's wait).
-    pub fn new(
-        policy: Arc<Policy>,
-        objects: Arc<Objects>,
-        keys: Arc<EncKeys>,
-        validator: Arc<Validator>,
-        device_key: Name,
-    ) -> Self {
+    pub fn new(policy: Arc<Policy>, objects: Arc<Objects>, keys: Arc<dyn PersonOpen>) -> Self {
         LocalOpener {
             access: AccessView { policy, objects },
             keys,
-            validator,
-            device_key,
         }
-    }
-
-    /// The newest held own context and its code-3 history.
-    fn own(&self) -> Result<(Arc<ndn_security::SignedTrustContext>, EncHistory), Refused> {
-        let me = self.access.objects.writer();
-        let ctx = self.validator.keyring().held(me).ok_or_else(|| {
-            refusal::local(format_args!(
-                "this device holds no trust context of its own person {me}"
-            ))
-        })?;
-        let history = EncHistory::from_contexts(std::slice::from_ref(&*ctx));
-        Ok((ctx, history))
     }
 
     async fn unwrap_in(&self, wire: &Bytes) -> Result<Unwrapped, Refused> {
@@ -120,16 +169,8 @@ impl LocalOpener {
             )));
         }
         // U4–U6.
-        let (ctx, history) = self.own()?;
-        let (_, ck) = self.keys.unwrap(
-            &history,
-            &ctx,
-            &self.device_key,
-            env.name.name(),
-            &acl.tag_key,
-            &wrapped,
-        )?;
-        Ok(Unwrapped::Key(OpenedKey::new(ck)))
+        let ck = self.keys.unwrap(&acl.tag_key, env.name.name(), &wrapped);
+        Ok(Unwrapped::Key(OpenedKey::new(ck.await?)))
     }
 }
 
@@ -139,9 +180,6 @@ impl KeyOpener for LocalOpener {
     }
 
     fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
-        Box::pin(async move {
-            let (_, history) = self.own()?;
-            self.keys.reader_tags(&history, t_pub)
-        })
+        self.keys.tags(t_pub)
     }
 }

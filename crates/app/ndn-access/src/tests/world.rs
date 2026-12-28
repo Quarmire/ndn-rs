@@ -33,7 +33,7 @@ use ndn_sync::test_kit::{Disk, Life};
 use ndn_sync::{DataStore, MemoryStore, StoreOp};
 use sha2::{Digest, Sha256};
 
-use crate::{Access, From, LocalOpener, Reader, ValidatorPersonKeys};
+use crate::{Access, From, HeldPersonKeys, LocalOpener, Reader, ValidatorPersonKeys};
 
 thread_local! {
     static NOW: Cell<u64> = const { Cell::new(1_000_000) };
@@ -482,13 +482,16 @@ impl Dev {
             .await
             .unwrap(),
         );
-        let enc = Arc::new(EncKeys::open(Arc::clone(&spec.pib)));
+        let enc = HeldPersonKeys::new(
+            Arc::new(EncKeys::open(Arc::clone(&spec.pib))),
+            Arc::clone(&spec.keyring),
+            spec.ns.clone(),
+            spec.key.name.clone(),
+        );
         let opener = Arc::new(LocalOpener::new(
             Arc::clone(&policy),
             Arc::clone(&objects),
-            Arc::clone(&enc),
-            Arc::clone(&validator),
-            spec.key.name.clone(),
+            Arc::new(enc),
         ));
         let keys = Arc::new(Stopping {
             inner: ValidatorPersonKeys::new(Arc::clone(&validator), Arc::clone(&objects), clock),
@@ -507,8 +510,8 @@ impl Dev {
             signer as Arc<dyn PacketSigner>,
             keys,
             used,
-        )
-        .unwrap();
+            [0xAC; 16],
+        );
         Dev {
             spec,
             objects,
@@ -728,12 +731,16 @@ impl Dev {
         for e in encs {
             pib.store_secret(&e.key, &e.secret).unwrap();
         }
+        let held = HeldPersonKeys::new(
+            Arc::new(EncKeys::open(pib)),
+            Arc::clone(&self.spec.keyring),
+            self.spec.ns.clone(),
+            self.spec.key.name.clone(),
+        );
         let o = LocalOpener::new(
             Arc::clone(&self.policy),
             Arc::clone(&self.objects),
-            Arc::new(EncKeys::open(pib)),
-            Arc::clone(&self.validator),
-            self.spec.key.name.clone(),
+            Arc::new(held),
         );
         (dir, o)
     }

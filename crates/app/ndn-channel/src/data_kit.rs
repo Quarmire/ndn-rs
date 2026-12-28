@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use ndn_access::{Access, From, LocalOpener, PersonKeys, Reader, Sealed, ValidatorPersonKeys};
+use ndn_access::{
+    Access, From, HeldPersonKeys, LocalOpener, PersonKeys, Reader, Sealed, ValidatorPersonKeys,
+};
 use ndn_app::Node;
 use ndn_notice::{Config, Contexts, Notices};
 use ndn_object::{
@@ -271,13 +273,13 @@ impl People {
             let wire = ndn_security::encode_cert_data(&name, &content, &by, 0, u64::MAX);
             objects.store().insert(wire.await.unwrap()).unwrap();
         }
-        let opener = LocalOpener::new(
-            Arc::clone(&policy),
-            Arc::clone(&objects),
+        let held = HeldPersonKeys::new(
             Arc::new(EncKeys::open(pib)),
-            Arc::clone(&validator),
+            Arc::clone(validator.keyring()),
+            objects.writer().clone(),
             key.0.clone(),
         );
+        let opener = LocalOpener::new(Arc::clone(&policy), Arc::clone(&objects), Arc::new(held));
         let keys = ValidatorPersonKeys::new(Arc::clone(&validator), Arc::clone(&objects), clock);
         let meets: Meets = Arc::default();
         let opener = Arc::new(Meeting {
@@ -290,8 +292,9 @@ impl People {
             Arc::clone(&signer),
             Arc::new(keys) as Arc<dyn PersonKeys>,
             opener as Arc<dyn KeyOpener>,
+            [0xAC; 16],
         );
-        let access = Arc::new(access.unwrap());
+        let access = Arc::new(access);
         let node = Node::from_connection(Arc::new(FakeConn::default()));
         let notices = Notices::open(
             Arc::clone(&policy),
