@@ -178,6 +178,8 @@ impl Inner {
             self.routes.store(Arc::new(routes));
             if !same || rerouted {
                 self.view_changes.send_modify(|n| *n += 1);
+                // What a link refused before may pass now.
+                self.parts.notices.ways_changed();
             }
         }
         for rec in joined.values() {

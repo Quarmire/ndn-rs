@@ -97,8 +97,9 @@ TLV ‖ `pid`'s Name TLV)[..16].
   above it, as one may be named under another. One heard before the policy says who writes is
   looked at once it does.
 - **A look** at a device whose highest held number is `t` asks for `t + 1` by name and, at once,
-  as a held copy: of another announcing device, the next one at each look (for a device not
-  vouched for, one at random), and at every second look of the device itself. The first look also asks for the claimed number, and so does every
+  as a held copy: of other announcing devices, each before any is asked again (for a device not
+  vouched for in random order, so that invented names load no member alone; whoever gave a notice
+  that couldn't be checked yet goes first), and at every second look of the device itself. The first look also asks for the claimed number, and so does every
   look while no notice of the device counts: it may have a new key, whose notices go on above
   the old one's (`t` is then the last held without a hole).
   `t + 1` is asked whatever is claimed, so a false number hides nothing. If what the name brings
@@ -106,11 +107,18 @@ TLV ‖ `pid`'s Name TLV)[..16].
   to 16 s; only an accepted notice, or a trust context of its person adopted, ends the pause.
   A context ends the look under way too, which may still wait for a source that says nothing.
   Everybody hears of a notice at once, so who is asked for a copy may still be fetching it, and
-  says nothing: while nothing was looked for in vain, that copy is asked for again after 0.25,
-  0.75 and 1.75 s, the first ask staying open. So is a version a notice names, of the device that
-  gave the notice, in its first round of sources only. The look ends with the copy or with what the names bring, whichever is accepted
+  says nothing, and a member may never have it: while nothing was looked for in vain, four copies
+  are asked for, at 0, 0.25, 0.75 and 1.75 s, each of the next member, the earlier asks staying
+  open. A version a notice names is asked for at the same times, of the device that gave the
+  notice, in its first round of sources only. The look ends with the copy or with what the names bring, whichever is accepted
   first.
   Devices not vouched for share 4 looks per group, the one not looked at for longest first.
+- **What changed ends the pauses**, of looks and of what is owed, in the group it concerns: a path
+  toward somebody who may announce came up, who may announce changed, a person is heard for the
+  first time, or the host says that the ways changed (`Notices::ways_changed`: what a link
+  carries). What is under way then is followed by no pause either. The counts of what was in vain
+  stay, so nothing counts as news again. At most 4 times in 64 s for each group; a change beyond
+  that waits for its turn.
 - **Accepting a notice**: its shape, its key under its device, the signature, who may announce,
   then its Names; only then is it kept. A second genuine notice at one number is kept too, at
   most 4 of keys not revoked, and raises `NoticeAlert::Forked`. The one `N_PREV` names is fetched by its digest, so

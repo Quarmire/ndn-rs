@@ -459,6 +459,112 @@ async fn nf14_an_absent_version_is_asked_once_a_round() {
     );
 }
 
+/// `/o`'s laptop, and its phone or Carol, whom `c`, Mallory's, hears as announcing members.
+async fn two_members(w: &World) -> ([Dev; 2], PolicyId, Dev) {
+    let (o, p, pv) = group(w, &[&w.pp.bob, &w.pp.carol]).await;
+    let other = w.device(&w.pp.carol).await;
+    follows(&other, &p, &pv).await;
+    other.put(&pv, "hers", b"1").await;
+    let lacks = Opts {
+        strangers: vec!["bob"],
+        ..Opts::default()
+    };
+    let c = w.device_with(&w.pp.mallory, lacks).await;
+    follows(&c, &p, &pv).await;
+    until("both are heard", LONG, async || {
+        let of = c.notices.devices(&p);
+        of.contains(&o.device()) && of.contains(&other.device())
+    })
+    .await;
+    secs(10).await;
+    w.hub.lose(&n("/bob"));
+    ([o, other], p, c)
+}
+
+/// Only one member has the notice of a new device, and any may be asked first: the others are
+/// asked in the same look. Once what it lacked is here, who gave it is asked again.
+#[tokio::test(start_paused = true)]
+async fn nf15_a_look_asks_one_member_after_the_other() {
+    for turn in 0..10 {
+        let w = World::new().await;
+        let (members, p, c) = two_members(&w).await;
+        let has = members[turn % 2].device();
+        let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+        let wire = bob.write(absent(&w.pp.bob, 0..1));
+        let me = w.pp.bob.device();
+        let at = Notice::name_of(&me, &gid_of(&p), 1);
+        w.hub.lie(&has, &at, wire);
+        bob.tell();
+        let most = Duration::from_millis(600);
+        until("the host is asked", most, async || {
+            !c.host.wants.lock().is_empty()
+        })
+        .await;
+        // The look goes on, and so do its asks of the other one.
+        secs(3).await;
+        w.hub.clear();
+        c.keyring.adopt(Arc::new(w.pp.context("bob", 1))).unwrap();
+        until("the notice", most, async || held(&c, &me, &p) == 1).await;
+        let asked = c.asked();
+        let first = asked.iter().find(|a| a.name == at && a.of.is_some());
+        assert_eq!(first.unwrap().of, Some(has), "turn {turn}");
+    }
+}
+
+/// A pause ends when something changed that may bring the answer, and not for more than four
+/// changes a minute, however many there are.
+#[tokio::test(start_paused = true)]
+async fn nf15_a_change_ends_the_pauses() {
+    let w = World::new().await;
+    let (_members, p, c) = two_members(&w).await;
+    c.keyring.adopt(Arc::new(w.pp.context("bob", 1))).unwrap();
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    let bobs = n("/bob");
+    let me = w.pp.bob.device();
+    bob.say(absent(&w.pp.bob, 0..1));
+    let looked = || c.asked_for(&me) > 0;
+    let paused = async || {
+        secs(150).await;
+        w.hub.clear();
+        until("a round", LONG, async || looked()).await;
+        secs(9).await;
+        w.hub.clear();
+        secs(1).await;
+        assert!(!looked(), "a pause");
+    };
+    paused().await;
+    let most = Duration::from_millis(500);
+    w.hub.route_up(&c.device(), &n("/elsewhere"));
+    secs(1).await;
+    assert!(!looked(), "nobody of the group is there");
+    // The notice, behind a pause of 16 s.
+    w.hub.find(&bobs);
+    w.hub.route_up(&c.device(), &bobs);
+    until("his notice", most, async || held(&c, &me, &p) == 1).await;
+    // What it names, behind one of 64 s; told by whoever keeps the links' table.
+    let gone = absent(&w.pp.bob, 0..1)[0].clone();
+    let rounds = || {
+        let of_it = c.asked().into_iter();
+        of_it.filter(|a| a.name == gone && a.of.is_none()).count()
+    };
+    secs(240).await;
+    w.hub.clear();
+    until("a round", LONG, async || rounds() > 0).await;
+    secs(20).await;
+    w.hub.clear();
+    c.notices.ways_changed();
+    until("a round at once", most, async || rounds() > 0).await;
+    // A path that comes and goes all the time.
+    secs(120).await;
+    w.hub.clear();
+    for _ in 0..256 {
+        w.hub.route_up(&c.device(), &bobs);
+        secs(1).await;
+    }
+    let n = rounds();
+    assert!((10..=20).contains(&n), "{n} rounds in 256 s");
+}
+
 /// A device tells what it has when a path to the group comes up, and so hears what it missed
 /// at once; however often one comes and goes, once a second at most.
 #[tokio::test(start_paused = true)]

@@ -53,6 +53,10 @@ const CHANGED_MAX: usize = 4_096;
 
 /// A path that comes up has its groups told at most this often, and so many groups at once.
 const PATHS_EVERY: Duration = Duration::from_secs(1);
+/// How often changes end the pauses in one group, in how long: a peer whose link comes and goes
+/// makes nobody ask all the time for what nobody has.
+const EASED_MAX: usize = 4;
+const EASED_IN: Duration = Duration::from_secs(64);
 const PATHS_AT_ONCE: usize = 32;
 
 /// What the host does with trust contexts, which have their own sync group.
@@ -155,6 +159,9 @@ struct Group {
     /// The contexts the host was asked for since the last adoption, and how many devices
     /// announced then.
     contexts: HashMap<Name, usize>,
+    /// Something changed that may bring what is paused; and when pauses were last ended so.
+    ease: bool,
+    eased: VecDeque<Instant>,
     /// The device whose copy last served each announcer.
     best: HashMap<Name, Option<Name>>,
     /// What the vectors heard say of each device: read for this one's own number.
@@ -201,6 +208,47 @@ impl Group {
             .filter(|(d, _, seq)| !self.claims.contains_key(d) && *seq > self.highest(d))
             .map(|(d, _, seq)| (d, seq))
             .collect()
+    }
+
+    /// Whether some device of `person` is heard.
+    fn knows(&self, person: &Name) -> bool {
+        (self.logs.keys()).any(|d| self.heard(d) && self.person_of(d).as_ref() == Some(person))
+    }
+
+    /// Whether a path to `prefix` leads to somebody who may announce here.
+    fn led_by(&self, prefix: &Name) -> bool {
+        let of = |w: &Name| w.has_prefix(prefix) || prefix.has_prefix(w);
+        self.announcers.iter().any(of)
+    }
+
+    /// When the pauses may end for a change that waits.
+    fn eases_at(&self) -> Option<Instant> {
+        let full = self.eased.len() >= EASED_MAX;
+        let from = full.then(|| self.eased.front().map(|at| *at + EASED_IN));
+        self.ease
+            .then(|| from.flatten().unwrap_or_else(Instant::now))
+    }
+
+    /// End the pauses for a change since: whatever is in flight is asked for once more too, as
+    /// it may have gone out before.
+    fn ends_pauses(&mut self, now: Instant) {
+        if self.eases_at().is_none_or(|at| at > now) {
+            return;
+        }
+        self.ease = false;
+        let mut any = false;
+        for c in self.claims.values_mut() {
+            any |= c.ease();
+        }
+        for q in self.owed.values_mut() {
+            any |= q.ease();
+        }
+        if any {
+            if self.eased.len() >= EASED_MAX {
+                self.eased.pop_front();
+            }
+            self.eased.push_back(now);
+        }
     }
 
     /// Accepted devices that may announce, the latest heard first.
@@ -531,6 +579,8 @@ impl Notices {
             asked: BTreeMap::new(),
             settled: HashSet::new(),
             contexts: HashMap::new(),
+            ease: false,
+            eased: VecDeque::new(),
             best: HashMap::new(),
             observed: None,
             acks,
@@ -634,6 +684,12 @@ impl Notices {
                 }
             }
         }
+    }
+
+    /// The ways to other devices changed: what a link carries, or who may be asked over it. What
+    /// brought nothing so far is asked for again now, and not after its pause.
+    pub fn ways_changed(&self) {
+        self.inner.ease(|_| true);
     }
 
     /// Version Names to fetch, held or known by name or not (`ndn-access`'s `Unproven.want`); a
@@ -798,6 +854,12 @@ impl Inner {
             while let Some(more) = routes.next_ready() {
                 news.push(more);
             }
+            self.ease(|g| {
+                news.iter().any(|n| match n {
+                    RouteNews::Up(prefix) => g.led_by(prefix),
+                    RouteNews::Missed => true,
+                })
+            });
             let mut groups: Vec<Name> = self.st.lock().groups.keys().map(group_of).collect();
             groups.retain(|g| {
                 news.iter().any(|n| match n {
@@ -816,6 +878,14 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// Something changed that may bring what the groups `of` still lack.
+    fn ease(&self, of: impl Fn(&Group) -> bool) {
+        for g in self.st.lock().groups.values_mut().filter(|g| of(g)) {
+            g.ease = true;
+        }
+        self.wake.notify_one();
     }
 
     /// Ask the forwarder for `<O>/32=sync`, once per owner.
@@ -971,7 +1041,7 @@ impl Inner {
         let pauses = st.groups.values().flat_map(|g| {
             let looks = g.claims.values().filter_map(|c| c.until);
             let owed = g.owed.values().filter_map(Queue::next);
-            looks.chain(owed).chain(g.publish.retry())
+            (looks.chain(owed).chain(g.publish.retry())).chain(g.eases_at())
         });
         edge.into_iter()
             .chain(pauses)
@@ -1045,6 +1115,7 @@ impl Inner {
                     && (g.stand(s) || policy)
                 {
                     g.publish.check_all = true;
+                    g.ease = true;
                     g.owed.values_mut().for_each(Queue::unpark);
                     unclaimed = g.unclaimed();
                 }

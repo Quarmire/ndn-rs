@@ -3,7 +3,7 @@
 //! kept.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,9 +39,10 @@ const ISSUERS_MAX: usize = 4;
 /// The pause after a look that brought nothing, doubling up to the longest.
 const LOOK: Duration = Duration::from_secs(1);
 const LOOK_MAX: Duration = Duration::from_secs(16);
-/// When a copy is asked for once more, after the first ask: everybody hears of news at once, and
-/// who is asked may be fetching it just then, and says nothing.
-const COPY_AGAIN: [Duration; 3] = [
+/// When a copy of news is asked for: everybody hears of it at once, and who is asked may be
+/// fetching it just then, and says nothing, or never have it.
+const COPY_AT: [Duration; 4] = [
+    Duration::ZERO,
     Duration::from_millis(250),
     Duration::from_millis(750),
     Duration::from_millis(1_750),
@@ -62,6 +63,12 @@ pub(crate) struct Claim {
     turn: u64,
     /// Ends the look under way.
     over: CancellationToken,
+    /// Something changed during the look under way: no pause after it.
+    eased: bool,
+    /// The members asked for a copy already, until all were.
+    asked: BTreeSet<Name>,
+    /// Who gave a notice that couldn't be checked yet.
+    giver: Option<Name>,
 }
 
 impl Claim {
@@ -69,6 +76,13 @@ impl Claim {
     pub(crate) fn again(&mut self) {
         self.tries = 0;
         self.until = None;
+    }
+
+    /// The pause ends, and there is none after the look under way. Whether that is new.
+    pub(crate) fn ease(&mut self) -> bool {
+        let under_way = self.asking && !self.eased;
+        self.eased = self.asking;
+        self.until.take().is_some() || under_way
     }
 
     /// The same for the look under way: it goes on without it, whoever it still waits for.
@@ -108,6 +122,23 @@ impl Asks {
 
 /// Where something is asked: by its own name, or as this device's held copy.
 type Source = Option<Name>;
+
+/// The next `n` of `members`, in their order and as they weren't `asked` yet; all over again once
+/// every one was.
+fn next_members(asked: &mut BTreeSet<Name>, members: &[Name], n: usize) -> Vec<Name> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n && !members.is_empty() {
+        let next = members.iter().find(|m| !asked.contains(*m));
+        match next {
+            Some(m) => {
+                asked.insert(m.clone());
+                out.push(m.clone());
+            }
+            None => asked.clear(),
+        }
+    }
+    out
+}
 
 /// `of` with the device that just gave something first: it is within reach, and has it.
 fn from_first(from: &Source, mut of: Vec<Source>) -> Vec<Source> {
@@ -342,6 +373,7 @@ impl Inner {
         {
             let mut st = self.st.lock();
             for g in st.groups.values_mut() {
+                g.ends_pauses(now);
                 for c in g.claims.values_mut() {
                     if c.until.is_some_and(|u| u <= now) {
                         c.until = None;
@@ -382,10 +414,9 @@ struct Look {
     next: u64,
     /// The claimed number, when it is asked too.
     high: Option<u64>,
-    /// Another announcing device, or the device itself, asked for a held copy.
-    other: Option<Name>,
-    /// Nothing was looked for in vain yet: the copy may be on its way to `other`.
-    news: bool,
+    /// Whom a held copy is asked of, one after the other: announcing devices, or the device
+    /// itself.
+    others: Vec<Name>,
     /// What it lacks came: the next look begins at once.
     over: CancellationToken,
 }
@@ -425,15 +456,13 @@ impl Inner {
             // This one may lack some or all, so it asks for the claimed number at every look too.
             let counts = g.highest(&device) > 0;
             let next = g.end(&device) + 1;
-            let others: Vec<Name> = (g.devices().into_iter())
+            let mut others: Vec<Name> = (g.devices().into_iter())
                 .filter(|d| *d != device && *d != self.device)
                 .collect();
             // Invented names are all new: no one member is asked for them all.
-            let from = if vouched.contains(&device) || others.is_empty() {
-                0
-            } else {
-                fastrand::usize(..others.len())
-            };
+            if !vouched.contains(&device) {
+                fastrand::shuffle(&mut others);
+            }
             st.asks.turn += 1;
             let c = g.claims.get_mut(&device)?;
             c.asking = true;
@@ -445,13 +474,17 @@ impl Inner {
                 high: (first && c.high != next).then_some(c.high),
                 // Every second look the device itself: its name may bring nothing for good, when
                 // a relay keeps a forgery there that every forwarder behind it drops.
-                other: if c.tries % 2 == 1 && device != self.device {
-                    Some(device.clone())
+                others: if c.tries % 2 == 1 && device != self.device {
+                    vec![device.clone()]
                 } else {
-                    (!others.is_empty())
-                        .then(|| others[(from + c.tries as usize / 2) % others.len()].clone())
+                    if let Some(d) = c.giver.take() {
+                        others.retain(|x| *x != d);
+                        c.asked.remove(&d);
+                        others.insert(0, d);
+                    }
+                    let asks = if c.tries == 0 { COPY_AT.len() } else { 1 };
+                    next_members(&mut c.asked, &others, asks)
                 },
-                news: c.tries == 0,
                 over: c.over.clone(),
                 device,
             };
@@ -477,7 +510,8 @@ impl Inner {
                 if had {
                     x.again();
                 } else if !look.over.is_cancelled() {
-                    x.until = Some(Instant::now() + doubled(LOOK, x.tries, LOOK_MAX));
+                    let eased = std::mem::take(&mut x.eased);
+                    x.until = (!eased).then(|| Instant::now() + doubled(LOOK, x.tries, LOOK_MAX));
                     x.tries += 1;
                 }
             }
@@ -491,14 +525,9 @@ impl Inner {
         let gid = crate::wire::gid_of(p);
         // One ask: whether it brought a notice that is accepted, and one that waits for a
         // certificate.
-        let one = |from: Source, seq: u64, news: bool| {
-            let at = Notice::name_of(&look.device, &gid, seq);
+        let judged = |from: Source, seq: u64, got: Option<Bytes>| {
             let (i, device) = (self, &look.device);
             async move {
-                let got = match &from {
-                    Some(h) if news => i.copy_of_news(p, h, &at, None).await,
-                    _ => i.brought(p, &from, &at, None).await,
-                };
                 let Some(w) = got else {
                     return (false, None, false);
                 };
@@ -512,22 +541,30 @@ impl Inner {
                 }
             }
         };
+        let one = |from: Source, seq: u64| {
+            let at = Notice::name_of(&look.device, &gid, seq);
+            let judged = &judged;
+            async move {
+                let got = self.brought(p, &from, &at, None).await;
+                judged(from, seq, got).await
+            }
+        };
         let of = |seq: u64| {
             let one = &one;
             async move {
                 if own {
                     // Only members have what this device lost.
-                    return match look.other.clone() {
-                        Some(h) => vec![one(Some(h), seq, false).await],
+                    return match look.others.first().cloned() {
+                        Some(h) => vec![one(Some(h), seq).await],
                         None => Vec::new(),
                     };
                 }
-                let first = one(None, seq, false).await;
+                let first = one(None, seq).await;
                 if first.0 || !first.2 {
                     return vec![first];
                 }
                 // Something came that does not count: past the caches, from the device itself.
-                vec![first, one(Some(look.device.clone()), seq, false).await]
+                vec![first, one(Some(look.device.clone()), seq).await]
             }
         };
         let claimed = async {
@@ -537,10 +574,15 @@ impl Inner {
             }
         };
         let copy = async {
-            match look.other.clone().filter(|_| !own) {
-                Some(h) => vec![one(Some(h), look.next, look.news).await],
-                None => Vec::new(),
+            if own || look.others.is_empty() {
+                return Vec::new();
             }
+            let at = Notice::name_of(&look.device, &gid, look.next);
+            let (from, got) = match self.copy_of_news(p, &look.others, &at, None).await {
+                Some((w, from)) => (Some(from), Some(w)),
+                None => (None, None),
+            };
+            vec![judged(from, look.next, got).await]
         };
         let names = async {
             let (mut a, b) = futures::join!(of(look.next), claimed);
@@ -595,33 +637,44 @@ impl Inner {
                 Some(h) => self.net.fetch_held(h, name, digest).await,
             }
         };
-        tokio::select! {
+        let began = Instant::now();
+        let got = tokio::select! {
             r = ask => r.ok(),
             () = left.cancelled() => None,
-        }
+        };
+        tracing::trace!(
+            me = %self.device,
+            of = %from.as_ref().unwrap_or(&Name::root()),
+            %name,
+            after = ?began.elapsed(),
+            came = got.is_some(),
+            "asked"
+        );
+        got
     }
 
-    /// The held copy of `name`, just heard of, that `holder` gives: asked a few times, as it may
-    /// have it a moment later only. The first ask isn't given up for the next.
+    /// The first held copy of `name`, just heard of, that one of `holders` gives, and which one:
+    /// each is asked a moment after the one before it, as it may have it then only. No ask is
+    /// given up for the next.
     async fn copy_of_news(
         &self,
         p: &PolicyId,
-        holder: &Name,
+        holders: &[Name],
         name: &Name,
         digest: Option<[u8; 32]>,
-    ) -> Option<Bytes> {
-        let from = Some(holder.clone());
-        let asks = [Duration::ZERO].into_iter().chain(COPY_AGAIN).map(|after| {
-            let from = &from;
+    ) -> Option<(Bytes, Name)> {
+        let asks = COPY_AT.into_iter().zip(holders).map(|(after, holder)| {
             Box::pin(async move {
                 if !after.is_zero() {
                     rt::sleep(after).await;
                 }
-                self.brought(p, from, name, digest).await.ok_or(())
+                let from = Some(holder.clone());
+                let got = self.brought(p, &from, name, digest).await;
+                got.map(|w| (w, holder.clone())).ok_or(())
             })
         });
         let got = futures::future::select_ok(asks).await;
-        got.ok().map(|(w, _)| w)
+        got.ok().map(|(first, _)| first)
     }
 
     /// Whether `from` brought the notice `name` of `device`, and it is accepted.
@@ -745,6 +798,12 @@ impl Inner {
             )));
             self.contexts
                 .want(&of, sources.into_iter().flatten().collect());
+            if let Some(c) = (self.st.lock().groups.get_mut(p))
+                .and_then(|g| g.claims.get_mut(device))
+                .filter(|_| from.is_some())
+            {
+                c.giver.clone_from(from);
+            }
             return Err(refusal::local(format_args!(
                 "the trust context {of} is not held; it is asked for"
             )));
@@ -794,6 +853,8 @@ impl Inner {
         let Some(g) = st.groups.get_mut(p) else {
             return Ok(Took::Yes);
         };
+        // One more who may have what the others don't.
+        g.ease |= !g.knows(&signer.person);
         g.may.insert(h.key.clone(), MayAnnounce::Yes);
         let may = &g.may;
         let of = |k: &Name| may.get(k).copied().unwrap_or(MayAnnounce::NotYet);
@@ -815,6 +876,8 @@ impl Inner {
         }
         if let Some(c) = g.claims.get_mut(device) {
             c.again();
+            c.asked.clear();
+            c.giver = None;
         }
         if *device == self.device {
             // This device's own, lost and given back: the count goes on above it.
@@ -1058,7 +1121,9 @@ impl Inner {
             let got = match &source {
                 // Who gave the notice may still be fetching what it names.
                 Some(h) if news && turn == 0 && digest.is_some() => {
-                    self.copy_of_news(p, h, &at, digest).await
+                    let again = vec![h.clone(); COPY_AT.len()];
+                    let got = self.copy_of_news(p, &again, &at, digest).await;
+                    got.map(|(w, _)| w)
                 }
                 _ => self.brought(p, &source, &at, digest).await,
             };

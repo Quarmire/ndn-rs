@@ -41,6 +41,8 @@ struct Item {
     rank: Rank,
     tries: u32,
     state: Where,
+    /// Something changed while it was asked for: no pause after that.
+    eased: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,7 @@ impl Queue {
             rank,
             tries: 0,
             state,
+            eased: false,
         };
         self.items.insert(what, item);
     }
@@ -130,6 +133,11 @@ impl Queue {
         {
             let at = now + doubled(PAUSE, i.tries, PAUSE_MAX);
             i.tries += 1;
+            if std::mem::take(&mut i.eased) {
+                i.state = Where::Ready;
+                self.ready.insert((i.rank, what.clone()), ());
+                return;
+            }
             i.state = Where::Paused(at);
             self.paused.insert((at, what.clone()));
         }
@@ -153,6 +161,24 @@ impl Queue {
                 self.ready.insert((i.rank, w.clone()), ());
             }
         }
+    }
+
+    /// Every pause ends, and there is none after what is asked for now. Whether that is new for
+    /// anything.
+    pub(crate) fn ease(&mut self) -> bool {
+        let mut any = !self.paused.is_empty();
+        for (_, w) in std::mem::take(&mut self.paused) {
+            if let Some(i) = self.items.get_mut(&w) {
+                i.state = Where::Ready;
+                self.ready.insert((i.rank, w), ());
+            }
+        }
+        let asking = |i: &&mut Item| i.state == Where::Asking && !i.eased;
+        for i in self.items.values_mut().filter(asking) {
+            i.eased = true;
+            any = true;
+        }
+        any
     }
 
     /// The pauses over by `now` end.
