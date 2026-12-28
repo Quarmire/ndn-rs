@@ -11,8 +11,8 @@ use ndn_notice::group_of;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::lp::encode_lp_nack;
 use ndn_packet::{Interest, NackReason, Name, NameComponent};
-use ndn_policy::Signer;
-use ndn_refusal::NextStep;
+use ndn_policy::{PolicyId, Signer};
+use ndn_refusal::{NextStep, Refused};
 use ndn_security::confidentiality::{RecipientKey, Sealed, wrap_secret_to};
 use ndn_signer::PacketSigner;
 
@@ -950,7 +950,6 @@ async fn a_removal_changes_the_key_and_the_others_miss_nothing() {
         Arc::clone(&hears.conn),
         Arc::clone(&removed.conn),
     ]);
-    let everything = || Select::Prefix(Name::root());
     let mut items = hears.live.get(everything()).await.unwrap();
     let mut hers = removed.live.get(everything()).await.unwrap();
     let emit = async |i: u32| {
@@ -1267,7 +1266,6 @@ fn announces(packets: Vec<Packet>) -> Vec<Announce> {
 async fn who_begins_to_listen_asks_who_sends_there() {
     let [me, bob, _] = people();
     let peer = Peer::open(&bob, &[&me, &bob], &[], &Signatures::default()).await;
-    let everything = || Select::Prefix(Name::root());
     let items = peer.live.get(everything()).await.unwrap();
     after(5).await;
     assert_eq!(announces(peer.conn.take_packets()), [Announce::Who]);
@@ -1481,7 +1479,6 @@ async fn the_answer_to_a_renewal_of_a_session_that_is_gone_is_not_taken() {
     let alice = Peer::open(&me, &[&me, &bob], &[], &all).await;
     let peer = Peer::open(&bob, &[&me, &bob], &[], &all).await;
     let _switch = switch(vec![Arc::clone(&alice.conn), Arc::clone(&peer.conn)]);
-    let everything = || Select::Prefix(Name::root());
     let items = peer.live.get(everything()).await.unwrap();
     alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
     after(2_000).await;
@@ -1525,6 +1522,106 @@ async fn a_get_that_meets_the_end_of_the_channels_is_refused() {
         (refused.next(), refused.reason.n()),
         (NextStep::FixLocal, 128)
     );
+}
+
+fn everything() -> Select {
+    Select::Prefix(Name::root())
+}
+
+fn ended_by_the_connection<T: std::fmt::Debug>(got: Result<T, Refused>) {
+    let why = got.unwrap_err();
+    assert_eq!((why.next(), why.reason.n()), (NextStep::RetryLater, 134));
+    assert!(why.why.contains("open it again"), "{}", why.why);
+}
+
+/// The forwarder goes (ndn-agent stopped): a stream gives what it has, says so, and ends; whoever
+/// sends, listens or asks for a value from then on is told the same; no key is left and nothing is
+/// sent.
+#[tokio::test(start_paused = true)]
+async fn when_the_connection_ends_every_stream_says_so_and_everything_is_refused() {
+    let (alice, bob) = (signer("/alice", "laptop"), signer("/bob", "phone"));
+    let all = Signatures::default();
+    let who: &[&Signer] = &[&alice, &bob];
+    let sends = Peer::open(&alice, who, &[], &all).await;
+    let hears = Peer::open(&bob, who, &[], &all).await;
+    let _net = switch(vec![sends.conn.clone(), hears.conn.clone()]);
+    let mut items = hears.live.get(everything()).await.unwrap();
+    let mut other = hears.live.get(Select::Path(n("/z"))).await.unwrap();
+    // The first is what makes the listener ask; both sides hold a channel then.
+    for payload in ["1", "2"] {
+        let payload = Bytes::from_static(payload.as_bytes());
+        let sent = sends.live.emit(&n("/a"), payload, Mode::Reliable).await;
+        sent.unwrap();
+        after(3_000).await;
+    }
+    hears.live.emit(&n("/b"), x(), Mode::Latest).await.unwrap();
+    after(100).await;
+    let hub = Arc::clone(&hears.channels.hub);
+    assert!(hub.channels.count() == 1 && hub.sessions.all().len() == 1);
+    let _ = hears.conn.take();
+    let _ = hears.conn.take_packets();
+
+    hears.conn.end();
+    after(1).await;
+    let said = told(&mut items);
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said[..2].iter().any(|s| s.starts_with("/a=2")), "{said:?}");
+    assert!(said[..2].iter().any(|s| s.starts_with("/b=x")), "{said:?}");
+    assert_eq!(said[2..], ["kept ended 134", "over"]);
+    assert_eq!(told(&mut other), ["kept ended 134", "over"]);
+
+    let live = &hears.live;
+    ended_by_the_connection(live.emit(&n("/a"), x(), Mode::Latest).await);
+    ended_by_the_connection(live.emit(&n("/b"), x(), Mode::Latest).await);
+    ended_by_the_connection(live.get(everything()).await);
+    assert!(hub.channels.count() == 0 && hub.sessions.all().is_empty());
+    assert!(hub.tx.all().is_empty());
+    after(10_000).await;
+    assert!(hears.conn.take().is_empty() && hears.conn.take_packets().is_empty());
+    // Closing them after it says nothing else, and does not wait.
+    hears.channels.close().await;
+    ended_by_the_connection(live.emit(&n("/a"), x(), Mode::Latest).await);
+}
+
+/// Who waits when the connection ends does not wait on: an emission for room, a `get` for the
+/// forwarder, a stream for its first value.
+#[tokio::test(start_paused = true)]
+async fn when_the_connection_ends_nobody_waits_on() {
+    let me = alice();
+    let peer = Peer::open(&me, &[&me], &[], &Signatures::default()).await;
+    let full = peer.live.get(everything()).await.unwrap();
+    let live = peer.live.clone();
+    let emits = tokio::spawn(async move {
+        let big = Bytes::from(vec![0; 60_000]);
+        loop {
+            live.emit(&n("/a"), big.clone(), Mode::Reliable).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Refused>(())
+    });
+    after(100).await;
+    assert!(!emits.is_finished(), "the stream here has no room");
+    peer.core.hold(&policy(), true);
+    let mut waits = peer.live.get(everything()).await.unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *peer.conn.registers.lock() = Some(Arc::clone(&gate));
+    let elsewhere = PolicyId {
+        owner: n("/carol"),
+        pid: n("/notes"),
+    };
+    peer.core.set(&elsewhere, Some(parties(&[&me], &[])));
+    let live = peer.channels.at(&elsewhere);
+    let gets = tokio::spawn(async move { live.get(everything()).await.map(drop) });
+    after(5).await;
+    assert!(!gets.is_finished());
+
+    peer.conn.end();
+    gate.add_permits(1);
+    after(5).await;
+    ended_by_the_connection(emits.await.unwrap());
+    ended_by_the_connection(gets.await.unwrap());
+    assert_eq!(told(&mut waits), ["kept ended 134", "over"]);
+    drop(full);
 }
 
 /// However often an announce comes while its ask waits, it makes no other.

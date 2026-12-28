@@ -12,7 +12,6 @@ use ndn_signer::PacketSigner;
 
 use super::core::Core;
 use super::items::Items;
-use super::refusal;
 use super::task::Hub;
 use super::tx::{Attempt, Refused as NotTaken, SenderCache};
 use super::wire::ChannelMode;
@@ -136,7 +135,8 @@ pub enum Notice {
         /// Why, and what to do.
         why: Refused,
     },
-    /// This person may no longer read here. The stream ends after it.
+    /// This person may no longer read here (`AskOwner` 129), or the connection ended (`RetryLater`
+    /// 134: open it and the channels again, then read again). The stream ends after it.
     KeptEnded {
         /// Why, and what to do.
         why: Refused,
@@ -205,7 +205,8 @@ impl Live {
     /// Each says why and what to do: `AskOwner` 128 (this device may not write here), `RetryLater`
     /// 128 (nobody's right is known now), `RetryLater` 129 (as much waits as may), `FixRequest` 128
     /// (too large: the message or its path; an owner whose name means only this host), `FixLocal`
-    /// 128 (the channels are closed, or the forwarder does not register their names).
+    /// 128 (the channels are closed, or the forwarder does not register their names), `RetryLater`
+    /// 134 (the connection ended: open it and the channels again).
     pub async fn emit(&self, path: &Name, bytes: Bytes, mode: Mode) -> Result<(), Refused> {
         let mut bytes = bytes;
         if let Some(done) = self.emit_kept(path, &mut bytes, mode) {
@@ -213,7 +214,8 @@ impl Live {
         }
         let now = Instant::now();
         loop {
-            let (kept_at, sender) = self.hub.sender(&self.policy, mode.channel()).await?;
+            let sender = self.hub.sender(&self.policy, mode.channel()).await;
+            let (kept_at, sender) = sender.map_err(|why| self.hub.why(why))?;
             self.senders.keep(kept_at, mode.channel(), &sender);
             match sender.emit_taking(path, &mut bytes, mode, now).await {
                 Ok(()) => return Ok(()),
@@ -261,8 +263,10 @@ impl Live {
     ///
     /// # Errors
     ///
-    /// Those of [`get`](Self::get) for who may not read here; `RetryLater` when nobody gave it.
+    /// Those of [`get`](Self::get) for who may not read here and for channels that are over;
+    /// `RetryLater` when nobody gave it.
     pub async fn value(&self, version: &VersionName) -> Result<Bytes, Refused> {
+        self.hub.runs()?;
         self.hub.core.may_read(&self.policy).await?;
         self.hub.core.value(&self.policy, version, true).await
     }
@@ -278,19 +282,17 @@ impl Live {
     ///
     /// `RetryLater` 128 when it is not known yet whether this person may read here; `AskOwner` 129
     /// when they may not; `FixLocal` 128 when the channels are closed or the forwarder does not register the
-    /// collection's group; `FixRequest` 128 when its owner's name means only this host.
+    /// collection's group; `FixRequest` 128 when its owner's name means only this host; `RetryLater`
+    /// 134 when the connection ended: open it and the channels again.
     pub async fn get(&self, what: Select) -> Result<Items, Refused> {
-        if self.hub.is_closed() {
-            return Err(refusal::closed());
-        }
+        self.hub.runs()?;
         self.hub.core.may_read(&self.policy).await?;
-        self.hub.joins(&self.policy).await?;
+        let joined = self.hub.joins(&self.policy).await;
+        joined.map_err(|why| self.hub.why(why))?;
         let begins = !self.hub.rx.wanted(&self.policy);
         let items = Items::open(&self.hub, &self.policy, what).await;
         // Looked at once the stream is known: whoever closes from here on ends it.
-        if self.hub.is_closed() {
-            return Err(refusal::closed());
-        }
+        self.hub.runs()?;
         self.hub.hearing.lock().listens(&self.policy);
         if begins {
             self.hub.who_sends(&self.policy);

@@ -116,6 +116,8 @@ pub(crate) struct FakeConn {
     pub(crate) loses: Mutex<usize>,
     /// Something was sent.
     out: Notify,
+    /// The forwarder is gone.
+    ended: AtomicBool,
 }
 
 impl Default for FakeConn {
@@ -138,11 +140,23 @@ impl Default for FakeConn {
             registers: Mutex::default(),
             loses: Mutex::default(),
             out: Notify::new(),
+            ended: AtomicBool::new(false),
         }
     }
 }
 
 impl FakeConn {
+    /// The forwarder goes: what came is still read, then nothing more.
+    pub(crate) fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        self.came.notify_one();
+        self.arrived.notify_one();
+    }
+
+    fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
     /// The forwarder routed `frame` here, over its face `ingress`.
     pub(crate) fn route(&self, frame: Bytes, ingress: u64) {
         self.incoming.lock().push_back((frame, FaceId(ingress)));
@@ -223,6 +237,9 @@ impl Connection for FakeConn {
                 };
                 return Some((packet, info));
             }
+            if self.is_ended() {
+                return None;
+            }
             came.await;
         }
     }
@@ -230,6 +247,9 @@ impl Connection for FakeConn {
         let waits = self.registers.lock().clone();
         if let Some(waits) = waits {
             waits.acquire().await.unwrap().forget();
+        }
+        if self.is_ended() {
+            return Err(AppError::Closed);
         }
         self.prefixes.lock().push(prefix.clone());
         Ok(())
@@ -267,6 +287,9 @@ impl Connection for FakeConn {
             let came = self.came.notified();
             if let Some(next) = self.incoming.lock().pop_front() {
                 return Some(next);
+            }
+            if self.is_ended() {
+                return None;
             }
             came.await;
         }

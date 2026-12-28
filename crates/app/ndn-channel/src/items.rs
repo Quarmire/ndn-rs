@@ -29,7 +29,7 @@ use super::fifo::{Entry, Fifo, QUEUE_BYTES};
 use super::kept::{self, Next, Owed, Reader, Shelf};
 use super::latest::{Coalescing, LATEST_BYTES, PAIRS_MAX, Pair};
 use super::local::ReaderWaker;
-use super::task::Hub;
+use super::task::{Hub, Over};
 use super::wire::ChannelMode;
 
 /// A message on its way to the sinks: the key of its pair, the octets it is
@@ -541,7 +541,8 @@ impl Sink {
 ///   [`Notice::Retracted`] names its sequences.
 /// * **Dropping it** cancels it: nothing more is queued for it, and a stalled stream is freed.
 ///
-/// The stream ends when the `Channels` it is of closes, and after [`Notice::KeptEnded`].
+/// The stream ends when the `Channels` it is of closes, and after [`Notice::KeptEnded`], which it
+/// gives too when the connection ends.
 pub struct Items {
     sink: Arc<Sink>,
     hub: Arc<Hub>,
@@ -644,6 +645,16 @@ impl Items {
         self.reader.sizes()
     }
 
+    /// The channels are over and nothing is left to give: what the stream says last.
+    fn end(&mut self) -> Option<Result<Got, Notice>> {
+        self.over = true;
+        (self.hub.ended() == Some(Over::ConnectionEnded)).then(|| {
+            Err(Notice::KeptEnded {
+                why: Over::ConnectionEnded.refusal(),
+            })
+        })
+    }
+
     /// Nothing more is taken for this stream.
     fn let_go(&self) {
         self.sink.cancel();
@@ -687,7 +698,7 @@ impl Stream for Items {
             if !this.reader.has_begun() {
                 // Messages wait until what was kept is given; closing ends the wait.
                 return if this.sink.is_closed() {
-                    Poll::Ready(None)
+                    Poll::Ready(this.end())
                 } else {
                     Poll::Pending
                 };
@@ -701,7 +712,8 @@ impl Stream for Items {
             }
         }
         match this.poll_live(cx) {
-            Poll::Ready(next) => Poll::Ready(next.map(|item| item.map(Got::Live))),
+            Poll::Ready(Some(item)) => Poll::Ready(Some(item.map(Got::Live))),
+            Poll::Ready(None) => Poll::Ready(this.end()),
             // The waker is registered: what changes after this look wakes it.
             Poll::Pending => this.poll_kept(cx),
         }

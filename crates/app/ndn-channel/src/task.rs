@@ -11,8 +11,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::{Future, pending};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::future::{join_all, select};
@@ -93,6 +93,24 @@ pub(crate) struct Stats {
     pub(crate) rx: RxStats,
 }
 
+/// Why the channels of a process are over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Over {
+    /// This process closed them.
+    Closed,
+    /// Their connection ended.
+    ConnectionEnded,
+}
+
+impl Over {
+    pub(crate) fn refusal(self) -> Refused {
+        match self {
+            Over::Closed => refusal::closed(),
+            Over::ConnectionEnded => refusal::connection_ended(),
+        }
+    }
+}
+
 /// What a process keeps of its channels.
 pub(crate) struct Hub {
     pub(crate) core: Arc<dyn Core>,
@@ -148,7 +166,7 @@ pub(crate) struct Hub {
     pub(crate) look: Mutex<Option<Instant>>,
     /// The senders to ask again, by channel.
     asks: Mutex<HashMap<u64, AskAgain>>,
-    closed: AtomicBool,
+    over: OnceLock<Over>,
 }
 
 impl Drop for Hub {
@@ -190,6 +208,9 @@ impl Hub {
             while let Some((frame, ingress)) = frames.recv_side().await {
                 let Some(hub) = me.upgrade() else { return };
                 hub.side_frame(frame, ingress).await;
+            }
+            if let Some(hub) = me.upgrade() {
+                hub.connection_ended();
             }
         });
         hub.tasks
@@ -243,7 +264,7 @@ impl Hub {
             judged: Notify::new(),
             look: Mutex::new(None),
             asks: Mutex::default(),
-            closed: AtomicBool::new(false),
+            over: OnceLock::new(),
         })
     }
 
@@ -253,8 +274,19 @@ impl Hub {
         self.tasks.stop();
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+    /// Why the channels are over, once they are.
+    pub(crate) fn ended(&self) -> Option<Over> {
+        self.over.get().copied()
+    }
+
+    /// Refused once the channels are over.
+    pub(crate) fn runs(&self) -> Result<(), Refused> {
+        self.ended().map_or(Ok(()), |over| Err(over.refusal()))
+    }
+
+    /// `why` something was refused; once the channels are over, that is why.
+    pub(crate) fn why(&self, why: Refused) -> Refused {
+        self.ended().map_or(why, Over::refusal)
     }
 
     /// `until` (ms since 1970) as an instant from `now` on.
@@ -317,9 +349,7 @@ impl Hub {
         {
             return Ok((at, held));
         }
-        if self.is_closed() {
-            return Err(refusal::closed());
-        }
+        self.runs()?;
         self.may_send(&self.core.parties(policy).await?.0, Instant::now())?;
         // Both before the channel is announced: whoever hears that asks at once.
         self.joins(policy).await?;
@@ -338,7 +368,7 @@ impl Hub {
             .channels
             .open(policy, mode, opening, now)
             .map_err(|cap| match cap {
-                NotAdmitted::Closed => refusal::closed(),
+                NotAdmitted::Closed => self.ended().unwrap_or(Over::Closed).refusal(),
                 _ => refusal::too_large(
                     "number of collections and modes this process sends in",
                     CHANNELS_PER_SENDER + 1,
@@ -654,9 +684,30 @@ impl Hub {
         }
     }
 
+    /// The connection ended: nothing can be sent or heard over it again. Every stream gives what it
+    /// has and then says so ([`super::items::Items`]), whoever waits is refused, and the keys go. No
+    /// listener is told: there is no way to him.
+    pub(crate) fn connection_ended(&self) {
+        if self.over.set(Over::ConnectionEnded).is_err() {
+            return;
+        }
+        tracing::warn!("{}", refusal::connection_ended().why);
+        self.tasks.stop();
+        for (policy, mode, ended) in self.channels.close_all() {
+            if let Some(tx) = self.tx.get(&policy, mode) {
+                tx.end(&ended.key(), true);
+            }
+        }
+        self.tx.sweep_closed();
+        for session in self.sessions.all() {
+            self.rx_node().end_session(&session, &EndReason::Left);
+        }
+        self.rx.close_all();
+    }
+
     /// End every channel and session: see [`super::api::Channels::close`].
     pub(crate) async fn close(self: &Arc<Self>) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.over.set(Over::Closed).is_err() {
             return;
         }
         let ending = async {

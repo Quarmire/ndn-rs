@@ -240,9 +240,16 @@ too.
   path, never an older one after it. A message is given once.
 - **G6** A path both put and emitted gives two items. An emission never becomes a kept value.
 - **G7 A slow reader** loses nothing of what is kept. A full queue stops the stream of a `Reliable` or
-  `Window` channel, and with it every channel whose frames come over the same link. `Latest` drops the
-  oldest path and says so.
+  `Window` channel, and with it every channel whose frames come over the same link. A program that
+  holds up the other listeners of its device's forwarder for 2 s in all is not waited for any more, and
+  is told `Lagged` (channel.md §14.4). `Latest` drops the oldest path and says so.
 - **G8** Somebody who may no longer read is told `KeptEnded`, and the stream ends.
+- **G8a The connection ends** when either of its readers gives nothing more: the forwarder stopped, was
+  killed, or closed the face. Then, once: every stream gives what is queued (one that never got its
+  first value gives nothing), says `KeptEnded` with `RetryLater` 134, and ends; `emit`, `get` and
+  `value` are refused with it, waiting ones too; channels and sessions go, and their keys. Nothing is
+  sent, so listeners hear no end: the session runs out, and what was not proven yet is taken back. A
+  program opens a new connection and new channels, and is a new sender.
 - **G9** `get` is `RetryLater` 128 while it is not known whether this person may read, and `AskOwner`
   129 when he may not. During a hold it opens and gives nothing until the hold ends.
 - **G10** `Live::value(version)` gives the value of any version a stream named among the `heads` of a
@@ -276,6 +283,7 @@ too.
 | `RetryLater` 131 | nothing came over the path within 2 s of the session |
 | `RetryLater` 132 | the sender's proofs stopped, or one was not its own |
 | `RetryLater` 133 | the sender closed, or its answer made no sense |
+| `RetryLater` 134 | the connection to the forwarder ended |
 | `FixRequest` 128 | too large, or an owner whose name means only this host |
 | `FixRequest` 129 | no ordered stream on the way to this sender |
 | `AskOwner` 128 | this device may not write here |

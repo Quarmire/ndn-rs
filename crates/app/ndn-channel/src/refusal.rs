@@ -97,6 +97,17 @@ pub(crate) fn senseless(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `RetryLater` 134: the connection these channels ran over ended.
+pub(crate) fn connection_ended() -> Refused {
+    refused(
+        NextStep::RetryLater,
+        134,
+        "the connection to your identity's network ended (ndn-agent stopped or was restarted): open \
+         it again, then read again"
+            .into(),
+    )
+}
+
 /// `FixRequest` 128: a collection of an owner whose name means only this host, or its neighbours.
 pub(crate) fn host_scoped(owner: &Name) -> Refused {
     refused(

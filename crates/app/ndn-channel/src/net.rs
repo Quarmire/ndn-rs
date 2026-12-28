@@ -65,11 +65,14 @@ impl Waiting {
     }
 }
 
-/// Read the packets of `conn` until it closes or the hub is gone.
+/// Read the packets of `conn` until it ends or the hub is gone.
 pub(crate) async fn read(conn: Arc<dyn Connection>, hub: Weak<Hub>) {
     while let Some((wire, info)) = conn.recv_with_meta().await {
         let Some(hub) = hub.upgrade() else { return };
         packet(&hub, wire, info.incoming_face_id).await;
+    }
+    if let Some(hub) = hub.upgrade() {
+        hub.connection_ended();
     }
 }
 
