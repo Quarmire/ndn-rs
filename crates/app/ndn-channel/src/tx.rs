@@ -846,6 +846,25 @@ impl TxChannel {
         self.keys.local().release();
     }
 
+    /// The channel is out of the table: it says nothing more but an `END` that is on its way, and
+    /// keeps nothing to sign with though a program may keep this sender.
+    fn over(self: &Arc<Self>) {
+        {
+            let mut st = self.state.lock();
+            if !st.ending {
+                self.finish(&mut st);
+                st.ckpt.key = None;
+            }
+        }
+        let tx = Arc::clone(self);
+        self.tasks.spawn(async move {
+            tx.flushed().await;
+            if let Some(carrier) = tx.slot.get() {
+                carrier.forget(tx.id);
+            }
+        });
+    }
+
     fn refresh_key(&self, st: &mut State) {
         if st.ended {
             return;
@@ -3066,28 +3085,29 @@ impl Tx {
     /// Drop the sender of every channel that ended: it answers nothing and sends
     /// nothing, so what is left is memory. The
     /// `END` of a channel is queued before its sender is dropped here: the sender's own tasks and
-    /// the callers that flush it hold it until it has been written. Returns how many were
-    /// dropped.
-    pub(crate) fn sweep_closed(&self) -> usize {
+    /// the callers that flush it hold it until it has been written.
+    pub(crate) fn sweep_closed(&self) {
         let mut channels = self.channels.write();
-        let mut dropped = 0;
+        let mut swept = Vec::new();
         for modes in channels.values_mut() {
             for held in modes.iter_mut() {
                 if held
                     .as_ref()
                     .is_some_and(|tx| tx.live.closed.load(Ordering::Acquire))
                 {
-                    *held = None;
-                    dropped += 1;
+                    swept.extend(held.take());
                 }
             }
         }
         channels.retain(|_, modes| modes.iter().any(Option::is_some));
-        if dropped > 0 {
+        if !swept.is_empty() {
             // A sender a handle keeps is no longer the one held here.
             self.epoch.fetch_add(1, Ordering::Release);
         }
-        dropped
+        drop(channels);
+        for tx in &swept {
+            tx.over();
+        }
     }
 
     /// The sender of `(policy, mode)` for the channel `id`: the one held if
@@ -3110,8 +3130,12 @@ impl Tx {
             return Arc::clone(held);
         }
         let made = make();
-        *held = Some(Arc::clone(&made));
+        let old = held.replace(Arc::clone(&made));
         self.epoch.fetch_add(1, Ordering::Release);
+        drop(channels);
+        if let Some(old) = old {
+            old.over();
+        }
         made
     }
 }

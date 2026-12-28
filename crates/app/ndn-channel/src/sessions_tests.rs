@@ -63,6 +63,41 @@ fn a_session_is_used_for_its_lifetime_and_5_s_more() {
     assert_eq!(s.lapses_at(), t0 + secs(23));
 }
 
+/// A renewal is due at three quarters of the lifetime, counted anew by the answer it brings, and
+/// again after 10 s when it brings none.
+#[test]
+fn a_renewal_is_due_at_three_quarters() {
+    let t0 = Instant::now();
+    let ch = laptop(ChannelMode::Latest);
+    let s = RecvSession::new(answer(&ch, 100), t0).unwrap();
+    assert_eq!(s.renew_at(), t0 + secs(75));
+    s.renew_by(t0 + secs(85));
+    assert_eq!(s.renew_at(), t0 + secs(85));
+    s.renewed(answer(&ch, 100), t0 + secs(85)).unwrap();
+    assert_eq!(s.renew_at(), t0 + secs(160));
+}
+
+/// Two answers for one channel are installed at the same moment: the second finds the first, and
+/// renews it.
+#[test]
+fn a_channel_that_is_held_is_not_put_beside_itself() {
+    let store = RecvSessions::default();
+    let ch = laptop(ChannelMode::Latest);
+    let of = || Arc::new(RecvSession::new(answer(&ch, 10), Instant::now()).unwrap());
+    let first = of();
+    assert!(
+        store
+            .insert(Arc::clone(&first), &ch.who.device)
+            .unwrap()
+            .is_empty()
+    );
+    match store.insert(of(), &ch.who.device) {
+        Err(Taken::Held(held)) => assert!(Arc::ptr_eq(&held, &first)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(store.all().len(), 1);
+}
+
 /// Two keys are held for 5 s after the answer that brought the new one. A frame under a key that is
 /// not held says nothing: neither when the sender changed it, nor how long the old one is good.
 #[test]
@@ -146,12 +181,19 @@ fn a_sender_is_asked_once_a_second() {
         session(&laptop(ChannelMode::Reliable)),
     );
     let other = session(&Forge::new(ChannelMode::Latest, &signer("/bob", "phone")));
-    assert!(store.may_ask(&latest, t0));
-    assert!(!store.may_ask(&latest, t0 + Duration::from_millis(999)));
-    assert!(!store.may_ask(&reliable, t0 + Duration::from_millis(999)));
-    assert!(store.may_ask(&other, t0));
-    assert!(store.may_ask(&reliable, t0 + secs(1)));
-    assert!(!store.may_ask(&latest, t0 + secs(1)));
+    let ms = |n| t0 + Duration::from_millis(n);
+    let may = |s: &RecvSession, at| store.may_ask(s, at, false) == at;
+    assert!(may(&latest, t0));
+    assert!(!may(&latest, ms(999)));
+    assert!(!may(&reliable, ms(999)));
+    assert!(may(&other, t0));
+    assert!(may(&reliable, ms(1_000)));
+    assert!(!may(&latest, ms(1_001)));
+    // One that is owed has the next place, and another that is owed shares it.
+    assert_eq!(store.may_ask(&latest, ms(1_100), true), ms(2_000));
+    assert_eq!(store.may_ask(&latest, ms(1_200), true), ms(2_000));
+    assert!(!may(&latest, ms(2_500)));
+    assert!(may(&latest, ms(3_000)));
 }
 
 /// A program that begins a new channel ends its old one; the channel of another program, mode or
@@ -162,8 +204,11 @@ fn a_new_channel_of_a_program_replaces_its_old_one_and_no_other() {
     let store = RecvSessions::default();
     let put = |ch: &Forge| {
         let session = Arc::new(RecvSession::new(answer(ch, 60), t0).unwrap());
-        let left = store.insert(session, &ch.who.device)?;
-        Ok::<_, IdHeld>(left.iter().map(|s| s.id()).collect::<Vec<_>>())
+        match store.insert(session, &ch.who.device) {
+            Ok(left) => Ok(left.iter().map(|s| s.id()).collect::<Vec<_>>()),
+            Err(Taken::By(sender)) => Err(sender),
+            Err(Taken::Held(_)) => panic!("it is held already"),
+        }
     };
     let first = laptop(ChannelMode::Latest);
     assert_eq!(put(&first), Ok(vec![]));
@@ -179,10 +224,7 @@ fn a_new_channel_of_a_program_replaces_its_old_one_and_no_other() {
     // Bob's session names Alice's id.
     let mut bobs = Forge::new(ChannelMode::Latest, &signer("/bob", "phone"));
     bobs.id = second.id;
-    let holder = IdHeld {
-        sender: second.sender(),
-    };
-    assert_eq!(put(&bobs), Err(holder));
+    assert_eq!(put(&bobs), Err(second.sender()));
     assert_eq!(store.get(second.id).unwrap().sender(), &second.sender());
 }
 

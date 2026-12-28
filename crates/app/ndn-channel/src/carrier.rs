@@ -99,6 +99,11 @@ pub(crate) trait Carrier: Send + Sync {
     fn receiver_added(&self, channel: u64) {
         let _ = channel;
     }
+
+    /// `channel` ended and nothing of it is sent any more.
+    fn forget(&self, channel: u64) {
+        let _ = channel;
+    }
 }
 
 /// Where the frames of a process's channels go.

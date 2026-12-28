@@ -194,6 +194,28 @@ fn the_bucket_of_a_channel_lets_an_honest_sender_through() {
     assert!(slow.take(t0 + ms(250)));
 }
 
+/// Greedy channels take all the verifications of the process: each other channel still has an equal
+/// part, a second and at once.
+#[test]
+fn no_channel_can_use_up_the_verifications_of_the_others() {
+    let t0 = Instant::now();
+    let ceiling = Ceiling::default();
+    let mut greedy = Bucket::fair();
+    let mut honest = Bucket::fair();
+    let mut taken = 0;
+    for ms_ in 0..2_000 {
+        let now = t0 + ms(ms_);
+        while ceiling.take(now, &mut greedy, 50) {
+            taken += 1;
+        }
+        if ms_ % 20 == 0 {
+            assert!(ceiling.take(now, &mut honest, 50), "at {ms_} ms");
+        }
+    }
+    // The ceiling, its burst, and at most as much again for the parts.
+    assert!((8_000..8_600).contains(&taken), "{taken}");
+}
+
 /// Every channel that holds frames may hold an equal part of the process's 16 MiB, at most 4 MiB;
 /// what a share held is given back with it.
 #[test]

@@ -41,7 +41,7 @@ use super::net::{self, Waiting};
 use super::refusal;
 use super::route::{ConnectionBar, ConnectionCarrier, Routes};
 use super::rx::{AskAgain, Receivers, RxHost, RxStats};
-use super::sessions::{Answered, EndReason, RecvSession, RecvSessions};
+use super::sessions::{Answered, EndReason, RecvSession, RecvSessions, Taken};
 use super::tx::{KeySource, Tx, TxChannel};
 use super::wire::ChannelMode;
 use crate::rt::{self, Instant, Tasks};
@@ -134,6 +134,8 @@ pub(crate) struct Hub {
     /// The parties of each collection this process sends in, when they were last known: it announces
     /// again when they differ.
     pub(crate) told_of: Mutex<HashMap<PolicyId, Parties>>,
+    /// The collections this process listens in and may not now, though it could.
+    shut_out: Mutex<HashSet<PolicyId>>,
     pub(crate) tasks: Arc<Tasks>,
     /// Wakes the task.
     pub(crate) wake: Arc<Notify>,
@@ -228,6 +230,7 @@ impl Hub {
             registered: tokio::sync::Mutex::default(),
             groups: Mutex::default(),
             told_of: Mutex::default(),
+            shut_out: Mutex::default(),
             tasks: Tasks::new(),
             wake: Arc::default(),
             judged: Notify::new(),
@@ -347,6 +350,7 @@ impl Hub {
         me: Signer,
     ) -> Arc<TxChannel> {
         self.tx.get_or_make(policy, mode, key.id, || {
+            self.route.opened(key.id);
             let keys = HubKeys {
                 hub: Arc::downgrade(self),
                 policy: policy.clone(),
@@ -391,31 +395,34 @@ impl Hub {
         });
         // Begun first: a frame that finds the session queues behind those held for it.
         let replay = self.rx.begin_replay(id);
-        let session = match held {
-            Some(session) => {
-                session.renewed(answer, now)?;
-                if let Some(channel) = self.rx.channel(id) {
-                    channel.renewed();
-                }
-                session
+        let renew = |session: Arc<RecvSession>, answer| {
+            session.renewed(answer, now)?;
+            if let Some(channel) = self.rx.channel(id) {
+                channel.renewed();
             }
+            Ok(session)
+        };
+        let session = match held {
+            Some(session) => renew(session, answer)?,
             None => {
-                let device = answer.signer.device.clone();
-                let session = Arc::new(RecvSession::new(answer, now)?);
-                let leave = self
-                    .sessions
-                    .insert(Arc::clone(&session), &device)
-                    .map_err(|held| {
-                        refusal::senseless(format_args!(
-                            "it names the channel {id:016x}, which {} holds",
-                            held.sender
-                        ))
-                    })?;
-                for old in leave {
-                    let why = refusal::sender_closed(&old.signer().device);
-                    self.rx_node().end_session(&old, &EndReason::Told(why));
+                let device = &answer.signer.device;
+                let session = Arc::new(RecvSession::new(answer.clone(), now)?);
+                match self.sessions.insert(Arc::clone(&session), device) {
+                    Ok(leave) => {
+                        for old in leave {
+                            let why = refusal::sender_closed(&old.signer().device);
+                            self.rx_node().end_session(&old, &EndReason::Told(why));
+                        }
+                        session
+                    }
+                    // Another answer of the channel came first.
+                    Err(Taken::Held(held)) => renew(held, answer)?,
+                    Err(Taken::By(sender)) => {
+                        return Err(refusal::senseless(format_args!(
+                            "it names the channel {id:016x}, which {sender} holds"
+                        )));
+                    }
                 }
-                session
             }
         };
         self.route_installed(&session, new, now);
@@ -423,13 +430,14 @@ impl Hub {
         Ok(session)
     }
 
-    /// The senders to ask again, taken.
+    /// The senders to ask again now, taken.
     pub(crate) fn take_asks(&self) -> Vec<AskAgain> {
+        let now = Instant::now();
         let mut asks = self.asks.lock();
         asks.retain(|_, ask| ask.session.ended().is_none());
         let hearing = self.hearing.lock();
         // One whose sender is being asked waits until that is over.
-        asks.extract_if(|_, ask| !hearing.is_asking(&ask.session.wanted()))
+        asks.extract_if(|_, ask| ask.at <= now && !hearing.is_asking(&ask.session.wanted()))
             .map(|(_, ask)| ask)
             .collect()
     }
@@ -440,7 +448,9 @@ impl Hub {
         for ask in self.take_asks() {
             self.ask(ask.session.wanted(), ask.since, ask.anew);
         }
-        let mut next = None;
+        let owed = self.asks.lock().values().map(|ask| ask.at).min();
+        // One that waits for another ask to be over is looked at when that is.
+        let mut next = owed.filter(|at| *at > now);
         for session in self.sessions.all() {
             if session.renew_at() <= now {
                 session.renew_by(now + RENEW_AGAIN);
@@ -530,7 +540,29 @@ impl Hub {
                 }
             }
         }
-        for session in self.sessions_of(policy) {
+        let sessions = self.sessions_of(policy);
+        if !sessions.is_empty() {
+            let me = self.core.me().ok();
+            let listens = me.is_some_and(|me| self.may_listen(parties, &me, now).is_some());
+            let back = {
+                let mut shut_out = self.shut_out.lock();
+                if listens {
+                    shut_out.remove(policy)
+                } else {
+                    shut_out.insert(policy.clone());
+                    false
+                }
+            };
+            if back {
+                // A sender let this device go meanwhile, or will not know of it: each is asked, now
+                // and, should it not know yet, when it announces.
+                for session in &sessions {
+                    session.doubt();
+                    self.ask(session.wanted(), None, false);
+                }
+            }
+        }
+        for session in sessions {
             let signer = session.signer();
             let judged = if parties.writers.contains(&signer.person) {
                 self.stands(&signer, now)
@@ -573,7 +605,9 @@ impl Hub {
                 let why = refusal::lapsed(&session.signer().device);
                 self.rx_node().end_session(&session, &EndReason::Told(why));
             } else {
-                sessions = first([sessions, Some(lapses), Some(session.until())]);
+                // While nobody's right is known no right ends: the task looks again soon.
+                let until = (!session.is_undecided()).then(|| session.until());
+                sessions = first([sessions, Some(lapses), until]);
             }
         }
         let routes = self.route_tick(now);
@@ -582,14 +616,7 @@ impl Hub {
         let announce = self.announce_due(now);
         self.pool.sweep();
         first([
-            again,
-            expired.next,
-            idle,
-            sessions,
-            routes,
-            waits,
-            asks,
-            announce,
+            again, expired, idle, sessions, routes, waits, asks, announce,
         ])
     }
 
@@ -670,6 +697,7 @@ impl RxHost for Hub {
             // One ask for all that is wanted.
             Some(owed) => {
                 owed.anew |= ask.anew;
+                owed.at = owed.at.min(ask.at);
                 owed.since = first_seq(owed.since, ask.since);
             }
             None => {

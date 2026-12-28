@@ -518,7 +518,7 @@ async fn a_steady_stream_of_frames_looks_no_session_up() {
     fx.take(&[&fx.ch.data(D, 42, &[bare(1, b"y")])]).await;
     assert_eq!(sessions.lookups(), before + 1);
     // The session is gone: a stream frame waits for another, a datagram is lost.
-    sessions.remove(fx.ch.id);
+    sessions.remove(&sessions.get(fx.ch.id).unwrap());
     let (stream, datagram) = (
         fx.ch.data(S, 43, &[bare(1, b"z")]),
         fx.ch.data(D, 44, &[bare(1, b"z")]),

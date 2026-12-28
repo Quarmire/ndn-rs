@@ -77,9 +77,6 @@ pub(crate) const DATAGRAM_FRAME_MAX: usize = 1_200;
 /// of the route stay as large as theirs allow.
 pub(crate) const SINK_LIMIT_FLOOR: usize = 1_150;
 
-/// The most channels whose first `Keep` a process remembers (the forwarder's own route limit).
-const UP_CHANNELS_MAX: usize = 4096;
-
 /// How many `Keep`s came back for a channel, and how many a receiver judged in is owed.
 #[derive(Clone, Copy, Default)]
 struct KeepCount {
@@ -87,7 +84,7 @@ struct KeepCount {
     owed: u64,
 }
 
-/// What the sender side knows of the routes of its channels.
+/// What the sender side knows of the routes of its channels, while they last.
 #[derive(Default)]
 struct Upstream {
     chans: HashMap<u64, KeepCount>,
@@ -120,15 +117,34 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
-    /// A receiver's `Keep` for channel `id` reached this process: every hop holds its route.
+    /// This process has the channel `id`.
+    pub(crate) fn opened(&self, id: u64) {
+        self.up.lock().chans.entry(id).or_default();
+    }
+
+    /// The channel `id` ended, and nothing of it is sent any more.
+    pub(crate) fn forget(&self, id: u64) {
+        let mut up = self.up.lock();
+        up.chans.remove(&id);
+        up.waited_out.remove(&id);
+    }
+
+    /// How many channels are known (a test asks).
+    #[cfg(test)]
+    pub(crate) fn known(&self) -> usize {
+        self.up.lock().chans.len()
+    }
+
+    /// A receiver's `Keep` for channel `id` reached this process: every hop holds its route. One of
+    /// a channel this process does not have is nobody's.
     pub(crate) fn note_keep(&self, id: u64) {
         {
             let mut up = self.up.lock();
-            if up.chans.len() >= UP_CHANNELS_MAX && !up.chans.contains_key(&id) {
+            let Some(count) = up.chans.get_mut(&id) else {
                 return;
-            }
+            };
+            count.seen += 1;
             up.waited_out.remove(&id);
-            up.chans.entry(id).or_default().seen += 1;
         }
         self.kept.notify_waiters();
     }
@@ -143,12 +159,9 @@ impl Routes {
     /// follow its session wait for the next `Keep` (its own, which the forwarders pass on at
     /// once), for [`ROUTE_WAIT`] at most.
     pub(crate) fn receiver_added(&self, id: u64) {
-        let mut up = self.up.lock();
-        if up.chans.len() >= UP_CHANNELS_MAX && !up.chans.contains_key(&id) {
-            return;
+        if let Some(count) = self.up.lock().chans.get_mut(&id) {
+            count.owed = count.owed.max(count.seen + 1);
         }
-        let count = up.chans.entry(id).or_default();
-        count.owed = count.owed.max(count.seen + 1);
     }
 
     /// Whether a stream frame of channel `id` may go now: a `Keep` came back for every receiver
@@ -181,14 +194,14 @@ impl Routes {
             Ok(open) => open,
             Err(_) => {
                 let mut up = self.up.lock();
-                let count = up.chans.entry(id).or_default();
+                let Some(count) = up.chans.get_mut(&id) else {
+                    return false;
+                };
                 if count.seen > 0 {
                     count.owed = count.seen;
                     return true;
                 }
-                if up.waited_out.len() < UP_CHANNELS_MAX {
-                    up.waited_out.insert(id);
-                }
+                up.waited_out.insert(id);
                 false
             }
         }
@@ -295,6 +308,10 @@ impl Carrier for ConnectionCarrier {
 
     fn receiver_added(&self, channel: u64) {
         self.routes.receiver_added(channel);
+    }
+
+    fn forget(&self, channel: u64) {
+        self.routes.forget(channel);
     }
 
     /// One task per carrier serves every channel that waits for room: it waits for the

@@ -6,8 +6,12 @@
 //! the frame a message shares, or its own payload when it was copied out of a large frame), so a
 //! flood of empty messages, or of tiny ones in padded frames, is bounded too. When
 //! [`Fifo::is_full`] says it is, the caller stops taking frames from the stream (back pressure).
+//! What the reader is told about messages it was given stands in the queue behind them and weighs an
+//! entry, so it is bounded like them.
 
 use std::collections::VecDeque;
+
+use super::api::Notice;
 
 /// What a queued message costs beyond its payload.
 pub(crate) const ENTRY_OVERHEAD: usize = 64;
@@ -22,6 +26,8 @@ pub(crate) enum Entry<T> {
     Item(T),
     /// That many messages are missing here.
     Lagged(u64),
+    /// Something to tell of what came before.
+    Note(Box<Notice>),
 }
 
 struct Weighed<T> {
@@ -106,6 +112,15 @@ impl<T> Fifo<T> {
                 weight: 0,
             });
         }
+    }
+
+    /// `note` is told once what is queued now was read.
+    pub(crate) fn note(&mut self, note: Notice) {
+        self.bytes += ENTRY_OVERHEAD;
+        self.queue.push_back(Weighed {
+            entry: Entry::Note(Box::new(note)),
+            weight: ENTRY_OVERHEAD,
+        });
     }
 
     /// The oldest entry.

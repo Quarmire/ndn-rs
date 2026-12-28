@@ -31,6 +31,8 @@ fn rig() -> (Arc<FakeConn>, Arc<Routes>, Arc<ConnectionCarrier>) {
 #[tokio::test(start_paused = true)]
 async fn a_stream_frame_waits_for_the_first_keep() {
     let (conn, routes, carrier) = rig();
+    routes.opened(7);
+    routes.opened(8);
     let waiting = tokio::spawn({
         let carrier = Arc::clone(&carrier);
         async move { carrier.send_stream(frame_of(7)).await }
@@ -58,6 +60,7 @@ async fn a_stream_frame_waits_for_the_first_keep() {
 #[tokio::test(start_paused = true)]
 async fn a_later_listeners_keep_is_waited_for_and_does_not_stop_the_others() {
     let (conn, routes, carrier) = rig();
+    routes.opened(7);
     routes.note_keep(7);
     carrier.receiver_added(7);
     let began = tokio::time::Instant::now();

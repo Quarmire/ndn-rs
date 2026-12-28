@@ -127,7 +127,6 @@ impl<T> Coalescing<T> {
     }
 
     /// Messages queued (one per pair).
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.order.len()
     }
@@ -139,7 +138,6 @@ impl<T> Coalescing<T> {
     }
 
     /// Whether nothing is queued.
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty()
     }

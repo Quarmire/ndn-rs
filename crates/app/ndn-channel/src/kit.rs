@@ -105,6 +105,10 @@ pub(crate) struct FakeConn {
     arrived: Notify,
     /// Faces of the forwarder with no ordered stream.
     pub(crate) datagrams_only: Mutex<Vec<u64>>,
+    /// While set, a registration waits for it.
+    pub(crate) registers: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// So many of the next data frames of the stream do not arrive.
+    pub(crate) loses: Mutex<usize>,
     /// Something was sent.
     out: Notify,
 }
@@ -126,6 +130,8 @@ impl Default for FakeConn {
             arriving: Mutex::default(),
             arrived: Notify::new(),
             datagrams_only: Mutex::default(),
+            registers: Mutex::default(),
+            loses: Mutex::default(),
             out: Notify::new(),
         }
     }
@@ -216,6 +222,10 @@ impl Connection for FakeConn {
         }
     }
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        let waits = self.registers.lock().clone();
+        if let Some(waits) = waits {
+            waits.acquire().await.unwrap().forget();
+        }
         self.prefixes.lock().push(prefix.clone());
         Ok(())
     }
@@ -942,7 +952,17 @@ pub(crate) fn switch(conns: Vec<Arc<FakeConn>>) -> Carry {
                         conns[*source].route(frame, face);
                     } else {
                         for sink in sinks {
-                            conns[*sink].route(frame.clone(), face);
+                            let lost = {
+                                let mut loses = conns[*sink].loses.lock();
+                                let lost = *loses > 0
+                                    && header.kind() == SideKind::Data
+                                    && header.class() == SideClass::Stream;
+                                *loses -= usize::from(lost);
+                                lost
+                            };
+                            if !lost {
+                                conns[*sink].route(frame.clone(), face);
+                            }
                         }
                     }
                 }

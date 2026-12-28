@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::checkpoint::Record;
+use super::checkpoint::{CHECKPOINT_DEFAULT, Record};
 use super::ring::{HASH_LEN, RING_BYTES, RING_FRAMES};
 use super::tx::{CHECKPOINT_FRAMES, CHECKPOINT_OCTETS};
 use crate::rt::Instant;
@@ -80,6 +80,9 @@ pub(crate) const NODE_CHECKPOINTS_PER_SEC: f64 = 4_000.0;
 /// The burst of the process's ceiling.
 pub(crate) const NODE_CHECKPOINT_BURST: f64 = 256.0;
 
+/// The least burst of a channel's part of it.
+const FAIR_BURST_MIN: f64 = 4.0;
+
 /// A token bucket on the monotonic clock: `rate` tokens a second, at most `burst`, full
 /// when made. It limits cost, never correctness: what it refuses is dropped and counted, and a
 /// dropped checkpoint is neither a forgery nor a bad checkpoint.
@@ -102,12 +105,19 @@ impl Bucket {
         }
     }
 
-    /// The bucket of one channel whose sender checkpoints every `period`: two checkpoints a
+    /// The bucket of one channel whose sender says it checkpoints every `period`: two checkpoints a
     /// period (a genuine sender sends one, and one more at an `END` or after idle), at least
-    /// [`CHECKPOINTS_FLOOR_PER_SEC`] a second, with [`CHECKPOINT_BURST`] in hand.
+    /// [`CHECKPOINTS_FLOOR_PER_SEC`] a second and at most what a period of [`CHECKPOINT_DEFAULT`]
+    /// needs, however short a one is named, with [`CHECKPOINT_BURST`] in hand.
     pub(crate) fn for_period(period: Duration) -> Bucket {
-        let per_sec = (2.0 / period.as_secs_f64().max(0.001)).max(CHECKPOINTS_FLOOR_PER_SEC);
+        let per_sec =
+            (2.0 / period.max(CHECKPOINT_DEFAULT).as_secs_f64()).max(CHECKPOINTS_FLOOR_PER_SEC);
         Bucket::new(per_sec, CHECKPOINT_BURST)
+    }
+
+    /// One channel's fair part of the process's ceiling: see [`Ceiling::take`].
+    pub(crate) fn fair() -> Bucket {
+        Bucket::new(NODE_CHECKPOINTS_PER_SEC, NODE_CHECKPOINT_BURST)
     }
 
     /// Take one token at `now`: false when none is left.
@@ -154,9 +164,15 @@ impl Default for Ceiling {
 }
 
 impl Ceiling {
-    /// Take one verification of the process's at `now`: false when they are spent.
-    pub(crate) fn take(&self, now: Instant) -> bool {
-        self.0.lock().take(now)
+    /// Take one verification of the process's at `now`, for one of its `channels` channels, whose
+    /// fair part `fair` keeps: false when they are spent. An equal part is each channel's own,
+    /// whatever the others take; past it a channel has what they leave.
+    pub(crate) fn take(&self, now: Instant, fair: &mut Bucket, channels: usize) -> bool {
+        let channels = channels.max(1) as f64;
+        fair.rate = NODE_CHECKPOINTS_PER_SEC / channels;
+        fair.burst = (NODE_CHECKPOINT_BURST / channels).max(FAIR_BURST_MIN);
+        let own = fair.take(now);
+        self.0.lock().take(now) || own
     }
 }
 
@@ -405,8 +421,8 @@ impl Verify {
     /// frames waiting for a checkpoint start their wait again at `now`, since the sender's
     /// checkpoints could not reach it meanwhile.
     pub(crate) fn restart_clock(&mut self, now: Instant) {
-        if self.pending_since.is_some() {
-            self.pending_since = Some(now);
+        if let Some(since) = &mut self.pending_since {
+            *since = now.max(*since);
         }
     }
 

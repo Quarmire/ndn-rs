@@ -1582,6 +1582,9 @@ async fn an_isolated_message_asks_no_call_back_and_a_burst_does() {
     assert_eq!(rig.link.queued_datagrams(), 2, "the third waits");
     assert_eq!(datagrams(&mut rig).len(), 3);
     settle(&rig.tx).await;
+    let later = at(&rig, 40);
+    send(&rig, &name(3), b"hello", Mode::Latest, later).await;
+    assert_eq!(rig.link.queued_datagrams(), 1, "inline by its caller again");
 }
 
 /// A panic between the pack and the finish of a datagram frame (here in the carrier) must not

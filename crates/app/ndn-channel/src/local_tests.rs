@@ -89,6 +89,56 @@ async fn an_emission_reaches_the_processs_own_items_in_every_mode() {
     }
 }
 
+/// Octets that say when they are freed.
+struct Flagged(Vec<u8>, Arc<AtomicBool>);
+
+impl AsRef<[u8]> for Flagged {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Flagged {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What a reader queued is freed when it is dropped, and a channel that closed names no reader.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_reader_and_a_closed_channel_hold_nothing() {
+    let solo = Solo::new();
+    let items = solo.world.listen();
+    let freed = Arc::new(AtomicBool::new(false));
+    let big = Bytes::from_owner(Flagged(vec![3; 300 << 10], Arc::clone(&freed)));
+    solo.emit("/q", big, Mode::Reliable).await;
+    assert!(!freed.load(Ordering::SeqCst), "the reader has it");
+    let sink = Arc::downgrade(&solo.world.hub.rx.sink_set().lock()[0]);
+    drop(items);
+    assert!(freed.load(Ordering::SeqCst));
+    solo.world
+        .hub
+        .channels
+        .close(&policy(), ChannelMode::Reliable);
+    solo.world.pass().await;
+    assert!(sink.upgrade().is_none(), "a closed channel names a reader");
+}
+
+/// A path that is too long is refused with nobody listening as well, and reaches no reader.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_is_too_long_reaches_no_reader() {
+    let solo = Solo::new();
+    let mut items = solo.world.listen();
+    let long = n(&format!("/{}", "a".repeat(300)));
+    for mode in MODES {
+        let tx = solo.tx(mode).await;
+        let bytes = Bytes::from_static(b"x");
+        let refused = tx.emit(&long, &bytes, mode, Instant::now()).await;
+        assert!(refused.is_err(), "{mode:?}");
+    }
+    assert!(told(&mut items).is_empty());
+}
+
 /// The sender's own copy and a listener's are one message: the same channel and sequence.
 #[tokio::test(start_paused = true)]
 async fn the_senders_own_copy_has_the_identity_the_listeners_has() {
@@ -222,8 +272,8 @@ async fn what_waits_in_a_stream_keeps_no_large_buffer_and_goes_with_it() {
     assert!(freed());
 }
 
-/// A notice stands in its place: `Lagged` where the messages are missing, `Retracted` after all that
-/// was queued.
+/// A notice stands in its place: `Lagged` where the messages are missing, `Retracted` after what
+/// was queued before it.
 #[tokio::test(start_paused = true)]
 async fn notices_are_told_in_their_place() {
     let solo = Solo::new();
@@ -232,22 +282,17 @@ async fn notices_are_told_in_their_place() {
     solo.emit("/w", &b"a"[..], Mode::Reliable).await;
     sink.lost(ChannelMode::Reliable, 3);
     solo.emit("/w", &b"b"[..], Mode::Reliable).await;
-    sink.retract(&n("/dev"), 0, 1, 2, true);
+    sink.retract(ChannelMode::Reliable, &n("/dev"), 0, (1, 2), true);
     solo.emit("/w", &b"c"[..], Mode::Reliable).await;
     let want = [
         "/w=a@1",
         "lagged 3",
         "/w=b@2",
-        "/w=c@3",
         "retracted 1-2",
         "lagged 2",
+        "/w=c@3",
     ];
-    let mut got = told(&mut items);
-    // The two that follow a retraction are told after the messages, together.
-    let at = got.iter().position(|w| w.starts_with("retracted")).unwrap();
-    assert_eq!(at, got.len() - 2, "{got:?}");
-    got.retain(|w| w != "lagged 5");
-    assert_eq!(got, want);
+    assert_eq!(told(&mut items), want);
 }
 
 /// `Latest` replaces what the reader was not given yet.

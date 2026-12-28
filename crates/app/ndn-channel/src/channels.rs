@@ -469,15 +469,6 @@ impl Ended {
     }
 }
 
-/// What ran out ([`Channels::expire`]).
-#[derive(Default)]
-pub(crate) struct Expired {
-    /// The channels that had no receiver for [`IDLE_MAX`]: they are over.
-    pub(crate) ended: Vec<(PolicyId, ChannelMode)>,
-    /// When something runs out next.
-    pub(crate) next: Option<Instant>,
-}
-
 impl Channels {
     /// Whether `key` may ask now: one token of its bucket (4 a second, burst 8). Charged only for
     /// an ask whose signature verified: the key an unverified ask names is whatever its sender
@@ -630,16 +621,21 @@ impl Channels {
         let mut table = self.table.lock();
         let mut rekeyed = Vec::new();
         for (mode, channel) in table.channels.get_mut(policy).into_iter().flatten() {
-            let mut gone = Vec::new();
+            let (mut gone, mut stay) = (Vec::new(), Vec::new());
             for holder in channel.holders.values_mut() {
                 match listens(&holder.signer) {
-                    Some(until) => holder.until = until,
-                    None => gone.push(holder.signer.clone()),
+                    Some(until) => {
+                        holder.until = until;
+                        stay.push(&holder.signer.device);
+                    }
+                    None => gone.push(holder.signer.device.clone()),
                 }
             }
             if !gone.is_empty() {
-                for signer in &gone {
-                    channel.receivers.remove(&signer.device);
+                // A device may hold the key twice, under an old key of its own and a new one.
+                gone.retain(|device| !stay.contains(&device));
+                for device in &gone {
+                    channel.receivers.remove(device);
                 }
                 channel.sync(now);
                 channel.rekey();
@@ -666,11 +662,12 @@ impl Channels {
     }
 
     /// End what ran out at `now`: a receiver whose lease passed (its key stays known: it may still
-    /// hold it), and a channel with no receiver for [`IDLE_MAX`].
-    pub(crate) fn expire(&self, now: Instant) -> Expired {
+    /// hold it), and a channel with no receiver for [`IDLE_MAX`]. Returns when something runs out
+    /// next.
+    pub(crate) fn expire(&self, now: Instant) -> Option<Instant> {
         let mut table = self.table.lock();
-        let mut out = Expired::default();
-        let mut next = |at: Instant| out.next = Some(out.next.map_or(at, |n| n.min(at)));
+        let mut first: Option<Instant> = None;
+        let mut next = |at: Instant| first = Some(first.map_or(at, |n| n.min(at)));
         let mut ended = Vec::new();
         for (policy, modes) in &mut table.channels {
             for (mode, channel) in modes {
@@ -689,14 +686,16 @@ impl Channels {
                     .values()
                     .map(Receiver::lease_until)
                     .for_each(&mut next);
-                next(channel.check_at());
+                // While nobody's right is known no time ends anything: the task looks again soon.
+                if !channel.live.undecided.load(Ordering::Acquire) {
+                    next(channel.check_at());
+                }
             }
         }
         for (policy, mode) in &ended {
             table.remove(policy, *mode);
         }
-        out.ended = ended;
-        out
+        first
     }
 
     /// The collections whose channels are due an announce at `now` (never announced, or the last was

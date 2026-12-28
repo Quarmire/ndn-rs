@@ -119,6 +119,64 @@ async fn a_period_costs_one_signature_and_a_silent_channel_one_in_5_s() {
     assert!(gaps.iter().all(|g| (4.99..5.1).contains(g)), "{at:?}");
 }
 
+/// Whoever asks for a checkpoint (the timer, what was written) is told to wait while one waits: never
+/// two are queued, and never two are written one after the other.
+#[tokio::test(start_paused = true)]
+async fn two_checkpoints_are_never_queued_at_once() {
+    let alice = Sending::new(ChannelMode::Reliable, LinkConfig::default()).await;
+    let _held = alice.admit(&signer("/bob", "phone"), false, None);
+    after(5 * PERIOD).await;
+    let _ = alice.link.take_stream();
+    let message = Bytes::from(vec![7; 64 << 10]);
+    let mut wire: Vec<bool> = Vec::new();
+    let to = path(0);
+    for round in 0..40 {
+        for _ in 0..7 {
+            let now = Instant::now();
+            let emission = alice.tx.emit(&to, &message, Mode::Reliable, now);
+            emission.now_or_never().expect("there is room").unwrap();
+            alice.tx.checkpoint_due(Instant::now());
+            assert!(alice.tx.checkpoints_queued() <= 1);
+        }
+        after(round % 4 * 10).await;
+        turns().await;
+        assert!(alice.tx.checkpoints_queued() <= 1);
+        wire.extend(alice.link.take_stream().iter().map(is_checkpoint));
+    }
+    alice.written().await;
+    wire.extend(alice.link.take_stream().iter().map(is_checkpoint));
+    assert!(wire.iter().filter(|c| **c).count() >= 10, "{wire:?}");
+    assert!(wire.windows(2).all(|w| !(w[0] && w[1])), "{wire:?}");
+}
+
+/// A burst that goes on, and a timer that fires every third millisecond: never three checkpoints
+/// within one period, for a receiver verifies two.
+#[tokio::test(start_paused = true)]
+async fn a_burst_never_has_three_checkpoints_in_a_period() {
+    let alice = Sending::new(ChannelMode::Reliable, LinkConfig::default()).await;
+    let _held = alice.admit(&signer("/bob", "phone"), false, None);
+    after(5 * PERIOD).await;
+    let _ = alice.link.take_stream();
+    let message = Bytes::from(vec![7; 1 << 10]);
+    let mut written = Vec::new();
+    for ms in 0..400u64 {
+        for _ in 0..10 {
+            alice.emit(&path(0), &message, Mode::Reliable).await;
+        }
+        if ms % 3 == 0 {
+            alice.tx.checkpoint_due(Instant::now());
+        }
+        turns().await;
+        let frames = alice.link.take_stream();
+        written.extend(frames.iter().filter(|f| is_checkpoint(f)).map(|_| ms));
+        after(1).await;
+    }
+    assert!(written.len() >= 19, "{written:?}");
+    for three in written.windows(3) {
+        assert!(three[2] - three[0] >= PERIOD, "{three:?} of {written:?}");
+    }
+}
+
 /// A sender at the full rate of its link leaves less without a checkpoint than a receiver accepts,
 /// whatever the clock does: no time passes here.
 #[tokio::test(start_paused = true)]

@@ -40,15 +40,26 @@ pub(crate) struct Out {
     pub(crate) got: Option<Message>,
 }
 
-/// The queues of one `Items`.
+/// The retractions of `Latest` channels a reader that is behind is told one by one: past them a
+/// channel's are joined.
+const RETRACTIONS_MAX: usize = 64;
+
+/// The queues of one `Items`. What it is told of a channel stands where the channel's messages do,
+/// so a steady backlog never hides it: in the queue of the ordered ones behind them; of `Latest`
+/// ones, a retraction first of all (what it names and was not read yet is gone from the queue) and
+/// the end of a sender after what is queued now.
 pub(crate) struct SinkState {
     latest: Coalescing<Message>,
     fifo: Fifo<Message>,
-    /// Sessions that ended, told after what is queued.
-    ends: VecDeque<Notice>,
-    /// Notices that say something about items already given (a retraction), told after what is
-    /// queued and before a session's end.
-    notices: VecDeque<Notice>,
+    /// What was taken back of `Latest` channels.
+    retracted: VecDeque<Notice>,
+    /// Senders of `Latest` channels that ended, and those never heard: told once so many messages
+    /// of `latest` were taken.
+    ends: VecDeque<(u64, Notice)>,
+    /// How many messages of `latest` were taken.
+    taken: u64,
+    /// It is the turn of `latest`: neither queue waits for the other to be empty.
+    turn: bool,
     closed: bool,
 }
 
@@ -58,8 +69,10 @@ impl SinkState {
         SinkState {
             latest: Coalescing::new(PAIRS_MAX, LATEST_BYTES),
             fifo: Fifo::new(QUEUE_BYTES),
+            retracted: VecDeque::new(),
             ends: VecDeque::new(),
-            notices: VecDeque::new(),
+            taken: 0,
+            turn: false,
             closed: false,
         }
     }
@@ -70,18 +83,61 @@ impl SinkState {
         if missed > 0 {
             return Some(Err(Notice::Lagged { missed }));
         }
-        match self.fifo.pop() {
-            Some(Entry::Item(got)) => return Some(Ok(got)),
-            Some(Entry::Lagged(missed)) => return Some(Err(Notice::Lagged { missed })),
-            None => {}
-        }
-        if let Some((_, _, got)) = self.latest.take() {
-            return Some(Ok(got));
-        }
-        if let Some(notice) = self.notices.pop_front() {
+        if let Some(notice) = self.retracted.pop_front() {
             return Some(Err(notice));
         }
-        self.ends.pop_front().map(Err)
+        if let Some((after, _)) = self.ends.front()
+            && (*after <= self.taken || self.latest.is_empty())
+        {
+            return self.ends.pop_front().map(|(_, notice)| Err(notice));
+        }
+        for _ in 0..2 {
+            self.turn = !self.turn;
+            if !self.turn {
+                if let Some((_, _, got)) = self.latest.take() {
+                    self.taken += 1;
+                    return Some(Ok(got));
+                }
+                continue;
+            }
+            match self.fifo.pop() {
+                Some(Entry::Item(got)) => return Some(Ok(got)),
+                Some(Entry::Lagged(missed)) => return Some(Err(Notice::Lagged { missed })),
+                Some(Entry::Note(notice)) => return Some(Err(*notice)),
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// `from` to `to` of a `Latest` channel are taken back: what is queued of them goes.
+    fn retract_latest(&mut self, device: &Name, channel: u64, from: u64, to: u64) {
+        let (mut from, mut to) = (from, to);
+        if self.retracted.len() >= RETRACTIONS_MAX {
+            let of =
+                |n: &Notice| matches!(n, Notice::Retracted { channel: c, .. } if *c == channel);
+            if let Some(at) = self.retracted.iter().rposition(of)
+                && let Some(Notice::Retracted {
+                    from: first,
+                    to: last,
+                    ..
+                }) = self.retracted.remove(at)
+            {
+                (from, to) = (from.min(first), to.max(last));
+            }
+        }
+        self.latest.take_back(channel, from, to);
+        self.retracted.push_back(Notice::Retracted {
+            device: device.clone(),
+            channel,
+            from,
+            to,
+        });
+    }
+
+    fn end_after_what_waits(&mut self, notice: Notice) {
+        let after = self.taken + self.latest.len() as u64;
+        self.ends.push_back((after, notice));
     }
 
     /// Queue one message of `mode` that this sink keeps: the one place the receiver's frames and
@@ -263,7 +319,7 @@ impl Sink {
             if st.closed {
                 return;
             }
-            st.ends.push_back(Notice::SenderEnded {
+            st.end_after_what_waits(Notice::SenderEnded {
                 device: device.clone(),
                 why,
             });
@@ -271,42 +327,56 @@ impl Sink {
         self.waker.wake();
     }
 
-    /// The session of channel `channel` ended because of `why`: told after what is queued.
-    pub(crate) fn end(&self, channel: u64, device: &Name, why: Refused) {
+    /// The session of channel `channel` of `mode` ended because of `why`: told after what is queued
+    /// of it.
+    pub(crate) fn end(&self, mode: ChannelMode, channel: u64, device: &Name, why: Refused) {
         {
             let mut st = self.lock();
             if st.closed {
                 return;
             }
-            st.latest.forget_idle(channel);
-            st.ends.push_back(Notice::SenderEnded {
+            let ended = Notice::SenderEnded {
                 device: device.clone(),
                 why,
-            });
+            };
+            if mode == ChannelMode::Latest {
+                st.latest.forget_idle(channel);
+                st.end_after_what_waits(ended);
+            } else {
+                st.fifo.note(ended);
+            }
         }
         self.waker.wake();
     }
 
-    /// The sequences `from` to `to` of `device`'s channel were given and are not proven: told
-    /// after what is queued, so a consumer that read the items
-    /// reads the retraction next. `lagged`: as many sequences are told as missed after it.
-    pub(crate) fn retract(&self, device: &Name, channel: u64, from: u64, to: u64, lagged: bool) {
+    /// The sequences `from` to `to` of `device`'s channel of `mode` were given and are not proven.
+    /// `lost`: something of the sender's may have been there, which an ordered channel says as
+    /// missed.
+    pub(crate) fn retract(
+        &self,
+        mode: ChannelMode,
+        device: &Name,
+        channel: u64,
+        (from, to): (u64, u64),
+        lost: bool,
+    ) {
         {
             let mut st = self.lock();
             if st.closed {
                 return;
             }
-            st.latest.take_back(channel, from, to);
-            st.notices.push_back(Notice::Retracted {
-                device: device.clone(),
-                channel,
-                from,
-                to,
-            });
-            if lagged {
-                st.notices.push_back(Notice::Lagged {
-                    missed: (to - from).saturating_add(1),
+            if mode == ChannelMode::Latest {
+                st.retract_latest(device, channel, from, to);
+            } else {
+                st.fifo.note(Notice::Retracted {
+                    device: device.clone(),
+                    channel,
+                    from,
+                    to,
                 });
+                if lost {
+                    st.fifo.lagged((to - from).saturating_add(1));
+                }
             }
         }
         self.waker.wake();
@@ -471,7 +541,7 @@ impl Items {
     }
 
     fn poll_live(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Notice>>> {
-        self.hub.rx.sweep_held_if_any(&self.hub.stats.rx);
+        self.hub.rx.sweep_held_if_any(&self.hub.rx_node());
         // What is ready is taken without registering the waker: only a poll that finds nothing
         // registers it, and then looks again, so a message queued between the two is not missed.
         match self.sink.take() {

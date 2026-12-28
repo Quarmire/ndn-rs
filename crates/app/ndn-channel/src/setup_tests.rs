@@ -1163,7 +1163,8 @@ async fn announces_of_programs_nobody_knows_share_one_budget() {
         after(2_000).await;
         assert_eq!(hears.channels.hub.sessions.all().len(), 1);
     }
-    after(20_000).await;
+    // The budget is full again, and the silence of the known one is not long yet.
+    after(8_500).await;
     let _ = hears.conn.take_packets();
     let known = alice.sender().unwrap();
     for i in 0..100u64 {
@@ -1278,6 +1279,202 @@ async fn a_late_listener_hears_a_sender_at_once() {
     alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
     after(50).await;
     assert_eq!(told(&mut items).len(), 1);
+}
+
+/// The only listener is removed and let in again within its lease: it hears the sender again, though
+/// it holds a session that says it need not ask.
+#[tokio::test(start_paused = true)]
+async fn a_listener_that_is_let_in_again_hears_the_sender_again() {
+    // Which of the two knows first that he is in again.
+    for sender_first in [true, false] {
+        let [me, bob, _] = people();
+        let all = Signatures::default();
+        let alice = Peer::open(&me, &[&me], &[&bob], &all).await;
+        let peer = Peer::open(&bob, &[&me], &[&bob], &all).await;
+        let _switch = switch(vec![Arc::clone(&alice.conn), Arc::clone(&peer.conn)]);
+        let mut items = peer.live.get(Select::Prefix(Name::root())).await.unwrap();
+        let emit = async || {
+            alice
+                .live
+                .emit(&n("/a"), x(), Mode::Reliable)
+                .await
+                .unwrap();
+            after(100).await;
+        };
+        emit().await;
+        after(2_000).await;
+        emit().await;
+        assert_eq!(told(&mut items).len(), 1);
+        let order: [&Peer; 2] = if sender_first {
+            [&alice, &peer]
+        } else {
+            [&peer, &alice]
+        };
+        for readers in [&[][..], &[&bob][..]] {
+            for peer in order {
+                peer.core.set(&policy(), Some(parties(&[&me], readers)));
+                after(500).await;
+            }
+        }
+        after(2_000).await;
+        let _ = told(&mut items);
+        emit().await;
+        let got = told(&mut items);
+        assert!(
+            got.iter().any(|w| w.starts_with("/a=x@")),
+            "{sender_first}: {got:?}"
+        );
+    }
+}
+
+/// A sender removed a listener and let it in again, and the listener, which was away, never knew:
+/// that the sender it holds a session of is silent makes it ask at the next announce.
+#[tokio::test(start_paused = true)]
+async fn a_listener_that_never_knew_it_was_out_hears_the_sender_again() {
+    let [me, bob, _] = people();
+    let all = Signatures::default();
+    let alice = Peer::open(&me, &[&me], &[&bob], &all).await;
+    let peer = Peer::open(&bob, &[&me], &[&bob], &all).await;
+    let _switch = switch(vec![Arc::clone(&alice.conn), Arc::clone(&peer.conn)]);
+    let mut items = peer.live.get(Select::Prefix(Name::root())).await.unwrap();
+    let emit = async || {
+        let (path, live) = (n("/a"), &alice.live);
+        live.emit(&path, x(), Mode::Reliable).await.unwrap();
+        after(100).await;
+    };
+    emit().await;
+    after(2_000).await;
+    let _ = told(&mut items);
+    for readers in [&[][..], &[&bob][..]] {
+        alice.core.set(&policy(), Some(parties(&[&me], readers)));
+        after(500).await;
+    }
+    // Two announces: the silence is not long yet at the first.
+    after(62_000).await;
+    let _ = told(&mut items);
+    emit().await;
+    let got = told(&mut items);
+    assert!(got.iter().any(|w| w.starts_with("/a=x@")), "{got:?}");
+}
+
+/// A listener that is let in keeps its place: the channel's silence is proven to it though nothing
+/// else wakes the sender.
+#[tokio::test(start_paused = true)]
+async fn an_answer_wakes_the_task_for_what_its_listener_needs() {
+    let w = Alone::new().await;
+    let hub = &w.alice.channels.hub;
+    after(200).await;
+    let hand = Hand::new(&people()[1], &w.all);
+    assert_eq!(w.asked(&hand, 7).await, ["session"]);
+    let ids = hub
+        .channels
+        .current(&policy(), ChannelMode::Latest)
+        .unwrap()
+        .id;
+    // His `Keep` came: the route is up.
+    hub.route.note_keep(ids);
+    after(200).await;
+    let _ = w.alice.conn.take();
+    let signed = hub.tx.stats.checkpoints.get();
+    after(5_100).await;
+    assert!(hub.tx.stats.checkpoints.get() > signed, "no word in 5 s");
+}
+
+/// A joiner is given the window first, and a frame lost inside what follows is asked for and comes
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_window_is_replayed_to_a_late_listener_and_a_gap_in_it_is_filled() {
+    let [me, bob, _] = people();
+    let all = Signatures::default();
+    let alice = Peer::open(&me, &[&me, &bob], &[], &all).await;
+    let peer = Peer::open(&bob, &[&me, &bob], &[], &all).await;
+    let _switch = switch(vec![Arc::clone(&alice.conn), Arc::clone(&peer.conn)]);
+    let say = async |i: u32| {
+        let word = Bytes::from(i.to_string());
+        alice
+            .live
+            .emit(&n("/chat"), word, Mode::Window(256))
+            .await
+            .unwrap();
+        after(20).await;
+    };
+    for i in 0..5 {
+        say(i).await;
+    }
+    let mut items = peer.live.get(Select::Prefix(Name::root())).await.unwrap();
+    after(2_000).await;
+    let words = |got: Vec<String>| -> Vec<String> {
+        let word = |w: String| w.split('@').next().unwrap().to_string();
+        got.into_iter().map(word).collect()
+    };
+    let want: Vec<_> = (0..5).map(|i| format!("/chat={i}")).collect();
+    assert_eq!(words(told(&mut items)), want);
+    say(5).await;
+    *peer.conn.loses.lock() = 1;
+    say(6).await;
+    say(7).await;
+    after(2_000).await;
+    let got = words(told(&mut items));
+    assert_eq!(got[..2], ["/chat=5", "lagged 1"], "{got:?}");
+    let mut rest: Vec<_> = got[2..].iter().filter(|w| w.starts_with("/chat")).collect();
+    rest.sort();
+    assert_eq!(rest, ["/chat=6", "/chat=7"], "each once: {got:?}");
+    assert!(peer.channels.hub.stats.rx.reasks.get() >= 1);
+}
+
+/// The answer to a renewal comes when its session was let go, and somebody listens again: the sender
+/// begins nothing anew for it, so it is not taken; the next announce brings a session that works.
+#[tokio::test(start_paused = true)]
+async fn the_answer_to_a_renewal_of_a_session_that_is_gone_is_not_taken() {
+    let [me, bob, _] = people();
+    let all = Signatures::default();
+    let alice = Peer::open(&me, &[&me, &bob], &[], &all).await;
+    let peer = Peer::open(&bob, &[&me, &bob], &[], &all).await;
+    let _switch = switch(vec![Arc::clone(&alice.conn), Arc::clone(&peer.conn)]);
+    let everything = || Select::Prefix(Name::root());
+    let items = peer.live.get(everything()).await.unwrap();
+    alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
+    after(2_000).await;
+    let hub = &peer.channels.hub;
+    let session = Arc::clone(&hub.sessions.all()[0]);
+    // The renewal waits for the sender's signature.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *alice.signer.waits.lock() = Some(Arc::clone(&gate));
+    hub.ask(session.wanted(), None, false);
+    after(100).await;
+    drop(items);
+    let mut items = peer.live.get(everything()).await.unwrap();
+    gate.add_permits(1);
+    after(100).await;
+    assert!(
+        hub.sessions.all().is_empty(),
+        "it is held and hears nothing"
+    );
+    gate.add_permits(100);
+    after(3_000).await;
+    alice.live.emit(&n("/a"), x(), Mode::Latest).await.unwrap();
+    after(100).await;
+    assert_eq!(told(&mut items).len(), 1);
+}
+
+/// A `get` that waits for the forwarder while the channels close is refused, and no stream is left
+/// that never ends.
+#[tokio::test(start_paused = true)]
+async fn a_get_that_meets_the_end_of_the_channels_is_refused() {
+    let me = alice();
+    let peer = Peer::open(&me, &[&me], &[], &Signatures::default()).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *peer.conn.registers.lock() = Some(Arc::clone(&gate));
+    let live = peer.live.clone();
+    let get = tokio::spawn(async move { live.get(Select::Path(n("/a"))).await.map(|_| ()) });
+    after(5).await;
+    peer.channels.close().await;
+    gate.add_permits(1);
+    let refused = get.await.unwrap().unwrap_err();
+    assert_eq!(
+        (refused.next(), refused.reason.n()),
+        (NextStep::FixLocal, 128)
+    );
 }
 
 /// However often an announce comes while its ask waits, it makes no other.

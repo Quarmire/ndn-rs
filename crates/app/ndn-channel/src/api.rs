@@ -241,12 +241,14 @@ impl Live {
             return Err(refusal::closed());
         }
         self.hub.joins(&self.policy).await?;
-        if self.hub.is_closed() {
-            return Err(refusal::closed());
-        }
         let begins = !self.hub.rx.wanted(&self.policy);
         let sink = Arc::new(Sink::new(self.policy.clone(), what));
         self.hub.rx.add_sink(Arc::clone(&sink));
+        // Looked at once the stream is known: whoever closes from here on ends it.
+        if self.hub.is_closed() {
+            self.hub.rx.remove_sink(&sink);
+            return Err(refusal::closed());
+        }
         self.hub.hearing.lock().listens(&self.policy);
         if begins {
             self.hub.who_sends(&self.policy);

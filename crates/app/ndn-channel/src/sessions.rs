@@ -137,6 +137,9 @@ pub(crate) struct RecvSession {
     judged: AtomicU64,
     /// Nobody's right in the collection is known now.
     undecided: AtomicBool,
+    /// This device could not listen for a while since the last answer: the sender may have let it
+    /// go.
+    doubted: AtomicBool,
 }
 
 impl fmt::Debug for RecvSession {
@@ -169,8 +172,14 @@ pub(crate) enum KeyFor {
     Ended,
 }
 
+/// How long a session may be silent before an announce of its sender makes this device ask again: a
+/// sender that has this device among its listeners says every 5 s that it is there, so one that was
+/// silent for three times that may have forgotten it.
+const SILENT_MAX: Duration = Duration::from_secs(15);
+
 /// An answer that was judged: its record, the key it unwrapped, who signed it, until when that key
 /// is known to stand, and the epoch it was judged at.
+#[derive(Clone)]
 pub(crate) struct Answered {
     pub(crate) record: SessionRecord,
     pub(crate) policy: PolicyId,
@@ -230,6 +239,7 @@ impl RecvSession {
             epoch,
             judged: AtomicU64::new(judged),
             undecided: AtomicBool::new(false),
+            doubted: AtomicBool::new(false),
         })
     }
 
@@ -306,6 +316,19 @@ impl RecvSession {
     /// [`LIFETIME_GRACE`] has not passed since it was received.
     pub(crate) fn usable(&self, now: Instant) -> bool {
         self.ended().is_none() && now < self.lapses_at()
+    }
+
+    /// The sender may have let this device go: the session is asked for again.
+    pub(crate) fn doubt(&self) {
+        self.doubted.store(true, Ordering::Release);
+    }
+
+    /// Whether the session is usable at `now` and the sender surely has this device among its
+    /// listeners: an announce is no reason to ask for it.
+    pub(crate) fn covers(&self, now: Instant) -> bool {
+        self.usable(now)
+            && !self.doubted.load(Ordering::Acquire)
+            && now.saturating_duration_since(self.heard()) < SILENT_MAX
     }
 
     /// When the session is to be renewed.
@@ -400,6 +423,7 @@ impl RecvSession {
             ));
         }
         self.heard_at(now);
+        self.doubted.store(false, Ordering::Release);
         let mut state = self.state.lock();
         if newer(answer.record.key_epoch, state.current.epoch) {
             // Counted from this answer: a frame under a key this device does not hold is not
@@ -460,12 +484,13 @@ impl RecvSession {
     }
 }
 
-/// The channel another sender, collection or mode holds: what a session that names an id already
-/// held is refused for ([`RecvSessions::insert`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IdHeld {
-    /// The sender of the channel that holds the id.
-    pub(crate) sender: Name,
+/// Why a session was not put into the store: its channel's id is held.
+#[derive(Clone, Debug)]
+pub(crate) enum Taken {
+    /// By a session of the same channel: it takes the answer as a renewal.
+    Held(Arc<RecvSession>),
+    /// By the channel of another sender, collection or mode, whose this is.
+    By(Name),
 }
 
 #[derive(Default)]
@@ -521,22 +546,23 @@ impl RecvSessions {
     /// has [`PER_DEVICE_MAX`] others in the collection and mode, the one heard from longest ago.
     ///
     /// A channel id belongs to the (collection, sender, mode) that holds it. It is in the clear in
-    /// every frame header, so a session that names an id another channel holds is refused with
-    /// [`IdHeld`] and nothing changes: otherwise a second writer could take the frames of the
-    /// first.
+    /// every frame header, so a session that names an id another channel holds is refused
+    /// ([`Taken::By`]) and nothing changes: otherwise a second writer could take the frames of the
+    /// first. So is a second one of the channel itself ([`Taken::Held`]).
     pub(crate) fn insert(
         &self,
         session: Arc<RecvSession>,
         device: &Name,
-    ) -> Result<Vec<Arc<RecvSession>>, IdHeld> {
+    ) -> Result<Vec<Arc<RecvSession>>, Taken> {
         let mut store = self.store.lock();
-        if let Some(holder) = store.by_id.get(&session.id)
-            && (holder.policy != session.policy
-                || holder.sender != session.sender
-                || holder.mode != session.mode)
-        {
-            return Err(IdHeld {
-                sender: holder.sender.clone(),
+        if let Some(holder) = store.by_id.get(&session.id) {
+            let same = holder.policy == session.policy
+                && holder.sender == session.sender
+                && holder.mode == session.mode;
+            return Err(if same {
+                Taken::Held(Arc::clone(holder))
+            } else {
+                Taken::By(holder.sender.clone())
             });
         }
         let mut leave = Vec::new();
@@ -565,22 +591,36 @@ impl RecvSessions {
         Ok(leave)
     }
 
-    /// Drop the session of channel `id`.
-    pub(crate) fn remove(&self, id: u64) {
-        self.store.lock().by_id.remove(&id);
+    /// Drop `session`, and no other that took its place under its id.
+    pub(crate) fn remove(&self, session: &Arc<RecvSession>) {
+        let mut store = self.store.lock();
+        if store
+            .by_id
+            .get(&session.id)
+            .is_some_and(|held| Arc::ptr_eq(held, session))
+        {
+            store.by_id.remove(&session.id);
+        }
+        drop(store);
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// Whether the sender of `session` may be asked again at `now` because of a frame, which counts
-    /// as asked: at most once in [`UNKNOWN_EPOCH_ASK_EVERY`].
-    pub(crate) fn may_ask(&self, session: &RecvSession, now: Instant) -> bool {
+    /// When the sender of `session` may be asked again because of a frame that came at `now`, at
+    /// most once in [`UNKNOWN_EPOCH_ASK_EVERY`]: now, which counts as asked, or later. `owed`: it is
+    /// asked then in any case, and that counts.
+    pub(crate) fn may_ask(&self, session: &RecvSession, now: Instant, owed: bool) -> Instant {
         let mut store = self.store.lock();
-        if store
-            .asked
-            .get(&session.sender)
-            .is_some_and(|at| now.saturating_duration_since(*at) < UNKNOWN_EPOCH_ASK_EVERY)
-        {
-            return false;
+        if let Some(last) = store.asked.get(&session.sender).copied() {
+            if last > now {
+                return last;
+            }
+            let next = last + UNKNOWN_EPOCH_ASK_EVERY;
+            if next > now {
+                if owed {
+                    store.asked.insert(session.sender.clone(), next);
+                }
+                return next;
+            }
         }
         store.asked.insert(session.sender.clone(), now);
         // What an old sender left is not kept for ever.
@@ -589,7 +629,7 @@ impl RecvSessions {
                 .asked
                 .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
         }
-        true
+        now
     }
 }
 

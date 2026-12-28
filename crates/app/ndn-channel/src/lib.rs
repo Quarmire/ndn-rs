@@ -47,6 +47,8 @@ mod verify;
 mod wire;
 
 #[cfg(test)]
+mod bounds_tests;
+#[cfg(test)]
 mod carrier_kit;
 #[cfg(test)]
 mod checkpoint_flow_tests;

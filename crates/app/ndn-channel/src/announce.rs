@@ -286,7 +286,7 @@ impl Hub {
                 mode,
             })
             .collect();
-        missing.retain(|w| !held.iter().any(|s| s.usable(now) && s.is_of(w)));
+        missing.retain(|w| !held.iter().any(|s| s.covers(now) && s.is_of(w)));
         if missing.is_empty() || !self.gates.lookup(ingress, now) {
             return;
         }

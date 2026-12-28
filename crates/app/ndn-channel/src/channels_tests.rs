@@ -85,6 +85,49 @@ impl Rig {
     }
 }
 
+/// Bob's phone renewed under a new key of its own, and then the certificate of its old one ends: the
+/// channel changes its key, and the phone is still a listener that must hear of it.
+#[test]
+fn a_device_whose_old_key_ended_is_still_a_listener() {
+    let rig = Rig::new();
+    let old = signer("/bob", "phone");
+    let new = Signer {
+        key: "/bob/phone/KEY/2".parse().unwrap(),
+        key_digest: [2; 32],
+        ..old.clone()
+    };
+    rig.admit(&old, 3_600, rig.t0).unwrap();
+    rig.admit(&new, 3_600, rig.at(10)).unwrap();
+    assert_eq!(rig.judge(&[&old], rig.at(20)), [LATEST]);
+    assert_eq!(rig.receivers(), std::slice::from_ref(&new.device));
+    assert_eq!(rig.judge(&[&new], rig.at(30)), Vec::<ChannelMode>::new());
+}
+
+/// An ask that says it holds no session is a claim when the device is listed, which the sender's
+/// limiter judges; only a device that was never listed is new.
+#[test]
+fn a_listed_device_that_says_it_is_new_makes_a_claim() {
+    let rig = Rig::new();
+    let (bob, carol) = (signer("/bob", "phone"), signer("/carol", "tablet"));
+    let ask = |who: &Signer, new, at| {
+        let asker = Asker {
+            signer: who,
+            until: rig.t0 + LONG,
+            wanted: HOUR,
+            new,
+        };
+        let given = rig
+            .table
+            .admit(&policy_of("/notes"), LATEST, &asker, rig.opening(0), at);
+        let given = given.unwrap();
+        (given.fresh, given.claim)
+    };
+    assert_eq!(ask(&bob, true, rig.t0), (true, false));
+    assert_eq!(ask(&bob, false, rig.at(1)), (false, false), "a renewal");
+    assert_eq!(ask(&bob, true, rig.at(2)), (false, true));
+    assert_eq!(ask(&carol, false, rig.at(3)), (true, false));
+}
+
 /// A renewal, a listener that left without a word and a lease that ran out change no key. A
 /// removal does, at once, also of somebody whose lease had ended long before.
 #[test]
@@ -220,7 +263,7 @@ fn a_channel_says_whether_its_judgement_holds() {
     rig.table.judged(&policy, 3, ends, rig.t0, |_| None);
     assert!(rig.table.to_judge(rig.at(9)).is_empty());
     assert_eq!(rig.table.to_judge(ends), std::slice::from_ref(&policy));
-    assert_eq!(rig.table.expire(rig.t0).next, Some(ends));
+    assert_eq!(rig.table.expire(rig.t0), Some(ends));
 }
 
 /// A lease is what was asked for between a minute and an hour, and never past the end of the key
@@ -331,10 +374,10 @@ fn a_channel_ends_after_an_hour_of_nobody_or_when_it_is_closed() {
     let policy = policy_of("/notes");
     let bob = signer("/bob", "phone");
     rig.admit(&bob, 60, rig.t0).unwrap();
-    assert_eq!(rig.table.expire(rig.at(65)).next, Some(rig.at(65 + 3_600)));
-    assert!(rig.table.expire(rig.at(3_664)).ended.is_empty());
-    let ended = rig.table.expire(rig.at(3_665)).ended;
-    assert_eq!(ended, [(policy.clone(), LATEST)]);
+    assert_eq!(rig.table.expire(rig.at(65)), Some(rig.at(65 + 3_600)));
+    rig.table.expire(rig.at(3_664));
+    assert_eq!(rig.table.count(), 1);
+    assert_eq!(rig.table.expire(rig.at(3_665)), None);
     assert_eq!(rig.table.count(), 0);
 
     let key = rig.table.open(&policy, LATEST, rig.opening(0), rig.t0);

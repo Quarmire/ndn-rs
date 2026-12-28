@@ -1,0 +1,405 @@
+//! What one sender, one reader or one link may cost the others, and what is let go when it is over.
+
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::{FutureExt, StreamExt};
+use ndn_packet::Name;
+use ndn_transport::{SideClass, SideKind};
+
+use crate::api::{Got, Mode, Select};
+use crate::channels::IDLE_MAX;
+use crate::control::Control;
+use crate::fifo::QUEUE_BYTES;
+use crate::kit::*;
+use crate::rt::Instant;
+use crate::rx::Delivery;
+use crate::sessions::EndReason;
+use crate::verify::CHECKPOINT_BURST;
+use crate::wire::{Bind, ChannelMode};
+
+const D: SideClass = SideClass::Datagram;
+const S: SideClass = SideClass::Stream;
+const HOLDER: u64 = 9;
+
+fn n(path: &str) -> Name {
+    path.parse().unwrap()
+}
+
+fn a_is_1() -> Vec<Bind> {
+    vec![Bind {
+        id: 1,
+        name: n("/a"),
+    }]
+}
+
+/// Bob listens to Alice's laptop, whose session binds the id 1 to `/a`.
+async fn listener(mode: ChannelMode) -> Fx {
+    let mut fx = Fx::new(mode).await;
+    fx.ch.table = a_is_1();
+    fx.ch.join(&fx.world, 1).await.unwrap();
+    fx
+}
+
+/// The reader's queue has no room after the messages `seq` and the next.
+async fn fill(fx: &Fx, seq: u64) {
+    let half = vec![b'x'; QUEUE_BYTES / 2];
+    for seq in seq..seq + 2 {
+        fx.take(&[&fx.ch.data(S, seq, &[bare(1, &half)])]).await;
+    }
+}
+
+/// Another sender's channel, which Bob holds a session of.
+async fn another(fx: &Fx, mode: ChannelMode, device: &str) -> Forge {
+    let mut ch = Forge::new(mode, &signer("/alice", device));
+    ch.table = a_is_1();
+    ch.join(&fx.world, 1).await.unwrap();
+    ch
+}
+
+fn asks(fx: &Fx) -> Vec<bool> {
+    let asks = fx.world.hub.take_asks();
+    asks.iter().map(|a| a.anew).collect()
+}
+
+// -- The task ---------------------------------------------------------------------------------------
+
+/// The collection is on hold when a certificate it was judged by ends: the task looks again every
+/// 2 s, not at once for ever.
+#[tokio::test(start_paused = true)]
+async fn a_right_that_ends_in_a_pause_does_not_keep_the_task_busy() {
+    let fx = listener(ChannelMode::Latest).await;
+    let hub = &fx.world.hub;
+    let (alice, bob) = (fx.ch.who.clone(), fx.world.me.clone());
+    for who in [&alice, &bob] {
+        fx.world.core.key(who, Some(clock() + 5_000));
+    }
+    hub.sender(&policy(), ChannelMode::Latest).await.unwrap();
+    // The path is known to work.
+    let hello = fx.ch.control(1, Control::Hello { seq: 2 });
+    fx.take(&[&hello, &fx.ch.checkpoint(2, 1, 2, &[&hello])])
+        .await;
+    fx.world.pass().await;
+    fx.world.core.set(&policy(), None);
+    fx.world.pass().await;
+    after(6_000).await;
+    fx.world.pass().await;
+    let next = fx.world.pass().await.unwrap();
+    let wait = next.saturating_duration_since(Instant::now());
+    assert!(wait >= Duration::from_millis(500), "again in {wait:?}");
+}
+
+// -- What a reader is told, and when -------------------------------------------------------------------
+
+/// A retraction stands in its place in the queue of an ordered stream, so a reader with a steady
+/// backlog reads it right after what it is about; the end of a sender too.
+#[tokio::test(start_paused = true)]
+async fn a_reader_with_a_backlog_is_told_in_its_place() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    let other = another(&fx, ChannelMode::Reliable, "tablet").await;
+    let msg = |seq, says: &[u8]| fx.ch.data(S, seq, &[bare(1, says)]);
+    let (f1, f3) = (msg(1, b"1"), msg(3, b"3"));
+    fx.take(&[&f1]).await;
+    fx.deliver_from(&msg(2, b"false"), HOLDER).await;
+    fx.take(&[&fx.ch.checkpoint(3, 1, 3, &[&f1])]).await;
+    let end = fx.ch.control(4, Control::End);
+    let _ = f3;
+    fx.take(&[&end]).await;
+    fx.deliver(&fx.ch.checkpoint(5, 4, 5, &[&end])).await;
+    // The other sender never stops, and the reader takes one for each that comes.
+    let mut told_of = Vec::new();
+    for seq in 1..=20 {
+        for more in 0..2 {
+            let frame = other.data(S, 2 * seq + more, &[bare(1, b"x")]);
+            fx.take(&[&frame]).await;
+        }
+        let next = fx.items.next().await.unwrap();
+        told_of.push(match next {
+            Ok(Got::Live(m)) => String::from_utf8_lossy(&m.bytes).into_owned(),
+            Err(e) => format!("{e:?}").split(' ').next().unwrap().to_string(),
+        });
+    }
+    assert_eq!(told_of[..4], ["1", "false", "Retracted", "SenderEnded"]);
+}
+
+/// In `Latest` what was taken back is told before what waits, and the end of a sender after what
+/// waited of it, whatever goes on coming from others.
+#[tokio::test(start_paused = true)]
+async fn a_reader_of_the_newest_is_told_before_what_waits() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let other = another(&fx, ChannelMode::Latest, "tablet").await;
+    let msg = |seq, says: &[u8]| fx.ch.data(D, seq, &[bare(1, says)]);
+    fx.deliver_from(&msg(1, b"false"), HOLDER).await;
+    assert_eq!(fx.told(), ["/a=false@1"]);
+    let more = |seq: u64| {
+        let name = letter(b'b' + (seq % 20) as u8);
+        other.data(D, seq, &[named(2 + seq % 20, &name, b"x")])
+    };
+    for seq in 1..=10 {
+        fx.take(&[&more(seq)]).await;
+    }
+    let end = fx.ch.control(2, Control::End);
+    fx.take(&[&end]).await;
+    fx.deliver(&fx.ch.checkpoint(3, 1, 3, &[&end])).await;
+    let mut ended = None;
+    for at in 0..30 {
+        fx.take(&[&more(11 + 2 * at), &more(12 + 2 * at)]).await;
+        let next = format!("{:?}", fx.items.next().await.unwrap());
+        assert_eq!(next.contains("Retracted"), at == 0, "{at}: {next}");
+        if next.contains("SenderEnded") {
+            ended = Some(at);
+            break;
+        }
+    }
+    assert!(ended.is_some_and(|at| at <= 12), "{ended:?}");
+}
+
+/// Somebody who can seal frames cannot fill a slow reader's memory with what was taken back.
+#[tokio::test(start_paused = true)]
+async fn what_a_slow_reader_was_told_is_bounded() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let mut seq = 1;
+    for _ in 0..300 {
+        let forged = fx.ch.data(D, seq, &[bare(1, b"false")]);
+        fx.deliver_from(&forged, HOLDER).await;
+        after(50).await;
+        fx.take(&[&fx.ch.checkpoint(seq + 2, seq, seq + 1, &[])])
+            .await;
+        seq += 4;
+    }
+    let told = fx.told();
+    assert!(told.len() <= 70, "{} notices", told.len());
+    // Every one of them is told all the same.
+    let covers = |at: u64| {
+        told.iter().any(|w| {
+            let range = w.strip_prefix("retracted ").and_then(|r| r.split_once('-'));
+            range.is_some_and(|(a, b)| {
+                (a.parse::<u64>().unwrap()..=b.parse().unwrap()).contains(&at)
+            })
+        })
+    };
+    assert!((0..300).all(|i| covers(1 + 4 * i)));
+}
+
+// -- One reader and the other senders --------------------------------------------------------------------
+
+/// A reader that is behind stops the one task that reads every channel: the others' checkpoints
+/// could not be read, so their silence is not theirs.
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_of_one_sender_ends_no_other() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    let bobs = another(&fx, ChannelMode::Latest, "tablet").await;
+    let given = bobs.data(D, 1, &[bare(1, b"given")]);
+    fill(&fx, 1).await;
+    fx.take(&[&given]).await;
+    let frame = fx.ch.data(S, 3, &[bare(1, b"waits")]);
+    let hub = Arc::clone(&fx.world.hub);
+    let node = Arc::clone(&hub);
+    let mut waits = pin!(hub.deliver(frame, 7, Instant::now()));
+    assert!(waits.as_mut().now_or_never().is_none());
+    after(3_500).await;
+    let look = || node.rx.look(&node.rx_node(), Instant::now());
+    look();
+    assert!(node.sessions.get(bobs.id).is_some(), "ended while it waits");
+    assert!(matches!(fx.items.next().await, Some(Ok(Got::Live(_)))));
+    waits.await;
+    look();
+    assert!(node.sessions.get(bobs.id).is_some(), "ended after the wait");
+    // What proves it is read now.
+    fx.take(&[&bobs.checkpoint(2, 1, 2, &[&given])]).await;
+    after(3_500).await;
+    look();
+    assert!(node.sessions.get(bobs.id).is_some());
+    assert!(!fx.told().iter().any(|w| w == "retracted 1-1"));
+}
+
+// -- Frames that wait for a key --------------------------------------------------------------------------
+
+/// The key changes twice, and frames under the second come while those that waited for the first are
+/// taken in: all are given in the order in which they came.
+#[tokio::test(start_paused = true)]
+async fn frames_that_wait_through_two_changes_of_the_key_keep_their_order() {
+    let mut fx = listener(ChannelMode::Reliable).await;
+    fill(&fx, 1).await;
+    fx.ch.rekey();
+    let msg = |ch: &Forge, seq| ch.data(S, seq, &[bare(1, &seq.to_string().into_bytes())]);
+    for seq in 3..5 {
+        assert_eq!(fx.deliver(&msg(&fx.ch, seq)).await, Delivery::Held);
+    }
+    let answer = fx.ch.answer(&fx.world, fx.ch.record(1, 3_600));
+    fx.ch.rekey();
+    for seq in 5..7 {
+        assert_eq!(fx.deliver(&msg(&fx.ch, seq)).await, Delivery::Held);
+    }
+    let hub = Arc::clone(&fx.world.hub);
+    let mut taking = pin!(hub.install(answer, false, Instant::now()));
+    assert!(taking.as_mut().now_or_never().is_none(), "3 waits for room");
+    for seq in 7..9 {
+        assert_eq!(fx.deliver(&msg(&fx.ch, seq)).await, Delivery::Held);
+    }
+    assert!(matches!(fx.items.next().await, Some(Ok(Got::Live(_)))));
+    taking.await.unwrap();
+    fx.ch.join(&fx.world, 1).await.unwrap();
+    let want: Vec<String> = (3..9).map(|i| format!("/a={i}@{i}")).collect();
+    assert_eq!(fx.told().split_off(1), want);
+}
+
+// -- A name that is lost -----------------------------------------------------------------------------------
+
+/// The `BIND` of an id never came: when its messages were dropped for it the sender is asked anew,
+/// once a second at most, and none of these asks is lost.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_never_came_is_asked_for() {
+    for mode in [ChannelMode::Latest, ChannelMode::Reliable] {
+        let mut fx = listener(mode).await;
+        let class = if mode == ChannelMode::Latest { D } else { S };
+        let msg = |ch: &Forge, seq| ch.data(class, seq, &[bare(7, b"x")]);
+        let look = || {
+            let hub = &fx.world.hub;
+            hub.rx.look(&hub.rx_node(), Instant::now());
+        };
+        fx.deliver(&msg(&fx.ch, 1)).await;
+        after(50).await;
+        look();
+        assert_eq!(asks(&fx), [true], "{mode:?}");
+        fx.deliver(&msg(&fx.ch, 2)).await;
+        after(50).await;
+        look();
+        assert!(asks(&fx).is_empty(), "within the second");
+        after(1_000).await;
+        assert_eq!(asks(&fx), [true]);
+        fx.ch.table = vec![Bind {
+            id: 7,
+            name: n("/g"),
+        }];
+        fx.ch.join(&fx.world, 3).await.unwrap();
+        let read = [msg(&fx.ch, 1), msg(&fx.ch, 2)];
+        let proof = fx.ch.checkpoint(3, 1, 3, &[&read[0], &read[1]]);
+        fx.take(&[&proof, &msg(&fx.ch, 4)]).await;
+        assert_eq!(fx.told().last().unwrap(), "/g=x@4");
+    }
+}
+
+/// After the names were forgotten an old answer is not believed again: its ids may name something
+/// else by now.
+#[tokio::test(start_paused = true)]
+async fn forgotten_names_come_from_the_next_answer_alone() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let bind = fx.ch.bind(1, 1, &letter(b'b'));
+    fx.deliver_from(&bind, HOLDER).await;
+    fx.take(&[&fx.ch.checkpoint(2, 1, 2, &[])]).await;
+    fx.take(&[&fx.ch.data(D, 3, &[bare(1, b"3")])]).await;
+    assert!(fx.told().is_empty());
+}
+
+// -- Checkpoints cost -----------------------------------------------------------------------------------
+
+/// A session names its period; however short it is, a channel verifies no more than one of 20 ms
+/// needs.
+#[tokio::test(start_paused = true)]
+async fn a_channel_that_names_a_short_period_verifies_no_more_for_it() {
+    let fx = Fx::new(ChannelMode::Latest).await;
+    let mut ch = Forge::new(ChannelMode::Latest, &fx.ch.who);
+    ch.inst = "i2";
+    let mut record = ch.record(1, 3_600);
+    record.ckpt_ms = 1;
+    let answer = ch.answer(&fx.world, record);
+    let hub = &fx.world.hub;
+    hub.install(answer, true, Instant::now()).await.unwrap();
+    let one = ch.data(D, 1, &[named(1, &letter(b'a'), b"x")]);
+    let deliver = |frame: Bytes| hub.deliver(frame, 7, Instant::now());
+    deliver(one.clone()).await;
+    for i in 0..1_000 {
+        for more in 0..2 {
+            deliver(ch.checkpoint(2 + 2 * i + more, 1, 2, &[&one])).await;
+        }
+        after(1).await;
+    }
+    let verified = hub.stats.rx.checkpoints_verified.get();
+    let most = CHECKPOINT_BURST as u64 + 105;
+    assert!(verified <= most, "{verified} in a second");
+}
+
+// -- What is let go ---------------------------------------------------------------------------------------
+
+/// A session that ended is taken out, and not another that took its place under the same id.
+#[tokio::test(start_paused = true)]
+async fn ending_an_old_session_leaves_the_one_in_its_place() {
+    let mut fx = listener(ChannelMode::Latest).await;
+    let hub = Arc::clone(&fx.world.hub);
+    let old = hub.sessions.get(fx.ch.id).unwrap();
+    hub.sessions.remove(&old);
+    fx.ch.join(&fx.world, 1).await.unwrap();
+    let new = hub.sessions.get(fx.ch.id).unwrap();
+    assert!(!Arc::ptr_eq(&old, &new));
+    fx.take(&[&fx.ch.data(D, 1, &[bare(1, b"1")])]).await;
+    hub.rx_node().end_session(&old, &EndReason::Left);
+    assert!(hub.sessions.get(fx.ch.id).is_some());
+    fx.take(&[&fx.ch.data(D, 2, &[bare(1, b"2")])]).await;
+    assert_eq!(fx.told(), ["/a=2@2"]);
+}
+
+/// What the routes know of a channel goes with it, however many a process had.
+#[tokio::test(start_paused = true)]
+async fn the_routes_forget_a_channel_that_ended() {
+    let me = alice();
+    let bob = signer("/bob", "phone");
+    let all = crate::core::table::Signatures::default();
+    let peer = Peer::open(&me, &[&me, &bob], &[], &all).await;
+    let peer2 = Peer::open(&bob, &[&me, &bob], &[], &all).await;
+    let _switch = switch(vec![Arc::clone(&peer.conn), Arc::clone(&peer2.conn)]);
+    let _items = peer2.live.get(Select::Prefix(Name::root())).await.unwrap();
+    peer.live
+        .emit(&n("/a"), Bytes::from_static(b"x"), Mode::Reliable)
+        .await
+        .unwrap();
+    after(1_000).await;
+    let hub = &peer.channels.hub;
+    assert_eq!(hub.route.known(), 1);
+    // A `Keep` of a channel this process does not have is nobody's.
+    hub.route.note_keep(99);
+    assert_eq!(hub.route.known(), 1);
+    hub.channels.close(&policy(), ChannelMode::Reliable);
+    hub.wake.notify_one();
+    after(1_000).await;
+    assert_eq!(hub.route.known(), 0);
+}
+
+/// The key a channel signs with goes when the channel ends for having no listener, though the
+/// program keeps what it sent with.
+#[tokio::test(start_paused = true)]
+async fn a_channel_that_ran_out_keeps_no_key() {
+    let me = alice();
+    let world = World::of(&World::core(&[&me], &[]), &me);
+    let live = crate::api::Channels {
+        hub: Arc::clone(&world.hub),
+    };
+    let live = Arc::new(live).at(&policy());
+    live.emit(&n("/a"), Bytes::from_static(b"x"), Mode::Latest)
+        .await
+        .unwrap();
+    let hub = &world.hub;
+    let current = hub.channels.current(&policy(), ChannelMode::Latest);
+    let key = Arc::downgrade(&current.unwrap().ckpt);
+    assert!(key.upgrade().is_some());
+    after(IDLE_MAX.as_millis() as u64 + 1).await;
+    world.pass().await;
+    assert!(key.upgrade().is_none());
+    // The next emission begins another channel.
+    live.emit(&n("/a"), Bytes::from_static(b"x"), Mode::Latest)
+        .await
+        .unwrap();
+}
+
+/// A frame of a kind nobody seals is not a reason to end anything.
+#[tokio::test(start_paused = true)]
+async fn an_unopened_frame_ends_nothing() {
+    let fx = listener(ChannelMode::Latest).await;
+    let mut junk = fx.ch.sealed(SideKind::Data, D, 5, b"junk").to_vec();
+    *junk.last_mut().unwrap() ^= 1;
+    fx.deliver_from(&junk.into(), HOLDER).await;
+    assert!(fx.world.hub.sessions.get(fx.ch.id).is_some());
+    assert!(fx.world.bars.list().is_empty());
+}
