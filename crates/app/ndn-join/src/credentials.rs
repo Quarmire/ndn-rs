@@ -116,6 +116,25 @@ impl Opened {
         self.signer_by(&self.alone, data).await
     }
 
+    /// Whether these credentials show a key of `device` that chains to this context's anchor, or
+    /// is one: whether anything `device` signs can hold under them.
+    pub(crate) async fn certifies(&self, device: &Name) -> bool {
+        let of_it = |key: &Name| device_of(key).as_ref() == Some(device);
+        if (self.ctx.anchors().iter()).any(|a| of_it(&key_name_of(&a.value().name))) {
+            return true;
+        }
+        for p in &self.packets[1..] {
+            let Ok(data) = Data::decode(p.clone()) else {
+                continue;
+            };
+            let valid = self.certs.get_valid(&data.name).is_some();
+            if valid && of_it(&key_name_of(&data.name)) && self.signer(&data).await.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The same by what `keyring` holds of the person: its anchors, schema and revocations. A
     /// key the held version revokes, shown with an older context, signs nothing.
     pub(crate) async fn signer_held(

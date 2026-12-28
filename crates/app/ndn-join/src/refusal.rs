@@ -98,6 +98,19 @@ pub(crate) fn no_answer(device: &Name) -> Refused {
     )
 }
 
+/// `RetryLater` 161: answers came, and none is signed by the inviter as it came.
+pub(crate) fn unverified_answer(device: &Name) -> Refused {
+    of(
+        NextStep::RetryLater,
+        161,
+        format!(
+            "{device}, which made the code, was asked, and what came back couldn't be verified as \
+             its answer: it was changed on the way. Nothing was taken in, and the code stays good. \
+             Try the same code again later, or over another network"
+        ),
+    )
+}
+
 /// `RetryLater` 162: this device can't let anyone in just now.
 pub(crate) fn not_now(why: impl std::fmt::Display) -> Refused {
     refused(LATER, why.to_string())

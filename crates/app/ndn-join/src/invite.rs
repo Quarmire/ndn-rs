@@ -406,6 +406,8 @@ impl Inner {
         };
         let why = match self.judge(&ask.token, &body).await {
             Ok(version) => {
+                // The links here know of them before they do.
+                self.settle().await;
                 let wire = match Shown::new(&self.parts).await {
                     Ok(s) => {
                         self.let_in_answer(&keys, &i.name, &s, rec.role, version)

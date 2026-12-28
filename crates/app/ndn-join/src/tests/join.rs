@@ -1,5 +1,6 @@
-//! jj1–jj8: joining, against the inviting side, over the simulated network in paused time.
+//! jj1–jj9: joining, against the inviting side, over the simulated network in paused time.
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,10 +21,10 @@ use super::invite::beside;
 use super::people::{Key, Person, n};
 use super::world::*;
 use crate::credentials::Opened;
-use crate::join::check;
+use crate::join::{check, read as opens};
 use crate::keys::CodeKeys;
 use crate::wire::{Answer, decode_answer, encode_answer};
-use crate::{Code, CodeState, Offer, Role};
+use crate::{Code, CodeState, Offer, Role, folder_of};
 
 async fn code(dev: &Dev, p: &PolicyId) -> Code {
     dev.joins.invite(p, Offer::default()).await.unwrap()
@@ -50,6 +51,54 @@ fn busy() -> Refused {
         reason: Reason::new(RetryLater, 9),
         why: "busy".into(),
         retry_after_ms: None,
+    }
+}
+
+/// The moment `join` returns, the links of both sides know who came in: each may ask the other
+/// what proves them. It waits for either side that is slow to look.
+#[tokio::test(start_paused = true)]
+async fn jj9_the_links_know_whoever_joined_at_once() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let folder = folder_of(&p);
+    for (person, device, role, inviter_is_slow) in [
+        ("bob", "phone", Offer::default(), false),
+        ("carol", "d", read(), true),
+    ] {
+        let dev = w.device(person, device).await;
+        let made = laptop.joins.invite(&p, role.clone()).await.unwrap();
+        let mut join = pin!(dev.joins.join(&made.text));
+        let slow = if inviter_is_slow {
+            laptop.joins.inner.settling.lock().await
+        } else {
+            // Theirs looks once before it follows; held up right after that look.
+            let first = dev.joins.inner.settling.lock().await;
+            let looks = tokio::time::timeout(Duration::from_secs(5), &mut join).await;
+            assert!(looks.is_err() && records(&dev) == 1);
+            let mut next = pin!(dev.joins.inner.settling.lock());
+            let queued = tokio::time::timeout(Duration::ZERO, &mut next).await;
+            assert!(queued.is_err());
+            drop(first);
+            tokio::select! {
+                biased;
+                g = &mut next => g,
+                r = &mut join => panic!("{person} is in before a look: {r:?}"),
+            }
+        };
+        let early = tokio::time::timeout(Duration::from_secs(20), &mut join).await;
+        assert!(early.is_err(), "{person}: back before a link knows of it");
+        drop(slow);
+        join.await.unwrap();
+        let who = n(&format!("/{person}"));
+        let context = n(&format!("/{person}/32=trust-context/32=metadata"));
+        for d in [&dev, &laptop] {
+            let s = d.joins.surface();
+            let c = s.collection(&folder).unwrap();
+            assert!(c.readers.contains(&who), "{} of {who}: {c:?}", d.name());
+            assert_eq!(c.writers.contains(&who), role.role == Role::Write);
+            assert!(s.peer_may_ask(&folder, &context), "{}", d.name());
+            assert!(s.grant_carries(&folder, &context), "{}", d.name());
+        }
     }
 }
 
@@ -309,8 +358,7 @@ async fn jj2_only_the_person_of_the_code_is_taken_in() {
     };
     type Make = Box<dyn Fn(Answer) -> Answer + Send>;
     let cases: Vec<(&Key, Make)> = vec![
-        // Her credentials, another's signature; another device of hers.
-        (mallory.device("d"), Box::new(|a| a)),
+        // Another device of hers.
         (
             alice.device("tablet"),
             Box::new(shows(showing(alice, "tablet"))),
@@ -349,6 +397,13 @@ async fn jj2_only_the_person_of_the_code_is_taken_in() {
     let released = phone.told(|t| t.released.len());
     assert_eq!(released, phone.told(|t| t.reached.len()));
 
+    // Her credentials under another's signature: anybody on the way can do that.
+    pose(&w, &made, mallory.device("d"), |a| a);
+    let e = assert_reason(phone.joins.join(&made.text).await, RetryLater, 161);
+    assert!(e.why.contains("couldn't be verified"), "{}", e.why);
+    assert!(phone.told(|t| t.adopted.is_empty()));
+    assert_eq!(records(&phone), 0);
+
     // A field of newer software ends it; a damaged answer, or one nobody can open, doesn't.
     let c = ShortCode::parse(&made.text, true).unwrap();
     let keys = CodeKeys::new(&c.secret, &c.device);
@@ -381,6 +436,88 @@ async fn jj2_only_the_person_of_the_code_is_taken_in() {
     phone.joins.join(&made.text).await.unwrap();
     assert_eq!(seen.load(Ordering::SeqCst), 5);
     assert_eq!(records(&phone), 1);
+}
+
+/// Whatever octet of an answer is changed on the way, it counts as nothing, and so does the
+/// answer to another ask.
+#[tokio::test(start_paused = true)]
+async fn jj2_an_answer_changed_on_the_way_is_none() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let c = ShortCode::parse(&made.text, true).unwrap();
+    let keys = CodeKeys::new(&c.secret, &c.device);
+    let asked = super::invite::ask(w.p("bob"), "phone", &made);
+    let name = (*asked.ask.name).clone();
+    let wire = laptop.joins.inner.answer(&asked.ask).await.unwrap();
+    // What becomes of it: `None` when it counts as nothing.
+    let heard = async |wire: Vec<u8>, name: &Name| {
+        let data = Data::decode(wire.into())
+            .ok()
+            .filter(|d| *d.name == *name)?;
+        let (data, answer) = opens(&keys, name, data)?;
+        let Ok(Answer::In {
+            role,
+            version,
+            credentials,
+            lineage,
+        }) = answer
+        else {
+            panic!("{answer:?}")
+        };
+        let who = Opened::open(&credentials, &lineage).await;
+        let checked = check(&c, who, role, version, data).await;
+        checked.expect("nothing sealed is changed")
+    };
+    assert!(heard(wire.to_vec(), &name).await.is_some());
+    let mut opened = 0;
+    for at in 0..wire.len() {
+        for bit in [1, 0x80] {
+            let mut bent = wire.to_vec();
+            bent[at] ^= bit;
+            opened += usize::from(
+                Data::decode(bent.clone().into())
+                    .is_ok_and(|d| *d.name == name && opens(&keys, &name, d).is_some()),
+            );
+            assert!(heard(bent, &name).await.is_none(), "octet {at}");
+        }
+    }
+    assert!(opened >= 64, "the signature's octets alone: {opened}");
+    let other = super::invite::ask(w.p("bob"), "phone", &made);
+    let data = Data::decode(wire.clone()).unwrap();
+    assert!(opens(&keys, &other.ask.name, data).is_none());
+
+    // Nothing true comes for the whole time; then it does, by the same code.
+    let phone = w.device("bob", "phone").await;
+    w.hub.bend(|_, wire| {
+        let mut wire = wire.to_vec();
+        *wire.last_mut().unwrap() ^= 1;
+        Some(wire.into())
+    });
+    let e = assert_reason(phone.joins.join(&made.text).await, RetryLater, 161);
+    assert!(e.why.contains("couldn't be verified"), "{}", e.why);
+    assert!(phone.told(|t| t.adopted.is_empty()));
+    w.hub.bend(|_, wire| Some(wire));
+    phone.joins.join(&made.text).await.unwrap();
+}
+
+/// She says "later" to the first ask, and that comes again in the place of every second answer.
+#[tokio::test(start_paused = true)]
+async fn jj4_an_older_later_comes_again() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    laptop.told(|t| t.refuses = Some(busy()));
+    let (host, mut old, mut n) = (Arc::clone(&laptop.host), None, 0);
+    w.hub.bend(move |_, wire| {
+        host.told.lock().refuses = None;
+        n += 1;
+        let old = old.get_or_insert(wire.clone()).clone();
+        Some(if n % 2 == 0 { old } else { wire })
+    });
+    phone.joins.join(&made.text).await.unwrap();
+    assert_eq!(asks(&phone), 3);
 }
 
 #[tokio::test(start_paused = true)]

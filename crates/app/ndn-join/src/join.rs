@@ -307,10 +307,11 @@ impl Inner {
                             if let Some(let_in) = check(code, who, role, version, data).await? {
                                 return Ok(let_in);
                             }
-                            said = refusal::not_the_inviter(format_args!(
-                                "its answer isn't signed by {}",
-                                code.device
-                            ));
+                            tracing::debug!(device = %code.device, "an answer isn't signed by it");
+                            // The inviter's own word tells more.
+                            if said.reason != refusal::LATER {
+                                said = refusal::unverified_answer(&code.device);
+                            }
                         }
                     },
                 }
@@ -413,6 +414,10 @@ impl Inner {
                 asked = Some((want.clone(), Instant::now()));
             }
             let Some(mut missing) = self.look_at(&rec).await else {
+                // What its links carry is told by another look, which may not have seen this yet.
+                if rt::timeout(left(until), self.settle()).await.is_err() {
+                    return Err(refusal::slow("this device's service", self.cfg.ready));
+                }
                 return Ok(joined(&rec));
             };
             if left(until).is_zero() {
@@ -549,7 +554,11 @@ fn joined(rec: &JoinedRecord) -> Joined {
 
 /// What `data` answers the ask `name` with, or the critical field it has that this software
 /// doesn't know; `None` when it doesn't open, or is broken.
-fn read(keys: &CodeKeys, name: &Name, data: Data) -> Option<(Data, Result<Answer, u64>)> {
+pub(crate) fn read(
+    keys: &CodeKeys,
+    name: &Name,
+    data: Data,
+) -> Option<(Data, Result<Answer, u64>)> {
     let sealed = decode_answer(data.content()?).ok()?;
     match Answer::decode(keys.open_answer(&sealed, name)?) {
         Ok(a) => Some((data, Ok(a))),
@@ -558,9 +567,9 @@ fn read(keys: &CodeKeys, name: &Name, data: Data) -> Option<(Data, Result<Answer
     }
 }
 
-/// What lets this person in, if it comes from a device of the person `code` names; `None` when
-/// its packet isn't signed by that device: what is sealed in it was made by who holds the code,
-/// and anybody on the way can have changed the rest.
+/// What lets this person in, if it comes from the device `code` names; `None` when only its
+/// packet's signature doesn't hold, which anybody on the way can bring about. Refused is what is
+/// sealed in it alone: only who holds the code can have made that.
 pub(crate) async fn check(
     code: &ShortCode,
     who: Option<Opened>,
@@ -573,6 +582,12 @@ pub(crate) async fn check(
         return Err(refusal::not_the_inviter(format_args!(
             "{} isn't the person of the code",
             who.person()
+        )));
+    }
+    if !who.certifies(&code.device).await {
+        return Err(refusal::not_the_inviter(format_args!(
+            "it shows no valid certificate of {}",
+            code.device
         )));
     }
     let by = who.signer(&data).await;

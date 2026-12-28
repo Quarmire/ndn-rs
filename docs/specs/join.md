@@ -119,7 +119,8 @@ In this order; from step 3 on one ask at a time, whatever its code (the **turn**
    answers `RetryLater` 162, with the cause in the code's `waiting`; so does a person listed but
    left without a key, whom the next ask gives one. A removal by any head, mergeable or not,
    is looked for once more: `AskInviter` 165.
-10. **Use**, synced after the version it rests on; the link is granted; the answer.
+10. **Use**, synced after the version it rests on; the link is granted; what the links carry
+    (§6) is drawn again with this person in it; the answer.
 
 An inviter MUST NOT answer anything as done before its record is synced. It waits at most 10 s
 for the host, and for one signature, and 30 s for an admission; giving up on one is safe, and the
@@ -138,12 +139,16 @@ closed begins nothing.
   relay's name is the ask's ForwardingHint.
 - **IJ5** Asks for 30 s in all: the same Interest while nothing comes; after `RetryLater` 162 a
   new one, 1, 2, 4, then 8 s apart. Then `RetryLater` 161, or 162 if the inviter said so.
-- **IJ6** An answer that doesn't open counts as nothing. One that lets in is taken whole or not
-  at all: signed by a key of `D` that chains to the anchor whose fingerprint the code has,
-  admitting to a policy version of that person's. Else `AskInviter` 163, and nothing is adopted;
-  but one whose packet alone isn't signed by `D` may be a true one changed on the way, so the
-  asking goes on, and 163 comes only if nothing better does.
-  A refusal carries no credentials; it is believed because it opened.
+- **IJ6** What a stranger on the way can bring about MUST NOT end a join. An answer that doesn't
+  open under this ask's name counts as nothing: one that was changed, or that answered an older
+  ask. So does one that opens and whose packet `D` didn't sign: the asking goes on, and if nothing
+  better comes the end is `RetryLater` 161, saying that what came couldn't be verified, or 162 if
+  the inviter had said so.
+  What is sealed only a holder of the code can have made, and it alone ends a join. An answer that
+  lets in is taken whole or not at all: its credentials chain to the anchor whose fingerprint the
+  code has, show a key of `D` that is an admin or member device's, and admit to a policy version
+  of that person's. Else `AskInviter` 163, and nothing is adopted.
+  A refusal carries no credentials; it is believed because it opened, whoever signed its packet.
 - **IJ7** The inviter's person is judged as in step 5 (`AskInviter` 164), adopted, and the
   answer's signature checked again by what is held then.
 - **IJ8** The join is written down, synced; then the inviter's link is granted and the
@@ -152,7 +157,8 @@ closed begins nothing.
   into it before ends.
   The same code again starts here and asks nobody, unless the policy held
   here removes this person: then the record is dropped, and a code asks anew.
-- **IJ9** `join` returns once it is true, or after 60 s with `RetryLater` 163 naming what is
+- **IJ9** `join` returns once it is true and what this device's links carry (§6) says so too, or
+  after 60 s with `RetryLater` 163 naming what is
   missing. To write: the heads count this person as a writer, and with a list a value seals here
   and now. To read: the list opens and names this person. The collection stays followed either
   way, and `joined()` says what it still lacks.
@@ -264,7 +270,7 @@ join is mended by joining again.
 | `FixLocal` 161 | this device can't show who it is | |
 | `FixLocal` 162 | the forwarder doesn't take this device's name for asks | |
 | `RetryLater` 160 | no address others can reach | |
-| `RetryLater` 161 | the inviter doesn't answer | |
+| `RetryLater` 161 | the inviter doesn't answer, or nothing that came could be verified as its answer | |
 | `RetryLater` 162 | the inviter can't let anyone in just now | yes |
 | `RetryLater` 163 | let in, and not usable here yet: what is missing | |
 | `RetryLater` 164 | a part of this device (its service, the keeper of its key) didn't answer in time, its joins are closed, or a version told of hasn't come | |
@@ -310,7 +316,7 @@ join is mended by joining again.
 | jw1–jw4 | the ask and the answer against octets made from this text alone; fields unknown, repeated, out of order; every octet flipped; an answer to another ask |
 | jr1 | records after a crash, and damaged ones |
 | ji1–ji11 | §2 and §3: what can't be offered; silence; credentials; a claim and an adoption killed at every write; two askers at once; ends and forgetting |
-| jj1–jj8 | §4, on a simulated network in paused time: nothing sent for a code that can't be joined by; false inviters; nobody answers; later, then in; killed once let in; each missing piece; another device; let go and in again |
+| jj1–jj9 | §4, on a simulated network in paused time: nothing sent for a code that can't be joined by; false inviters; nobody answers; later, then in; killed once let in; each missing piece; another device; let go and in again |
 | js1 | §6's table: each row crosses, its nearest neighbour doesn't |
 | js2, js3, js4 | strangers; a hold; grants, departures and seven days over restarts and kills |
 | js5 | §5's splits: two let in apart, whoever hears first, both merging at once; deeper; three devices; no fresh context; a reader dropped on purpose |

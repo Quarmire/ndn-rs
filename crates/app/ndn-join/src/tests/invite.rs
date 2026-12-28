@@ -359,7 +359,9 @@ async fn ji2_every_miss_is_the_same_silence() {
         proof_for(&to, &[1; 16]),
         ask_with(bob, "tv", &code, &body.credentials, &[]).ask,
     ];
-    assert!(misses.len() >= 20);
+    // Whatever octet is changed on the way.
+    let bent = (0..params.len()).map(bend);
+    let misses: Vec<Interest> = misses.into_iter().chain(bent).collect();
     for (i, m) in misses.iter().enumerate() {
         assert_eq!(laptop.joins.inner.answer(m).await, None, "{i}");
     }
