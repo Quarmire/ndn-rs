@@ -40,6 +40,12 @@ pub struct Log {
     /// `side_room` answers no room for this many more looks (then as `full` says): a sink whose
     /// room returns after a known number of looks, whatever the clock.
     pub no_room_looks: std::sync::atomic::AtomicU32,
+    /// While [`meters`](Self::meters): how many more side frames the face takes before it is full.
+    pub frames_left: std::sync::atomic::AtomicU32,
+    /// The face takes `frames_left` frames and is then full: a program that takes one now and then.
+    pub meters: AtomicBool,
+    /// How often `side_room_for` was asked: a wait that looks again.
+    pub looks: std::sync::atomic::AtomicU32,
     /// `side_room_for` answers no room while set, whatever `side_room` (the class hint) says: a
     /// face whose hint and per-frame answer differ (a local face's `queued < cap` against
     /// `queued + len <= cap`, a link's quota).
@@ -276,7 +282,11 @@ impl Transport for TestFace {
                 .is_err()
     }
     fn side_room_for(&self, _frame: &[u8], class: SideClass) -> bool {
-        !self.log.no_room_for_frames.load(Ordering::Relaxed) && self.side_room(class)
+        self.log.looks.fetch_add(1, Ordering::Relaxed);
+        !self.log.no_room_for_frames.load(Ordering::Relaxed)
+            && (!self.log.meters.load(Ordering::Relaxed)
+                || self.log.frames_left.load(Ordering::Relaxed) > 0)
+            && self.side_room(class)
     }
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.forward_side_from(frame, class, FaceId::INVALID)
@@ -287,7 +297,13 @@ impl Transport for TestFace {
         class: SideClass,
         ingress: FaceId,
     ) -> Result<(), SideRefused> {
-        if self.log.full.load(Ordering::Relaxed) {
+        let metered = self.log.meters.load(Ordering::Relaxed)
+            && self
+                .log
+                .frames_left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err();
+        if metered || self.log.full.load(Ordering::Relaxed) {
             return Err(SideRefused::Full);
         }
         if self.log.unsupported.load(Ordering::Relaxed) {

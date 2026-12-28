@@ -135,6 +135,8 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
             side.ring_wait(face_id, &face_table, true);
             let mut noted = runtime.now();
             let (mut yields, mut sleeps, mut waited) = (0u32, 0u32, Duration::ZERO);
+            // The time a program of this device is waited for is counted across frames.
+            let mut hold = side.hold(face_id, &frame, &face_table);
             loop {
                 if yields < LANE_YIELDS {
                     yields += 1;
@@ -149,7 +151,11 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
                         () = runtime.sleep(step) => {}
                     }
                 }
-                if side.stream_room(face_id, &frame, &face_table) {
+                let room = side.stream_room(face_id, &frame, &face_table);
+                if room || sleeps > 0 {
+                    side.look(&mut hold, face_id, &frame, &face_table);
+                }
+                if room {
                     break;
                 }
                 if waited >= crate::side::STREAM_HOLD_MAX {

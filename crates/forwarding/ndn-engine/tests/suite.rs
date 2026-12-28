@@ -69,6 +69,8 @@ mod self_learning;
 mod side_fanout;
 #[path = "side_frames.rs"]
 mod side_frames;
+#[path = "side_hold.rs"]
+mod side_hold;
 #[path = "side_pit.rs"]
 mod side_pit;
 #[path = "side_ring.rs"]

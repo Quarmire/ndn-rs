@@ -41,7 +41,8 @@
 //!   before it calls `on_frame`, and the face stops taking the stream's octets meanwhile, so
 //!   the peer's flow control and first-hop hold-back slow its sender. The rule is **per link
 //!   stream** (head-of-line: the frames of one stream stay in order, so a sink without room
-//!   holds back every route of that stream), bounded by [`STREAM_HOLD_MAX`]; the NDN packets and
+//!   holds back every route of that stream), bounded by [`STREAM_HOLD_MAX`] for a link and by
+//!   [`LOCAL_HOLD_MAX`] in all for a program of this device; the NDN packets and
 //!   datagram frames of the face are read by another task and never wait for it.
 //! - `UP` `Keep` refreshes that sink's expiry (its TTL after the Keep) and forwards one Keep to
 //!   the route's source while the sink is within its burst
@@ -104,6 +105,9 @@ use ndn_transport::side_header::MIN_FRAME_LEN;
 use ndn_transport::side_header::{AnswerPrefix, QueryPrefix, SideHeader, SideKind, UpOp, UpRecord};
 use ndn_transport::{FaceId, FaceKind, FaceTable, SideClass, SideFeedback, SideRefused};
 use tracing::warn;
+
+mod hold;
+pub use hold::LOCAL_HOLD_MAX;
 
 /// The clock a [`SideTable`] reads: monotonic nanoseconds ([`SideTable::new`] builds it from the
 /// engine runtime's `Now::now`, not the wall clock).
@@ -648,6 +652,8 @@ struct FaceEntry {
     stream_lossy_until: AtomicU64,
     /// How many times in a row the face held a stream lane for the bound.
     stream_strikes: AtomicU32,
+    /// What the face held up, if it is a program of this device ([`LOCAL_HOLD_MAX`]).
+    account: hold::Account,
     /// The face is a ring's reader face bound by [`SideTable::bind_ring`], and the id it is
     /// bound to: the only id its frames may carry.
     ring_bound: AtomicBool,
@@ -681,6 +687,7 @@ impl FaceEntry {
             strikes: Mutex::new(Strikes::default()),
             stream_lossy_until: AtomicU64::new(0),
             stream_strikes: AtomicU32::new(0),
+            account: hold::Account::default(),
             ring_bound: AtomicBool::new(false),
             ring_id: AtomicU64::new(0),
             unflushed: AtomicBool::new(false),
