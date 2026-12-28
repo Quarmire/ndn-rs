@@ -128,7 +128,10 @@ TLV ‖ `pid`'s Name TLV)[..16].
   that must wait doesn't end the round: the next source may hold another. A version of a lapsed key
   is asked again only once a better certificate, a new context or a change of the policy came.
 - **Sources** in turn: the name, the announcer's held copy, then those of up to 8 other
-  announcing devices, `O`'s first. The one that last served that announcer goes first. What the
+  announcing devices, `O`'s first. The one that last served that announcer goes first, and so
+  does the device whose copy of a notice came, for what checking that notice takes (certificate,
+  trust context) and for what it names. Being asked first is all it gets: what it gives is judged
+  as anybody's, and if it says nothing the next is asked after one lifetime of an ask. What the
   host wants because a device told of it (`want_from`: who let this person in, or let them go) is
   asked of that device before all others, heard in the group or not.
 - **Limits** over all groups: 64 looks, of at most 5 asks each, and 64 asks for owed names, at

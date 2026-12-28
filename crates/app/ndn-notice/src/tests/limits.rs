@@ -25,7 +25,11 @@ async fn followed(w: &World, writers: &[&Key]) -> (Dev, PolicyId, VersionName, D
 /// `n`, signed by `key`, is brought to `c`. By hand: the sync driver lets a claim rise 65,536 at
 /// a time, so the group would take long to ask for the highest number.
 async fn take(c: &Dev, p: &PolicyId, n: &Notice, key: &Key) {
-    let took = c.notices.inner.accept(p, &n.device, &key.notice(n)).await;
+    let took = c
+        .notices
+        .inner
+        .accept(p, &n.device, &key.notice(n), &None)
+        .await;
     assert!(took.is_ok());
     assert_eq!(c.log(&n.device, p).last().unwrap().seq, n.seq);
 }

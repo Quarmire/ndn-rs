@@ -318,6 +318,49 @@ async fn nf13_a_writer_s_device_gives_its_own_context() {
     assert_eq!(gives(&c), None, "a reader");
 }
 
+/// Whoever gave a notice is asked first for what it takes to check it, and for what it names:
+/// the writer's own device may be out of reach.
+#[tokio::test(start_paused = true)]
+async fn nf13_who_gave_a_notice_is_asked_first() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let lacks = Opts {
+        without: vec![w.pp.bob.name.clone()],
+        strangers: vec!["bob"],
+        ..Opts::default()
+    };
+    let c = w.device_with(&w.pp.carol, lacks).await;
+    follows(&c, &p, &pv).await;
+    until("she knows the laptop", LONG, async || {
+        c.notices.devices(&p).contains(&o.device())
+    })
+    .await;
+    w.hub.lose(&n("/bob"));
+    let mut bob = Hand::new(&w.hub, &w.pp.bob, &p);
+    let names = absent(&w.pp.bob, 0..1);
+    let wire = bob.write(names.clone());
+    let at = Notice::name_of(&w.pp.bob.device(), &gid_of(&p), 1);
+    w.hub.lie(&o.device(), &at, wire);
+    w.hub
+        .lie(&o.device(), &w.pp.bob.name, w.certs[2].data_wire().unwrap());
+    w.hub.clear();
+    bob.tell();
+    until("the host is asked", LONG, async || {
+        !c.host.wants.lock().is_empty()
+    })
+    .await;
+    let (of, sources) = c.host.wants.lock()[0].clone();
+    assert!(of.has_prefix(&n("/bob")) && of.len() == 2, "{of}");
+    assert_eq!(sources, [o.device(), w.pp.bob.device()]);
+    c.keyring.adopt(Arc::new(w.pp.context("bob", 1))).unwrap();
+    until("what it names", LONG, async || c.asked_for(&names[0]) > 0).await;
+    let asked = c.asked();
+    for name in [&w.pp.bob.name, &names[0]] {
+        let first = asked.iter().find(|a| a.name.has_prefix(name)).unwrap();
+        assert_eq!(first.of, Some(o.device()), "{name}");
+    }
+}
+
 /// A device tells what it has when a path to the group comes up, and so hears what it missed
 /// at once; however often one comes and goes, once a second at most.
 #[tokio::test(start_paused = true)]
@@ -525,7 +568,12 @@ async fn nf5_the_newest_first_and_policy_before_data() {
             // Nothing is asked before every notice is in.
             let _turn = c.notices.inner.busy.lock().await;
             for wire in &notices {
-                assert!(c.notices.inner.accept_or_seek(&p, &me, wire.clone()).await);
+                assert!(
+                    c.notices
+                        .inner
+                        .accept_or_seek(&p, &me, wire.clone(), &None)
+                        .await
+                );
             }
             c.notices.want(&p, &wanted);
         }
@@ -675,7 +723,7 @@ async fn nf2_a_revoked_key_fills_no_number() {
     for i in 0..4 {
         let mut thief = Hand::new(&w.hub, &w.pp.bob, &p).after(1, &end);
         let wire = thief.write(absent(&w.pp.bob, 10 + i..11 + i));
-        let r = c.notices.inner.accept(&p, &me, &wire).await;
+        let r = c.notices.inner.accept(&p, &me, &wire, &None).await;
         assert!(matches!(r, Ok(crate::follow::Took::Yes)));
     }
     let new = rekeyed(&w, &c).await;

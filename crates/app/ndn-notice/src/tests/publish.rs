@@ -626,7 +626,13 @@ async fn np6_restored(longer: bool) {
     if !longer {
         // Nothing in the group tells of the second one at the top: a member's copy does.
         let wire = o.notice(&me, &p, top).unwrap();
-        assert!(phone.notices.inner.accept_or_seek(&p, &me, wire).await);
+        assert!(
+            phone
+                .notices
+                .inner
+                .accept_or_seek(&p, &me, wire, &None)
+                .await
+        );
     }
     until("the phone names the removal again", LONG * 3, async || {
         named(&phone, &p).contains(r.name())

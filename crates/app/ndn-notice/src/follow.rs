@@ -91,6 +91,15 @@ impl Asks {
 /// Where something is asked: by its own name, or as this device's held copy.
 type Source = Option<Name>;
 
+/// `of` with the device that just gave something first: it is within reach, and has it.
+fn from_first(from: &Source, mut of: Vec<Source>) -> Vec<Source> {
+    if from.is_some() {
+        of.retain(|s| s != from);
+        of.insert(0, from.clone());
+    }
+    of
+}
+
 /// What became of a received notice.
 pub(crate) enum Took {
     /// Accepted, or held already.
@@ -434,9 +443,9 @@ impl Inner {
                 let Some(w) = i.brought(p, &from, &at, None).await else {
                     return (false, None, false);
                 };
-                match i.accept(p, device, &w).await {
+                match i.accept(p, device, &w, &from).await {
                     Ok(Took::Yes) => (true, None, true),
-                    Ok(Took::Certificate(key)) => (false, Some((key, w)), true),
+                    Ok(Took::Certificate(key)) => (false, Some((key, (w, from))), true),
                     Err(e) => {
                         tracing::debug!(%device, seq, why = %e.why, "notice refused");
                         (false, None, true)
@@ -476,7 +485,7 @@ impl Inner {
             }
         };
         let (a, b, c) = futures::join!(of(look.next), claimed, copy);
-        let mut waiting: BTreeMap<Name, Bytes> = BTreeMap::new();
+        let mut waiting: BTreeMap<Name, (Bytes, Source)> = BTreeMap::new();
         let mut had = false;
         for (yes, waits, _) in a.into_iter().chain(b).chain(c) {
             had |= yes;
@@ -485,10 +494,10 @@ impl Inner {
         if !had && !waiting.is_empty() {
             // At most one per ask above; the first accepted ends the look, so that a forgery
             // naming a key nobody has delays nothing.
-            let searches = waiting.into_iter().map(|(key, w)| {
+            let searches = waiting.into_iter().map(|(key, (w, from))| {
                 let (i, p, device) = (&self, &p, &look.device);
                 Box::pin(async move {
-                    if i.seek(p, device, key, w).await {
+                    if i.seek(p, device, key, w, &from).await {
                         Ok(())
                     } else {
                         Err(())
@@ -547,17 +556,23 @@ impl Inner {
         digest: Option<[u8; 32]>,
     ) -> bool {
         match self.brought(p, from, name, digest).await {
-            Some(w) => self.accept_or_seek(p, device, w).await,
+            Some(w) => self.accept_or_seek(p, device, w, from).await,
             None => false,
         }
     }
 
     /// Accept the notice `wire`, looking for its signer's certificate over one round of sources
     /// when that is what it lacks.
-    pub(crate) async fn accept_or_seek(&self, p: &PolicyId, device: &Name, wire: Bytes) -> bool {
-        match self.accept(p, device, &wire).await {
+    pub(crate) async fn accept_or_seek(
+        &self,
+        p: &PolicyId,
+        device: &Name,
+        wire: Bytes,
+        from: &Source,
+    ) -> bool {
+        match self.accept(p, device, &wire, from).await {
             Ok(Took::Yes) => true,
-            Ok(Took::Certificate(key)) => self.seek(p, device, key, wire).await,
+            Ok(Took::Certificate(key)) => self.seek(p, device, key, wire, from).await,
             Err(e) => {
                 tracing::debug!(%device, why = %e.why, "notice refused");
                 false
@@ -565,22 +580,29 @@ impl Inner {
         }
     }
 
-    /// Look for the certificate `key` over one round of sources, for the waiting notice `wire`.
-    /// Whether that is accepted then.
-    async fn seek(&self, p: &PolicyId, device: &Name, key: Name, wire: Bytes) -> bool {
+    /// Look for the certificate `key` over one round of sources, for the waiting notice `wire`
+    /// that `giver` gave. Whether that is accepted then.
+    async fn seek(
+        &self,
+        p: &PolicyId,
+        device: &Name,
+        key: Name,
+        wire: Bytes,
+        giver: &Source,
+    ) -> bool {
         let search = {
             let mut st = self.st.lock();
             Arc::clone(st.asks.searches.entry(key.clone()).or_default())
         };
         let one = search.lock().await;
         // Another packet's search may have ended meanwhile.
-        let mut took = matches!(self.accept(p, device, &wire).await, Ok(Took::Yes));
+        let mut took = matches!(self.accept(p, device, &wire, giver).await, Ok(Took::Yes));
         let person = {
             let st = self.st.lock();
             st.groups.get(p).and_then(|g| g.person_of(device))
         };
         let Some(person) = person else { return took };
-        for from in self.sources_of(p, Some(device)) {
+        for from in from_first(giver, self.sources_of(p, Some(device))) {
             if took {
                 break;
             }
@@ -588,7 +610,7 @@ impl Inner {
             if brought.is_empty() {
                 continue;
             }
-            let again = self.accept(p, device, &wire).await;
+            let again = self.accept(p, device, &wire, giver).await;
             self.sort(p, &key, brought).await;
             took = match again {
                 Ok(Took::Yes) => true,
@@ -601,13 +623,15 @@ impl Inner {
         took
     }
 
-    /// Check a notice of `device` and keep it: the shape, the signature, who may announce, then
-    /// the Names. Nothing of a refused one stays.
+    /// Check a notice of `device` that `from` gave and keep it: the shape, the signature, who may
+    /// announce, then the Names. Nothing of a refused one stays. Who gave it counts for nothing
+    /// but whom to ask first for the rest.
     pub(crate) async fn accept(
         &self,
         p: &PolicyId,
         device: &Name,
         wire: &Bytes,
+        from: &Source,
     ) -> Result<Took, Refused> {
         let (n, h) = log::read(wire)?;
         if n.device != *device || n.gid != crate::wire::gid_of(p) || !h.key.has_prefix(device) {
@@ -637,7 +661,7 @@ impl Inner {
         };
         // Before any certificate is asked for: a key that may not announce whatever certifies it.
         let Some(context) = self.validator.keyring().held(&person) else {
-            let sources = self.sources_of(p, Some(device));
+            let sources = from_first(from, self.sources_of(p, Some(device)));
             let of = person.append_component(NameComponent::keyword(Bytes::from_static(
                 TRUST_CONTEXT_KEYWORD,
             )));
@@ -699,6 +723,9 @@ impl Inner {
         let whole = log.live(of).whole;
         let forked = log.insert(n.seq, h, of);
         g.accepted.insert(device.clone(), count);
+        if from.is_some() {
+            g.best.insert(device.clone(), from.clone());
+        }
         g.vouch();
         // A fork or its last missing notice may leave names on a branch cut off.
         let may = &g.may;
