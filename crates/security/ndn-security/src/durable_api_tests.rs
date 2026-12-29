@@ -430,9 +430,9 @@ async fn sc1_an_unverified_certificate_moves_no_generation() {
         certs.push(c);
     }
     assert_eq!(generations(), before, "come and displaced");
-    for c in &certs {
-        assert!(w.certs.drop_unverified(c));
-    }
+    let held = certs.iter().filter(|c| w.certs.drop_unverified(c)).count();
+    let most = 2 * crate::cert_cache::UNVERIFIED_PER_KEY;
+    assert_eq!(held, most, "of two keys, the rest went as others came");
     assert_eq!(generations(), before, "dropped");
     // A genuine one moves its key once a walk vouches for it, and only then.
     let data = leaf.data("/home/bob/member/i/x/d", b"d");

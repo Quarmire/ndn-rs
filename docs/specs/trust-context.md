@@ -2164,7 +2164,7 @@ with these differences:
    ValidityPeriod is compared with a clock, with one exception that can
    only refuse: the certificate of a key whose role the context lists in
    DataRequiresCut (§3.3.13). Any certificate of the key that verifies
-   serves (ndn-rs prefers the newest NotBefore). A key's authority over
+   serves (which one of several: §6.5 rule 7). A key's authority over
    Data ends by signed data: a Revocation entry, with or without a cut, or,
    for a listed role, the lapse of its certificate until the cut decides.
 2. **The cut.** At depth 0 only — the key that signed the Data itself,
@@ -2304,10 +2304,9 @@ device's data layer alike):
    unverified from the adoption on. A certificate its holder inserted
    stays.
    A fetched copy never displaces a certificate vouched for under its
-   name, and an unverified one never answers a KeyDigest lookup. A walk
-   takes a key's certificate vouched for first, an unverified one only
-   when none answers. Only a certificate vouched for renews a lapsed key
-   whose role needs a cut (§3.3.13, case 1), for a walk that must reach an
+   name, and an unverified one never answers a KeyDigest lookup. Which of
+   a key's certificates a walk takes, rule 7 says. Only a certificate
+   vouched for renews a lapsed key whose role needs a cut (§3.3.13, case 1), for a walk that must reach an
    anchor: an unverified one is walked to the anchors first, as a
    certificate, and admitted or dropped by that walk.
 2. A signature that does not verify under a key vouched for (or an
@@ -2338,11 +2337,42 @@ device's data layer alike):
    again (a forwarder's validation stage parks the Data and fetches it, as
    for a certificate never cached). A fetching walk that dropped
    certificates an earlier walk fetched (rule 4) also walks once more.
-6. A certificate packet refused `InvalidSignature` is not remembered for its
-   key (the validator's refused-certificate memory, which lets a final
-   verdict on a certificate — its issuer revoked, its hop unauthorized —
-   answer for the Data its key signed). A verdict on bytes says nothing of
-   the key.
+6. A refused certificate packet is remembered for its key (the validator's
+   refused-certificate memory, which lets a final verdict on a certificate —
+   its issuer revoked — answer for the Data its key signed) only when anybody
+   could not have made it up: the certificates held show it genuine (signed,
+   up to an anchor, by issuers the context lets certify it), or it is
+   self-signed by its own key. One of a revoked issuer of which no
+   certificate is held is remembered too: nothing can tell, and after a
+   compromise the CA's certificate is served no more. In that one case a
+   made-up certificate can delay the good one, until the fetcher would ask
+   again (`retry_after`); it lets nothing in. A refusal `InvalidSignature`
+   is a verdict on bytes and says nothing of the key.
+7. **Several certificates of one key.** A key certified again, by a new CA
+   key after the old one was revoked, has two. One that is refused MUST NOT
+   hide one that holds. Of those whose public key verifies the packet (and,
+   for a live use, that are valid now) a walk takes first one whose chain,
+   followed through the certificates held, holds under the context; then one
+   whose issuer is not held; last one whose chain is refused. Among equals
+   it takes one vouched for, then the newest NotBefore. This only orders
+   them: the walk judges the one it takes by every rule, by itself.
+   A walk that must reach an anchor and can fetch also makes room for a
+   certificate it does not hold yet. Of several, it drops the unverified
+   ones whose chain is refused. When it meets a certificate that an earlier
+   walk vouched for and that has been revoked since, itself or by its
+   issuer, it drops that one and looks for another of the key, as for a
+   missing certificate; if none holds, the packet is refused. Only the
+   context that governs the certificate's name (rule 1) drops it so: another
+   person's context that revokes it refuses the packet, and takes nothing
+   out of the shared cache. One the network served and the walk refused for
+   that is remembered (rule 6), so the packets after it cost no fetch until
+   the fetcher would ask again; one whose own signature the held issuers
+   don't verify is not, or anybody could make one up in the revoked CA's name
+   and keep the good one from being fetched. A certificate its holder
+   inserted stays, and is refused.
+   Anyone can publish certificates for a key they know, so a node holds at
+   most 8 unverified ones per key (`UNVERIFIED_PER_KEY`); the oldest goes
+   first. Those vouched for do not count.
 
 *Threat note.* Only a node's unvalidated paths can cache a forged copy (a
 transit mark, `mgmt-trust.md`, or a validator whose fetches its forwarder
@@ -3720,7 +3750,7 @@ may move.
 - Cut key digest, manifest and DataRequiresCut (by symbol): `tlv.rs` CUT_KEY_DIGEST 0x0430, CUT_MANIFEST 0x0432, DATA_REQUIRES_CUT 0x0434, MANIFEST_NODE 0x0436 and the MANIFEST_* children 0x0438–0x043E; `RevocationCut::{set_key_digest, key_digest, set_manifest, manifest, range_seq, accepts_exactly, covers}` (`accepts` admits a range only when the cut has no manifest: fails closed); `ndn_security::public_key_digest` (SHA-256 of `Certificate::public_key` as stored); `SignedTrustContext::{with_data_requires_cut, without_data_requires_cut, data_requires_cut, role_of, requires_cut_for, without_revocation_cuts}`.
 - `ndn-rs/crates/security/ndn-security/src/cut_manifest.rs`: `manifest_prefix`, `build` (→ `BuiltManifest { root, packets }`, root first), `build_under` (the same tree, its packets named `<prefix>/seg=<i>`: the removal cuts of the former data layer named theirs under the members record, `<R>/32=cut`; `ndn-heap` makes removal cuts as tips, heap.md §9.6), `parse`, `children`, `CutManifests::{new, insert, contains, get, lookup, missing}`, `ManifestLookup::{Listed, NotListed, Missing}`, `MAX_PACKET_SIZE` 8000, `FRESHNESS` 1 h; held in `CertCache::cut_manifests` / `Validator::cut_manifests`; fetched by `CertFetcher::fetch_missing` (a certificate or a full-name manifest packet, `ndn_security::is_full_name`).
 - `ndn-rs/crates/security/ndn-security/src/validator/`: `Validator::{validate_durable, validate_durable_cached}` (the walk without validity periods but DataRequiresCut's refusal; the depth-0 revocation excused in the key's cut when the key digest and the manifest agree, §6.3), `Validator::can_resolve_durable` (manifest full names too); `ndn_security::chain_clear` (the content store's durable re-check, shared with the validator); `TrustError::Revoked { name, why }` with `TrustError::{REVOKED, REVOKED_OUTSIDE_CUT}`, and `TrustError::Lapsed { name, not_after, now }` for a lapsed key; `Unverified::{verify, verify_live}` (`unverified.rs`).
-- `ndn-rs/crates/security/ndn-security/src/validator/chain.rs` (§6.5): `Validator::walk_to_anchor` (one more walk after a refused copy, or after dropping certificates an earlier walk fetched, when fetching; `Pending` naming a refused copy when cache-only), `walk_once` with `reached_anchor` (admits the unverified certificates verified up to the anchor), `bad_signature` / `forged` (a signature failing under a key vouched for condemns the signed bytes; under an unverified one the walk goes on with it as the `Suspect`), `unvouched` (a walk not reaching an anchor drops what it took; a cache-only walk waiting on a fetch that has not failed, `CertFetcher::failed_recently`, keeps it), `durable_cached` (vouched for first), and the refused-certificate memory skipping `InvalidSignature` (`validate_chain_inner`); `CertCache::{insert, insert_unverified, evict}` and the crate's `resolve`, `get_any`, `all_by_kind`, `admit`, `drop_unverified` (`cert_cache.rs`: two kinds, a copy matched by its signed bytes and signature value); `CertFetcher::do_fetch` holds what it fetches unverified.
+- `ndn-rs/crates/security/ndn-security/src/validator/chain.rs` (§6.5): `Validator::walk_to_anchor` (one more walk after a refused copy, or after dropping certificates an earlier walk fetched, when fetching; `Pending` naming a refused copy when cache-only), `walk_once` with `reached_anchor` (admits the unverified certificates verified up to the anchor), `bad_signature` / `forged` (a signature failing under a key vouched for condemns the signed bytes; under an unverified one the walk goes on with it as the `Suspect`), `unvouched` (a walk not reaching an anchor drops what it took; a cache-only walk waiting on a fetch that has not failed, `CertFetcher::failed_recently`, keeps it), `held` and `rank_verifying` (`validator/durable.rs`: which of a key's certificates, rule 7), `CertCache::{UNVERIFIED_PER_KEY, drop_walked}`, and the refused-certificate memory skipping `InvalidSignature` (`validate_chain_inner`); `CertCache::{insert, insert_unverified, evict}` and the crate's `resolve`, `get_any`, `all_by_kind`, `admit`, `drop_unverified` (`cert_cache.rs`: two kinds, a copy matched by its signed bytes and signature value); `CertFetcher::do_fetch` holds what it fetches unverified.
 - §4.5.6 note 4 and §4.5.7, anchors under every profile: `Validator::anchor_required` (`validator/mod.rs`: a person's names, under `accept_signed` too), `Validator::scoped_view` (always requires anchors); ndn-engine `resolve_security_profile` (`builder.rs`: the accept-signed validator's chain depth is the default's, 5).
 - §3.3.13 case 1 and §6.5 rule 1, a renewal vouched for: `signer_rule` / `lapsed_at` (`validator/durable.rs`: other certificates of the key count when vouched for, unverified ones only for a walk that reaches for no anchor; `chain_clear` counts vouched ones only; a refusal is `TrustError::Lapsed` with the key's last NotAfter), `Validator::durable_signer` and `vouch_renewal` (`validator/chain.rs`: an unverified renewal held or fetched is walked to the anchors as a certificate, `walk_to_anchor`'s `cert_walk`, then admitted or dropped).
 - `ndn-rs/crates/security/ndn-security/src/keyring.rs`: the revocation epoch moves, and listeners are told, when a version revokes a new name, when a held cut is not `covers`-ed by the new one (the key's name), or when a DataRequiresCut role is added (`/<ns>/<role>`).

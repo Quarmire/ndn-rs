@@ -211,25 +211,42 @@ fn lapsed_at(
     Some(latest)
 }
 
+/// A certificate [`rank_verifying`] ranked.
+pub(crate) struct Ranked {
+    pub(crate) cert: Certificate,
+    pub(crate) vouched: bool,
+    chain: Chain,
+}
+
+impl Ranked {
+    /// Its chain was followed, and leads to no anchor: it is worth nothing.
+    pub(crate) fn leads_nowhere(&self) -> bool {
+        self.chain <= Chain::Blocked
+    }
+}
+
 /// Of `certs` (certificates of one key, each with whether it is vouched
-/// for), one whose public key verifies `sig_value` over `region`, and
-/// whether it is vouched for. `Ok(None)` when `certs` is empty; an error
-/// when none verifies.
+/// for), those whose public key verifies `sig_value` over `region`, the one
+/// to take first. Empty when `certs` is; an error when none verifies.
 ///
 /// Which one, among several of the verifying public key (re-certified
 /// under another issuer): newest NotBefore is a preference, never the
 /// verdict. One `ctx` does not revoke by name first, then by its issuer
-/// chain ([`Chain`]: clear, then not known, then through a revoked issuer,
+/// chain ([`Chain`]: clear, then not known, then leading to no anchor,
 /// then self-signed or with no issuer), then one vouched for, then the
 /// newest (NotBefore, then name). So a certificate under a revoked issuer
 /// — the old CA of a compromised recovery, even with a NotBefore its thief
-/// set in the future — never hides the re-certification under the new CA.
+/// set in the future — never hides the re-certification under the new CA,
+/// nor does one whose issuer may not certify the key. It is a ranking only:
+/// the walk judges the one it takes by every rule.
 /// Each held certificate is ranked once; chains are followed only when
 /// several verify. `sigs`: the validator's memo of certificate signatures
 /// that verified, when there is one. `known`: the [`public_key_digest`] of a
 /// key this very signature verified under before; it isn't verified again.
+/// `live`: the instant (ns) an issuer's certificate and an anchor must be
+/// valid at, for a live walk.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_verifying(
+pub(crate) fn rank_verifying(
     ctx: &SignedTrustContext,
     cache: &CertCache,
     sigs: Option<&super::SigMemo>,
@@ -238,9 +255,10 @@ pub(crate) fn pick_verifying(
     sig_value: &[u8],
     sig_type: SignatureType,
     known: Option<&[u8; 32]>,
-) -> Result<Option<(Certificate, bool)>, TrustError> {
+    live: Option<u64>,
+) -> Result<Vec<Ranked>, TrustError> {
     if certs.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut failure = TrustError::InvalidSignature;
     let mut tried: Vec<&bytes::Bytes> = Vec::new();
@@ -267,41 +285,43 @@ pub(crate) fn pick_verifying(
     let Some(key) = key else {
         return Err(failure);
     };
-    let verifying = certs.into_iter().filter(|(c, _)| c.public_key == key);
-    let mut ranked: Vec<(bool, Chain, Certificate, bool)> = verifying
-        .map(|(c, vouched)| (false, Chain::Unknown, c, vouched))
+    let mut ranked: Vec<Ranked> = certs
+        .into_iter()
+        .filter(|(c, _)| c.public_key == key)
+        .map(|(cert, vouched)| Ranked {
+            cert,
+            vouched,
+            chain: Chain::Unknown,
+        })
         .collect();
     if ranked.len() > 1 {
         let mut memo = ChainMemo::new();
-        for (kept, chain, c, _) in &mut ranked {
-            *kept = !ctx.is_revoked(&c.name);
-            *chain = issuer_chain(ctx, cache, sigs, c, &mut memo, 0);
+        for r in &mut ranked {
+            r.chain = issuer_chain(ctx, cache, sigs, live, &r.cert, &mut memo, 0);
         }
+        let rank = |r: &Ranked| {
+            let kept = !ctx.is_revoked(&r.cert.name);
+            (kept, r.chain, r.vouched, r.cert.valid_from)
+        };
+        ranked.sort_by(|a, b| {
+            let by_name = b.cert.name.as_ref().cmp(a.cert.name.as_ref());
+            rank(b).cmp(&rank(a)).then(by_name)
+        });
     }
-    Ok(ranked
-        .into_iter()
-        .max_by(|(ka, ca, a, va), (kb, cb, b, vb)| {
-            (ka, ca, va, a.valid_from, a.name.as_ref()).cmp(&(
-                kb,
-                cb,
-                vb,
-                b.valid_from,
-                b.name.as_ref(),
-            ))
-        })
-        .map(|(_, _, c, vouched)| (c, vouched)))
+    Ok(ranked)
 }
 
 /// Where a certificate's issuer chain leads, as far as the cache holds it:
-/// the rank [`pick_verifying`] gives it, worst first. Only a ranking: the
+/// the rank [`rank_verifying`] gives it, worst first. Only a ranking: the
 /// walk still judges the certificate it takes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Chain {
     /// Self-signed, or no issuer named: nothing vouches for it but itself,
     /// which anyone can mint.
     Unanchored,
-    /// Every way up passes a revoked issuer or certificate, a certificate
-    /// that does not verify, a self-signed top, or a loop.
+    /// Every way up passes a revoked issuer or certificate, an issuer that
+    /// may not certify what it signed, a certificate that does not verify, a
+    /// self-signed top, or a loop.
     Blocked,
     /// Not known: an issuer not held, or longer than [`MAX_CHAIN`].
     Unknown,
@@ -321,6 +341,7 @@ fn issuer_chain(
     ctx: &SignedTrustContext,
     cache: &CertCache,
     sigs: Option<&super::SigMemo>,
+    live: Option<u64>,
     cert: &Certificate,
     memo: &mut ChainMemo,
     depth: usize,
@@ -346,6 +367,9 @@ fn issuer_chain(
     let (Some(region), Some(sig_value)) = (&cert.signed_region, &cert.sig_value) else {
         return Chain::Blocked;
     };
+    let in_time = |c: &Certificate| live.is_none_or(|now| c.is_valid_at(now));
+    // The walk's own rule for a certificate hop.
+    let may = |up: &Certificate| ctx.certifies(&cert.name, issuer, &up.name) == Certifies::Yes;
     let verifies = |key: &[u8]| match sigs {
         Some(sigs) => sigs.verifies(cert.sig_type, region, sig_value, key),
         None => matches!(
@@ -354,15 +378,20 @@ fn issuer_chain(
         ),
     };
     if let Some(anchor) = ctx.anchor_for(issuer) {
-        return if verifies(&anchor.public_key) {
+        return if in_time(&anchor) && may(&anchor) && verifies(&anchor.public_key) {
             Chain::Clear
         } else {
             Chain::Blocked
         };
     }
-    let ups = cache.all(issuer);
+    let mut ups = cache.all(issuer);
+    ups.retain(in_time);
     if ups.is_empty() {
-        return Chain::Unknown;
+        // Not worth waiting for one that may not certify this key anyway.
+        return match ctx.certifies(&cert.name, issuer, issuer) {
+            Certifies::NotAnIssuer => Chain::Blocked,
+            _ => Chain::Unknown,
+        };
     }
     // Blocked while followed: a loop back to it leads nowhere.
     memo.insert(Arc::clone(&cert.name), (Chain::Blocked, depth));
@@ -371,7 +400,7 @@ fn issuer_chain(
     let mut checked: Vec<(bytes::Bytes, bool)> = Vec::new();
     let mut best = Chain::Blocked;
     for up in &ups {
-        if ctx.is_revoked(&up.name) {
+        if ctx.is_revoked(&up.name) || !may(up) {
             continue;
         }
         let verified = match checked.iter().find(|(key, _)| *key == up.public_key) {
@@ -386,7 +415,7 @@ fn issuer_chain(
             continue;
         }
         // A self-signed top short of an anchor vouches for nothing.
-        let above = issuer_chain(ctx, cache, sigs, up, memo, depth + 1).max(Chain::Blocked);
+        let above = issuer_chain(ctx, cache, sigs, live, up, memo, depth + 1).max(Chain::Blocked);
         best = best.max(above);
         if best == Chain::Clear {
             break;
@@ -456,7 +485,7 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
                     _ => return false,
                 }
             }
-            None => match pick_verifying(
+            None => match rank_verifying(
                 ctx,
                 certs,
                 None,
@@ -465,8 +494,11 @@ pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> 
                 &sig_value,
                 sig_type,
                 None,
-            ) {
-                Ok(Some((cert, _))) => cert,
+                None,
+            )
+            .map(|ranked| ranked.into_iter().next())
+            {
+                Ok(Some(first)) => first.cert,
                 _ => return false,
             },
         };

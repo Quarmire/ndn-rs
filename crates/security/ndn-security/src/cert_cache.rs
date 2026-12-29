@@ -122,6 +122,11 @@ impl Certificate {
     }
 }
 
+/// How many unverified certificates of one key are held at once: what a
+/// walk that finds several of a key has to look at, besides those vouched
+/// for, which an issuer in force signed.
+pub const UNVERIFIED_PER_KEY: usize = 8;
+
 /// The newest of `certs` valid at `now`, else the newest of all.
 fn pick_newest(certs: impl IntoIterator<Item = Certificate>, now: u64) -> Option<Certificate> {
     let mut valid: Option<Certificate> = None;
@@ -476,13 +481,24 @@ impl CertCache {
     /// unverified one. An Ed25519 key given as SPKI is held raw. It moves no
     /// generation ([`key_generation`](Self::key_generation)): anyone who is
     /// asked can serve one, so whoever put it here judges what waits for it.
+    /// For the same reason a key has at most [`UNVERIFIED_PER_KEY`] of them:
+    /// the one held longest goes.
     pub fn insert_unverified(&self, cert: Certificate) -> bool {
         if self.local.contains_key(&cert.name) {
             return false;
         }
         let cert = cert.normalised();
         self.index(&cert);
+        let key = cert.key_name();
         self.unverified.insert(Arc::clone(&cert.name), cert);
+        let of_key = self.by_key.get(&key).map(|names| names.clone());
+        let mut held = of_key.unwrap_or_default();
+        held.retain(|name| self.unverified.contains_key(name));
+        for name in &held[..held.len().saturating_sub(UNVERIFIED_PER_KEY)] {
+            if let Some((_, oldest)) = self.unverified.remove(name) {
+                self.unindex(&oldest, false);
+            }
+        }
         true
     }
 
@@ -593,6 +609,13 @@ impl CertCache {
                 self.insert_unverified(cert);
             }
         }
+    }
+
+    /// Drop `cert` if a walk vouched for it ([`admit`](Self::admit)) and it is
+    /// held as exactly this copy; one its holder inserted stays. Returns
+    /// whether it was dropped.
+    pub(crate) fn drop_walked(&self, cert: &Certificate) -> bool {
+        self.walked.contains(&cert.name) && self.evict(cert)
     }
 
     /// Drop `cert` if it is held unverified as exactly this copy (the same
