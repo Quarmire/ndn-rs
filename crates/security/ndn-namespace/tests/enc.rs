@@ -948,17 +948,17 @@ async fn e5_the_pairing_grant_opens_before_the_certificate_is_stored() {
 }
 
 /// A node joined to `engine` that never answers an Interest `engine` routes
-/// to it under `prefix` (cost 0); when it first heard one.
-fn silent(engine: &ForwarderEngine, prefix: &Name) -> Arc<std::sync::Mutex<Option<Instant>>> {
+/// to it under `prefix` (cost 0); when it heard each.
+fn silent(engine: &ForwarderEngine, prefix: &Name) -> Arc<std::sync::Mutex<Vec<Instant>>> {
     let id = engine.faces().alloc_id();
     let (face, handle) = InProcFace::new(id, 64);
     engine.add_face(face, CancellationToken::new());
     engine.fib().add_nexthop(prefix, id, 0);
-    let heard = Arc::new(std::sync::Mutex::new(None));
-    let first = Arc::clone(&heard);
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let at = Arc::clone(&heard);
     tokio::spawn(async move {
         while handle.recv().await.is_some() {
-            first.lock().unwrap().get_or_insert_with(Instant::now);
+            at.lock().unwrap().push(Instant::now());
         }
     });
     heard
@@ -992,11 +992,13 @@ async fn d2_the_certificate_is_stored_without_waiting_for_the_full_follow() {
         held,
         "the member holds {key} from SUCCESS when it is stored"
     );
-    let first_silent = *heard.lock().unwrap();
+    // The first question comes from the adoption's follow, the second from the enrolment's own.
+    // A wait for that one lasts the 2 s it is asked for, however busy the host is.
+    let own = heard.lock().unwrap().get(1).copied();
     assert!(
-        first_silent.is_none_or(|t| at < t + Duration::from_millis(1500)),
-        "stored {:?} after the silent upstream was first asked: the enrolment waited for the full follow",
-        first_silent.map(|t| at - t)
+        own.is_none_or(|t| at < t + Duration::from_millis(1500)),
+        "stored {:?} after the enrolment's follow asked the silent upstream: it waited for it",
+        own.map(|t| at - t)
     );
     root.stop().await;
 }
