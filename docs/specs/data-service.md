@@ -491,9 +491,6 @@ is asked for again at once, then after 2 s, up to 60 s, for ever.
 **Whose a value is** (`Kept::by`): [policy.md](policy.md) §7b. The library's documentation says
 to apps what they can and can't build on it.
 
-## 8. Ending
-
-- **T3** `Service::run` takes in who connects to a socket, which is bound once the service is open:
 ## 7e. The person's list of collections
 
 What a person makes or joins on one device appears on all their others by itself. For that their
@@ -529,6 +526,9 @@ TLV ‖ `ndn-data/index/1`)[..16].
 - **Removing a device** (§7c) treats the list as any other own collection: what the device
   entered before it was lost is signed anew.
 
+## 8. Ending
+
+- **T3** `Service::run` takes in who connects to a socket, which is bound once the service is open:
   the agent's pass is good for a short while only. On a computer with a battery it ends 60 s
   after the last program left (`Ended::NoApps`), unless the person chose that it stays; without
   one it stays. What they chose is kept (`syncing`).
@@ -614,11 +614,11 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |
 | `sr5` | V: the most keys; `Wrote` |
+| `sx1`–`sx6`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection |
+| `nobody_else_reads_the_list` | §7e: a reader and a writer let into the list |
 | `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
-| `sx1`–`sx6`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection |
-| `nobody_else_reads_the_list` | §7e: a reader and a writer let into the list |
 | `cl3b` | K2: a revocation in a new trust context |
 | `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
 | `what_is_told_and_not_read_has_an_end` | K5 |
