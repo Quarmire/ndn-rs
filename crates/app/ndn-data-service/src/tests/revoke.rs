@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use super::world::{Dev, World, clock, hours_pass, until};
 use super::{heads, is};
-use crate::{Event, KeptOfKey, LostKey, Ready, Sharing, Told, What};
+use crate::{Event, KeptOfKey, LetGo, LostKey, Ready, Sharing, Told, What};
 
 const EVERYBODY: &[&str] = &["alice", "bob"];
 
@@ -562,6 +562,23 @@ async fn sr20_a_device_that_wrote_nothing_is_removed() {
         let stands = Some(("stays".to_owned(), f.w.ns("alice"), 1));
         until(60, async || at(d, &p, "/a").await == stands).await;
     }
+}
+
+/// Nothing stays owed on a device that has everything: one that was told of the rules by another,
+/// as each that joins or follows is. So letting somebody go from it warns of no loss, and who may
+/// not read is told so.
+#[tokio::test(start_paused = true)]
+async fn a_device_that_followed_owes_nothing_once_it_has_it_all() {
+    let f = four(Sharing::Shared).await;
+    f.writes(&f.bob, "/a", "bob's", &f.all()).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    for d in f.all() {
+        let status = d.service.parts().notices.status(&f.p);
+        assert_eq!(status.owed, 0, "{}: {status:?}", d.device());
+    }
+    let bob = f.w.ns("bob");
+    let gone = f.tablet.service.let_go(&f.p, &bob, None, None).await;
+    assert_eq!(gone.unwrap(), LetGo::Done);
 }
 
 /// sr21: a collection that the removed phone made, into which the laptop let bob, and one of the

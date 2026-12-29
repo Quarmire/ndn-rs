@@ -276,6 +276,7 @@ impl Inner {
             };
             g.asked.keys().cloned().collect()
         };
+        let judging = wanted.len();
         wanted.extend(asked.iter().cloned().map(|n| (n, None)));
         let mut by: BTreeMap<Name, Vec<(Owe, Rank)>> = BTreeMap::new();
         let mut contexts = Vec::new();
@@ -295,7 +296,7 @@ impl Inner {
                 had.push(name);
                 continue;
             } else if let Ok(v) = VersionName::parse(name.clone()) {
-                match self.lacks(&v).await {
+                match self.lacks(&v, at < judging).await {
                     Some(o) => o,
                     None => {
                         had.push(name);
@@ -361,8 +362,9 @@ impl Inner {
         }
     }
 
-    /// What is missing of the version `v` here: itself, or its value.
-    async fn lacks(&self, v: &VersionName) -> Option<Owe> {
+    /// What is missing of the version `v` here: itself, or its value. `judging`: the policy
+    /// waits for it.
+    async fn lacks(&self, v: &VersionName, judging: bool) -> Option<Owe> {
         match self.objects.store().fetch(v.name()) {
             Ok(None) => Some(Owe::Version(v.name().clone())),
             // Forgotten by the person: not fetched back. A list that went with its key is, once
@@ -373,7 +375,8 @@ impl Inner {
             }
             Ok(Some(_)) => match self.objects.value(v, None).await {
                 Ok(_) if v.keyword() != b"pol" => None,
-                // Held whole and wanted all the same: its body is read at another admission.
+                Ok(_) if !judging && !self.policy.is_unread(v.name()) => None,
+                // Held whole and not read: its body is at another admission.
                 _ => Some(Owe::Value(v.name().clone())),
             },
         }

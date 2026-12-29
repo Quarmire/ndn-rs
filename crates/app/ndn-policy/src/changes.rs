@@ -354,6 +354,11 @@ impl Policy {
         out
     }
 
+    /// Whether the held `pol` version `name` came without its value, and it wasn't read since.
+    pub fn is_unread(&self, name: &Name) -> bool {
+        (self.st().vers.get(name)).is_some_and(|v| matches!(v.body, Body::Unread))
+    }
+
     /// `<O>/32=trust-context` when an in-force checkpoint of `p` names a key no source
     /// revokes: a revocation exists that this device lacks.
     fn unheard_revocation(&self, p: &PolicyId) -> Option<Name> {

@@ -314,6 +314,22 @@ async fn nf12_what_a_device_told_of_is_asked_of_it() {
     .await;
 }
 
+/// What the host wants is owed until it is here, also when it is here before the host wants it.
+#[tokio::test(start_paused = true)]
+async fn nf12_what_the_host_wants_is_owed_only_until_it_is_here() {
+    let w = World::new().await;
+    let (o, p, pv) = group(&w, &[&w.pp.bob]).await;
+    let c = w.device(&w.pp.carol).await;
+    c.notices.join(&p).await.unwrap();
+    for _ in 0..2 {
+        c.notices.want_from(&p, &[pv.name().clone()], &o.device());
+        until("the version", LONG, async || c.has(pv.name())).await;
+        secs(30).await;
+        assert_eq!(c.notices.status(&p).owed, 0);
+        assert!(c.notices.inner.st.lock().groups[&p].asked.is_empty());
+    }
+}
+
 /// A writer's own device gives their trust context, which nobody else may have yet; a reader
 /// gives none.
 #[tokio::test(start_paused = true)]

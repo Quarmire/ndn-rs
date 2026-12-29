@@ -135,8 +135,9 @@ TLV ‖ `pid`'s Name TLV)[..16].
   (`Contexts`).
 - **Owed**, computed from what is held, so a restart loses nothing: missing notices (of each gap
   the 64 highest numbers and the lowest); every listed version neither held, forgotten, known,
-  nor refused for good in this run; what held versions wait for (`Policy::wanted`); and the
-  value of every `pol` version and of the lists in force. Newest notice first; `pol`, `acl` and
+  nor refused for good in this run; what held versions wait for (`Policy::wanted`); what the host
+  wants, until it is held; and the value of every `pol` version that the policy hasn't read and of
+  the lists in force. Newest notice first; `pol`, `acl` and
   `key` before `obj`. A key packet is fetched whoever it is for, and `want` moves none forward.
   Each name pauses 0.25 s, doubling to 64 s, whatever else arrives. What a writer's versions wait
   for is asked only under that writer or `O`: their KeyLocators are the sender's own words.
