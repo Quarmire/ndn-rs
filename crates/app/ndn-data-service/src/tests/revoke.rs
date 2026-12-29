@@ -559,6 +559,55 @@ async fn gives_up(f: &mut Four, gone: &LostKey, cert: &Bytes, theirs: &BTreeSet<
     f.writes(&f.laptop, "/told", "still", &[&f.tablet]).await;
 }
 
+/// sr15: the phone announced things and gives nobody their values. All of them together hold its
+/// removal up for ten seconds, not each for itself; what another device has is still fetched.
+#[tokio::test(start_paused = true)]
+async fn sr15_the_lost_device_cannot_delay_its_removal() {
+    let four = four(Sharing::Public).await;
+    let (w, p) = (four.w, four.p);
+    let (phone, tablet, _bob, _online) = (four.phone, four.tablet, four.bob, four._online);
+    let there = Some(("tablet's".to_owned(), w.ns("alice"), 1));
+    put(&tablet, &p, "/there", "tablet's").await.unwrap();
+    until(600, async || at(&four.laptop, &p, "/there").await == there).await;
+    let laptop = four.laptop.killed().await;
+    let large = "large".repeat(4_000);
+    let good = Some((large.clone(), w.ns("alice"), 1));
+    put(&phone, &p, "/good", &large).await.unwrap();
+    until(600, async || at(&tablet, &p, "/good").await == good).await;
+    let store = |d: &Dev, v: &Name| d.service.parts().objects.store().fetch(v).unwrap();
+    let mut announced = Vec::new();
+    for i in 0..12 {
+        let v = phone.put(&p, &format!("/{i}"), &[], &large).await.unwrap();
+        announced.push(store(&phone, v.name()).unwrap());
+    }
+    let mut gone = lost(&phone, 0);
+    phone.killed().await;
+    let laptop = &laptop.open().await.unwrap();
+    until(900, async || {
+        let policy = &laptop.service.parts().policy;
+        policy.held_data(&p).await.is_ok_and(|all| all.len() > 1)
+    })
+    .await;
+    for wire in announced {
+        laptop.service.parts().policy.admit(wire).await.unwrap();
+    }
+    // The person knows of no time.
+    hours_pass(1);
+    gone.lost_at = clock();
+    let asked = tokio::time::Instant::now();
+    let ready = asks(laptop, vec![gone], None).await.unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        asked.elapsed()
+    );
+    let told = ready.told.iter().filter(|t| t.starts_with("12 things"));
+    assert_eq!(told.count(), 1, "{:?}", ready.told);
+    assert_eq!(at(laptop, &p, "/good").await, good);
+    let by = laptop.service.read(&p, &"/good".parse().unwrap()).await;
+    assert_eq!(by.unwrap().unwrap().device, laptop.device());
+}
+
 /// V6, V9: more keys than one run takes; and a key that wrote is not ended.
 #[tokio::test(start_paused = true)]
 async fn sr5_too_many_at_once_and_a_key_that_wrote() {

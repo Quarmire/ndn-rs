@@ -7,6 +7,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use ndn_channel::Core as _;
 use ndn_object::{Draft, VersionName};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_number};
@@ -27,7 +29,7 @@ use crate::write::{Not, Writes, names_keys};
 
 /// The most keys revoked at once.
 const KEYS_MAX: usize = 16;
-/// How long a value of the lost device's is waited for before the revocation is made.
+/// How long is waited for all that is missing of the lost devices' before the revocation is made.
 const FETCH_WITHIN: Duration = Duration::from_secs(10);
 /// How long the own devices wait for each other, the n-th of them n times.
 const TURN: Duration = Duration::from_secs(30);
@@ -185,19 +187,25 @@ impl Parts {
         }
         self.mark_all()?;
         self.policy.refresh().await?;
-        let signers: Vec<ndn_policy::Signer> = (self.policy.policies().iter())
-            .flat_map(|p| self.policy.signers(p))
-            .collect();
-        for l in &losses.lost {
-            let of = signers.iter().filter(|s| s.key == l.key);
+        for (digest, l) in self.keys_of(&losses.lost) {
             let bound = RecordBound {
                 held_before_ms: Some(l.lost_at.min(now)),
             };
-            for digest in of.map(|s| s.key_digest).chain(l.digest) {
-                losses.by.insert(digest, (l.key.clone(), bound));
-            }
+            losses.by.insert(digest, (l.key.clone(), bound));
         }
         Ok(losses)
+    }
+
+    /// Every public key known by the names of `lost`, by its digest.
+    fn keys_of<'a>(&self, lost: &'a [LostKey]) -> BTreeMap<[u8; 32], &'a LostKey> {
+        let policies = self.policy.policies();
+        let signers = policies.iter().flat_map(|p| self.policy.signers(p));
+        let known = signers.filter_map(|s| {
+            let of = lost.iter().find(|l| l.key == s.key)?;
+            Some((s.key_digest, of))
+        });
+        let said = lost.iter().filter_map(|l| Some((l.digest?, l)));
+        known.chain(said).collect()
     }
 
     fn unmark(&self, keys: &[Name]) -> Result<(), Refused> {
@@ -212,13 +220,8 @@ impl Parts {
     }
 
     /// Sign anew what stands in `p` by the keys `lost`, or on them. How many things can't be:
-    /// they aren't here whole within `fetch`, or this person may not write there any more.
-    async fn write_anew(
-        &self,
-        p: &PolicyId,
-        lost: &BTreeSet<[u8; 32]>,
-        fetch: Option<Duration>,
-    ) -> Result<usize, Refused> {
+    /// they aren't here whole, or this person may not write there any more. Nothing is fetched.
+    async fn write_anew(&self, p: &PolicyId, lost: &BTreeSet<[u8; 32]>) -> Result<usize, Refused> {
         let place = self.places.of(p);
         let _turn = place.turn.lock().await;
         // Its rules may become other ones while it is sealed; then what is left to do is looked
@@ -240,7 +243,7 @@ impl Parts {
             let mut octets = 0;
             for t in &torn {
                 let Some(anew) = t.anew() else { continue };
-                let Some((path, value)) = self.still_here(p, t, &anew, fetch).await else {
+                let Some((path, value)) = self.still_here(p, t, &anew).await else {
                     gone += 1;
                     continue;
                 };
@@ -303,13 +306,7 @@ impl Parts {
     }
 
     /// Where the object of `t` lies, and the value to write there, if both can be told.
-    async fn still_here(
-        &self,
-        p: &PolicyId,
-        t: &Torn,
-        anew: &Anew,
-        fetch: Option<Duration>,
-    ) -> Option<(Name, Bytes)> {
+    async fn still_here(&self, p: &PolicyId, t: &Torn, anew: &Anew) -> Option<(Name, Bytes)> {
         let core = self.feed.local();
         let oid = t.head.pid();
         let found = core.objects(p, Some(std::slice::from_ref(&oid))).await;
@@ -317,14 +314,44 @@ impl Parts {
         if names_keys(&object.path) {
             return None;
         }
-        let value = match fetch {
-            None => core.value(p, &anew.of, false).await,
-            Some(within) => {
-                let fetched = core.value(p, &anew.of, true);
-                tokio::time::timeout(within, fetched).await.ok()?
+        let value = core.value(p, &anew.of, false).await.ok()?;
+        Some((object.path, value))
+    }
+
+    /// Fetch what is missing of what the devices with the keys `lost` wrote: once those are
+    /// revoked nobody gives it any more. All at once, so that what nobody gives holds up nothing
+    /// that somebody does.
+    async fn fetch_lost(&self, lost: &[LostKey]) -> Result<(), Refused> {
+        let own = self.own_policies();
+        let mut ticks = self.ticks();
+        let core = self.feed.local();
+        let mut asked = BTreeSet::new();
+        let mut values = FuturesUnordered::new();
+        loop {
+            let digests: BTreeSet<[u8; 32]> = self.keys_of(lost).into_keys().collect();
+            for p in self.policy.policies() {
+                for torn in self.policy.torn(&p, &digests).await? {
+                    let Some(anew) = torn.anew() else { continue };
+                    if asked.insert(anew.of.clone()) {
+                        let p = p.clone();
+                        values.push(async move { core.value(&p, &anew.of, true).await.is_ok() });
+                    }
+                }
             }
-        };
-        Some((object.path, value.ok()?))
+            loop {
+                let waits = own.iter().any(|p| !self.policy.wanted(p).is_empty());
+                if values.is_empty() && !waits {
+                    return Ok(());
+                }
+                tokio::select! {
+                    Some(_) = values.next() => {}
+                    moved = ticks.changed() => match moved {
+                        Ok(()) => break,
+                        Err(_) => return Ok(()),
+                    },
+                }
+            }
+        }
     }
 
     // Before a revocation is made (V).
@@ -361,18 +388,10 @@ impl Parts {
     }
 
     async fn make_ready(&self, run: &Run) -> Result<Ready, Refused> {
-        // Once the key is revoked nobody gives what it signed: what is still missing comes now
-        // or never.
-        let own = self.own_policies();
-        let mut ticks = self.ticks();
-        let whole = async {
-            while own.iter().any(|p| !self.policy.wanted(p).is_empty()) {
-                if ticks.changed().await.is_err() {
-                    return;
-                }
-            }
-        };
-        let _ = tokio::time::timeout(FETCH_WITHIN, whole).await;
+        // The lost device may hold back what it announced: one wait for all of it.
+        if let Ok(fetched) = tokio::time::timeout(FETCH_WITHIN, self.fetch_lost(&run.lost)).await {
+            fetched?;
+        }
         let losses = self.mark_lost(run.lost.clone()).await?;
         let (bounds, digests) = (losses.bounds(), losses.digests());
         let mut ready = Ready::default();
@@ -408,7 +427,7 @@ impl Parts {
         }
         let mut gone = 0;
         for p in self.policy.policies() {
-            gone += self.write_anew(&p, &digests, Some(FETCH_WITHIN)).await?;
+            gone += self.write_anew(&p, &digests).await?;
         }
         if gone > 0 {
             ready.told.push(format!(
@@ -615,7 +634,7 @@ impl Parts {
             self.wait_for_the_others(ctx, &losses).await;
             let (mut gone, mut failed) = (0, None);
             for p in self.policy.policies() {
-                match self.write_anew(&p, &digests, None).await {
+                match self.write_anew(&p, &digests).await {
                     Ok(n) => gone += n,
                     Err(e) => failed = Some(e),
                 }

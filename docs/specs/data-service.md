@@ -3,7 +3,8 @@
 Status: normative; being built at refounding stage 7. What this text has is built: opening, the
 trust contexts of co-writers, one feed of changes, the alerts, following, joining, the duties of
 an owner's device, making collections, writing and reading in them, letting somebody go, fetching
-values, removing one of the person's devices, the data core of another program, and ending. Crates
+values, removing one of the person's devices, the data core of another program, the socket for
+apps and what one in a sandbox may do, and ending. Crates
 `crates/app/ndn-data-service`, and `ndn-data-client` for the other programs, over `ndn-object`,
 `ndn-policy`, `ndn-access`, `ndn-notice`, `ndn-join` and `ndn-channel`; never on `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
 
@@ -30,7 +31,9 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `own` | §7c: the own person's trust context as it was held last |
 | `revoking` | §7c: the keys an operation of the agent's is about to revoke, when each was lost, and the new encryption key's certificate |
 | `treated/<key>` | §7c: what the loss of this key tore is mended |
-| `put/<id>` | §6b: what a write was about to sign: the object, its parents, the value's SHA-256, when |
+| `put/<id>`, `put/<id>/<app>` | §6b: what a write was about to sign, of the person's own programs, or of an app in a sandbox: the object, its parents, the value's SHA-256, when |
+| `used/<app>` | §7d: how many octets an app in a sandbox has stored, 8 octets |
+| `syncing` | §8: whether the person wants the service to stay while nobody uses it: one octet, 1 or 0 |
 
 Integers are big-endian. None of it leaves the device.
 
@@ -138,7 +141,9 @@ The service is the host of `Joins` (join.md §4):
 - **M1 Making** is asked for with 16 random octets, the root, and for whom: `Private` (this person
   alone, for good; its `pid` ends with `private`), `Shared` or `Public`. The same root gives the
   same collection again; for others than before: `FixRequest` 202. Whether the links can name one
-  more is asked before anything is signed (`FixLocal` 193).
+  more is asked before anything is signed (`FixLocal` 193). The root SHA-256(the person's Name TLV
+  ‖ `ndn-data/index/1`)[..16] is kept for the list of the person's collections: nobody makes one
+  with it (`FixRequest` 200), and no program names it.
 - **M2** All but a public one get their list, naming the owner alone, before anybody is told of
   them; the certificate of the own encryption key is fetched for it if it isn't here. `making` is
   on the disk before the first version of the rules is; a start and each round
@@ -164,7 +169,8 @@ The service is the host of `Joins` (join.md §4):
   about to be signed. Asked again, with the same octets and value, the version of this device's
   with those parents and that value is the answer if there is one, else it is written now: so a
   write whose answer got lost is not written over what came since. Remembered are 4,096 of at most
-  10 minutes; `RetryLater` 196 for any other, `FixRequest` 201 for another value.
+  10 minutes, and of these at most 512 of one app in a sandbox, whose own oldest goes first;
+  `RetryLater` 196 for any other, `FixRequest` 201 for another value.
 - **P7** What the agent said about a key is kept in memory, 64 answers of each kind, until this
   person's trust context changes. Whether a key counts is decided each time, before it is used.
 - **Reading** gives what stands of all objects at the path together, fetched if it isn't here.
@@ -232,10 +238,11 @@ record of, is never signed anew.
 - **V Before the revocation is made here.** The agent's event `Revoking` names the keys, since
   when each is lost, and the certificate of the encryption key that is listed instead. At most 16
   keys (`FixRequest` 203). The service keeps that in `revoking`, synced, and holds its notices
-  back; waits 10 s at most for what is still missing of its own collections' rules; marks the
-  keys from the time of the loss; ratifies the rules of each own collection, signs the readers'
-  keys anew, and makes each list anew for the new key; signs anew what the loss tears, fetching a
-  value for 10 s at most. It answers with the full names the cut is to list, each with the key
+  back; fetches all at once what is still missing of its own collections' rules and of the values
+  the loss tears, 10 s at most for everything together, so that the lost device can't delay its
+  removal; marks the keys from the time of the loss; ratifies the rules of each own collection,
+  signs the readers' keys anew, and makes each list anew for the new key; signs anew what the loss
+  tears and is here. It answers with the full names the cut is to list, each with the key
   that signed it, and with what the person should know. A refusal: nothing is to be signed.
 - `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
   marks go. `Revoked(true)`: everything waits for the new trust context, which is then taken at
@@ -280,11 +287,13 @@ refused, an even one passed over. The records are versioned as a whole, now 1; a
 | Type | Record | Body |
 |---|---|---|
 | 1 | hello, the program's first | version, pass (16 octets), what the program calls itself |
-| 2 | welcome | as 67 |
+| 2 | welcome | as 67; whether it is an app in a sandbox; whether the service stays (0 ask, 1 yes, 2 no) |
 | 3 | done | the answer, or how long the parts behind it are |
 | 4 | refused | reason (u16), why, when to ask again |
-| 5 | part | up to 256 KiB of a longer answer; an empty one ends it |
-| 6 | stop | the request is given up |
+| 5 | part | up to 256 KiB of a request, an answer or an item longer than that; an empty one ends it |
+| 6 | stop | the request or stream is given up |
+| 7 | more | so many octets more may be sent: of a request in parts, or of a stream |
+| 16–49, 68–72 | §7d | |
 | 26 | value | collection, version, whether to fetch |
 | 40–44 | parties, may read, authenticate, objects, together | the calls of `Core` |
 | 64 | epoch | collection, epoch |
@@ -319,11 +328,111 @@ and let every other record pass.
 - At most 32 requests of a session run, and those that run and the answers it hasn't read are fewer
   than 64 together, or it is closed.
 
+## 7d. Apps
+
+`ndn_data_client::Data` and `Collection` are what an app calls, over the same socket as §7b. The
+host's agent part implements `Session`: how to connect, and for programs with the person's login
+the connection for live data and the signer. `Service::data` gives the program the service runs
+in the same, without a socket. `Service::accept_app` takes in an app the program knows by itself.
+
+**Who asks.** `Agent::who` says whether the pass's program runs with the person's login or is an
+app in a sandbox, and which. The first may do everything here. Of the second the agent says what
+the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole of one app):
+
+| Right | Gives |
+|---|---|
+| read | open, read, value, members, get |
+| write | also put, emit |
+| own | also invite, codes, close code, let go, split, settle |
+
+- A right counts for the collection of **exactly the name** it is written with. What only begins
+  with it is not meant: `<root>/private` is another collection than `<root>`.
+- It is looked at before each request, once more when its answer goes out, and for a write and a
+  message right before it is signed or sent. Without it: `AskOwner` 192, **in the same words
+  whether there is such a collection or not**; the person is told once in a run and collection
+  (`Agent::asked`), if there is one.
+- **Taken away while the app runs:** its requests are refused, its streams end with
+  `KeptEnded`, what waits to be written to it is not, a write not signed yet isn't, and it is
+  told (69). With the right to read left, the streams go on. Nothing is sealed anew: no app has a
+  key.
+- Only the first kind has the calls of `Core` (40–44) and chooses whether the service stays
+  (`AskOwner` 195 else), and is told epochs, changes, keys and alerts.
+- **Making.** The root is SHA-256(the person's Name TLV ‖ `ndn-data/app/1` ‖ 0 ‖ the app's id ‖ 0
+  ‖ the 16 octets it gave)[..16]: it can name nobody else's. What is there already it gets only if
+  it owns it. Before anything is signed the agent is told that the app owns it (`Agent::made`), and
+  has said so itself (`Event::Allowed`, 5 s, else `RetryLater` 192).
+- **Joining.** What a code brings here the app owns. What was here before, or came by another
+  one's code meanwhile, it gets if the person allows it.
+- **Storing.** An app may store 2 GB in all, or what the person says (`AskOwner` 193). Each write
+  counts its value and 1,000 octets, before it is signed; one that isn't signed is taken off again,
+  and nothing else is, removals neither. A write that leaves less of the disk free than
+  `keep_free` is `FixLocal` 196. The person's own programs are held to neither.
+- **Room.** An app has 32 MiB over all its sessions, of which it has at most 8 (`RetryLater` 194),
+  for what it sends as well; else §7b's rules.
+
+**The records.** A collection's name, then:
+
+| Type | Record | Body, and the answer |
+|---|---|---|
+| 16 | create | 16 random octets, for whom (0 private, 1 shared, 2 public): the collection |
+| 17 | join | the code: the collection, the role (0 read, 1 write), for whom |
+| 18 | collections | those it may use |
+| 19 | open | for whom; `FixRequest` 200 for one not kept here |
+| 24 | put | path, 16 random octets of this write, whether it was asked before, the value: its version, or nothing when nothing was there to remove |
+| 25 | read | path: what stands there and its value, or nothing |
+| 27 | members | owner, writers, readers, whether settled, the version of the rules |
+| 28 | let go | person, that version, what was agreed to: nothing, or what would be lost and how much |
+| 29 | invite | role, for how long (ms), whom it brings back: the code, its id, until when |
+| 30, 31 | codes; close code | this collection's; an id among them, else `FixRequest` 206 |
+| 32, 33 | split; settle | who is in everywhere and who apart, or none; who is in |
+| 34 | keep syncing | what is chosen: what holds |
+| 48 | emit | path, mode, message; only of an app in a sandbox |
+| 49 | get | a path, or everything below it: a stream of 68; only of an app in a sandbox |
+| 68 | item | what stands at a path, a message, or a notice of ndn-channel.md |
+| 69 | ended | the app may use the collection no more, and why |
+| 70 | needs | a person has to settle who is in it (H9); to who may do that |
+| 72 | alert | §5 |
+
+- Octets of a request over 256 KiB come behind it in parts, each but the last of 256 KiB, once the
+  service said that there is room for them (7). Who has room and sends nothing for 10 s is closed.
+- A write that came whole is finished, whoever waits for it.
+
+**Live data for an app in a sandbox.** A program with the person's login has channels of its own
+(§7b; asked for 48 or 49 it is `FixRequest` 205). For the others the service has one `Channels`,
+opened when the first asks, one sender for all of them.
+
+- *Hearing.* Each stream is read whether the app takes anything or not. Its messages wait here, 1 MiB
+  of them at most and within the app's room, half of which stays for what it asks for; then the
+  oldest go, and `Lagged` says how many, in every mode. What is kept waits as the set of paths
+  that changed. The app says how much it took (7), and 256 KiB go ahead of that.
+- A kept value over 64 KiB, or one there is no room for, comes as its version alone, and the
+  library asks for it (26) when its turn comes.
+- *Sending.* One message at a time for each collection and mode, the apps in turn, and 1 MiB of one
+  app waits at most: its next one is not answered before there is room.
+- 64 streams in a session (`RetryLater` 194).
+
+**When a side ends.** The library connects again by itself, once for all who wait.
+
+| Asked for | when the service ends before the answer |
+|---|---|
+| put, remove | once more with the same 16 octets (P6), within 60 s, if all of it may have been heard; else as if for the first time. Not known then: `RetryLater` 196 |
+| invite | `RetryLater` 195 if it may have been heard: the code can't be shown, and stands in codes |
+| emit | `RetryLater` 134 if it may have been heard |
+| streams | give what they had, then `KeptEnded` 134: the app calls `get` again |
+| everything else | once more |
+
+**Whose a value is** (`Kept::by`): [policy.md](policy.md) §7b. The library's documentation says
+to apps what they can and can't build on it.
+
 ## 8. Ending
 
+- **T3** `Service::run` takes in who connects to a socket. On a computer with a battery it ends 60 s
+  after the last program left (`Ended::NoApps`), unless the person chose that it stays; without
+  one it stays. What they chose is kept (`syncing`).
 - **T4** When the agent ends (its events end), the service ends in order: `Ended::AgentGone`.
-- **T5** `close`: nothing new is taken, the joins are closed, what runs is let finish, then the
-  notices, the objects, the store. After 20 s it ends anyway: whatever was answered is on the disk.
+- **T5** `close`: nothing new is taken, the joins and the channels are closed, what runs is let
+  finish, writes too, then the notices, the objects, the store. After 20 s it ends anyway: whatever
+  was answered is on the disk.
 
 ## 9. Reasons
 
@@ -332,27 +441,36 @@ and let every other record pass.
 | Reason | When, and what to do |
 |---|---|
 | `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, or the forwarder takes no name; ask again |
+| `RetryLater` 195 | the service ended before a code could be shown; close it in the list, make a new one |
 | `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
-| `RetryLater` 194 | too much is on its way to this program, or too many programs; read, then ask again |
+| `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams; read or close some, then ask again |
 | `RetryLater` 199 | whether a key stands isn't known in this program; it is judged when it asks again |
 | `Upgrade` 192 | the program and the service are of different versions; restart both |
 | `FixLocal` 192 | another program of this person has the store; use it, or close it |
 | `RetryLater` 197 | nobody gives a trust context as it is now; it is asked again |
 | `RetryLater` 198 | the split was settled otherwise; look who is in |
+| `AskOwner` 192 | the person hasn't allowed this app that, or there is no such collection; allow it in Identity |
+| `AskOwner` 193 | this app has stored as much as it may; the person can allow more |
 | `AskOwner` 194 | only the owner lets somebody go |
+| `AskOwner` 195 | only a program with the person's login may ask this; do it in Identity |
 | `FixRequest` 192 | a path with a part named `KEY` |
 | `FixRequest` 193 | a private collection invites nobody |
+| `FixRequest` 194 | `Data::close` while a collection is in use |
 | `FixRequest` 195 | a split is settled among whom its lists name |
 | `FixRequest` 196 | no version of something kept in that collection |
 | `FixRequest` 197 | a request longer than a record |
 | `FixRequest` 198 | the pass is another program's |
 | `FixRequest` 199 | a session hears of 256 collections |
-| `FixRequest` 200 | a name that is no collection's |
+| `FixRequest` 200 | a name that is no collection's here, or a root kept for the list of them |
 | `FixRequest` 201 | a write asked for again with another value |
 | `FixRequest` 202 | a root used for a collection for others |
 | `FixRequest` 203 | more than 16 devices removed at once |
+| `FixRequest` 204 | a value of no octets saved; remove it instead |
+| `FixRequest` 205 | live data by the service, for a program that has channels of its own |
+| `FixRequest` 206 | no such code for this collection |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
-| `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
+| `FixLocal` 194 | the store can't be opened, read or synced, or the system gives no random octets: where, and what to look at |
+| `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store; make room |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
 
 ## 10. Tests
@@ -394,6 +512,17 @@ and let every other record pass.
 | `cl3b` | K2: a revocation in a new trust context |
 | `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
 | `what_is_told_and_not_read_has_an_end` | K5 |
+| `sw10`, `cl5` | §7d: making, joining |
+| `sw5_one_apps…`, `cl14` | P6 and storing, for an app in a sandbox |
+| `cl4`, `cl13` | every request with every right, and nothing of another collection in anything it is sent |
+| `cl6` | a right taken away during a write, a stream and a message |
+| `cl7`, `cl15` | one app reads nothing, one sends without end |
+| `cl8` | the room both ways, over all sessions; sessions, streams |
+| `cl9`, `cl10`, `cl11` | octets that mean nothing; passes; long values beside small ones |
+| `cl12` | the service killed at each record of each request |
+| `the_library_does_all_of_it…`, `two_people_share…` | the library, for each kind of program |
+| `on_a_battery…` | T3 |
 
 In `ndn-data-client/src/tests.rs`: every record, cut and changed; `cl17` for each call against a
-silent service; a request given up.
+silent service; a request given up; a write asked for again; a stream's long values, and a message
+that breaks off.
