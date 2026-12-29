@@ -10,12 +10,12 @@ use ndn_object::ObjectRoot;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
-use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_security::{FOLLOWED_GROUPS_MAX, RevocationCut};
 use sha2::{Digest, Sha256};
 
 use super::heads;
 use super::revoke::{at, put};
-use super::world::{Dev, World, until};
+use super::world::{Dev, World, clock, hours_pass, until};
 use crate::Sharing;
 use crate::apps::Caller;
 
@@ -274,26 +274,68 @@ async fn sx1_what_is_not_carried_yet_is_followed_later() {
     until(700, async || has(&phone).contains(&p)).await;
 }
 
-/// However many names a stolen device enters, only so many are followed or wait for it.
+/// However many names a stolen tablet enters, only so many are followed or wait for it, and they
+/// give way to what the person makes and joins on the laptop. Once the tablet is removed they are
+/// gone, and what the phone makes appears on the laptop.
 #[tokio::test(start_paused = true)]
 async fn sx5_so_many_names_are_taken_and_no_more() {
-    let w = World::new().await;
+    let mut w = World::new().await;
+    let alice = w.people.get_mut("alice").unwrap();
+    let laptop = alice.ns.clone().append("admin").append("laptop");
+    alice.rooted = Some(laptop.append("KEY").append("1"));
+    alice.publish();
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let tablet = w.device("alice", "member/tablet", EVERYBODY).await;
     let p = laptop.service.create([1; 16], Sharing::Private).await;
     let p = p.unwrap();
-    until(60, async || lists(&laptop, &p).await).await;
+    for d in [&laptop, &tablet] {
+        until(120, async || lists(d, &p).await).await;
+    }
+    hours_pass(1);
+    let mut cut = RevocationCut::new(tablet.service.parts().me.key.clone());
+    cut.set_lost_at(clock());
+    hours_pass(1);
     for i in 0..2 * FOLLOWED_GROUPS_MAX + 10 {
         let other = PolicyId {
-            owner: w.ns("bob"),
+            owner: w.ns("carol"),
             pid: Name::root().append((i as u128).to_be_bytes()),
         };
         let value = other.prefix().encode_to_tlv();
-        writes(&laptop, &path_of(&other), value).await;
+        writes(&tablet, &path_of(&other), value).await;
     }
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    let kept = laptop.service.parts().kept();
-    assert_eq!(kept.len(), 2 * FOLLOWED_GROUPS_MAX);
-    assert!(has(&laptop).contains(&p) && has(&laptop).len() == FOLLOWED_GROUPS_MAX - 1);
+    let full = || {
+        laptop.service.parts().kept().len() == 2 * FOLLOWED_GROUPS_MAX
+            && has(&laptop).len() == FOLLOWED_GROUPS_MAX - 1
+    };
+    until(600, async || full()).await;
+    assert!(has(&laptop).contains(&p));
+
+    let made = laptop.service.create([2; 16], Sharing::Private).await;
+    let made = made.unwrap();
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let theirs = bob.service.create([3; 16], Sharing::Public).await.unwrap();
+    let code = bob.service.invite(&theirs, Offer::default()).await.unwrap();
+    laptop.service.join(&code.text).await.unwrap();
+    let mine: BTreeSet<PolicyId> = [p, made, theirs].into();
+    assert!(mine.is_subset(&has(&laptop)));
+    assert!(has(&laptop).len() < FOLLOWED_GROUPS_MAX);
+
+    tablet.killed().await;
+    let person = w.people.get_mut("alice").unwrap();
+    person.cuts.push(cut);
+    person.publish();
+    let now = w.contexts(EVERYBODY);
+    laptop.kept.agent().contexts.send_replace(now);
+    until(1_800, async || {
+        BTreeSet::from_iter(laptop.service.collections().into_iter().map(|c| c.id)) == mine
+    })
+    .await;
+    let groups = laptop.kept.agent().carried.lock().0.len();
+    assert_eq!(groups, mine.len() + 1);
+    let phone = w.device("alice", "member/phone", EVERYBODY).await;
+    let new = phone.service.create([4; 16], Sharing::Private).await;
+    let new = new.unwrap();
+    until(600, async || has(&laptop).contains(&new)).await;
 }
 
 /// The list is for the person alone: a stolen device that lets somebody read it, and write in it,

@@ -21,7 +21,7 @@ use crate::agent::{Allowed, Right};
 use crate::index::is_index;
 use crate::make::id_of;
 use crate::refusal;
-use crate::service::{Parts, room};
+use crate::service::Parts;
 use crate::store::record;
 
 /// How much an app may store, unless the person says otherwise.
@@ -184,7 +184,7 @@ impl Parts {
             if self.policy.policies().contains(&p) {
                 self.may(who, &p, Right::Own)?;
             } else {
-                room(&self.carried.lock().await.0, &group_of(&p))?;
+                self.has_room(&group_of(&p)).await?;
                 self.owns(app, &p).await?;
             }
         }
@@ -200,7 +200,7 @@ impl Parts {
             owner: joins.inviter_of(code)?,
             pid: Name::root(),
         };
-        room(&self.carried.lock().await.0, &group_of(&one))?;
+        self.has_room(&group_of(&one)).await?;
         let mut before: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
         before.extend(joins.joined().into_iter().map(|j| j.joined.collection));
         let done = joins.join(code).await;

@@ -519,10 +519,13 @@ TLV ‖ `ndn-data/index/1`)[..16].
   minutes; nobody is asked. Entries of others' never count.
 - **A guest device and a relay** (roles `guest`, `node`) neither follow nor make it: they aren't
   told what the person has.
-- **Bounds.** At most 512 collections are followed or wait, whatever is entered. *Left:* a stolen
-  admin or member device can fill the places that are free with names of its own until it is
-  removed, and learns the names of all the person's collections, which it could open anyway. What
-  was entered of such names stays.
+- **Bounds.** At most 512 collections are followed or wait, whatever is entered. One of which no
+  rules ever came here is no more than a name: it takes a place only while nothing else needs it,
+  and waits once something this device holds, makes or joins does. When no entry of it counts any
+  more, it is kept no longer: so what a stolen device entered after it was lost is gone with its
+  removal. *Left:* until then such a device can fill the free places, so that what the person
+  makes on another device appears here late, and what it entered before it was lost stays. It
+  learns the names of all the person's collections, which it could open anyway.
 - **Removing a device** (§7c) treats the list as any other own collection: what the device
   entered before it was lost is signed anew.
 

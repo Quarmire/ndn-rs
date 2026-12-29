@@ -182,6 +182,8 @@ pub(crate) struct Parts {
     crowd: usize,
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
+    /// Those of them that the person's list named, and nobody here asked for.
+    pub(crate) named: Mutex<BTreeSet<PolicyId>>,
     /// What the agent carries, held while that and the followed collections change.
     pub(crate) carried: tokio::sync::Mutex<(BTreeSet<Name>, BTreeSet<Name>)>,
     /// The prefixes of lists answered for.
@@ -207,6 +209,26 @@ pub(crate) fn room(groups: &BTreeSet<Name>, more: &Name) -> Result<(), Refused> 
     match octets <= FOLLOWED_OCTETS_MAX {
         true => Ok(()),
         false => Err(refusal::too_long()),
+    }
+}
+
+/// [`room`] for `more`, for which as many of `names` leave `groups` as have to: those come to
+/// `gives_way`.
+fn make_room(
+    groups: &mut BTreeSet<Name>,
+    more: &Name,
+    names: &BTreeSet<PolicyId>,
+    gives_way: &mut Vec<PolicyId>,
+) -> Result<(), Refused> {
+    let mut names = names.iter();
+    loop {
+        let Err(full) = room(groups, more) else {
+            return Ok(());
+        };
+        let next = names.find(|p| groups.contains(&group_of(p)));
+        let next = next.ok_or(full)?;
+        groups.remove(&group_of(next));
+        gives_way.push(next.clone());
     }
 }
 
@@ -433,6 +455,7 @@ impl Service {
             splits: watch::Sender::new(Arc::default()),
             feed,
             followed: Mutex::default(),
+            named: Mutex::default(),
             carried: tokio::sync::Mutex::default(),
             serving: Mutex::default(),
             guards: Mutex::default(),
@@ -845,17 +868,24 @@ impl Parts {
 
     /// Follow all of these, asking the agent once; one by one if it carries them all for no
     /// asking again. Those that can't be are kept with the reason; if the links can't name them
-    /// all, another person's before one's own, and the list of all of them last.
+    /// all, first those that are no more than a name, then another person's before one's own, and
+    /// the list of all of them last.
     pub(crate) async fn follow_all(&self, mut all: Vec<PolicyId>) {
-        all.sort_by_key(|p| (!is_index(p), p.owner != self.me.person));
+        let names = self.only_named();
+        all.sort_by_key(|p| (!is_index(p), names.contains(p), p.owner != self.me.person));
         let mut over = BTreeMap::new();
+        let mut gives_way = Vec::new();
         let done = {
             let mut carried = self.carried.lock().await;
             let mut groups = carried.0.clone();
             let mut more = Vec::new();
             for p in &all {
                 let group = group_of(p);
-                match room(&groups, &group) {
+                let has_room = match names.contains(p) {
+                    true => room(&groups, &group),
+                    false => make_room(&mut groups, &group, &names, &mut gives_way),
+                };
+                match has_room {
                     Ok(()) => {
                         groups.insert(group);
                         more.push(p.clone());
@@ -874,7 +904,11 @@ impl Parts {
                 over.insert(p, e);
             }
             let persons = self.and_by_code(persons);
-            self.carry(&mut carried, groups, persons).await
+            let done = self.carry(&mut carried, groups, persons).await;
+            if done.is_ok() {
+                self.give_way(&gives_way).await;
+            }
+            done
         };
         for p in all {
             let done = match (over.remove(&p), &done) {
@@ -916,14 +950,62 @@ impl Parts {
         self.feed.ticks()
     }
 
+    /// Whether one more can be followed, whose group is `more`: those that are no more than a
+    /// name give way to it. `FixLocal` 193.
+    pub(crate) async fn has_room(&self, more: &Name) -> Result<(), Refused> {
+        let mut groups = self.carried.lock().await.0.clone();
+        make_room(&mut groups, more, &self.only_named(), &mut Vec::new())
+    }
+
+    /// The collections known only by the person's list: no rules of theirs ever came here.
+    pub(crate) fn only_named(&self) -> BTreeSet<PolicyId> {
+        let mut names = self.named.lock().clone();
+        if !names.is_empty() {
+            let held = self.policy.policies();
+            held.iter().for_each(|p| _ = names.remove(p));
+        }
+        names
+    }
+
+    /// `these`, whose groups aren't carried any more, wait.
+    async fn give_way(&self, these: &[PolicyId]) {
+        for p in these {
+            self.notices.leave(p).await;
+            let why = Some(refusal::too_many());
+            self.followed.lock().insert(p.clone(), why);
+        }
+    }
+
+    /// Keep those of the names no more that aren't in `entered`: whoever entered them was
+    /// removed, or did so after their device was lost.
+    pub(crate) async fn forget_names(&self, entered: &BTreeSet<PolicyId>) -> Result<(), Refused> {
+        let gone: Vec<PolicyId> = self.only_named().difference(entered).cloned().collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let mut carried = self.carried.lock().await;
+        let (mut groups, persons) = carried.clone();
+        gone.iter().for_each(|p| _ = groups.remove(&group_of(p)));
+        self.carry(&mut carried, groups, persons).await?;
+        for p in &gone {
+            self.notices.leave(p).await;
+            self.followed.lock().remove(p);
+            self.named.lock().remove(p);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {
         if self.stop.is_cancelled() {
             return Err(refusal::ended());
         }
+        // Asked for by itself it is more than a name.
+        self.named.lock().remove(p);
         let mut carried = self.carried.lock().await;
         let mut groups = carried.0.clone();
+        let mut gives_way = Vec::new();
         let group = group_of(p);
-        room(&groups, &group)?;
+        make_room(&mut groups, &group, &self.only_named(), &mut gives_way)?;
         let (persons, mut crowded) = self.gather(std::slice::from_ref(p)).await;
         if let Some(e) = crowded.remove(p) {
             return Err(e);
@@ -932,6 +1014,7 @@ impl Parts {
         if groups.insert(group) || persons != carried.1 {
             self.carry(&mut carried, groups, persons).await?;
         }
+        self.give_way(&gives_way).await;
         self.join_carried(p).await
     }
 

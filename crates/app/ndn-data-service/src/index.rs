@@ -270,6 +270,7 @@ impl Keeping {
             return Ok(());
         }
         let entered = me.entries(index).await?;
+        me.forget_names(&entered).await?;
         me.follow_new(&entered).await;
         self.read = Some((epoch, entered));
         Ok(())
@@ -285,6 +286,7 @@ impl Parts {
         new.sort_by_key(|p| p.owner != self.me.person);
         new.truncate((2 * FOLLOWED_GROUPS_MAX).saturating_sub(kept.len()));
         if !new.is_empty() {
+            self.named.lock().extend(new.iter().cloned());
             self.follow_all(new).await;
         }
     }

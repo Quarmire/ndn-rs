@@ -16,7 +16,7 @@ use ndn_signer::StreamKey;
 use sha2::{Digest, Sha256};
 
 use crate::refusal;
-use crate::service::{Parts, room};
+use crate::service::Parts;
 use crate::store::{self, record};
 
 /// What a private collection's name ends with, behind its root.
@@ -92,7 +92,7 @@ impl Parts {
         if self.policy.policies().contains(&p) {
             self.finish(&p).await?;
         } else {
-            room(&self.carried.lock().await.0, &group_of(&p))?;
+            self.has_room(&group_of(&p)).await?;
             if sharing != Sharing::Public {
                 self.ds.insert(making(&p), Bytes::from_static(&[1]));
                 store::sync(&self.ds).await?;
