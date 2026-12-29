@@ -212,6 +212,10 @@ pub enum ContextSyncOutcome {
     ChangedMeanwhile { held: u64, now: u64 },
     /// The group Data at `name` could not be fetched: why.
     FetchFailed { name: Name, reason: String },
+    /// It doesn't follow from the held version directly, and the versions in
+    /// between weren't followed: a walk led nowhere just before
+    /// ([`Retry::walk_pause`]).
+    WalkLater,
     /// The fetched Content is not a Data named
     /// `/<ns>/32=trust-context/v=<N>`.
     DecodeFailed,
@@ -251,8 +255,18 @@ pub async fn process_update(
     fetcher: &dyn ContextFetcher,
     keyring: &Keyring,
 ) -> Processed {
+    process(update, fetcher, keyring, true).await
+}
+
+/// [`process_update`], following the versions in between only if `may_walk`.
+async fn process(
+    update: &SyncUpdate,
+    fetcher: &dyn ContextFetcher,
+    keyring: &Keyring,
+    may_walk: bool,
+) -> Processed {
     let mut verified = None;
-    let outcome = check_and_adopt(update, fetcher, keyring, &mut verified).await;
+    let outcome = check_and_adopt(update, fetcher, keyring, may_walk, &mut verified).await;
     Processed { outcome, verified }
 }
 
@@ -262,6 +276,7 @@ async fn check_and_adopt(
     update: &SyncUpdate,
     fetcher: &dyn ContextFetcher,
     keyring: &Keyring,
+    may_walk: bool,
     verified: &mut Option<u64>,
 ) -> ContextSyncOutcome {
     let fetch_name = update.name.clone().append_segment(update.high_seq);
@@ -310,6 +325,9 @@ async fn check_and_adopt(
             let first = held.version() + 1;
             if first >= update.high_seq {
                 return ContextSyncOutcome::Refused(refusal);
+            }
+            if !may_walk {
+                return ContextSyncOutcome::WalkLater;
             }
             let offered = data
                 .name
@@ -439,14 +457,21 @@ impl VersionSource for GroupVersions<'_> {
 pub struct Retry {
     pub first: Duration,
     pub max: Duration,
+    /// How long after a walk that led nowhere [`run`] begins no other for a
+    /// member that never served a version passing the continuity rule. Member
+    /// names cost nothing, so each announcement could cost a walk under a new
+    /// one. Meanwhile such an announcement waits as one that couldn't be
+    /// fetched.
+    pub walk_pause: Duration,
 }
 
 impl Default for Retry {
-    /// 1 s, doubling to once a minute.
+    /// 1 s, doubling to once a minute; 15 s between walks that lead nowhere.
     fn default() -> Self {
         Self {
             first: Duration::from_secs(1),
             max: Duration::from_secs(60),
+            walk_pause: Duration::from_secs(15),
         }
     }
 }
@@ -510,6 +535,8 @@ pub async fn run(
     // then, so the set grows no faster than the namespace root makes
     // versions.
     let mut proven: HashSet<Name> = HashSet::new();
+    // When the last walk for another one led nowhere.
+    let mut astray: Option<Instant> = None;
     loop {
         let due = pending.values().map(|p| p.at).min();
         let (update, tries, delay) = tokio::select! {
@@ -542,7 +569,12 @@ pub async fn run(
                 (again.update, again.tries, again.delay.saturating_mul(2).min(retry.max))
             }
         };
-        let obtained = obtain(&update, &namespace, fetcher.as_ref(), &keyring).await;
+        let known = proven.contains(&update.name);
+        let may_walk = known || astray.is_none_or(|at| at.elapsed() >= retry.walk_pause);
+        let obtained = obtain(&update, &namespace, fetcher.as_ref(), &keyring, may_walk).await;
+        if obtained.astray && !known {
+            astray = Some(Instant::now());
+        }
         if let Some(version) = obtained.verified {
             verified(&VerifiedVersion {
                 version,
@@ -619,6 +651,8 @@ struct Obtained {
     /// The announced version itself passed the continuity rule (adopted, or
     /// checked while another adoption replaced the held version).
     proven: bool,
+    /// A walk to it stopped.
+    astray: bool,
 }
 
 /// Obtain the version `update` announces, unless the held version of
@@ -629,6 +663,7 @@ async fn obtain(
     namespace: &Name,
     fetcher: &dyn ContextFetcher,
     keyring: &Keyring,
+    may_walk: bool,
 ) -> Obtained {
     match keyring.version_of(namespace) {
         Some(held) if held < update.high_seq => {}
@@ -641,10 +676,15 @@ async fn obtain(
                 result: Ok(None),
                 verified: None,
                 proven: false,
+                astray: false,
             };
         }
     }
-    let Processed { outcome, verified } = process_update(update, fetcher, keyring).await;
+    let Processed { outcome, verified } = process(update, fetcher, keyring, may_walk).await;
+    let astray = matches!(
+        outcome,
+        ContextSyncOutcome::Refused(UpdateRefusal::CatchUp { .. })
+    );
     let proven = matches!(
         outcome,
         ContextSyncOutcome::Adopted(_) | ContextSyncOutcome::ChangedMeanwhile { .. }
@@ -694,6 +734,11 @@ async fn obtain(
         ContextSyncOutcome::FetchFailed { name, reason } => {
             Err(format!("{name} could not be fetched: {reason}"))
         }
+        ContextSyncOutcome::WalkLater => Err(format!(
+            "v{} doesn't follow from the held version directly, and another walk led nowhere \
+             just before",
+            update.high_seq
+        )),
         ContextSyncOutcome::ChangedMeanwhile { held, now } => Err(format!(
             "another update replaced the held version v{held} by v{now} while it was checked"
         )),
@@ -709,6 +754,7 @@ async fn obtain(
         result,
         verified,
         proven,
+        astray,
     }
 }
 
@@ -1198,6 +1244,7 @@ mod tests {
     const QUICK: Retry = Retry {
         first: std::time::Duration::from_millis(20),
         max: std::time::Duration::from_millis(80),
+        walk_pause: std::time::Duration::ZERO,
     };
 
     /// The versions [`run`] handed to `verified`, in order.
@@ -1216,6 +1263,16 @@ mod tests {
         kept: &Arc<std::sync::atomic::AtomicUsize>,
         cancel: &CancellationToken,
     ) -> (tokio::sync::mpsc::Sender<SyncUpdate>, Verified) {
+        subscribe_with(keyring, fetcher, kept, QUICK, cancel)
+    }
+
+    fn subscribe_with(
+        keyring: &Arc<Keyring>,
+        fetcher: &Arc<Flaky>,
+        kept: &Arc<std::sync::atomic::AtomicUsize>,
+        retry: Retry,
+        cancel: &CancellationToken,
+    ) -> (tokio::sync::mpsc::Sender<SyncUpdate>, Verified) {
         let (updates, rx) = tokio::sync::mpsc::channel(8);
         let (publish, _) = tokio::sync::mpsc::channel(1);
         let handle = SyncHandle::new(rx, publish, CancellationToken::new());
@@ -1232,7 +1289,7 @@ mod tests {
             move |v| {
                 let _ = record.send(v.clone());
             },
-            QUICK,
+            retry,
             cancel.clone(),
         ));
         (updates, verified)
@@ -1443,6 +1500,43 @@ mod tests {
             2,
             "nothing adopted from a stopped walk"
         );
+        cancel.cancel();
+    }
+
+    /// A walk that led nowhere holds back those for other members that never served a version,
+    /// whatever names they come under; one that did is followed all the same.
+    #[tokio::test]
+    async fn members_nobody_knows_cost_one_walk_together() {
+        let root = Root::new();
+        let keyring = Arc::new(node_holding(&root));
+        let fetcher = Flaky::new(0);
+        fetcher.serve("device-b", 2, &root.version(2, &[]));
+        fetcher.serve("device-b", 4, &Root::new().version(4, &[]));
+        for i in 0..5 {
+            fetcher.serve(&format!("forger-{i}"), 50, &Root::new().version(50, &[]));
+        }
+        let cancel = CancellationToken::new();
+        let pausing = Retry {
+            walk_pause: Duration::from_secs(60),
+            ..QUICK
+        };
+        let kept = Arc::default();
+        let (updates, _) = subscribe_with(&keyring, &fetcher, &kept, pausing, &cancel);
+        updates.send(update_from("device-b", 2, 2)).await.unwrap();
+        until("v2 was not adopted", || held_version(&keyring) == 2).await;
+        for i in 0..5 {
+            let forger = update_from(&format!("forger-{i}"), 1, 50);
+            updates.send(forger).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let walked = |m: &str, seq| fetcher.fetches(&member(m).append_segment(seq));
+        let walks: usize = (0..5).map(|i| walked(&format!("forger-{i}"), 3)).sum();
+        assert_eq!(walks, 1);
+        updates.send(update_from("device-b", 3, 4)).await.unwrap();
+        until("the known member's was not followed", || {
+            walked("device-b", 3) == 1
+        })
+        .await;
         cancel.cancel();
     }
 
