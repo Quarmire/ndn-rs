@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ndn_access::{KeyAnswer, Opening, REFRESH, Reader, lid_of};
+use ndn_data_client::Split;
 use ndn_object::Oid;
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::PolicyId;
@@ -30,16 +31,6 @@ const AGAIN_MAX: Duration = Duration::from_secs(24 * 3_600);
 /// How long after a list could not be made it is tried again: at first, and at most.
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
-
-/// A collection whose lists, made apart, don't name the same people. Nobody can write in it
-/// until one says who is in, with [`Service::settle`](crate::Service::settle).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Split {
-    /// Whom every list names.
-    pub everywhere: Vec<Name>,
-    /// Whom only some name.
-    pub apart: Vec<Name>,
-}
 
 /// Whom the current lists of a collection name; nobody who was let go.
 struct Lists {

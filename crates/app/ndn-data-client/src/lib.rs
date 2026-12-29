@@ -8,7 +8,9 @@ mod remote;
 #[cfg(test)]
 mod tests;
 mod tied;
+mod types;
 pub mod wire;
 
 pub use queue::Queue;
 pub use remote::RemoteCore;
+pub use types::{Alert, KeepSyncing, LetGo, Lost, Members, News, Sharing, Split, What};

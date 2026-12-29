@@ -40,7 +40,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::service::Surroundings;
 use crate::values::Disk as Room;
-use crate::{Agent, App, Event, Me, Service, Serving};
+use crate::{Agent, Allowed, App, Event, Me, Right, Service, Serving};
 
 thread_local! {
     /// The clock of marks and policies (ms). Every case runs in a thread of its own.
@@ -316,7 +316,12 @@ pub(crate) struct TestAgent {
     /// How many commands it took.
     pub(crate) commands: AtomicU64,
     /// The programs it gave a pass.
-    pub(crate) passes: Mutex<BTreeMap<[u8; 16], u32>>,
+    pub(crate) passes: Mutex<BTreeMap<[u8; 16], App>>,
+    /// What each app in a sandbox is allowed, how many collections one may own, and what they
+    /// would like.
+    pub(crate) allowed: Mutex<BTreeMap<String, Allowed>>,
+    pub(crate) owns_most: AtomicU64,
+    pub(crate) wishes: Mutex<Vec<(String, Name, Right)>>,
     /// Ends the connections of the program that has the role.
     faces: Mutex<CancellationToken>,
     _dir: tempfile::TempDir,
@@ -331,6 +336,21 @@ impl TestAgent {
 
     pub(crate) fn key_name(&self) -> Name {
         self.me.key.clone()
+    }
+
+    /// The person changes what `app` is allowed.
+    pub(crate) async fn allow(&self, app: &str, change: impl FnOnce(&mut Allowed)) {
+        let allowed = {
+            let mut all = self.allowed.lock();
+            let of = all.entry(app.to_owned()).or_default();
+            change(of);
+            of.clone()
+        };
+        let role = self.events.lock().clone();
+        if let Some(role) = role {
+            let app = app.to_owned();
+            role.send(Event::Allowed { app, allowed }).await.unwrap();
+        }
     }
 }
 
@@ -355,11 +375,27 @@ impl Agent for TestAgent {
         self.me.clone()
     }
     fn who<'a>(&'a self, pass: &'a [u8; 16]) -> BoxFuture<'a, Result<App, Refused>> {
-        let pid = self.passes.lock().remove(pass);
+        let app = self.passes.lock().remove(pass);
+        Box::pin(async move { app.ok_or_else(|| no(9, "no such pass")) })
+    }
+    fn made<'a>(&'a self, app: &'a str, name: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
-            let pid = pid.ok_or_else(|| no(9, "no such pass"))?;
-            Ok(App { pid })
+            let owned = {
+                let all = self.allowed.lock();
+                let of = all.get(app).into_iter().flat_map(|a| &a.rights);
+                of.filter(|(r, _)| *r == Right::Own).count() as u64
+            };
+            if owned >= self.owns_most.load(Ordering::SeqCst) {
+                return Err(unfit("it owns as many as it may"));
+            }
+            let own = |a: &mut Allowed| a.rights.push((Right::Own, name.clone()));
+            self.allow(app, own).await;
+            Ok(())
         })
+    }
+    fn asked(&self, app: &str, name: &Name, right: Right) {
+        let wish = (app.to_owned(), name.clone(), right);
+        self.wishes.lock().push(wish);
     }
     fn signer(&self) -> Arc<dyn PacketSigner> {
         let signer = LocalSigner::new(Arc::new(self.key.signer()));
@@ -384,6 +420,7 @@ impl Agent for TestAgent {
             *role = Some(tx);
             Ok(Serving {
                 marks: self.marks.lock().clone(),
+                allowed: self.allowed.lock().clone().into_iter().collect(),
                 events,
             })
         })
@@ -700,6 +737,9 @@ impl World {
             opened: AtomicU64::new(0),
             commands: AtomicU64::new(0),
             passes: Mutex::default(),
+            allowed: Mutex::default(),
+            owns_most: AtomicU64::new(100),
+            wishes: Mutex::default(),
             faces: Mutex::default(),
             key,
             _dir: dir,

@@ -4,6 +4,7 @@
 
 mod agent;
 mod alerts;
+mod apps;
 mod contexts;
 mod duties;
 mod feed;
@@ -24,9 +25,7 @@ mod tests;
 mod values;
 mod write;
 
-pub use agent::{Agent, App, Event, KeptOfKey, LostKey, Me, Ready, Serving};
-pub use alerts::{Alert, What};
-pub use duties::Split;
+pub use agent::{Agent, Allowed, App, AppId, Event, KeptOfKey, LostKey, Me, Ready, Right, Serving};
 pub use feed::{Changes, FeedCore};
-pub use make::{LetGo, Lost, Members, Sharing};
+pub use ndn_data_client::{Alert, LetGo, Lost, Members, Sharing, Split, What};
 pub use service::{Collection, Config, Ended, Service};

@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use ndn_data_client::{Alert, What};
 use ndn_notice::NoticeAlert;
 use ndn_packet::Name;
 use ndn_policy::{PolicyAlert, Signer};
@@ -13,30 +14,6 @@ use crate::agent::Me;
 
 /// The alerts kept for whoever asks later.
 const KEPT: usize = 64;
-
-/// What happened.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum What {
-    /// This device was put back from a backup.
-    Restored,
-    /// Somebody signs as this other device of the person's, or it was put back from a backup.
-    Copied { device: Name },
-    /// Somebody else's device signed what no honest device signs.
-    Odd,
-    /// A device of the person's was removed, and something it wrote is lost.
-    Lost { key: Name },
-    /// The disk has little room, and nothing long is fetched before somebody reads it. It is
-    /// told no more once there is room.
-    DiskLow,
-}
-
-/// Something a person should hear of.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Alert {
-    pub what: What,
-    /// What was found and what to do.
-    pub why: String,
-}
 
 /// The alerts told so far.
 pub(crate) struct Alerts {

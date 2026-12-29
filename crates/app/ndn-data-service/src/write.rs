@@ -20,6 +20,8 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::agent::Right;
+use crate::apps::Caller;
 use crate::places::Place;
 use crate::refusal;
 use crate::service::Parts;
@@ -29,9 +31,11 @@ use crate::store::record;
 const PATH_MAX: usize = 255;
 /// How long what a sealed value needs may take to come.
 const NEEDS_WITHIN: Duration = Duration::from_secs(10);
-/// How long it is remembered what a `put` was about to write, and of how many.
+/// How long it is remembered what a `put` was about to write, of how many, and of how many of
+/// one app in a sandbox.
 const ASKED_AGAIN_MS: u64 = 600_000;
 const REMEMBERED: usize = 4_096;
+const REMEMBERED_OF_ONE: usize = 512;
 /// The versions of one `put_many`.
 const BATCH: usize = 64;
 
@@ -73,9 +77,28 @@ impl Intent {
     }
 }
 
-/// `/localhost/ndn-data/put/<id>`.
-fn intent_at(id: &[u8; 16]) -> Name {
-    record("put").append(id)
+/// A write asked for: by whom, and the 16 octets that tell it from every other of theirs.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    pub(crate) who: &'a Caller,
+    pub(crate) id: &'a [u8; 16],
+}
+
+impl Asked<'_> {
+    /// `/localhost/ndn-data/put/<id>`, or `…/<id>/<app>`: nobody's writes are another's.
+    fn at(&self) -> Name {
+        let at = record("put").append(self.id);
+        match self.who {
+            Caller::Person => at,
+            Caller::App(app) => at.append(app.as_bytes()),
+        }
+    }
+}
+
+/// Of which app the write remembered at `at` is.
+fn app_of(at: &Name) -> Option<&[u8]> {
+    let below = at.components().get(record("put").len() + 1);
+    below.map(|app| &app.value[..])
 }
 
 /// The `put`s remembered, oldest first.
@@ -94,12 +117,22 @@ impl Intents {
         Intents(Mutex::new(all.into()))
     }
 
-    /// Remember `intent` under `id`, and forget what is too old or too much.
-    fn keep(&self, ds: &Arc<dyn DataStore>, id: &[u8; 16], intent: &Intent) {
-        let at = intent_at(id);
+    /// Remember `intent` of the write `asked`, and forget what is too old or too much: of an app
+    /// in a sandbox its own first.
+    fn keep(&self, ds: &Arc<dyn DataStore>, asked: Asked<'_>, intent: &Intent) {
+        let at = asked.at();
         ds.insert(at.clone(), intent.encode());
         let mut all = self.0.lock();
         all.retain(|(_, other)| *other != at);
+        if let Some(app) = app_of(&at) {
+            let of_it = |other: &Name| app_of(other) == Some(app);
+            if all.iter().filter(|(_, other)| of_it(other)).count() >= REMEMBERED_OF_ONE
+                && let Some(oldest) = all.iter().position(|(_, other)| of_it(other))
+                && let Some((_, old)) = all.remove(oldest)
+            {
+                ds.remove(&old);
+            }
+        }
         all.push_back((intent.at_ms, at));
         while let Some((since, _)) = all.front()
             && (all.len() > REMEMBERED || intent.at_ms.saturating_sub(*since) > ASKED_AGAIN_MS)
@@ -170,11 +203,12 @@ fn standing(there: &[Object]) -> Vec<&Object> {
 }
 
 impl Parts {
-    /// Write `value` at `path` of `p` over what stands there; an empty one removes it. `id` tells
-    /// this write from every other; `again`: it was asked for before and nobody heard the answer.
-    /// The version, durable by then; `None` when there was nothing to remove.
+    /// Write `value` at `path` of `p` over what stands there, for `who`; an empty one removes it.
+    /// `id` tells this write from every other; `again`: it was asked for before and nobody heard
+    /// the answer. The version, durable by then; `None` when there was nothing to remove.
     pub(crate) async fn put(
         &self,
+        who: &Caller,
         p: &PolicyId,
         path: &Name,
         value: &Bytes,
@@ -193,15 +227,17 @@ impl Parts {
         if value.len() as u64 > VALUE_MAX {
             return Err(refusal::too_large(value.len()));
         }
+        self.may(who, p, Right::Write)?;
+        let asked = Asked { who, id };
         let place = self.places.of(p);
         let written = {
             let _turn = place.turn.lock().await;
             match again {
-                true => match self.written(p, id, value).await? {
+                true => match self.written(p, asked, value).await? {
                     Some(v) => Some(v),
-                    None => self.write(p, &place, path, value, id).await?,
+                    None => self.write(p, &place, path, value, asked).await?,
                 },
-                false => self.write(p, &place, path, value, id).await?,
+                false => self.write(p, &place, path, value, asked).await?,
             }
         };
         if written.is_some() {
@@ -210,15 +246,15 @@ impl Parts {
         Ok(written)
     }
 
-    /// The version that the `put` of this `id` made, if it came so far. `RetryLater` 196 when
-    /// nothing is known of it.
+    /// The version that the `put` `asked` made, if it came so far. `RetryLater` 196 when nothing
+    /// is known of it.
     async fn written(
         &self,
         p: &PolicyId,
-        id: &[u8; 16],
+        asked: Asked<'_>,
         value: &Bytes,
     ) -> Result<Option<VersionName>, Refused> {
-        let kept = self.ds.get(&intent_at(id));
+        let kept = self.ds.get(&asked.at());
         let intent = kept.and_then(|kept| Intent::decode(kept).ok());
         let intent = intent.ok_or_else(refusal::not_known_if_saved)?;
         if intent.digest != digest(value) {
@@ -255,13 +291,13 @@ impl Parts {
         place: &Place,
         path: &Name,
         value: &Bytes,
-        id: &[u8; 16],
+        asked: Asked<'_>,
     ) -> Result<Option<VersionName>, Refused> {
         let until = Instant::now() + NEEDS_WITHIN;
         let mut ticks = self.ticks();
         loop {
             ticks.borrow_and_update();
-            let why = match self.try_write(p, place, path, value, id).await {
+            let why = match self.try_write(p, place, path, value, asked).await {
                 Ok(written) => return Ok(written),
                 Err(Not::Moved) => continue,
                 Err(Not::Refused(e)) => return Err(e),
@@ -280,8 +316,10 @@ impl Parts {
         place: &Place,
         path: &Name,
         value: &Bytes,
-        id: &[u8; 16],
+        asked: Asked<'_>,
     ) -> Result<Option<VersionName>, Not> {
+        self.may(asked.who, p, Right::Write)?;
+        self.may_store(asked.who, value.len())?;
         let (head, heads) = self.may_write(p).await?;
         let sealed = self.policy.acl_of(&head).is_some();
         let there = self.places.at(p, path).await?;
@@ -346,9 +384,17 @@ impl Parts {
             digest: digest(value),
             at_ms: (self.clock)(),
         };
-        self.intents.keep(&self.ds, id, &intent);
-        let made = self.sign_all(p, drafts).await?;
-        Ok(made.into_iter().next())
+        // So may what the person allows an app.
+        self.may(asked.who, p, Right::Write)?;
+        self.count(asked.who, value.len())?;
+        self.intents.keep(&self.ds, asked, &intent);
+        match self.sign_all(p, drafts).await {
+            Ok(made) => Ok(made.into_iter().next()),
+            Err(e) => {
+                self.uncount(asked.who, value.len());
+                Err(e.into())
+            }
+        }
     }
 
     /// Sign and store `drafts`, versions of `p`. They count here at once.

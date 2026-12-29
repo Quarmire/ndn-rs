@@ -10,6 +10,7 @@ use bytes::Bytes;
 use ndn_access::{Access, LocalOpener, PersonKeys, ValidatorPersonKeys};
 use ndn_app::{Node, ServeGuard};
 use ndn_channel::{Kept, LocalCore};
+use ndn_data_client::{Alert, LetGo, Lost, Members, Sharing, Split};
 use ndn_join::{Code, CodeEntry, Joined, JoinedEntry, Joins, Offer};
 use ndn_notice::{Contexts, Notices, group_of};
 use ndn_object::{HeldAsk, LocalLedger, Net, Objects, Store, VersionName, held_ask};
@@ -29,13 +30,14 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::agent::{Agent, Event, Me};
-use crate::alerts::{Alert, Alerts};
+use crate::alerts::Alerts;
+use crate::apps::{Apps, Caller};
 use crate::contexts::Persons;
-use crate::duties::{Split, Splits};
+use crate::duties::Splits;
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
 use crate::keys::AgentKeys;
-use crate::make::{LetGo, Lost, Members, Sharing, is_private};
+use crate::make::is_private;
 use crate::peer::Peer;
 use crate::places::Places;
 use crate::refusal;
@@ -131,6 +133,7 @@ pub(crate) struct Parts {
     pub(crate) alerts: Alerts,
     pub(crate) disk: Disk,
     pub(crate) budgets: Budgets,
+    pub(crate) apps: Apps,
     /// How often this device got another certificate.
     pub(crate) renewals: AtomicU64,
     pub(crate) places: Places,
@@ -365,6 +368,7 @@ impl Service {
             disk: of.disk,
             crowd: of.crowd,
             budgets: Budgets::new(of.room),
+            apps: Apps::new(serving.allowed),
             renewals: AtomicU64::new(0),
             me,
             agent,
@@ -425,7 +429,7 @@ impl Service {
     /// there. Asked again with the same root it is the same one. Durable by then. `FixLocal`
     /// 193, before anything is signed, when this device's links can't name one more.
     pub async fn create(&self, root: [u8; 16], sharing: Sharing) -> Result<PolicyId, Refused> {
-        self.parts.create(root, sharing).await
+        self.parts.create_for(&Caller::Person, root, sharing).await
     }
 
     /// Who `p` is for.
@@ -454,7 +458,8 @@ impl Service {
         id: &[u8; 16],
         again: bool,
     ) -> Result<Option<VersionName>, Refused> {
-        self.parts.put(p, path, value, id, again).await
+        let who = &Caller::Person;
+        self.parts.put(who, p, path, value, id, again).await
     }
 
     /// What stands at `path` of `p`, fetched from the others if it isn't here; `None` for
@@ -494,14 +499,7 @@ impl Service {
     /// Join by the code another person gave, as [`Joins::join`] does. `FixLocal` 193, before
     /// anybody is asked, when this device's links can't name one collection more.
     pub async fn join(&self, code: &str) -> Result<Joined, Refused> {
-        let joins = self.parts.joins()?;
-        // Which collection it is only the answer says; the groups of one owner are of one length.
-        let one = PolicyId {
-            owner: joins.inviter_of(code)?,
-            pid: Name::root(),
-        };
-        room(&self.parts.carried.lock().await.0, &group_of(&one))?;
-        joins.join(code).await
+        self.parts.join_for(&Caller::Person, code).await
     }
 
     /// The codes of this device whose holders are still told of them.
@@ -673,7 +671,7 @@ impl Parts {
         }
     }
 
-    fn joins(&self) -> Result<&Arc<Joins>, Refused> {
+    pub(crate) fn joins(&self) -> Result<&Arc<Joins>, Refused> {
         let running = !self.stop.is_cancelled();
         (self.joins.get())
             .filter(|_| running)
@@ -886,6 +884,11 @@ impl Parts {
         Ok(())
     }
 
+    /// The collections kept here, also those that wait.
+    pub(crate) fn kept(&self) -> Vec<PolicyId> {
+        self.followed.lock().keys().cloned().collect()
+    }
+
     /// The collections whose changes come and go.
     pub(crate) fn followed(&self) -> Vec<PolicyId> {
         let followed = self.followed.lock();
@@ -1000,6 +1003,12 @@ impl Parts {
                 Some(Event::Marks(now)) => {
                     me.suspected.lock().said = now;
                     me.mark_all()
+                }
+                Some(Event::Allowed { app, allowed }) => {
+                    me.apps.told(app, allowed);
+                    // What waits to be written looks again whether it may.
+                    me.feed.turn();
+                    Ok(())
                 }
                 Some(Event::Revoking {
                     lost,

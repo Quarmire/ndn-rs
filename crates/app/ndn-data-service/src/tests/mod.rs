@@ -1,5 +1,6 @@
 //! The cases of `docs/specs/data-service.md`.
 
+mod apps;
 mod duties;
 mod remote;
 mod revoke;

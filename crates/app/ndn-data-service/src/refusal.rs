@@ -152,6 +152,56 @@ pub(crate) fn owner_only() -> Refused {
     of(NextStep::AskOwner, 194, why.into())
 }
 
+/// `AskOwner` 192: the person didn't allow it. The same words for a collection that isn't there.
+pub(crate) fn not_allowed() -> Refused {
+    let why = "you have not allowed this app to do that in this collection, or there is no such \
+               collection; allow it in Identity under Apps, then try again";
+    of(NextStep::AskOwner, 192, why.into())
+}
+
+/// `AskOwner` 193: an app stored as much as it may.
+pub(crate) fn stored_enough(app: &str, most: u64) -> Refused {
+    let may = match most / 1_000_000_000 {
+        0 => format!("{} MB", most / 1_000_000),
+        gb => format!("{gb} GB"),
+    };
+    let why = format!(
+        "this app has stored the {may} it may; to allow more: ndn-agent allow {app} storage {}GB",
+        (most / 1_000_000_000 * 2).max(5)
+    );
+    of(NextStep::AskOwner, 193, why)
+}
+
+/// `AskOwner` 195: what only a program with the person's login may ask.
+pub(crate) fn not_from_a_sandbox() -> Refused {
+    let why = "only a program that runs with your login may ask for this, and this app runs in a \
+               sandbox; do it in Identity";
+    of(NextStep::AskOwner, 195, why.into())
+}
+
+/// `FixLocal` 196: the disk is too full for what an app would store.
+pub(crate) fn disk_full(free: Option<u64>) -> Refused {
+    let left = match free {
+        Some(free) => format!("the disk has only {} MiB left", free >> 20),
+        None => "the disk does not say how much room is left".into(),
+    };
+    let why = format!("{left}, too little for what this app would store; make room on the disk");
+    of(NextStep::FixLocal, 196, why)
+}
+
+/// `FixRequest` 200: a root no program may use.
+pub(crate) fn kept_root() -> Refused {
+    let why = "this root is kept for the list of your collections; draw another one";
+    of(NextStep::FixRequest, 200, why.into())
+}
+
+/// `RetryLater` 192: the agent doesn't say that an app owns something.
+pub(crate) fn right_not_told() -> Refused {
+    let why = "your agent did not say in time that this app may use the collection; try again, \
+               and restart the agent if this stays so";
+    of(NextStep::RetryLater, 192, why.into())
+}
+
 /// `RetryLater` 192: the agent doesn't say who a program is.
 pub(crate) fn agent_silent() -> Refused {
     let why = "your agent did not say in time which program this is; try again, and restart the \

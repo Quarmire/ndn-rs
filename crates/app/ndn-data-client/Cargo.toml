@@ -13,6 +13,7 @@ classification = "spec"
 ndn-channel  = { path = "../ndn-channel" }
 ndn-policy   = { path = "../ndn-policy" }
 ndn-object   = { path = "../ndn-object" }
+ndn-join     = { path = "../ndn-join" }
 ndn-signer   = { path = "../../security/ndn-signer" }
 ndn-refusal  = { path = "../../core/ndn-refusal" }
 ndn-app      = { workspace = true }
@@ -21,6 +22,8 @@ ndn-tlv      = { workspace = true, features = ["std"] }
 ndn-transport = { workspace = true }
 async-trait  = { workspace = true }
 bytes        = { workspace = true, features = ["std"] }
+futures      = { workspace = true }
+getrandom    = { workspace = true }
 parking_lot  = { workspace = true }
 tokio        = { workspace = true, features = ["sync", "macros", "time", "rt", "io-util"] }
 tokio-util   = { workspace = true }

@@ -40,7 +40,7 @@ pub(crate) struct Disk {
 
 impl Disk {
     /// Whether `more` octets leave enough free; else how many are free.
-    fn room(&self, more: u64) -> Result<(), Option<u64>> {
+    pub(crate) fn room(&self, more: u64) -> Result<(), Option<u64>> {
         let (free, all) = (self.measure)().map_err(|e| {
             tracing::warn!(%e, "how much of the disk is free cannot be told");
             None

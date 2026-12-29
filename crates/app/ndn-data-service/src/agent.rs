@@ -31,6 +31,8 @@ pub struct Me {
 pub struct Serving {
     /// Every key the person marked as suspected, and since when (ms).
     pub marks: Vec<(Name, u64)>,
+    /// What each app in a sandbox is allowed, by its id.
+    pub allowed: Vec<(String, Allowed)>,
     /// What changes from now on. Its end is the agent's.
     pub events: mpsc::Receiver<Event>,
 }
@@ -40,6 +42,8 @@ pub struct Serving {
 pub enum Event {
     /// Every key marked as suspected now, and since when (ms).
     Marks(Vec<(Name, u64)>),
+    /// All that the app `app` in a sandbox is allowed now.
+    Allowed { app: String, allowed: Allowed },
     /// This device's certificate was renewed: [`Agent::chain`] gives the new one.
     Chain,
     /// Where other devices reach this one now: told first of all, and whenever it changes.
@@ -103,11 +107,41 @@ pub struct Ready {
     pub told: Vec<String>,
 }
 
-/// A program of the person on this device that may use the collections.
+/// What an app in a sandbox may do in a collection; each gives what those before it do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Right {
+    /// Read what is kept and hear what is live.
+    Read,
+    /// Save and send too.
+    Write,
+    /// Say who is in it too.
+    Own,
+}
+
+/// What the person allowed an app in a sandbox; the default: nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Allowed {
+    /// By name. Here a name counts for the collection of exactly that name.
+    pub rights: Vec<(Right, Name)>,
+    /// How many octets it may store in all, if the person said so; else 2 GB.
+    pub stores: Option<u64>,
+}
+
+/// Which app it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppId {
+    /// A program that runs with the person's login: it may do everything here.
+    Regular,
+    /// An app in a sandbox: a Flatpak's id, or `android:<package>`.
+    Restricted(String),
+}
+
+/// A program of the person on this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     /// The process the pass was given to.
     pub pid: u32,
+    pub id: AppId,
 }
 
 /// The person's agent.
@@ -115,8 +149,15 @@ pub trait Agent: Send + Sync {
     fn me(&self) -> Me;
 
     /// Which program the agent gave `pass`, once. Refused for a pass it didn't give or that was
-    /// used, and for a program that may not use everything the person keeps.
+    /// used.
     fn who<'a>(&'a self, pass: &'a [u8; 16]) -> BoxFuture<'a, Result<App, Refused>>;
+
+    /// `app` owns the collection `name` from now on, and [`Event::Allowed`] says so. Refused when
+    /// it owns as many as it may. Yes also when it owns it already.
+    fn made<'a>(&'a self, app: &'a str, name: &'a Name) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// `app` would like `right` in the collection `name`: for the person to decide.
+    fn asked(&self, app: &str, name: &Name, right: Right);
 
     /// Signs as this device.
     fn signer(&self) -> Arc<dyn PacketSigner>;

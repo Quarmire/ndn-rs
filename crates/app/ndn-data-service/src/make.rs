@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use ndn_access::Reader;
+use ndn_data_client::{LetGo, Lost, Members, Sharing};
 use ndn_notice::group_of;
 use ndn_object::{ObjectRoot, Oid};
 use ndn_packet::{Name, NameComponent};
@@ -17,52 +18,28 @@ use crate::refusal;
 use crate::service::{Parts, room};
 use crate::store::{self, record};
 
-/// Who a collection is for. Its name says when it is private, and its rules whether anybody may
-/// read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sharing {
-    /// This person alone, for good.
-    Private,
-    /// Whom the person lets in.
-    Shared,
-    /// Everybody reads.
-    Public,
-}
-
-/// Who is in a collection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Members {
-    pub owner: Name,
-    /// The owner among them.
-    pub writers: Vec<Name>,
-    /// Who only reads; nobody is named where everybody may.
-    pub readers: Vec<Name>,
-    /// Whether every list names the same people; else a person has to settle it.
-    pub settled: bool,
-    /// The version of the rules that says so, for [`Service::let_go`](crate::Service::let_go).
-    pub version: Name,
-}
-
-/// What is lost to everybody when somebody is let go, as it was shown: the very same is agreed
-/// to by giving this back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Lost(pub [u8; 32]);
-
-/// What came of letting somebody go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LetGo {
-    /// They are in it no more.
-    Done,
-    /// They still are: so many things they wrote would be lost, and are to be agreed to first.
-    WouldLose { lost: Lost, count: u32 },
-}
-
 /// What a private collection's name ends with, behind its root.
 const PRIVATE: &[u8] = b"private";
 
 pub(crate) fn is_private(p: &PolicyId) -> bool {
     let below = p.pid.components().get(1..).and_then(<[_]>::last);
     below.is_some_and(|c| c.value[..] == *PRIVATE)
+}
+
+/// What the collection of `owner`'s with this root is called.
+pub(crate) fn id_of(owner: &Name, root: [u8; 16], sharing: Sharing) -> PolicyId {
+    let pid = oid_of(root, sharing).pid();
+    let owner = owner.clone();
+    PolicyId { owner, pid }
+}
+
+fn oid_of(root: [u8; 16], sharing: Sharing) -> Oid {
+    let private = sharing == Sharing::Private;
+    let readable = private.then(|| NameComponent::generic(Bytes::from_static(PRIVATE)));
+    Oid {
+        root: ObjectRoot(root),
+        readable: readable.into_iter().collect(),
+    }
 }
 
 /// `/localhost/ndn-data/making/<pid>`: this collection lacks its list still.
@@ -109,16 +86,7 @@ impl Parts {
         root: [u8; 16],
         sharing: Sharing,
     ) -> Result<PolicyId, Refused> {
-        let private = sharing == Sharing::Private;
-        let readable = private.then(|| NameComponent::generic(Bytes::from_static(PRIVATE)));
-        let oid = Oid {
-            root: ObjectRoot(root),
-            readable: readable.into_iter().collect(),
-        };
-        let p = PolicyId {
-            owner: self.me.person.clone(),
-            pid: oid.pid(),
-        };
+        let p = id_of(&self.me.person, root, sharing);
         let _one = self.making.lock().await;
         if self.policy.policies().contains(&p) {
             self.finish(&p).await?;
@@ -133,7 +101,9 @@ impl Parts {
                 scope: vec![Name::root()],
                 ..PolicyBody::default()
             };
-            self.policy.create(&claim, oid, body).await?;
+            self.policy
+                .create(&claim, oid_of(root, sharing), body)
+                .await?;
             self.finish(&p).await?;
         }
         if !self.is_followed(&p) {

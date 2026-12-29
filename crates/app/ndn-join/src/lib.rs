@@ -437,6 +437,12 @@ impl Joins {
         self.inner.inviter_of(code)
     }
 
+    /// The collection this device was let into by `code`, also when it can't be used yet. Refused
+    /// is a code that doesn't read.
+    pub fn joined_by(&self, code: &str) -> Result<Option<PolicyId>, Refused> {
+        self.inner.joined_by(code)
+    }
+
     /// The collections this device was let into: what to follow again after a restart, and what
     /// each still lacks.
     pub fn joined(&self) -> Vec<JoinedEntry> {

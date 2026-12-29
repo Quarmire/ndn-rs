@@ -19,7 +19,7 @@ use tokio::net::UnixStream;
 use super::world::{Dev, World, clock, oid, until};
 use super::{heads, is};
 use crate::peer::Peer;
-use crate::{Agent as _, Event};
+use crate::{Agent as _, App, AppId, Event};
 
 const MIB: usize = 1 << 20;
 const EVERYBODY: &[&str] = &["alice", "bob", "carol"];
@@ -28,7 +28,9 @@ const EVERYBODY: &[&str] = &["alice", "bob", "carol"];
 fn pass(d: &Dev, pid: u32) -> [u8; 16] {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let pass = [LAST.fetch_add(1, Ordering::SeqCst); 16];
-    d.kept.agent().passes.lock().insert(pass, pid);
+    let id = AppId::Regular;
+    let app = App { pid, id };
+    d.kept.agent().passes.lock().insert(pass, app);
     pass
 }
 

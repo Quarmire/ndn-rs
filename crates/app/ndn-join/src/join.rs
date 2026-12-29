@@ -173,6 +173,14 @@ impl Inner {
         ))
     }
 
+    pub(crate) fn joined_by(&self, text: &str) -> Result<Option<PolicyId>, Refused> {
+        let code = self.read(text)?;
+        let keys = CodeKeys::new(&code.0.secret, &code.0.device);
+        let joined = self.joined.lock();
+        let of = joined.values().find(|j| j.rec.token == keys.token);
+        Ok(of.map(|j| j.rec.collection.clone()))
+    }
+
     /// Whether `code` may be another person's, and one known here if its device is.
     fn judge_code(&self, code: &ShortCode) -> Result<(), Refused> {
         if code.device.has_prefix(&self.person) {
