@@ -923,7 +923,7 @@ After a recovery the devices of a person hold two versions of their trust contex
 | not taken from the peer | an answer under `/<ns>/32=trust-context/32=metadata`. This side's own Interest for it is therefore Nacked at once, here (NoRoute), so a node that looks for a newer version goes on by name without waiting |
 | route | `ns`, at the cost of a joined route, behind every other route of the namespace. What isn't in the scope is Nacked at once |
 | receive rate limit | `ENROLLMENT_ANSWERS`; of Interests `NEWS_INTERESTS` |
-| slots | their own: `NEWS_LINKS_MAX` = 8 at once that others dialed, `NEWS_LINKS_PER_SOURCE` = 1 from one IPv4 address or one IPv6 network (/64). When none is free, the newcomer takes the place of the link up longest (of those from its own address, if that has all it may), which is closed with **0x16**, if that one has been up for `NEWS_LINK_STAYS` = 15 s; else the newcomer is refused **0x16**. So strangers can't keep a person's own device out for long. One this side dialed takes none |
+| slots | their own: `NEWS_LINKS_MAX` = 8 at once that others dialed, `NEWS_LINKS_PER_SOURCE` = 1 from one IPv4 address or one IPv6 network (/64). When none is free, the newcomer takes the place of the link up longest (of those from its own address, if that has all it may), which is closed with **0x16**, if that one has been up for `NEWS_LINK_STAYS` = 15 s; else the newcomer is refused **0x16**. A link whose peer showed no certificate gives its place to nobody: it is of a device known here, which may be joining by a code. So strangers can't keep a person's own device out for long. One this side dialed takes none |
 | ends | after `NEWS_LIFE` = 600 s, and when idle for `ENROLLMENT_IDLE`, with **0x02** |
 | verdict told | a full verdict |
 
