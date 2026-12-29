@@ -234,6 +234,181 @@ async fn channel_frames_cross_the_ipc_seam_in_both_directions() {
     cancel.cancel();
 }
 
+/// A sender and readers of one ordered stream, each at its own socket of one forwarder.
+struct Streams {
+    engine: ndn_engine::ForwarderEngine,
+    _shutdown: ndn_engine::ShutdownHandle,
+    cancel: CancellationToken,
+    sender: Arc<IpcConnection>,
+    readers: Vec<Arc<IpcConnection>>,
+}
+
+const STREAM: u64 = 0x1BC5_1DE0_0000_0003;
+
+/// The stream's frame `n`, of `len` octets.
+fn stream_frame(n: u32, len: usize) -> bytes::Bytes {
+    use ndn_transport::SideClass;
+    use ndn_transport::side_header::{SideHeader, SideKind};
+    let header = SideHeader::new(SideClass::Stream, SideKind::Data, STREAM).unwrap();
+    let mut frame = header.encode().to_vec();
+    frame.extend_from_slice(&n.to_be_bytes());
+    frame.resize(len, 0);
+    frame.into()
+}
+
+fn number_of(frame: &[u8]) -> u32 {
+    let at = ndn_transport::side_header::HEADER_LEN;
+    u32::from_be_bytes(frame[at..at + 4].try_into().unwrap())
+}
+
+impl Streams {
+    async fn new(readers: usize) -> Streams {
+        use ndn_app::Connection;
+        let (engine, shutdown) = EngineBuilder::new(Default::default())
+            .build()
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let producer =
+            engine.register_producer(ndn_packet::name!("/seam/test"), cancel.child_token());
+        tokio::spawn(async move {
+            let _ = producer
+                .serve(|interest, responder| async move {
+                    let name = interest.name.as_ref().clone();
+                    let _ = responder.respond(name, b"here".to_vec()).await;
+                })
+                .await;
+        });
+        let app = || {
+            let (theirs, ours) = stream_socketpair();
+            let face = mount_app_face_from_fd(theirs, &engine, cancel.child_token()).unwrap();
+            let conn = IpcConnection::new(ForwarderClient::from_raw_fd(ours).unwrap());
+            conn.open_side();
+            (face, Arc::new(conn))
+        };
+        let (from, sender) = app();
+        let readers: Vec<_> = (0..readers).map(|_| app()).collect();
+        let life = std::time::Duration::from_secs(60);
+        // The forwarder read each hello before the Interest, and what it said to it comes before
+        // the Data.
+        for (i, conn) in [&sender]
+            .into_iter()
+            .chain(readers.iter().map(|r| &r.1))
+            .enumerate()
+        {
+            fetches(conn, &format!("hello{i}")).await;
+        }
+        for (face, _) in &readers {
+            let id = ndn_engine::side::SideId(STREAM);
+            engine.side().install(id, from, *face, life).unwrap();
+        }
+        Streams {
+            readers: readers.into_iter().map(|(_, conn)| conn).collect(),
+            engine,
+            _shutdown: shutdown,
+            cancel,
+            sender,
+        }
+    }
+
+    /// Send `count` frames of `len` octets; how many were taken so far.
+    fn sends(&self, count: u32, len: usize) -> Arc<std::sync::atomic::AtomicU32> {
+        use ndn_app::Connection;
+        let (sender, sent) = (
+            Arc::clone(&self.sender),
+            Arc::<std::sync::atomic::AtomicU32>::default(),
+        );
+        let told = Arc::clone(&sent);
+        tokio::spawn(async move {
+            for n in 0..count {
+                let frame = stream_frame(n, len);
+                let class = ndn_transport::SideClass::Stream;
+                sender.send_side(frame, class).await.unwrap();
+                told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        sent
+    }
+}
+
+/// A packet goes to a producer at the forwarder and one comes back.
+async fn fetches(conn: &Arc<IpcConnection>, what: &str) {
+    let mut consumer = Consumer::new(conn.clone());
+    let got = consumer.fetch(ndn_packet::name!("/seam/test").append(what));
+    let got = tokio::time::timeout(std::time::Duration::from_secs(1), got).await;
+    got.expect("packets don't wait for the stream").unwrap();
+}
+
+/// Frame after frame of the stream, `count` of them and none left out.
+async fn reads_all(conn: &IpcConnection, count: u32) {
+    use ndn_app::Connection;
+    for n in 0..count {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), conn.recv_side());
+        let (frame, _) = next.await.expect("the stream goes on").expect("it is open");
+        assert_eq!(number_of(&frame), n, "a frame of the stream was lost");
+    }
+}
+
+/// A reader that takes nothing for a while holds up the sender at the other socket, and nothing
+/// is lost; both programs' packets go on meanwhile, and each hop holds a bounded part.
+#[tokio::test]
+async fn a_stream_waits_for_its_reader_across_both_sockets() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    for (count, len) in [(20_000, 64), (64, 1 << 20)] {
+        let w = Streams::new(1).await;
+        let sent = w.sends(count, len);
+        // Until nothing more is taken.
+        let mut last = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = sent.load(Ordering::SeqCst);
+            if now == last && now > 0 {
+                break;
+            }
+            last = now;
+        }
+        assert!(
+            last < count / 2,
+            "{last} of {count} are on the way and nobody reads"
+        );
+        fetches(&w.sender, "sender").await;
+        fetches(&w.readers[0], "reader").await;
+        reads_all(&w.readers[0], count).await;
+        let s = w.engine.side().stats();
+        assert_eq!((s.sink_full, s.stream_demoted), (0, 0));
+        w.cancel.cancel();
+    }
+}
+
+/// A reader that hangs is not waited for any more after 2 s; the other one misses nothing.
+#[tokio::test]
+async fn a_reader_that_hangs_takes_nothing_from_the_others() {
+    const COUNT: u32 = 20_000;
+    let w = Streams::new(2).await;
+    let sent = w.sends(COUNT, 64);
+    reads_all(&w.readers[0], COUNT).await;
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), COUNT);
+    assert_eq!(w.engine.side().stats().stream_demoted, 1);
+    w.cancel.cancel();
+}
+
+/// One that takes 20 frames a second is waited for however long.
+#[tokio::test]
+async fn a_slow_reader_is_waited_for() {
+    use ndn_app::Connection;
+    let w = Streams::new(1).await;
+    let len = 1 << 20;
+    let _sent = w.sends(120, len);
+    for n in 0..120 {
+        let (frame, _) = w.readers[0].recv_side().await.unwrap();
+        assert_eq!(number_of(&frame), n);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(w.engine.side().stats().stream_demoted, 0);
+    w.cancel.cancel();
+}
+
 /// The next whole TLV element of `buf` (removed from it), `None` when it is incomplete, and an
 /// error when the stream is not TLV elements: what a client built before the side record reads
 /// its socket with.

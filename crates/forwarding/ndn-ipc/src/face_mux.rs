@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use ndn_face::local::IpcFace;
 use ndn_face::local::in_proc::{SIDE_INBOX_BYTES, SIDE_INBOX_FRAMES};
 use ndn_packet::{Data, Name};
-use ndn_transport::{FaceId, SIDE_MARKER};
+use ndn_transport::{FaceId, Inbound, SIDE_MARKER};
 
 use crate::forwarder_client::{ForwarderError, strip_lp};
 
@@ -44,10 +44,12 @@ use crate::forwarder_client::{ForwarderError, strip_lp};
 /// later exchange waits for a reply that can no longer arrive.
 type Pending = Arc<SyncMutex<Option<Vec<(Name, oneshot::Sender<Bytes>)>>>>;
 
-/// The side frames the forwarder routed to this connection, held for the one that reads them:
-/// bounded in frames and in octets like an in-process app's inbox, and a frame that finds it full is
-/// dropped and counted (the sender's receiver sees the gap, as a congested link's would; the
-/// reader of the face cannot wait without holding up management replies).
+/// The side frames the forwarder routed to this connection, but for its ordered stream, held for
+/// the one that reads them: bounded in frames and in octets like an in-process app's inbox, and a
+/// frame that finds it full is dropped and counted (the sender's receiver sees the gap, as a
+/// congested link's would; the reader of the face cannot wait without holding up management
+/// replies). The stream stays with the face, and the forwarder sends no more of it than is read
+/// ([`IpcFace::recv_stream`]).
 #[derive(Default)]
 struct SideGauge {
     queued: AtomicUsize,
@@ -57,6 +59,7 @@ struct SideGauge {
 /// One reader of an [`IpcFace`], demultiplexing management responses from the
 /// data stream. See the module docs.
 pub(crate) struct FaceMux {
+    face: Arc<IpcFace>,
     pending: Pending,
     deliver_data: Arc<AtomicBool>,
     fallback: Mutex<mpsc::UnboundedReceiver<Bytes>>,
@@ -94,6 +97,7 @@ impl FaceMux {
             let pending = Arc::clone(&pending);
             let deliver_data = Arc::clone(&deliver_data);
             let side_gauge = Arc::clone(&side_gauge);
+            let face = Arc::clone(&face);
             tokio::spawn(async move {
                 loop {
                     let inbound = tokio::select! {
@@ -151,6 +155,7 @@ impl FaceMux {
             });
         }
         Arc::new(Self {
+            face,
             pending,
             deliver_data,
             fallback: Mutex::new(fb_rx),
@@ -187,11 +192,19 @@ impl FaceMux {
     /// The next side frame the forwarder routed to this connection, with the id of the face it
     /// arrived over at the forwarder. `None` when the face has closed.
     pub(crate) async fn recv_side(&self) -> Option<(Bytes, FaceId)> {
-        let item = self.side.lock().await.recv().await?;
-        self.side_gauge
-            .queued
-            .fetch_sub(item.0.len(), Ordering::AcqRel);
-        Some(item)
+        let mut side = self.side.lock().await;
+        let of_stream = |i: Inbound| (i.wire, i.ingress.unwrap_or(FaceId::INVALID));
+        tokio::select! {
+            item = side.recv() => match item {
+                Some(item) => {
+                    let len = item.0.len();
+                    self.side_gauge.queued.fetch_sub(len, Ordering::AcqRel);
+                    Some(item)
+                }
+                None => self.face.try_recv_stream().map(of_stream),
+            },
+            Some(next) = self.face.recv_stream() => Some(of_stream(next)),
+        }
     }
 
     /// How many side frames were dropped because the inbox was full.

@@ -6,9 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
 
-use crate::side_stream::{
-    Inbound, RECORD_MAX, SideLane, SidePump, SideTlvCodec, lane_and_pump, put_hello,
-};
+use crate::side_stream::{Inbound, RECORD_MAX, SideLane, SidePump, SideTlvCodec, lane_and_pump};
 use crate::{
     FaceError, FaceId, FaceKind, FacePersistency, FaceTrust, MtuError, PeerCredentials,
     PersistencyError, SIDE_MARKER, SideClass, SideRefused, Transport,
@@ -99,8 +97,30 @@ where
     /// over at the forwarder ([`Inbound`]). [`recv_bytes`](Transport::recv_bytes) is this
     /// without the ingress. Ends with [`FaceError::Closed`] when the peer closed, and with the
     /// codec's error (the stream is then out of step and the face is closed) when it sent what
-    /// the framing does not allow.
+    /// the framing does not allow. The frames of the ordered stream come through
+    /// [`recv_stream`](Self::recv_stream) instead, which this fills: it must be read too.
     pub async fn recv_inbound(&self) -> Result<Inbound, FaceError> {
+        let read = self.read_inbound().await;
+        if let (Err(_), Some(lane)) = (&read, &self.lane) {
+            lane.no_more();
+        }
+        read
+    }
+
+    /// The next frame of the peer's ordered stream, with the face it arrived over at the forwarder;
+    /// `None` once [`recv_inbound`](Self::recv_inbound) has ended and all was taken. The peer
+    /// may send as much as is taken here, and [`STREAM_WINDOW`](crate::side_stream::STREAM_WINDOW)
+    /// ahead of it. One reader.
+    pub async fn recv_stream(&self) -> Option<Inbound> {
+        self.lane.as_ref()?.next().await
+    }
+
+    /// [`recv_stream`](Self::recv_stream) if a frame is here.
+    pub fn try_recv_stream(&self) -> Option<Inbound> {
+        self.lane.as_ref()?.try_next()
+    }
+
+    async fn read_inbound(&self) -> Result<Inbound, FaceError> {
         let mut reader = self.reader.lock().await;
         loop {
             let inbound: Inbound = match reader.next().await {
@@ -108,10 +128,10 @@ where
                 Some(Err(e)) => return Err(FaceError::Io(e)),
                 None => return Err(FaceError::Closed),
             };
-            if inbound.is_hello() {
+            if let Some(limit) = inbound.grant() {
                 // The peer reads side records: this end's frames may go to it.
                 if let Some(lane) = &self.lane {
-                    lane.open_for_peer();
+                    lane.may_send(limit);
                 }
                 continue;
             }
@@ -124,7 +144,12 @@ where
                      records says so first (`open_side`), so the stream is closed",
                 )));
             }
-            return Ok(inbound);
+            let Some(lane) = &self.lane else {
+                return Ok(inbound);
+            };
+            if let Some(inbound) = lane.keep(inbound).map_err(FaceError::Io)? {
+                return Ok(inbound);
+            }
         }
     }
 }
@@ -212,10 +237,8 @@ where
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
         let mut writer = self.writer.lock().await;
         // The hello goes before this packet and everything written after it opened the lane.
-        if let Some(lane) = &self.lane
-            && lane.take_hello()
-        {
-            put_hello(writer.write_buffer_mut());
+        if let Some(lane) = &self.lane {
+            lane.put_due(writer.write_buffer_mut());
         }
         writer.send(wire).await.map_err(FaceError::Io)
     }
@@ -259,10 +282,21 @@ where
         }
     }
 
-    /// Whether the lane's queue has room for a frame (a face with no lane has no queue to
-    /// fill, and refuses another way).
-    fn side_room(&self, _class: SideClass) -> bool {
-        self.lane.as_ref().is_none_or(|lane| lane.has_room())
+    /// Whether the lane's queue of `class` has room for a frame (a face with no lane has no queue
+    /// to fill, and refuses another way).
+    fn side_room(&self, class: SideClass) -> bool {
+        self.lane.as_ref().is_none_or(|lane| lane.has_room(class))
+    }
+
+    /// A face with a lane keeps the peer's ordered stream apart: the peer sends no more of it than
+    /// is taken, and everything else goes on.
+    fn side_stream_lane(&self) -> bool {
+        self.lane.is_some()
+    }
+
+    async fn recv_side_stream(&self) -> Result<Bytes, FaceError> {
+        let next = self.recv_stream().await;
+        next.map(|inbound| inbound.wire).ok_or(FaceError::Closed)
     }
 
     /// [`side_room`](Self::side_room) for this frame: the lane's queue must hold the frame and
@@ -463,7 +497,7 @@ mod tests {
         let mut hello = [0u8; 13];
         far.read_exact(&mut hello).await.unwrap();
         let mut want_hello = vec![0u8];
-        want_hello.extend_from_slice(&u64::MAX.to_be_bytes());
+        want_hello.extend_from_slice(&crate::side_stream::STREAM_WINDOW.to_be_bytes());
         want_hello.extend_from_slice(&0u32.to_be_bytes());
         assert_eq!(&hello[..], &want_hello[..]);
         let mut got = [0u8; 3];

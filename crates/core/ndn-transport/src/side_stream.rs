@@ -8,7 +8,7 @@
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 0 | 1 | `0x00`, the marker ([`SIDE_MARKER`]) |
-//! | 1 | 8 | ingress: the id of the face the frame arrived over at the forwarder, big-endian; `u64::MAX` when none (what an app sends: the forwarder knows which face it came over and never reads this) |
+//! | 1 | 8 | ingress: the id of the face the frame arrived over at the forwarder, big-endian; `u64::MAX` when none (what an app sends: the forwarder knows which face it came over and never reads this); without a frame, a grant (below) |
 //! | 9 | 4 | length of the frame, big-endian |
 //! | 13 | length | the frame, which starts with its own marker octet |
 //!
@@ -19,23 +19,33 @@
 //! start with the marker, is an error that closes the face with its reason; so is a stream that
 //! ends inside a record. Nothing is skipped or guessed at.
 //!
-//! **Hello.** A record whose length is zero ([`put_hello`]) carries no frame: it says its writer
-//! reads records. A peer built before the record reads its stream as TLV elements and a record
+//! **Hello.** The first record whose length is zero ([`put_grant`]) says that its writer reads
+//! records. A client that only wants NDN packets reads its stream as TLV elements and a record
 //! would put it out of step for good, so a face writes a record only to a peer that said so:
 //! the app end writes the hello first when it opts in (`StreamFace::open_side`), the forwarder's
 //! end opens its lane when it reads it, and until then both ends refuse every frame
 //! [`NotCarried`](SideRefused::NotCarried) and report [`side_frame_max`](crate::Transport) 0. A
-//! record that arrives before the hello is an error that closes the face. A peer that predates
-//! the record answers the hello (a TLV element of type 0 with a length of `u64::MAX`) by closing
-//! the stream.
+//! record that arrives before the hello is an error that closes the face.
 //!
-//! A face's side frames go through a bounded `SideLane`, one queue in order, written by a
-//! [`SidePump`] the owner of the face runs as a task (this crate spawns nothing): `send_side` waits
-//! for room in it, `forward_side` never waits and refuses [`SideRefused::Full`]. The pump writes
-//! each record whole under the face's writer lock, so a record is never split by an NDN packet.
+//! **Credit.** The octets of a socket cannot be left unread for the sake of the ordered stream
+//! without holding up the packets behind them. So each end says how much of the stream it has room
+//! for: the ingress of a record without a frame is a **grant**, how much of the stream may come in
+//! all since the face was made. A frame of the stream counts as its record's length, and as
+//! [`FRAME_COST_MIN`] at least, so a grant bounds frames and octets. The hello grants
+//! [`STREAM_WINDOW`], and so does the end that reads it; more is granted as frames are taken. Nothing
+//! of the stream goes before a grant came, and a frame past it closes the face. A grant takes nothing
+//! back: one that is less than the last changes nothing. A peer that grants more than it takes holds
+//! what it is sent, or leaves it in the socket; one that grants nothing is sent nothing.
+//!
+//! A face's side frames go through a bounded `SideLane` written by a [`SidePump`] the owner of the
+//! face runs as a task (this crate spawns nothing): `send_side` waits for room in it,
+//! `forward_side` never waits and refuses [`SideRefused::Full`]. It has two queues, each in order:
+//! the ordered stream, which goes as far as the peer has room, and everything else. The pump
+//! writes each record whole under the face's writer lock, so a record is never split by an NDN
+//! packet.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -44,8 +54,8 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{Mutex, Notify};
 use tokio_util::codec::{Decoder, Encoder, FramedWrite};
 
-use crate::side_header::STREAM_FRAME_GRANT;
-use crate::{FaceId, SIDE_MARKER, SideRefused, TlvCodec};
+use crate::side_header::{STREAM_FRAME_GRANT, SideHeader};
+use crate::{FaceId, SIDE_MARKER, SideClass, SideRefused, TlvCodec};
 
 /// Octets before the frame in a record: marker, ingress, length.
 pub const RECORD_HEADER_LEN: usize = 13;
@@ -53,11 +63,27 @@ pub const RECORD_HEADER_LEN: usize = 13;
 /// The longest frame a record carries: what a face grants its peer on a side stream.
 pub const RECORD_MAX: usize = STREAM_FRAME_GRANT;
 
-/// How many frames a lane holds for its pump before `forward_side` refuses more.
+/// How many frames each queue of a lane holds for its pump before `forward_side` refuses more.
 pub const LANE_FRAMES: usize = 1024;
 
-/// How many octets (frames and their record headers) a lane holds in all.
+/// How many octets (frames and their record headers) each queue of a lane holds in all.
 pub const LANE_OCTETS: usize = 4 * 1024 * 1024;
+
+/// How much of the peer's stream an end holds that nobody has taken yet.
+pub const STREAM_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// The least a frame of the stream counts for: a window is 1,024 frames at most.
+pub const FRAME_COST_MIN: u64 = STREAM_WINDOW / 1024;
+
+/// Whether `frame` is one of the ordered stream.
+fn of_stream(frame: &[u8]) -> bool {
+    SideHeader::parse(frame).is_ok_and(|h| h.class() == SideClass::Stream)
+}
+
+/// What a frame of the stream counts for in a grant.
+fn cost(frame: &[u8]) -> u64 {
+    ((frame.len() + RECORD_HEADER_LEN) as u64).max(FRAME_COST_MIN)
+}
 
 /// What the wire says of a frame's ingress when it has none.
 const NO_INGRESS: u64 = u64::MAX;
@@ -83,18 +109,10 @@ impl From<Bytes> for Inbound {
 }
 
 impl Inbound {
-    /// What the hello record decodes to: no wire at all. A face that reads it opens its lane
-    /// and hands it on to nobody.
-    pub(crate) fn hello() -> Self {
-        Self {
-            wire: Bytes::new(),
-            ingress: None,
-        }
-    }
-
-    /// Whether this is the hello record ([`put_hello`]).
-    pub fn is_hello(&self) -> bool {
-        self.wire.is_empty()
+    /// How much of the stream may go in all, if this is a record without a frame ([`put_grant`]),
+    /// which the face takes itself.
+    pub fn grant(&self) -> Option<u64> {
+        self.ingress.filter(|_| self.wire.is_empty()).map(|f| f.0)
     }
 }
 
@@ -131,7 +149,10 @@ impl Decoder for SideTlvCodec {
         }
         if len == 0 {
             src.advance(RECORD_HEADER_LEN);
-            return Ok(Some(Inbound::hello()));
+            return Ok(Some(Inbound {
+                wire: Bytes::new(),
+                ingress: Some(FaceId(ingress)),
+            }));
         }
         if src.len() > RECORD_HEADER_LEN && src[RECORD_HEADER_LEN] != SIDE_MARKER {
             return Err(invalid(format!(
@@ -174,24 +195,85 @@ pub fn put_record(dst: &mut BytesMut, frame: &[u8], ingress: Option<FaceId>) {
     dst.extend_from_slice(frame);
 }
 
-/// Append the hello record to `dst`: a record of no frame, which says its writer reads side
-/// records (and is the first thing its writer writes after it says so).
-pub fn put_hello(dst: &mut BytesMut) {
+/// Append a grant to `dst`: its writer has room for `limit` of the stream in all. The first is the
+/// hello, which says that its writer reads side records.
+pub fn put_grant(dst: &mut BytesMut, limit: u64) {
     dst.reserve(RECORD_HEADER_LEN);
     dst.put_u8(SIDE_MARKER);
-    dst.put_u64(NO_INGRESS);
+    dst.put_u64(limit);
     dst.put_u32(0);
+}
+
+/// Frames in order, each with the face it arrived over.
+#[derive(Default)]
+struct Frames {
+    frames: VecDeque<(Bytes, Option<FaceId>)>,
+    /// With their record headers.
+    octets: usize,
+}
+
+impl Frames {
+    /// Whether a frame whose record is `octets` long is under both bounds: the one test of a
+    /// push and of every look for room.
+    fn fits(&self, octets: usize) -> bool {
+        self.frames.len() < LANE_FRAMES && self.octets + octets <= LANE_OCTETS
+    }
+
+    fn push(&mut self, frame: Bytes, ingress: Option<FaceId>) {
+        self.octets += frame.len() + RECORD_HEADER_LEN;
+        self.frames.push_back((frame, ingress));
+    }
+
+    fn pop(&mut self) -> Option<(Bytes, Option<FaceId>)> {
+        let next = self.frames.pop_front()?;
+        self.octets -= next.0.len() + RECORD_HEADER_LEN;
+        Some(next)
+    }
 }
 
 #[derive(Default)]
 struct LaneState {
-    frames: VecDeque<(Bytes, Option<FaceId>)>,
-    octets: usize,
+    /// Everything but the ordered stream.
+    others: Frames,
+    stream: Frames,
+    /// How much of the stream was written, and the peer has room for in all.
+    sent: u64,
+    limit: u64,
     closed: bool,
 }
 
-/// The bounded queue between a face's `send_side`/`forward_side` and the [`SidePump`] that writes
-/// its records.
+impl LaneState {
+    fn queue(&self, stream: bool) -> &Frames {
+        if stream { &self.stream } else { &self.others }
+    }
+
+    /// What may be written now: everything else, then of the stream what the peer has room for.
+    fn take(&mut self) -> VecDeque<(Bytes, Option<FaceId>)> {
+        let mut batch = std::mem::take(&mut self.others).frames;
+        while let Some((frame, _)) = self.stream.frames.front()
+            && self.sent + cost(frame) <= self.limit
+        {
+            self.sent += cost(frame);
+            batch.extend(self.stream.pop());
+        }
+        batch
+    }
+}
+
+/// The peer's stream as it came, until somebody takes it.
+#[derive(Default)]
+struct Arrived {
+    frames: VecDeque<Inbound>,
+    /// How much of it came, was taken, and may come in all.
+    came: u64,
+    taken: u64,
+    granted: u64,
+    /// Nothing more comes.
+    ended: bool,
+}
+
+/// The bounded queues between a face's `send_side`/`forward_side` and the [`SidePump`] that writes
+/// its records, and the peer's stream.
 pub(crate) struct SideLane {
     state: StdMutex<LaneState>,
     /// Wakes the pump: a frame was queued, the hello is due, or the lane closed.
@@ -203,8 +285,11 @@ pub(crate) struct SideLane {
     /// [`NotCarried`](SideRefused::NotCarried): a peer built before the record reads its stream
     /// as TLV elements and a record would put it out of step for good.
     open: AtomicBool,
-    /// The hello is yet to be written.
-    hello_due: AtomicBool,
+    /// A grant, or the hello, is yet to be written; 0: none.
+    grant_due: AtomicU64,
+    arrived: StdMutex<Arrived>,
+    /// Something of the peer's stream came, or its end.
+    came: Notify,
 }
 
 impl SideLane {
@@ -214,7 +299,9 @@ impl SideLane {
             wake: Notify::new(),
             room: Notify::new(),
             open: AtomicBool::new(false),
-            hello_due: AtomicBool::new(false),
+            grant_due: AtomicU64::new(0),
+            arrived: StdMutex::default(),
+            came: Notify::new(),
         }
     }
 
@@ -247,34 +334,32 @@ impl SideLane {
         if !self.is_open() {
             return Err(SideRefused::NotCarried);
         }
-        let cost = frame.len() + RECORD_HEADER_LEN;
+        let stream = of_stream(frame);
         let mut state = self.lock();
         if state.closed {
             return Err(SideRefused::Closed);
         }
-        if !Self::fits(&state, cost) {
+        if !state.queue(stream).fits(frame.len() + RECORD_HEADER_LEN) {
             return Err(SideRefused::Full);
         }
-        state.octets += cost;
-        state.frames.push_back((frame.clone(), ingress));
+        let queue = match stream {
+            true => &mut state.stream,
+            false => &mut state.others,
+        };
+        queue.push(frame.clone(), ingress);
         drop(state);
         self.wake.notify_one();
         Ok(())
     }
 
-    /// Whether a frame whose record costs `cost` octets (the frame and its header) is under
-    /// both bounds: the one test `try_push` and [`has_room_for`](Self::has_room_for) make.
-    fn fits(state: &LaneState, cost: usize) -> bool {
-        state.frames.len() < LANE_FRAMES && state.octets + cost <= LANE_OCTETS
-    }
-
-    /// Whether [`try_push`](Self::try_push) may take a frame now and not refuse it
+    /// Whether [`try_push`](Self::try_push) may take a frame of `class` now and not refuse it
     /// [`Full`](SideRefused::Full): fewer frames and octets wait than the bounds, or the lane is
     /// closed (which refuses another way). The read `try_push` makes first, without the frame
     /// (a frame of one octet: any frame needs at least that); room is not reserved.
-    pub(crate) fn has_room(&self) -> bool {
+    pub(crate) fn has_room(&self, class: SideClass) -> bool {
         let state = self.lock();
-        state.closed || Self::fits(&state, RECORD_HEADER_LEN + 1)
+        let queue = state.queue(class == SideClass::Stream);
+        state.closed || queue.fits(RECORD_HEADER_LEN + 1)
     }
 
     /// [`has_room`](Self::has_room) for `frame`: what `try_push` would answer for it without
@@ -286,7 +371,8 @@ impl SideLane {
             return true;
         }
         let state = self.lock();
-        state.closed || Self::fits(&state, frame.len() + RECORD_HEADER_LEN)
+        let queue = state.queue(of_stream(frame));
+        state.closed || queue.fits(frame.len() + RECORD_HEADER_LEN)
     }
 
     /// Queue `frame`, waiting for room.
@@ -306,13 +392,14 @@ impl SideLane {
         }
     }
 
-    /// Completes when [`try_push`](Self::try_push) may take a frame again (at once if it may).
+    /// Completes when [`try_push`](Self::try_push) may take a datagram frame again (at once if it
+    /// may).
     pub(crate) async fn ready(&self) {
         loop {
             let room = self.room.notified();
             tokio::pin!(room);
             room.as_mut().enable();
-            if self.has_room() {
+            if self.has_room(SideClass::Datagram) {
                 return;
             }
             room.await;
@@ -333,20 +420,96 @@ impl SideLane {
     /// This end says it reads side records: the hello is written before anything else this end
     /// writes from now on, and its frames may be queued.
     pub(crate) fn open_here(&self) {
-        self.hello_due.store(true, Ordering::Release);
+        let mut arrived = self.arrived();
+        if arrived.granted == 0 {
+            arrived.granted = STREAM_WINDOW;
+            self.grant_due.store(STREAM_WINDOW, Ordering::Release);
+        }
+        drop(arrived);
         self.open.store(true, Ordering::Release);
         self.wake.notify_one();
     }
 
-    /// The peer said it reads side records (its hello was read): this end's frames may be queued.
-    pub(crate) fn open_for_peer(&self) {
-        self.open.store(true, Ordering::Release);
+    /// The peer has room for `limit` of the stream in all. The first time this is its hello: this
+    /// end's frames may be queued, and it is told what this end has room for.
+    pub(crate) fn may_send(&self, limit: u64) {
+        let mut state = self.lock();
+        state.limit = state.limit.max(limit);
+        drop(state);
+        self.open_here();
     }
 
-    /// Whether the hello is still to be written; clears it. Called under the writer lock by
-    /// whoever writes next.
-    pub(crate) fn take_hello(&self) -> bool {
-        self.hello_due.load(Ordering::Acquire) && self.hello_due.swap(false, Ordering::AcqRel)
+    fn is_due(&self) -> bool {
+        self.grant_due.load(Ordering::Acquire) != 0
+    }
+
+    /// Append the grant that is still to be written. Called under the writer lock by whoever writes
+    /// next: the hello goes before any record, and before any packet.
+    pub(crate) fn put_due(&self, dst: &mut BytesMut) {
+        if self.is_due() {
+            put_grant(dst, self.grant_due.swap(0, Ordering::AcqRel));
+        }
+    }
+
+    fn arrived(&self) -> std::sync::MutexGuard<'_, Arrived> {
+        self.arrived.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep `inbound` until it is [taken](Self::next) if it is of the ordered stream; else it is
+    /// given back, for the reader of everything. An error if no room was granted for it.
+    pub(crate) fn keep(&self, inbound: Inbound) -> std::io::Result<Option<Inbound>> {
+        if !of_stream(&inbound.wire) {
+            return Ok(Some(inbound));
+        }
+        let mut arrived = self.arrived();
+        arrived.came += cost(&inbound.wire);
+        if arrived.came > arrived.granted {
+            return Err(invalid(format!(
+                "the peer sent {} of the ordered channel stream and was granted {}: it does not \
+                 speak the side-record framing, so the stream is closed",
+                arrived.came, arrived.granted
+            )));
+        }
+        arrived.frames.push_back(inbound);
+        drop(arrived);
+        self.came.notify_one();
+        Ok(None)
+    }
+
+    /// Nothing more of the peer's stream comes.
+    pub(crate) fn no_more(&self) {
+        self.arrived().ended = true;
+        self.came.notify_one();
+    }
+
+    /// The next frame of the peer's stream; `None` once it has ended. One reader. Not taking it
+    /// is what holds the peer back.
+    pub(crate) async fn next(&self) -> Option<Inbound> {
+        loop {
+            if let Some(next) = self.try_next() {
+                return Some(next);
+            }
+            if self.arrived().ended {
+                // It may have come between the two looks.
+                return self.try_next();
+            }
+            self.came.notified().await;
+        }
+    }
+
+    /// The next frame of the peer's stream if it is here.
+    pub(crate) fn try_next(&self) -> Option<Inbound> {
+        let mut arrived = self.arrived();
+        let next = arrived.frames.pop_front()?;
+        arrived.taken += cost(&next.wire);
+        // Told in halves while the peer has room, and at once when it may be waiting.
+        if arrived.granted - arrived.came < STREAM_WINDOW / 2 {
+            arrived.granted = arrived.taken + STREAM_WINDOW;
+            self.grant_due.store(arrived.granted, Ordering::Release);
+            drop(arrived);
+            self.wake.notify_one();
+        }
+        Some(next)
     }
 }
 
@@ -378,11 +541,9 @@ impl<W: AsyncWrite + Unpin + Send + 'static> SidePump<W> {
             wake.as_mut().enable();
             let (batch, closed) = {
                 let mut state = self.lane.lock();
-                state.octets = 0;
-                (std::mem::take(&mut state.frames), state.closed)
+                (state.take(), state.closed)
             };
-            let hello = self.lane.hello_due.load(Ordering::Acquire);
-            if batch.is_empty() && !hello {
+            if batch.is_empty() && !self.lane.is_due() {
                 if closed {
                     return;
                 }
@@ -391,11 +552,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> SidePump<W> {
             }
             self.lane.room.notify_waiters();
             let mut writer = self.writer.lock().await;
-            // The hello goes before any record, and before any packet an NDN send writes after
-            // it (`StreamFace::send_bytes` takes the same flag under this lock).
-            if self.lane.take_hello() {
-                put_hello(writer.write_buffer_mut());
-            }
+            self.lane.put_due(writer.write_buffer_mut());
             for (frame, ingress) in &batch {
                 put_record(writer.write_buffer_mut(), frame, *ingress);
             }
@@ -513,7 +670,7 @@ mod tests {
     #[test]
     fn a_bad_record_fails_closed_with_a_reason() {
         let bad = |mut src: BytesMut| SideTlvCodec.decode(&mut src).unwrap_err();
-        // (A record of length zero is the hello, not an error.)
+        // (A record of length zero is a grant, not an error.)
         // Length over the limit, announced by the header alone.
         let mut over = BytesMut::new();
         over.put_u8(SIDE_MARKER);
@@ -567,37 +724,116 @@ mod tests {
             lane.try_push(&frame(46), None),
             Err(SideRefused::NotCarried)
         );
-        lane.open_for_peer();
+        lane.may_send(STREAM_WINDOW);
         assert_eq!(lane.try_push(&frame(46), None), Ok(()));
-        // Opening here is saying hello: it is written once, before anything else.
+        // Opening here is saying what there is room for: once, before anything else.
         let here = SideLane::new();
         here.open_here();
         assert!(here.is_open());
-        assert!(here.take_hello());
-        assert!(!here.take_hello());
+        let (mut said, mut want) = (BytesMut::new(), BytesMut::new());
+        here.put_due(&mut said);
+        put_grant(&mut want, STREAM_WINDOW);
+        assert_eq!(said, want);
+        here.put_due(&mut said);
+        assert_eq!(said, want);
     }
 
-    /// The hello is a record of no frame: 13 octets, marker, no ingress, length 0; it decodes to
-    /// an `Inbound` that is none, and what follows it decodes as before.
+    fn stream(len: usize) -> Bytes {
+        let kind = crate::side_header::SideKind::Data;
+        let header = SideHeader::new(SideClass::Stream, kind, 7).unwrap();
+        let mut frame = header.encode().to_vec();
+        frame.resize(len, 0);
+        frame.into()
+    }
+
+    /// The stream goes as far as the peer has room, small frames and large ones, and what else
+    /// there is passes it. One that has room for nothing is sent nothing, and one that promises room
+    /// without end no more than there is.
     #[test]
-    fn the_hello_is_a_record_of_no_frame() {
-        let mut src = BytesMut::new();
-        put_hello(&mut src);
-        assert_eq!(src.len(), RECORD_HEADER_LEN);
-        assert_eq!(src[0], SIDE_MARKER);
-        assert_eq!(&src[1..9], &u64::MAX.to_be_bytes());
-        assert_eq!(&src[9..13], &0u32.to_be_bytes());
-        src.extend_from_slice(&[0x05, 0x01, 0xAB]);
-        let hello = SideTlvCodec.decode(&mut src).unwrap().unwrap();
-        assert!(hello.is_hello());
-        let next = SideTlvCodec.decode(&mut src).unwrap().unwrap();
-        assert!(!next.is_hello());
-        assert_eq!(&next.wire[..], &[0x05, 0x01, 0xAB]);
+    fn the_stream_goes_as_far_as_the_peer_has_room() {
+        for (len, window) in [(20, 1024), (RECORD_MAX, 3)] {
+            let lane = SideLane::new();
+            lane.may_send(0);
+            let fills = |lane: &SideLane| {
+                while lane.try_push(&stream(len), None).is_ok() {}
+                assert!(!lane.has_room_for(&stream(len)));
+            };
+            fills(&lane);
+            assert!(lane.lock().take().is_empty());
+            lane.may_send(STREAM_WINDOW);
+            assert_eq!(lane.lock().take().len(), window);
+            fills(&lane);
+            lane.try_push(&frame(46), None).unwrap();
+            let next = lane.lock().take();
+            assert_eq!((next.len(), &next[0].0), (1, &frame(46)));
+            lane.may_send(STREAM_WINDOW + cost(&stream(len)));
+            // A grant that came late takes nothing back.
+            lane.may_send(STREAM_WINDOW);
+            assert_eq!(lane.lock().take().len(), 1);
+            lane.may_send(u64::MAX);
+            fills(&lane);
+            assert_eq!(lane.lock().take().len(), window);
+            assert!(lane.lock().take().is_empty());
+        }
+    }
+
+    /// What is taken is granted again: at once when the peer may be waiting, else in halves. A frame
+    /// past the grant is an error.
+    #[test]
+    fn what_is_taken_is_granted_again() {
+        let lane = SideLane::new();
+        let came = || {
+            lane.keep(Inbound {
+                wire: stream(20),
+                ingress: None,
+            })
+        };
+        let granted = || lane.grant_due.swap(0, Ordering::AcqRel);
+        lane.open_here();
+        assert_eq!(granted(), STREAM_WINDOW);
+        for n in 1..=512 {
+            assert!(came().unwrap().is_none());
+            assert!(lane.try_next().is_some());
+            assert_eq!(granted(), 0, "{n}");
+        }
+        assert!(came().unwrap().is_none() && lane.try_next().is_some());
+        assert_eq!(granted(), STREAM_WINDOW + 513 * FRAME_COST_MIN);
+        for _ in 0..1024 {
+            assert!(came().unwrap().is_none());
+        }
+        for n in 1..=3 {
+            assert!(lane.try_next().is_some());
+            let taken = (513 + n) * FRAME_COST_MIN;
+            assert_eq!(granted(), STREAM_WINDOW + taken);
+            assert!(came().unwrap().is_none());
+        }
+        let past = came().unwrap_err().to_string();
+        assert!(past.contains("was granted"), "{past}");
+    }
+
+    /// A grant is a record of no frame: 13 octets, marker, how much, length 0; what follows it
+    /// decodes as before.
+    #[test]
+    fn a_grant_is_a_record_of_no_frame() {
+        for limit in [0, STREAM_WINDOW, u64::MAX] {
+            let mut src = BytesMut::new();
+            put_grant(&mut src, limit);
+            assert_eq!(src.len(), RECORD_HEADER_LEN);
+            assert_eq!(src[0], SIDE_MARKER);
+            assert_eq!(&src[1..9], &limit.to_be_bytes());
+            assert_eq!(&src[9..13], &0u32.to_be_bytes());
+            src.extend_from_slice(&[0x05, 0x01, 0xAB]);
+            let grant = SideTlvCodec.decode(&mut src).unwrap().unwrap();
+            assert_eq!(grant.grant(), Some(limit));
+            let next = SideTlvCodec.decode(&mut src).unwrap().unwrap();
+            assert_eq!(next.grant(), None);
+            assert_eq!(&next.wire[..], &[0x05, 0x01, 0xAB]);
+        }
     }
     #[test]
     fn a_lane_refuses_what_is_not_a_side_frame_and_what_does_not_fit() {
         let lane = SideLane::new();
-        lane.open_for_peer();
+        lane.open_here();
         assert_eq!(
             lane.try_push(&Bytes::from_static(&[0x05, 0x00]), None),
             Err(SideRefused::Malformed)
@@ -619,14 +855,14 @@ mod tests {
     #[test]
     fn a_lane_is_bounded_in_frames_and_in_octets() {
         let lane = SideLane::new();
-        lane.open_for_peer();
+        lane.open_here();
         for _ in 0..LANE_FRAMES {
             lane.try_push(&frame(46), None).unwrap();
         }
         assert_eq!(lane.try_push(&frame(46), None), Err(SideRefused::Full));
 
         let lane = SideLane::new();
-        lane.open_for_peer();
+        lane.open_here();
         let mut n = 0;
         while lane.try_push(&frame(RECORD_MAX), None).is_ok() {
             n += 1;
