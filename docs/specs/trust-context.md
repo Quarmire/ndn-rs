@@ -2009,12 +2009,12 @@ refused.
   clock starts when the refresh begins fetching the newest version. A
   position not fetched by then counts as missing, and the positions left
   are passed over at once.
-- **Gaps:** at the first position that isn't had, the node looks once from
+- **Gaps:** at the first position that isn't had or is refused, the node looks once from
   `M - 1` back for a position whose Data passes §5.2 against `from`, and goes
   on there; the positions between are passed over (rule 3). It stops looking at
-  the first position that isn't had, or whose Data a forwarder refuses, and
-  after `MAX_CATCH_UP_VERSIONS`; then it goes on with the next position. What
-  was fetched on the way isn't fetched again. A recovery on an empty computer
+  the first position that isn't had, and after `MAX_CATCH_UP_VERSIONS`; then it
+  goes on with the next position. What was fetched on the way isn't fetched
+  again, unless a forwarder refused it. A recovery on an empty computer
   numbers its version some sixty past the last one; asked one after the other,
   each missing number would be waited for at every neighbour of the group.
 - **Fetch:** position `p` is fetched by exact name `/<ns>/32=trust-context/v=<p>`
@@ -2028,14 +2028,25 @@ For each position `p` in order, with `from` = the last version reached
    reached, and any record of passed-over positions is cleared.
 2. If it arrives with a version not greater than `from` and `p < M`, skip
    it.
-3. If nothing usable arrives and `p < M`, record `p` as passed over and
-   continue.
-4. If nothing usable arrives and `p = M`, stop: **unreachable**.
-5. Any other refusal stops the walk. This covers a Data that arrived and
-   failed §5.2 (forged, foreign, not signed by an anchor of `from`), a
-   forwarder refusal, and a not-newer Data at `p = M`. It is reported as
+3. If nothing usable arrives and `p < M`, record `p` as passed over, with why,
+   and continue. A Data that arrived and failed §5.2 (forged, foreign, not
+   signed by an anchor of `from`) or that a forwarder refused is nothing
+   usable, and nothing it says counts: no anchor, no revocation, no version
+   seen. Whoever has a root that a recovery replaced can go on signing
+   versions, and a later recovery numbers past them.
+4. If nothing arrives and `p = M`, stop: **unreachable**.
+5. A Data refused at `p = M` stops the walk. It is reported as
    **missing `[first…last]`** when positions were passed over since the
-   last version reached, else as **refused at `p`**.
+   last version reached, with the first refusal among them if there was one,
+   else as **refused at `p`**.
+
+So every version taken is signed by an anchor of the version reached at that
+moment. A stranger who serves many refused versions costs a walk at most 128
+fetches and signature checks on the way back from `M` (Gaps) and 128 misses on
+the way up, all within the deadline. He can still make a walk fail, as one who
+serves nothing can: by a refused `M`, or by using up the time or the misses
+before a version that follows. Nothing changes then, and the next look starts
+anew.
 
 The walk succeeds only if position `M` is reached. A node MUST NOT adopt any
 intermediate version on its own; it adopts only the newest, under §5.1. A
@@ -2050,9 +2061,10 @@ reached. It goes on past a version that isn't there or doesn't pass. It ends at
 a name nobody answers for within 3 s (a forwarder that has the namespace refuses
 a version it hasn't at once), after `MAX_CATCH_UP_MISSES` such versions, or at the
 deadline. The last version reached is adopted; none reached is
-**unreachable**, as without the search. A link that carries a namespace's news
-takes no metadata (ndn-link.md §8.11), so this is how a node without the sync
-group finds them. Where nobody answers for anything, one name is asked for and no
+**refused** when one was, else **unreachable**, as without the search. A link
+that carries a namespace's news takes no metadata (ndn-link.md §8.11) and
+refuses the Interest for it at once, so this is how a node without the sync
+group finds them, without a wait. Where nobody answers for anything, one name is asked for and no
 walk is made: the metadata is waited for 10.5 s, the version 3 s.
 
 ## 6. Applying a context (validation)
@@ -2942,8 +2954,10 @@ waits as if it couldn't be fetched.
 The group needs routes in both directions:
 
 - **Up:** the node adds `<group>` and `<group>/v=2` nexthops on the
-  non-local faces that `/<ns>` is routed over. It does so when it joins and
-  again on each Sync Interest it sends or receives.
+  links that `/<ns>` is routed over, whatever their address (one to a loopback
+  address is a link too; a program's face is none). It does so when it joins and
+  at every change of its routes, and sends a Sync Interest when a link is new:
+  whoever is there hears at once which version it has, and answers with a newer.
 - **Down:** each face a group Sync Interest arrives on gets both routes, at
   cost 10.
 - **Own faces:** the node's own sync face is a nexthop of `<group>/v=2` only;

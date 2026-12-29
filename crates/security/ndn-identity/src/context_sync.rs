@@ -1126,7 +1126,7 @@ mod tests {
             .outcome
         {
             ContextSyncOutcome::Refused(UpdateRefusal::CatchUp {
-                stop: CatchUpStop::Refused { version: 3, .. },
+                stop: CatchUpStop::Missing { first: 3, .. },
                 ..
             }) => {}
             other => panic!("a forged intermediate version was not refused: {other:?}"),

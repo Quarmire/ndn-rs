@@ -1546,9 +1546,9 @@ pub enum CatchUpStop {
         refusal: Box<UpdateRefusal>,
     },
     #[error(
-        "{} could not be fetched ({reason}), and v{version} does not follow without them \
-         ({refusal}); retry once a node that kept them is reachable (every node serves the \
-         versions it held), or adopt the namespace again from a current anchor link",
+        "{} could not be used ({reason}), and v{version} does not follow without them \
+         ({refusal}); retry once a node that kept the namespace's own is reachable (every node \
+         serves the versions it held), or adopt the namespace again from a current anchor link",
         versions(.first, .last)
     )]
     Missing {
@@ -1858,9 +1858,10 @@ where
                 return Ok(None);
             }
             // A forwarder drops what doesn't follow from `from`: it is asked for
-            // again when the walk has come to the one before. Past its time a
-            // source gives nothing more, wherever it is asked.
-            Err(Unfetched::Dropped(_) | Unfetched::MissingUntil { .. }) => return Ok(None),
+            // again when the walk has come to the one before.
+            Err(Unfetched::Dropped(_)) => {}
+            // Past its time a source gives nothing more, wherever it is asked.
+            Err(Unfetched::MissingUntil { .. }) => return Ok(None),
         }
     }
     Ok(None)
@@ -1879,20 +1880,24 @@ where
 ///   as a later one follows from the version reached; otherwise the walk
 ///   ends at that later one, naming the versions it missed.
 /// - A Data that arrives and is refused (forged, foreign, or not signed by
-///   an anchor of the version before it) ends the walk.
+///   an anchor of the version reached) is passed over in the same way, except
+///   the last: nothing it says counts. After a first recovery whoever has the
+///   old root can still sign versions, and numbers one that a second recovery
+///   passes; a device that took the first must get past them.
 /// - A position carrying a version not newer than the one reached is passed
 ///   over, except the last.
 /// - The last position must be fetched and must follow.
 ///
-/// At the first position that isn't had, the walk looks once from the last one
-/// back for where the gap ends (`gap_ends`), and goes on there if it finds it.
+/// At the first position that isn't had or is refused, the walk looks once from
+/// the last one back for where the gap ends (`gap_ends`), and goes on there if
+/// it finds it.
 ///
 /// At most [`MAX_CATCH_UP_VERSIONS`] positions are walked; a longer range
 /// is refused before anything is fetched — except for a self-certifying
 /// namespace, whose walk is the only way to its newest version (a walk
-/// from its genesis is longer still). Such a walk fetches at most
+/// from its genesis is longer still). A walk fetches at most
 /// [`MAX_CATCH_UP_MISSES`] positions it passes over (nothing fetched, or a
-/// version not newer), then passes over the rest at once to the last
+/// version refused or not newer), then passes over the rest at once to the last
 /// position; the source bounds its fetching in time too
 /// ([`MAX_CATCH_UP_TIME`]). Returns every version reached,
 /// oldest first: the last is the one at the last position (empty only for
@@ -1925,7 +1930,9 @@ where
     let mut looked = false;
     // Positions passed over since the last version reached: first, last, why.
     let mut passed: Option<(u64, u64, String)> = None;
-    // Positions fetched and passed over (nothing fetched, or not newer).
+    // The first refusal among them.
+    let mut refused: Option<String> = None;
+    // Positions fetched and passed over (nothing fetched, refused, or not newer).
     let mut misses: u64 = 0;
     let mut position = first;
     loop {
@@ -1933,12 +1940,14 @@ where
             // Only the last position is fetched now; it must follow.
             let reason = format!(
                 "the walk fetches at most {MAX_CATCH_UP_MISSES} versions it cannot use (not \
-                 served, or not newer than the version reached) before going to v{last}"
+                 served, refused, or not newer than the version reached) before going to v{last}"
             );
-            passed = Some(match passed {
-                Some((first, _, _)) => (first, last - 1, reason),
-                None => (position, last - 1, reason),
-            });
+            let reason = match &refused {
+                Some(refused) => format!("{refused}; {reason}"),
+                None => reason,
+            };
+            let first = passed.map_or(position, |(first, _, _)| first);
+            passed = Some((first, last - 1, reason));
             position = last;
         }
         let from: &SignedTrustContext = steps.last().map_or(held, |s| s.context.as_ref());
@@ -1946,7 +1955,8 @@ where
             Some(fetched) => fetched,
             None => source.fetch(position, from).await,
         };
-        let refusal = match fetched {
+        // Refused, or why nothing was had.
+        let unusable = match fetched {
             Ok(data) => match open_context_update(from, &data).await {
                 Ok((context, signer)) => {
                     steps.push(ContextStep {
@@ -1954,7 +1964,7 @@ where
                         data,
                         signer,
                     });
-                    passed = None;
+                    (passed, refused) = (None, None);
                     if position == last {
                         break;
                     }
@@ -1966,26 +1976,11 @@ where
                     position += 1;
                     continue;
                 }
-                Err(refusal) => refusal,
+                Err(refusal) => Ok(refusal),
             },
-            Err(Unfetched::Dropped(reason)) => UpdateRefusal::DroppedByForwarder(reason),
+            Err(Unfetched::Dropped(reason)) => Ok(UpdateRefusal::DroppedByForwarder(reason)),
             Err(Unfetched::InProgress(e)) => return Err(e.into()),
-            Err(Unfetched::Missing(reason)) if position < last => {
-                misses += 1;
-                let mut next = position + 1;
-                if !std::mem::replace(&mut looked, true) {
-                    match gap_ends(from, next..=last, source, &mut near).await? {
-                        Some(end) => next = end,
-                        None => misses += 1,
-                    }
-                }
-                passed = Some(match passed {
-                    Some((first, _, _)) => (first, next - 1, reason),
-                    None => (position, next - 1, reason),
-                });
-                position = next;
-                continue;
-            }
+            Err(Unfetched::Missing(reason)) if position < last => Err(reason),
             // Passed over up to `next`, never past the last position, which
             // must be fetched.
             Err(Unfetched::MissingUntil { next, reason }) if position < last => {
@@ -2002,6 +1997,31 @@ where
                     version: position,
                     reason,
                 });
+            }
+        };
+        let refusal = match unusable {
+            Ok(refusal) if position == last => refusal,
+            passed_over => {
+                misses += 1;
+                let mut next = position + 1;
+                if !std::mem::replace(&mut looked, true) {
+                    match gap_ends(from, next..=last, source, &mut near).await? {
+                        Some(end) => next = end,
+                        None => misses += 1,
+                    }
+                }
+                // A refusal is told rather than what else wasn't had.
+                let told = match passed_over {
+                    Ok(refusal) => {
+                        let told = format!("v{position} was refused: {refusal}");
+                        refused.get_or_insert(told).clone()
+                    }
+                    Err(reason) => refused.clone().unwrap_or(reason),
+                };
+                let first = passed.map_or(position, |(first, _, _)| first);
+                passed = Some((first, next - 1, told));
+                position = next;
+                continue;
             }
         };
         return Err(match passed {
@@ -2093,8 +2113,18 @@ where
                 newest: None,
                 deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
             };
-            let mut found = seek_upward(&held, &mut versions).await?;
+            let (mut found, first_refused) = seek_upward(&held, &mut versions).await?;
             let Some(newest) = found.pop() else {
+                if let Some((version, refusal)) = first_refused {
+                    return Err(refused(UpdateRefusal::CatchUp {
+                        held: held.version(),
+                        offered: version,
+                        stop: CatchUpStop::Refused {
+                            version,
+                            refusal: Box::new(refusal),
+                        },
+                    }));
+                }
                 return Err(RefreshError::NoAnswer {
                     namespace: namespace.to_string(),
                     held: held.version(),
@@ -2195,37 +2225,47 @@ const SEEK_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 /// at once. So where nobody answers for anything, one name is asked for. It ends
 /// at a name nobody answers for within [`SEEK_WAITS`], after
 /// [`MAX_CATCH_UP_MISSES`] that aren't there or don't follow, and when the
-/// time of `versions` is over. Adopts nothing.
+/// time of `versions` is over. Adopts nothing. With the first version refused
+/// and why.
+#[allow(clippy::type_complexity)]
 async fn seek_upward<E>(
     held: &SignedTrustContext,
     versions: &mut ByName<'_, E>,
-) -> Result<Vec<ContextStep>, RefreshError>
+) -> Result<(Vec<ContextStep>, Option<(u64, UpdateRefusal)>), RefreshError>
 where
     E: CaExchange + Send + ?Sized,
 {
     let mut found: Vec<ContextStep> = Vec::new();
+    let mut refused = None;
     let (mut position, mut misses) = (held.version() + 1, 0);
     while misses < MAX_CATCH_UP_MISSES {
         let from = found.last().map_or(held, |s| s.context.as_ref());
         let asked = tokio::time::timeout(SEEK_WAITS, versions.fetch(position, from));
-        let step = match asked.await {
-            Ok(Ok(data)) => (open_context_update(from, &data).await.ok())
-                .map(|(context, signer)| (Arc::new(context), data, signer)),
+        let refusal = match asked.await {
+            Ok(Ok(data)) => match open_context_update(from, &data).await {
+                Ok((context, signer)) => {
+                    found.push(ContextStep {
+                        context: Arc::new(context),
+                        data,
+                        signer,
+                    });
+                    position += 1;
+                    continue;
+                }
+                Err(refusal) => Some(refusal),
+            },
             Err(_) | Ok(Err(Unfetched::MissingUntil { .. })) => break,
             Ok(Err(Unfetched::InProgress(e))) => return Err(e.into()),
-            Ok(Err(_)) => None,
+            Ok(Err(Unfetched::Dropped(reason))) => Some(UpdateRefusal::DroppedByForwarder(reason)),
+            Ok(Err(Unfetched::Missing(_))) => None,
         };
-        match step {
-            Some((context, data, signer)) => found.push(ContextStep {
-                context,
-                data,
-                signer,
-            }),
-            None => misses += 1,
+        if let Some(refusal) = refusal {
+            refused.get_or_insert((position, refusal));
         }
+        misses += 1;
         position += 1;
     }
-    Ok(found)
+    Ok((found, refused))
 }
 
 /// Why [`reach_newest`] did not reach the newest version.

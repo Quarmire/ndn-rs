@@ -861,6 +861,19 @@ impl CaExchange for Upstream {
     }
 }
 
+/// `Upstream` where nobody says which version is the newest.
+struct Nameless(Upstream);
+
+impl CaExchange for Nameless {
+    async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+        let name = Interest::decode(interest.clone()).unwrap().name;
+        if *name == rdr_metadata_name(&n("/home/bob")) {
+            return Err(CertError::Transport("no route".into()));
+        }
+        self.0.express(interest).await
+    }
+}
+
 /// `Upstream` seen through this node's validating forwarder, which drops
 /// what its validator does not admit (as `ndn-fwd` does).
 struct Forwarded<'a> {
@@ -970,11 +983,14 @@ async fn a_node_offline_across_a_recovery_catches_up_version_by_version() {
         Err(RefreshError::Refused {
             refusal:
                 UpdateRefusal::CatchUp {
-                    stop: CatchUpStop::Refused { version, .. },
+                    stop: CatchUpStop::Missing { first, reason, .. },
                     ..
                 },
             ..
-        }) => assert_eq!(version, v + 1),
+        }) => {
+            assert_eq!(first, v + 1);
+            assert!(reason.contains("refused"), "{reason}");
+        }
         other => panic!("a forged intermediate version was not refused: {other:?}"),
     }
     assert_eq!(node.version_of(&ns), Some(v));
@@ -995,7 +1011,7 @@ async fn a_node_offline_across_a_recovery_catches_up_version_by_version() {
                     ..
                 },
             ..
-        }) => assert_eq!((first, last, version), (v + 1, v + 1, v + 2)),
+        }) => assert_eq!((first, last, version), (v + 1, v + 2, v + 3)),
         other => panic!("a missing intermediate version was not reported: {other:?}"),
     }
     assert_eq!(node.version_of(&ns), Some(v));
@@ -1028,6 +1044,115 @@ async fn a_node_offline_across_a_recovery_catches_up_version_by_version() {
         [rdr_metadata_name(&ns), (*far.name).clone()]
     );
     assert_eq!(node.version_of(&ns), Some(v));
+}
+
+/// `content` as `version`, signed by `signer`.
+async fn resigned(content: &Data, version: u64, signer: &dyn Signer) -> Data {
+    SignedTrustContext::decode_content(content.content().unwrap(), version)
+        .unwrap()
+        .sign_into_data_async(signer)
+        .await
+        .unwrap()
+}
+
+/// After a first recovery, whoever has the old root goes on signing versions, and the Hub that
+/// missed it follows them; a second recovery numbers past them. The device that took the first
+/// one refuses all of the old root's, and still comes to the newest: directly, through a
+/// validating forwarder and by name alone. Nothing of what it refused counts. Where the last
+/// doesn't follow either, it is told of the refusal, and however many it is served, it fetches
+/// a bounded number.
+#[tokio::test]
+async fn versions_of_the_replaced_root_are_passed_over() {
+    let ns = n("/home/bob");
+    let root_dev = RootDevice::new().await;
+    let (_, held) = root_dev.held();
+    let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
+    let old_root = root_dev.root().await;
+    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Compromised).await;
+    let new_root = recovered.root_store.signer(None).await.unwrap();
+    let tablet = &recovered.root_version.data;
+    let v = open(tablet).version();
+
+    let mut thief = Vec::new();
+    for version in v + 1..=v + 16 {
+        thief.push(resigned(&with_kit, version, old_root.as_ref()).await);
+    }
+    let second = resigned(tablet, v + 80, new_root.as_ref()).await;
+    // Another root, which `second` would have to install: the newest follows from `second` alone.
+    let third: Arc<dyn Signer> =
+        Arc::new(Ed25519Signer::from_seed(&[9; 32], n("/home/bob/KEY/third")));
+    let installing = SignedTrustContext::decode_content(second.content().unwrap(), v + 80).unwrap();
+    installing.add_anchor(recovery_anchor(Arc::clone(&third)).await.unwrap());
+    let second = installing
+        .sign_into_data_async(new_root.as_ref())
+        .await
+        .unwrap();
+    let newest = resigned(&second, v + 82, third.as_ref()).await;
+    let between = resigned(&second, v + 81, third.as_ref()).await;
+
+    let mut served: Vec<&Data> = thief.iter().collect();
+    served.extend([&second, &between, &newest]);
+    for forwarded in [false, true] {
+        let node = holding(tablet);
+        let validator =
+            Validator::with_keyring(Arc::clone(&node), Arc::new(CertCache::new()), None, 4);
+        let mut upstream = Upstream::serving(&served);
+        let res = if forwarded {
+            let mut through = Forwarded {
+                upstream,
+                forwarder: &validator,
+            };
+            let res = refresh_context(&node, Some(&validator), &mut through, &ns).await;
+            upstream = through.upstream;
+            res
+        } else {
+            refresh_context(&node, None, &mut upstream, &ns).await
+        };
+        // The metadata, the newest, the first refused, and back from the newest.
+        assert!(upstream.asked.len() <= 8, "{:?}", upstream.asked);
+        let Ok(ContextRefresh::Updated(update)) = res else {
+            panic!("forwarded {forwarded}: {res:?}");
+        };
+        let walked: Vec<u64> = update.walked.iter().map(|s| s.context.version()).collect();
+        assert_eq!(walked, [v + 80, v + 81]);
+        assert_eq!(node.version_of(&ns), Some(v + 82));
+        assert!(
+            !node.contexts()[0]
+                .anchors()
+                .contains_key(old_root.key_name())
+        );
+    }
+
+    // The last follows from nothing: the refusal is told, at a bounded cost.
+    let mut many = Vec::new();
+    for version in v + 1..=v + MAX_CATCH_UP_VERSIONS {
+        many.push(resigned(&with_kit, version, old_root.as_ref()).await);
+    }
+    let node = holding(tablet);
+    let mut upstream = Upstream::serving(&many.iter().collect::<Vec<_>>());
+    let Err(e) = refresh_context(&node, None, &mut upstream, &ns).await else {
+        panic!("a version of the old root was taken");
+    };
+    assert!(
+        e.to_string().contains(&format!("v{} was refused", v + 1)),
+        "{e}"
+    );
+    assert!(upstream.asked.len() as u64 <= MAX_CATCH_UP_VERSIONS + 2);
+    // So it is where nobody names the newest.
+    let mut upstream = Nameless(upstream);
+    let e = refresh_context(&node, None, &mut upstream, &ns).await;
+    assert!(
+        e.as_ref()
+            .is_err_and(|e| e.to_string().contains(&format!("v{} was refused", v + 1))),
+        "{e:?}"
+    );
+    assert_eq!(node.version_of(&ns), Some(v));
+    let mut upstream = Nameless(Upstream::serving(&served));
+    let found = refresh_context(&node, None, &mut upstream, &ns).await;
+    assert!(
+        matches!(&found, Ok(ContextRefresh::Updated(u)) if u.context.version() == v + 82),
+        "{found:?}"
+    );
 }
 
 /// After a recovery the newest version is `N+2`, signed by the new root:
