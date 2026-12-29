@@ -259,6 +259,8 @@ impl LocalCore {
         if a.acl.is_none() && b.acl.is_none() {
             return Ok(a.inline == b.inline && a.blob == b.blob);
         }
+        // One is never said again as the other: a sealed version has only sealed parents, and
+        // where there is a list no plain one counts.
         if a.acl.is_none() || b.acl.is_none() {
             return Ok(false);
         }

@@ -116,6 +116,9 @@ pub enum Told {
     ReadsLater(Name),
     /// This person was let in on one device while another changed who is in, and isn't any more.
     LeftOut(Name),
+    /// So many things others wrote count no more: the removed device had changed the rules after
+    /// it was lost, and they went by those.
+    OthersLost(usize),
     /// So many things the removed device wrote aren't here, or can't be written anew.
     ThingsLost(usize),
 }
@@ -126,6 +129,7 @@ impl Told {
         match self {
             Told::ReadsLater(_) => "reads-later",
             Told::LeftOut(_) => "left-out",
+            Told::OthersLost(_) => "others-lost",
             Told::ThingsLost(_) => "things-lost",
         }
     }
@@ -133,7 +137,7 @@ impl Told {
     pub fn args(&self) -> Vec<String> {
         match self {
             Told::ReadsLater(person) | Told::LeftOut(person) => vec![person.to_string()],
-            Told::ThingsLost(n) => vec![n.to_string()],
+            Told::OthersLost(n) | Told::ThingsLost(n) => vec![n.to_string()],
         }
     }
 }
@@ -150,6 +154,11 @@ impl std::fmt::Display for Told {
                 f,
                 "{person} was let into a collection on one of your devices while another changed \
                  who is in it, and will not be in it; invite them again if they should be"
+            ),
+            Told::OthersLost(n) => write!(
+                f,
+                "after it was lost, the removed device changed who may do what; what others wrote \
+                 by that will be gone ({n} in all): ask them to save it again"
             ),
             Told::ThingsLost(1) => f.write_str(
                 "1 thing the removed device wrote is not on this one, or can't be written anew by \

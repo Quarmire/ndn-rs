@@ -500,6 +500,11 @@ impl Parts {
         if gone > 0 {
             ready.told.push(Told::ThingsLost(gone));
         }
+        let policies = self.policy.policies();
+        let others: usize = (policies.iter().map(|p| self.policy.left_out(p, &digests))).sum();
+        if others > 0 {
+            ready.told.push(Told::OthersLost(others));
+        }
         let listed = self.access.readmits(&bounds, &tops)?;
         self.synced().await?;
         ready.kept = self.by_key(&losses, listed)?;
@@ -756,7 +761,7 @@ impl Parts {
             let (mut gone, mut failed) = (0, None);
             for p in self.policy.policies() {
                 match self.write_anew(&p, &digests).await {
-                    Ok(n) => gone += n,
+                    Ok(n) => gone += n + self.policy.left_out(&p, &digests),
                     Err(e) => failed = failed.filter(is_locked).or(Some(e)),
                 }
             }

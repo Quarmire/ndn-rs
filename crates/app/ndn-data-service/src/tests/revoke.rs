@@ -619,6 +619,88 @@ async fn sr21_others_read_on_after_a_removal() {
     }
 }
 
+/// by8: a computer that comes after a removal says of a value that alice's laptop said again that
+/// it is bob's, as it fetches his version with its value too. Once his phone is revoked as well
+/// it is hers, and whoever reads it is told, though what stands is the same.
+#[tokio::test(start_paused = true)]
+async fn by8_whose_a_value_is_on_a_computer_that_comes_later() {
+    let mut f = four(Sharing::Public).await;
+    let p = f.p.clone();
+    // In pieces, which a version comes without.
+    let big = "bob's".repeat(20_000);
+    {
+        let all = f.all();
+        f.writes(&f.bob, "/big", "bob's first", &all).await;
+        f.writes(&f.phone, "/big", "phone's", &all).await;
+        f.writes(&f.bob, "/big", &big, &all).await;
+    }
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    f.revokes(&[&gone], &[]);
+    let version = f.w.people["alice"].contexts.len();
+    f.told(&[&f.laptop, &f.tablet, &f.bob]);
+    for d in [&f.laptop, &f.tablet, &f.bob] {
+        until(900, async || holds(d, &f.w, version)).await;
+    }
+    let (alice, bob) = (f.w.ns("alice"), f.w.ns("bob"));
+    let whose =
+        async |d: &Dev, who: &Name| at(d, &p, "/big").await == Some((big.clone(), who.clone(), 1));
+    until(900, async || whose(&f.laptop, &bob).await).await;
+
+    let new = f.w.device("alice", "admin/new", EVERYBODY).await;
+    let want = heads(&f.laptop, &p).await;
+    let by = f.laptop.device();
+    new.service.follow(&p, &want, &by).await.unwrap();
+    until(900, async || whose(&new, &bob).await).await;
+    let read = async || {
+        let kept = new.service.read(&p, &"/big".parse().unwrap()).await;
+        kept.unwrap().unwrap()
+    };
+    let before = read().await;
+    let by = before.said_again_by.as_ref();
+    assert!(by.is_some_and(|d| d.has_prefix(&alice)));
+    let changes = new.service.parts().feed.changes();
+    changes.take();
+
+    let person = f.w.people.get_mut("bob").unwrap();
+    let mut cut = RevocationCut::new(f.bob.service.parts().me.key.clone());
+    cut.set_lost_at(clock());
+    person.cuts.push(cut);
+    person.publish();
+    f.told(&[&new]);
+    until(60, async || whose(&new, &alice).await).await;
+    assert_eq!(read().await.heads, before.heads);
+    assert_ne!(changes.take(), ndn_policy::Changed::These(Vec::new()));
+}
+
+/// sr23: the phone changed the rules after it was lost, and bob saved something by them. Nobody
+/// names those rules, so it counts nowhere; the person hears that before the removal is signed.
+#[tokio::test(start_paused = true)]
+async fn sr23_what_others_wrote_by_a_thiefs_rules_is_told() {
+    let f = four(Sharing::Public).await;
+    let p = f.p.clone();
+    f.writes(&f.bob, "/before", "stays", &[&f.laptop, &f.phone])
+        .await;
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    hours_pass(1);
+    let me = f.phone.service.parts();
+    let (parents, mut body) = me.policy.merge_base(&p).await.unwrap();
+    assert_eq!(parents.len(), 1);
+    body.writers.push(f.w.ns("dora"));
+    body.writers.sort();
+    let claim = me.claim(&p).await.unwrap();
+    me.policy.change(&claim, &p, body).await.unwrap();
+    let theirs = heads(&f.phone, &p).await;
+    until(300, async || heads(&f.bob, &p).await == theirs).await;
+    f.writes(&f.bob, "/after", "by those rules", &[&f.laptop])
+        .await;
+    let ready = asks(&f.laptop, vec![gone], None).await.unwrap();
+    assert_eq!(ready.told, [Told::OthersLost(1)]);
+    assert_eq!(at(&f.laptop, &p, "/after").await, None);
+    assert!(at(&f.laptop, &p, "/before").await.is_some());
+}
+
 async fn gives_up(f: &mut Four, gone: &LostKey, cert: &Bytes, theirs: &BTreeSet<Name>) {
     let p = f.p.clone();
     let ready = asks(&f.laptop, vec![gone.clone()], Some(cert.clone())).await;

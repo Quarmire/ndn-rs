@@ -261,7 +261,8 @@ the alert `Unrecorded` says so, until something went.
   tears and is here. It answers with the full names the cut is to list, each with the key
   that signed it, and with what the person should know (`Told`: a text, and a code with arguments
   for a program with its own words: `reads-later` person, `left-out` person, `things-lost`
-  count). A refusal: nothing is to be signed.
+  count, `others-lost` count: what others wrote by rules the lost device made after the loss,
+  which counts nowhere; in B the alert `Lost` counts it too). A refusal: nothing is to be signed.
 - After a removal, made here or elsewhere, whoever is in a list without a key gets theirs at
   once, 10 s at most, and in the next round if theirs isn't found.
 - `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
