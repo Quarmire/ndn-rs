@@ -930,6 +930,49 @@ impl Pit {
         out
     }
 
+    /// Take the in-records `wanted` out of the entry at `token`, and the entry
+    /// itself if none remains, under one shard lock: an Interest that joined
+    /// between the two would be removed with the entry and never answered.
+    /// `taken_from` sees the entry if any was taken. Returns those taken and
+    /// the entry, if it went (the observer is told).
+    pub fn take_in_records(
+        &self,
+        token: &PitToken,
+        wanted: impl Fn(&InRecord) -> bool,
+        taken_from: impl FnOnce(&PitEntry),
+    ) -> (SmallVec<[InRecord; 4]>, Option<PitEntry>) {
+        let mut taken: SmallVec<[InRecord; 4]> = SmallVec::new();
+        let take = |e: &mut PitEntry| {
+            let mut i = 0;
+            while i < e.in_records.len() {
+                if wanted(&e.in_records[i]) {
+                    taken.push(e.in_records.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            if !taken.is_empty() {
+                taken_from(e);
+            }
+            e.in_records.is_empty()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = self
+            .entries
+            .remove_if_mut(token, |_, e| take(e))
+            .map(|(_, e)| e);
+        #[cfg(target_arch = "wasm32")]
+        let out = {
+            let mut entries = self.entries.lock().unwrap();
+            let emptied = entries.get_mut(token).is_some_and(take);
+            if emptied { entries.remove(token) } else { None }
+        };
+        if let Some(e) = out.as_ref() {
+            self.notify_remove(e);
+        }
+        (taken, out)
+    }
+
     /// Take the in-record of the Interest from `face_id` with `nonce` out of
     /// the entry at `token`, under one shard lock: `face_id`'s in-records go,
     /// and the entry with them if no in-record remains (the observer is told).

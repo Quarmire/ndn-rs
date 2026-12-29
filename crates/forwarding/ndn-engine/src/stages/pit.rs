@@ -1062,23 +1062,20 @@ impl PitMatchStage {
             // CanBePrefix in-records at this prefix. Drain *those* and leave any
             // exact-match subscribers (who want Data named exactly at the
             // prefix) pending — removing the whole entry would silently starve
-            // them. Reap the entry only once it is empty.
-            let drained = self.pit.with_entry_mut(token, |entry| {
-                let mut taken: SmallVec<[InRecord; 4]> = SmallVec::new();
-                let mut i = 0;
-                while i < entry.in_records.len() {
-                    if entry.in_records[i].selector.can_be_prefix {
-                        taken.push(entry.in_records.swap_remove(i));
-                    } else {
-                        i += 1;
-                    }
-                }
-                if !taken.is_empty() {
+            // them. The entry goes with the last of them, in the same step.
+            let mut entry_name = None;
+            let (taken, emptied) = self.pit.take_in_records(
+                token,
+                |r| r.selector.can_be_prefix,
+                |entry| {
                     asked.note(&entry.out_records);
-                }
-                (taken, entry.in_records.is_empty(), Arc::clone(&entry.name))
-            });
-            if let Some((taken, now_empty, entry_name)) = drained {
+                    entry_name = Some(Arc::clone(&entry.name));
+                },
+            );
+            if let Some(entry) = emptied {
+                insert_dead_nonces(&self.dead_nonce_list, &entry, now_ns);
+            }
+            if let Some(entry_name) = entry_name {
                 for r in taken {
                     if let Some(list) = interests.as_deref_mut() {
                         record_downstream(list, &entry_name, &r);
@@ -1090,9 +1087,6 @@ impl PitMatchStage {
                     faces.push(FaceId(r.face_id));
                     tokens.push(r.lp_pit_token);
                     fan_out.push((r.face_id, r.trace_ids.into_iter().collect()));
-                }
-                if now_empty && let Some((_, entry)) = self.pit.remove(token) {
-                    insert_dead_nonces(&self.dead_nonce_list, &entry, now_ns);
                 }
             }
             return;
@@ -1388,6 +1382,69 @@ mod multi_match_tests {
             pit.contains(&PitToken::from_interest(&prefix)),
             "the exact-only prefix entry must remain pending"
         );
+    }
+
+    /// An Interest that joins a prefix entry just as Data answers it is answered with the
+    /// others or waits on in an entry: it never goes with the one that was emptied.
+    #[test]
+    fn an_interest_that_joins_as_data_comes_is_not_lost() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let prefix: Name = "/p".parse().unwrap();
+        let token = PitToken::from_interest(&prefix);
+        let add = |e: &mut PitEntry, face: u64| {
+            let selector = Selector {
+                can_be_prefix: true,
+                ..Selector::default()
+            };
+            e.add_in_record(face, face as u32, u64::MAX, None, selector);
+        };
+        let entry = |face| {
+            let mut e = PitEntry::new(Arc::new(prefix.clone()), 0, 4000);
+            add(&mut e, face);
+            e
+        };
+        let stage = PitMatchStage {
+            pit: Arc::new(Pit::new()),
+            dead_nonce_list: None,
+        };
+        let data = encode_data_unsigned(&"/p/q".parse().unwrap(), b"x");
+        // Counts up as each round begins and as its Interest has joined, which comes a little
+        // later from round to round, so that some meet the moment.
+        let step = AtomicU64::new(0);
+        let reached = |n: u64| {
+            while step.load(Ordering::Acquire) < n {
+                std::hint::spin_loop();
+            }
+        };
+        const ROUNDS: u64 = 100_000;
+        std::thread::scope(|s| {
+            let joins = s.spawn(|| {
+                for round in 0..ROUNDS {
+                    reached(2 * round + 1);
+                    for _ in 0..round % 512 {
+                        std::hint::spin_loop();
+                    }
+                    stage
+                        .pit
+                        .with_entry_or_insert(token, |e| add(e, 2), || (entry(2), ()));
+                    step.fetch_add(1, Ordering::Release);
+                }
+            });
+            let mut lost = 0;
+            for round in 0..ROUNDS {
+                stage.pit.insert(token, entry(1));
+                step.fetch_add(1, Ordering::Release);
+                let Action::Continue(ctx) = run_match(&stage, data.clone()) else {
+                    panic!("the first Interest is answered");
+                };
+                reached(2 * round + 2);
+                let answered = ctx.out_faces.contains(&FaceId(2));
+                let waits = stage.pit.remove(&token).is_some();
+                lost += u32::from(!answered && !waits);
+            }
+            joins.join().unwrap();
+            assert_eq!(lost, 0, "Interests lost");
+        });
     }
 
     /// A prefix entry holding BOTH a CanBePrefix subscriber and an exact-match
