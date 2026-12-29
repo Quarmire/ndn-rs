@@ -490,6 +490,46 @@ async fn a_lower_or_equal_version_never_replaces_the_held_one() {
     assert!(relay.contexts()[0].is_revoked(&root.device_key));
 }
 
+/// Where nobody says which version is the newest, those after the held one are looked for by name,
+/// past the numbers that aren't there, and no further than a walk may go.
+#[tokio::test]
+async fn versions_are_found_by_name_where_nobody_names_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pib, root) = root_device(dir.path());
+    let (relay, validator) = node_holding(&root);
+    let ns = n("/home/bob");
+    let first = &root.init.context_data;
+    let v2 = bump(&pib, first, &[n("/home/bob/member/a/KEY/1")]).await;
+    let v2 = v2.unwrap().unwrap();
+    let v3 = bump(&pib, &v2.data, &[n("/home/bob/member/b/KEY/1")]).await;
+    let v3 = v3.unwrap().unwrap();
+    let named = |v: &ContextBump| ((*v.data.name).clone(), v.data.raw().clone());
+
+    let mut only_newest = Upstream {
+        replies: vec![named(&v3)],
+        sent: Vec::new(),
+    };
+    let found = refresh_context(&relay, Some(&validator), &mut only_newest, &ns).await;
+    assert!(matches!(found, Ok(ContextRefresh::Updated(_))), "{found:?}");
+    assert_eq!(relay.version_of(&ns), Some(3));
+    let most = 2 + ndn_cert::MAX_CATCH_UP_MISSES as usize + 1;
+    assert!(only_newest.sent.len() <= most, "{}", only_newest.sent.len());
+
+    let (behind, validator) = node_holding(&root);
+    let mut both = Upstream {
+        replies: vec![named(&v2), named(&v3)],
+        sent: Vec::new(),
+    };
+    let found = refresh_context(&behind, Some(&validator), &mut both, &ns).await;
+    let Ok(ContextRefresh::Updated(update)) = found else {
+        panic!("{found:?}");
+    };
+    let walked: Vec<u64> = (update.walked.iter())
+        .map(|s| s.context.version())
+        .collect();
+    assert_eq!((update.context.version(), walked), (3, vec![2]));
+}
+
 #[tokio::test]
 async fn a_failed_refresh_never_drops_a_good_context() {
     let dir = tempfile::tempdir().unwrap();
