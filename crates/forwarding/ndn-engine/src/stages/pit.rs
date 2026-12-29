@@ -1144,14 +1144,16 @@ fn now_ns() -> u64 {
 const RETX_SUPPRESS_NS: u64 = 10_000_000;
 
 /// Whether a fresh-nonce Interest aggregating onto an existing entry should
-/// be re-forwarded: only if the entry was already forwarded upstream
-/// (`out_records` non-empty) and the suppression window since the most recent
-/// upstream send has elapsed.
+/// be re-forwarded: if the entry was already forwarded upstream and the
+/// suppression window since the most recent upstream send has elapsed, or if
+/// every upstream it was forwarded to is gone with its face
+/// (`PitEntry::upstream_lost`): nobody is left to answer the pending one, so
+/// this one waits for nothing. An entry not forwarded yet aggregates.
 fn should_retx_reforward(entry: &PitEntry, now_ns: u64) -> bool {
     let last_out = entry.out_records.iter().map(|r| r.sent_at).max();
     match last_out {
         Some(sent_at) => now_ns >= sent_at.saturating_add(RETX_SUPPRESS_NS),
-        None => false,
+        None => entry.upstream_lost,
     }
 }
 

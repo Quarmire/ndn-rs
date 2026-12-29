@@ -39,6 +39,8 @@ mod incoming_face_id_local_fields;
 mod local_data_validation;
 #[path = "local_refusal.rs"]
 mod local_refusal;
+#[path = "lost_upstream.rs"]
+mod lost_upstream;
 #[path = "nack_counters.rs"]
 mod nack_counters;
 #[path = "nack_multicast.rs"]

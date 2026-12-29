@@ -256,10 +256,11 @@ pub struct PitEntry {
     /// strategies that forward immediately.
     pub forward_cancelled: bool,
     /// Set when an out-record was pruned because its upstream face was torn
-    /// down (F15 B2). A persistent subscription re-expressed into such an entry
+    /// down (F15 B2). An Interest repeated into such an entry with no
+    /// out-record left, and a persistent subscription re-expressed into it,
     /// re-forwards (re-establishes the upstream leg) instead of aggregate-
-    /// suppressing; cleared on that re-forward. Distinguishes a *lost* upstream
-    /// leg from one that simply hasn't forwarded yet.
+    /// suppressing; a subscription's re-forward clears it. Distinguishes a
+    /// *lost* upstream leg from one that simply hasn't forwarded yet.
     pub upstream_lost: bool,
 }
 
