@@ -361,7 +361,7 @@ async fn so7_who_was_let_go_after_the_backup_is_let_go_again() {
     for d in [&restored, &bob] {
         assert!(!is_in(d).await);
     }
-    let put = restored.put(&p, "/after", &[], "hers").await;
+    let put = revoke::put(&restored, &p, "/after", "hers").await;
     put.unwrap();
 }
 

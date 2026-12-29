@@ -79,8 +79,9 @@ nobody's: it is treated as a frame that cannot be read (§5, F7).
 - **T1 A sender** is a device whose key stands and whose person is a writer of the collection now
   ([policy.md](policy.md)).
 - **T2 A listener** is a device whose key stands and whose person is a writer, or a reader **every**
-  current list names, less whoever was removed. A collection without a list has its writers as
-  listeners: anyone may read what is kept there, and nobody else is given the live key.
+  current list names, less whoever was removed. One whose id says that it is for few (object.md)
+  and that has no list yet is undecided (T4). Another collection without a list has its writers
+  as listeners: anyone may read what is kept there, and nobody else is given the live key.
 - **T3** Each `admin` and `member` device of such a person takes part; a guest's or a node's does not.
 - **T4 Undecided.** While the collection is on hold, has no policy version in force here, or its list
   does not open here, nobody's right is known, and nothing live moves:

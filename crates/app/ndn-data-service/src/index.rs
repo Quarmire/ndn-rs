@@ -323,7 +323,9 @@ impl Parts {
                     Changed::All => true,
                     Changed::These(these) => these.iter().any(|(p, _)| *p == index),
                 };
-                keeping.see(&me, &index, changed).await
+                let next = me.list_the_unlisted().await;
+                let then = keeping.see(&me, &index, changed).await;
+                next.into_iter().chain(then).min()
             };
             let next = async {
                 match next {

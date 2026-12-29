@@ -152,13 +152,6 @@ pub(crate) fn other_value() -> Refused {
     of(NextStep::FixRequest, 201, why.into())
 }
 
-/// `FixRequest` 202: a root used for another collection.
-pub(crate) fn made_otherwise() -> Refused {
-    let why = "there is a collection with this root already, for others than asked for now; draw \
-               a new root for a new collection";
-    of(NextStep::FixRequest, 202, why.into())
-}
-
 /// `FixRequest` 203: too many keys revoked at once.
 pub(crate) fn too_many_keys(keys: usize, most: usize) -> Refused {
     let why = format!(

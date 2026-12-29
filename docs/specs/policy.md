@@ -127,8 +127,10 @@ policy versions.
 8. **Sealed values (J1, data kinds).** (1) `V` plain while `Pv` has a `P_ACL` (under D3.10
    `Pv`'s own, from its body or tombstone; a `Pv` known only as a verified Name: any head's)
    → `AskOwner` 42. The named `Pv` is read, never later heads, so plain history from before
-   a list stays valid. (2) Sealed with `ACL_REF` `A`: `A` must be a list version of the
-   policy's `O`, else `FixRequest` 48. (3) A member of the reference set (under D3.10 the
+   a list stays valid; but where the policy id says that it is for few (object.md §6, "Never in
+   clear"), `V` plain is `AskOwner` 42 whatever `Pv` says. (2) Sealed with `ACL_REF` `A`: `A`
+   must be a list version of the policy's `O`, else `FixRequest` 48. (3) A member of the
+   reference set (under D3.10 the
    heads and `Pv`'s own; a verified-only `Pv` gives the heads' alone) has `P_ACL` = `A`;
    none has a `P_ACL` → `AskOwner` 41, else `AskOwner` 40 (`OldList`). A list that under D3.10
    `Pv` alone names is a member only if that list version counts: its key isn't revoked, or it
@@ -691,7 +693,7 @@ cache and what versions wait for are in memory.
 
 Unit tests in `src/tests/` (wire pw1–pw2, judge pj1–pj8, authority pa1–pa8 and pa21–pa37,
 sticky removal ps1–ps4, cuts pk1–pk5, sources rv1–rv6, heads ph1–ph7 with proptest under fixed
-seeds; stage 4's pw3, pj9, pj10, pa58, pa59 in `sealed.rs`; stage 5's pa62–pa65 in
+seeds; stage 4's pw3, pj9, pj10, pa58, pa59, and pj13 in `sealed.rs`; stage 5's pa62–pa65 in
 `revoked.rs`, pc1–pc5 and pc7 in `changes.rs`, pc6 and pc8 in `lapse.rs`, pc9 (what waits, wakes
 and is kept at the edges of both) in `review.rs`; stage 6's pc10–pc12 in `standing.rs`, jp1 in
 `is_of.rs`) and the frozen corpus c1 (`tests/corpus.rs`). The ndn-sim harness (po*, fng5, ndf_2,

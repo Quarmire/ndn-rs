@@ -23,6 +23,35 @@ fn envelope(s: &Store, v: &VersionName) -> Object {
     decode_object(Data::decode(wire).unwrap().content().unwrap()).unwrap()
 }
 
+/// Nothing is put in clear under a policy whose id says that it is for few, whoever asks and
+/// whatever its rules say; the rules themselves are, and what is under any other id.
+#[tokio::test]
+async fn p9_nothing_for_few_is_put_in_clear() {
+    let (_, s) = test_store();
+    let a = alice(&s);
+    for word in ["private", "shared"] {
+        let p = a.put(pol_draft(&a, word).await).await.unwrap();
+        let e = a.put(data_draft(&a, "x", &p, vec![1]).await).await;
+        assert!(is(&e.unwrap_err(), NextStep::RetryLater, 4), "{word}");
+        let both = vec![data_draft(&a, "y", &p, Vec::new()).await];
+        let e = a.put_many(both).await;
+        assert!(is(&e.unwrap_err(), NextStep::RetryLater, 4), "{word}");
+    }
+    let p = a.put(pol_draft(&a, "shares").await).await.unwrap();
+    a.put(data_draft(&a, "shared", &p, vec![1]).await)
+        .await
+        .unwrap();
+
+    let root = [7; 16];
+    let few = |pid: Name| crate::is_for_few(&pid);
+    assert!(few(Name::root().append(root).append("shared")));
+    assert!(!few(Name::root().append(root)));
+    assert!(!few(Name::root().append("shared")));
+    assert!(!few(Name::root().append("x").append("shared")));
+    assert!(!few(Name::root().append(root).append("a").append("shared")));
+    assert!(!few(Name::root().append(root).append("shared").append("a")));
+}
+
 /// A version's Name must fit in a notice, or nobody could be told of it.
 #[tokio::test]
 async fn p1_a_name_too_long_to_announce_is_refused() {

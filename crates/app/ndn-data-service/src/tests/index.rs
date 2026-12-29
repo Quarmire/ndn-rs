@@ -654,6 +654,8 @@ async fn sx11_a_collection_is_left_on_every_device() {
     until(120, async || has(&tablet) == mine).await;
     let phone = phone.killed().await.open().await.unwrap();
     let laptop = laptop.killed().await.open().await.unwrap();
+    // What it had of the others just before it was killed may be lost; they give it again.
+    until(120, async || phone.service.parts().reasons.is_left(&p)).await;
     // What is still to be done of the phone's join doesn't bring it back.
     let again = phone.service.parts().follow(&p).await;
     assert_eq!(again.unwrap_err().reason, nothing);

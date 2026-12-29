@@ -346,6 +346,12 @@ Rules:
    - Natively, the store's blocking `sync` runs on `spawn_blocking` unless
      `sync_is_immediate()`; on wasm32 it runs inline.
    - A signer refusal passes through unchanged.
+   - **Never in clear.** A policy id that is a root of 16 octets and then the generic component
+     `private` (its owner alone) or `shared` (whoever the owner lets in) says that what is kept
+     under it is for few (`is_for_few`). The first rules of such a policy can't name a list of
+     readers, whose key packets name those rules; so a device may hold them and not the list.
+     `put` refuses a version of kind ≥ 16 under it that isn't sealed, `RetryLater` 4, whoever
+     asks; and one that comes from elsewhere never counts ([policy.md](policy.md) J1).
 2. **One writer per store and key.** A process-wide registry keyed by the `DataStore` pointer
    and the signer key refuses a second `open` (`FixLocal` 3). The entry is released when the
    `Objects` drops.
@@ -440,6 +446,7 @@ Each refusal is an `ndn_refusal::Refused` whose `why` names what was wrong and w
 | draft's stream ≠ its claim's (L1) | `FixRequest` 32 | claim the stream of this key and this policy's pid |
 | reservation `n` outside 1..=64 | `FixRequest` 33 | reserve 1 to 64 |
 | `signed` version that does not verify, of another signer digest, lane or `pid`, outside an open reservation, not above `last`, or with another `WPREV` | `FixRequest` 35 | sign only at a reserved position above the last, with the reservation's `WPREV` |
+| a value in clear for a collection for few | `RetryLater` 4 | its list of readers isn't here yet; wait for it, then seal the value |
 | all lanes of a (key, `pid`) live | `RetryLater` 34 | retry once a writer releases one |
 | 16 live claims, each with an open reservation | `RetryLater` 35 | sign or release one |
 | 4 open reservations of a claim | `RetryLater` 36 | sign them or release the claim |
@@ -473,7 +480,7 @@ Unit tests, written first and seen failing:
 - pc1 (pieces);
 - w1–w5 (wire, digest, kind, sealed ids, parents);
 - p1–p6 (put, failed sync, `put_many`, `RolledBack`, concurrency and one writer, damaged
-  piece and `Net` over an in-process face);
+  piece and `Net` over an in-process face), p9 (never in clear);
 - lg1–lg14, lc1–lc8 (the ledger, SHAPES-DATA-CORE §13.3; `src/tests/ledger*.rs`);
 - or1–or3 (`src/tests/retention.rs`, SHAPES-DATA-CORE §13.4: `Heads` and holders,
   `reserve_sealed_root`, rule 4's read order under a hooked `DataStore` racing `forget`

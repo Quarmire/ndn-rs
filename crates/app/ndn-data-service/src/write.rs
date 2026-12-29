@@ -9,7 +9,9 @@ use bytes::Bytes;
 use ndn_access::Sealed;
 use ndn_channel::{Core as _, Kept, Object, Standing};
 use ndn_data_client::PATH_MAX;
-use ndn_object::{Draft, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope};
+use ndn_object::{
+    Draft, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope, is_for_few,
+};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_names, write_number};
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{Admitted, PolicyId};
@@ -466,12 +468,16 @@ impl Parts {
         let heads = self.heads(p).await?;
         for head in &heads {
             let body = self.policy.body(head).await?;
+            if body.acl.is_none() && is_for_few(&p.pid) {
+                continue;
+            }
             if p.owner == self.me.person || body.writers.contains(&self.me.person) {
                 return Ok((head.clone(), heads));
             }
         }
         Err(match heads.is_empty() {
             true => refusal::no_rules(),
+            false if is_for_few(&p.pid) => refusal::key_not_here(&p.owner),
             false => refusal::on_hold(),
         })
     }

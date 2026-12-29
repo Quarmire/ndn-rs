@@ -186,6 +186,8 @@ pub(crate) struct Parts {
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// Why each is.
     pub(crate) reasons: Reasons,
+    /// Own collections whose list didn't come, and when this device gives them one.
+    pub(crate) unlisted: Mutex<BTreeMap<PolicyId, tokio::time::Instant>>,
     pub(crate) unasked: Unasked,
     /// What the agent carries, held while that and the followed collections change.
     pub(crate) carried: tokio::sync::Mutex<(BTreeSet<Name>, BTreeSet<Name>)>,
@@ -477,6 +479,7 @@ impl Service {
             feed,
             followed: Mutex::default(),
             reasons: Reasons::default(),
+            unlisted: Mutex::default(),
             unasked,
             carried: tokio::sync::Mutex::default(),
             serving: Mutex::default(),
@@ -638,7 +641,10 @@ impl Service {
         let all = followed.iter().filter(|(id, _)| !is_index(id));
         let all = all.map(|(id, waiting)| Collection {
             id: id.clone(),
-            waiting: waiting.clone(),
+            waiting: match waiting {
+                None if self.parts.is_unlisted(id) => Some(refusal::key_not_here(&id.owner)),
+                waiting => waiting.clone(),
+            },
         });
         all.collect()
     }

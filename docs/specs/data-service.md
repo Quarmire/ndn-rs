@@ -152,15 +152,24 @@ The service is the host of `Joins` (join.md §4):
 ### 6b. Making, writing, reading, letting go
 
 - **M1 Making** is asked for with 16 random octets, the root, and for whom: `Private` (this person
-  alone, for good; its `pid` ends with `private`), `Shared` or `Public`. The same root gives the
-  same collection again; for others than before: `FixRequest` 202. Whether the links can name one
-  more is asked before anything is signed (`FixLocal` 193). The root SHA-256(the person's Name TLV
-  ‖ `ndn-data/index/1`)[..16] is kept for the list of the person's collections: nobody makes one
-  with it (`FixRequest` 200), and no program names it.
+  alone, for good; its `pid` ends with `private`), `Shared` (it ends with `shared`) or `Public`
+  (it is the root alone). The same root for the same people gives the same collection again.
+  Whether the links can name one more is asked before anything is signed (`FixLocal` 193). The
+  root SHA-256(the person's Name TLV ‖ `ndn-data/index/1`)[..16] is kept for the list of the
+  person's collections: nobody makes one with it (`FixRequest` 200), and no program names it.
 - **M2** All but a public one get their list, naming the owner alone, before anybody is told of
   them; the certificate of the own encryption key is fetched for it if it isn't here. `making` is
   on the disk before the first version of the rules is; a start and each round
   give the list to those that lack it, and until then nothing is followed, listed or written.
+- **M3** Another device may get the first rules and not yet the list: of the list of collections
+  (§7e), which it follows before it is there, or when the network loses something. Since the name
+  says that the collection is for few (object.md, "Never in clear"), nothing is written in it
+  then, by nobody: a save, letting somebody in or go are refused (`RetryLater` 67), who is in it
+  isn't known, no message is sent, and `collections` says why it waits. If the list stays away for
+  60 s, for the device that made the collection may be gone, another own device makes one, and
+  again after 60 s if it can't; lists made apart become one. A public collection has no mark in
+  its name: one that is given a list by other software is shared from then on, and what was
+  written before was meant for everybody.
 - **P1** A path has 1 to 255 octets (`FixRequest` 128), a value at most 64 MiB (130). No part of a path
   is `KEY`, in a sealed collection either (`FixRequest` 192): the agent signs no such name.
 - **P2** Who may write is decided by the rules alone: somebody let go, who can't open the list any
@@ -637,7 +646,6 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `FixRequest` 199 | a session hears of 256 collections |
 | `FixRequest` 200 | a name that is no collection's here, or a root kept for the list of them |
 | `FixRequest` 201 | a write asked for again with another value |
-| `FixRequest` 202 | a root used for a collection for others |
 | `FixRequest` 203 | more than 16 devices removed at once |
 | `FixRequest` 204 | a value of no octets saved; remove it instead |
 | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
@@ -685,6 +693,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw6`, `sw7` | P4, P2, P7 |
 | `sw12` | P4: an owner saves at once under a stale list, on two devices, without a network |
 | `sw8` | M1, M2: killed at every write; one too many |
+| `sw13` | M3: only the first rules are there: of a private one, a shared one, the list of collections |
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |
 | `sr5` | V: the most keys; `Wrote` |

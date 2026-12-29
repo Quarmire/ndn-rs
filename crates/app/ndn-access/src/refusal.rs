@@ -137,6 +137,18 @@ pub(crate) fn no_readers_here(pid: &ndn_packet::Name) -> Refused {
     )
 }
 
+/// `RetryLater` 67: the first rules of a collection for few are here, its list isn't yet.
+pub(crate) fn no_list_yet(pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        67,
+        format!(
+            "{pid} is for few, and its list of readers is not here yet; let nobody in or go \
+             before it is, then try again"
+        ),
+    )
+}
+
 /// `RetryLater` 67: the list version `a` is not readable here (yet).
 pub(crate) fn not_opened(a: &ndn_packet::Name, why: &str) -> Refused {
     refused(

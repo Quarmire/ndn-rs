@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
-use ndn_object::{Draft, KIND_ACL, KIND_KEY, ObjectRoot, Oid, Value, VersionName};
+use ndn_object::{Draft, KIND_ACL, KIND_KEY, ObjectRoot, Oid, Value, VersionName, is_for_few};
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{CutBound, Fetching, FromPos, PolicyBody, PolicyId, Readmit, Removal, Verdict};
 use ndn_refusal::{NextStep, Refused};
@@ -467,6 +467,9 @@ impl Access {
         };
         let heads = self.base(p).await?;
         if heads.iter().all(|(_, b)| b.acl.is_none()) {
+            if is_for_few(&p.pid) {
+                return Err(refusal::no_list_yet(&p.pid));
+            }
             let (_, mut body) = self.policy.merge_base(p).await?;
             edit(&mut body)?;
             let v = self.change(p, body, &[]).await?;
@@ -515,6 +518,9 @@ impl Access {
         self.no_hold(p).await?;
         let base = self.base(p).await?;
         let plain = base.iter().all(|(_, b)| b.acl.is_none());
+        if plain && is_for_few(&p.pid) {
+            return Err(refusal::no_list_yet(&p.pid));
+        }
         if plain && !a.write {
             return Err(refusal::no_readers_here(&p.pid));
         }
@@ -647,12 +653,14 @@ impl Access {
 
     /// Whether [`admit`](Self::admit) could make one list of those the heads of `p` name: else
     /// `RetryLater` 65 for a split a person must settle with `change_list`
-    /// ([`readers`](Self::readers) shows whom), 67 for a list still to be fetched, 68 when no
-    /// version may be merged yet.
+    /// ([`readers`](Self::readers) shows whom), 67 for a list still to be fetched or made, 68
+    /// when no version may be merged yet.
     pub async fn mergeable(&self, p: &PolicyId) -> Result<(), Refused> {
         let base = self.base(p).await?;
         if base.iter().any(|(_, b)| b.acl.is_some()) {
             self.kept_readers(p, &base).await?;
+        } else if is_for_few(&p.pid) {
+            return Err(refusal::no_list_yet(&p.pid));
         }
         Ok(())
     }

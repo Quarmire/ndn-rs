@@ -22,9 +22,10 @@ use crate::pieces::{
 use crate::refusal;
 use crate::store::{Inserted, Store, admissible, key, read};
 use crate::wire::{
-    Blob, Body, Carried, INLINE_MAX, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX, POL,
-    VALUE_MAX, VERSION_NAME_MAX, VersionName, check_path, decode_object, encode_object, envelope,
-    keyword_of, object_prefix, read_version, sha256, version_digest, version_name,
+    Blob, Body, Carried, INLINE_MAX, KIND_DATA_MIN, KIND_POL, Object, ObjectRoot, Oid, PARENTS_MAX,
+    POL, VALUE_MAX, VERSION_NAME_MAX, VersionName, check_path, decode_object, encode_object,
+    envelope, is_for_few, keyword_of, object_prefix, read_version, sha256, version_digest,
+    version_name,
 };
 
 /// The most drafts in one `put_many`.
@@ -398,6 +399,13 @@ impl Objects {
             _ => {}
         }
         let sealed = matches!(d.value, Value::Sealed { .. });
+        if let Some(policy) = &d.policy
+            && !sealed
+            && d.kind >= KIND_DATA_MIN
+            && is_for_few(&policy.pid())
+        {
+            return Err(refusal::in_clear(&policy.pid()));
+        }
         if let Some(path) = &d.path {
             if !sealed {
                 return Err(refusal::malformed(

@@ -172,9 +172,10 @@ that is gone would be keys for somebody not let in.
   head without a list lists nobody. Whom a list names that doesn't open here isn't
   known.
   When no version the change builds on names a list, the collection is plain and stays so: the
-  change carries the removal alone (`LetGo::Plain`), with no list version, no key packet and no
-  need for `O`'s encryption key. If only some name one, it stays sealed (`LetGo::Listed`). RK5
-  passes a plain collection by.
+  change carries the removal alone (`LetGo::Plain`; but where the id says that it is for few,
+  object.md, neither this nor `admit` does anything before a list is there: `RetryLater` 67),
+  with no list version, no key packet and no need for `O`'s encryption key. If only some name
+  one, it stays sealed (`LetGo::Listed`). RK5 passes a plain collection by.
 - **`admit(p, { person, write, readmit })`**, `let_go`'s mirror: the policy version that lists
   the person, with a list version when the collection is sealed. In this order, everything that can
   refuse before anything is signed:

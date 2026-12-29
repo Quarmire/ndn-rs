@@ -165,6 +165,26 @@ async fn pw3_p_acl_names_a_list_version_of_the_owner() {
     s.owner.change(&s.p, listed(&[&s.pp.bob], Some(&a))).await;
 }
 
+/// pj13: a value in clear counts nowhere under a policy whose id says that it is for few, also
+/// while its rules name no list; under any other id it counts.
+#[tokio::test]
+async fn pj13_nothing_in_clear_counts_where_the_id_says_few() {
+    let s = setup().await;
+    for (word, few) in [("private", true), ("shared", true), ("shares", false)] {
+        let (_, pv) = (s.owner)
+            .create(&oid(&n("/o"), word), body(&[&s.pp.bob]))
+            .await;
+        s.d.take(&[s.owner.wire(pv.name())]).await;
+        let mine = super::changes::link(&s.pp.bob, &pv, &oid(&n("/bob"), "x"), 1, None, 1);
+        let (v, w) = super::changes::sign(&s.pp.bob, &mine);
+        s.d.take(&[w]).await;
+        match few {
+            true => refused(&s.d.judge(&v).await, AskOwner, 42),
+            false => assert!(valid(&s.d.judge(&v).await)),
+        }
+    }
+}
+
 #[tokio::test]
 async fn pj9_the_sealed_version_step() {
     let s = setup().await;

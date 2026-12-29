@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use ndn_access::{Access, Opened, Placed};
 use ndn_notice::Notices;
-use ndn_object::{Envelope, KIND_DATA_MIN, Objects, Value, VersionName, envelope};
+use ndn_object::{Envelope, KIND_DATA_MIN, Objects, Value, VersionName, envelope, is_for_few};
 use ndn_packet::{Data, Name};
 use ndn_policy::{Changed, Policy, PolicyId, Signer};
 use ndn_refusal::{NextStep, Refused};
@@ -112,12 +112,17 @@ impl LocalCore {
                 p.pid
             )));
         }
+        let mut listed = false;
         for head in &heads {
-            if self.policy.body(head).await?.acl.is_some() {
-                return Ok(true);
-            }
+            listed |= self.policy.body(head).await?.acl.is_some();
         }
-        Ok(false)
+        if !listed && is_for_few(&p.pid) {
+            return Err(refusal::undecided(format_args!(
+                "the list of who reads {} is not here yet",
+                p.pid
+            )));
+        }
+        Ok(listed)
     }
 
     async fn parties_now(&self, p: &PolicyId) -> Result<Parties, Refused> {

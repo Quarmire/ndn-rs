@@ -130,6 +130,26 @@ impl ObjectRoot {
     }
 }
 
+/// What the id of a collection for few ends with, behind its root: for its owner alone, and for
+/// whoever they let in.
+pub const PRIVATE: &[u8] = b"private";
+pub const SHARED: &[u8] = b"shared";
+
+/// Whether the policy id `pid` says that what is kept under it is sealed: a root, then
+/// [`PRIVATE`] or [`SHARED`]. So it is known from the first rules on, which can't name a list of
+/// readers yet, and to whoever has nothing but the name.
+pub fn is_for_few(pid: &Name) -> bool {
+    match pid.components() {
+        [root, word] => {
+            let generic = [root, word]
+                .iter()
+                .all(|c| c.typ == tlv_type::NAME_COMPONENT);
+            generic && root.value.len() == 16 && [PRIVATE, SHARED].contains(&&word.value[..])
+        }
+        _ => false,
+    }
+}
+
 /// An object id: its root and readable components.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Oid {

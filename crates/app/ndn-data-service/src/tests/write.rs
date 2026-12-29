@@ -7,11 +7,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_channel::Core as _;
 use ndn_join::Offer;
-use ndn_object::VersionName;
+use ndn_object::{ObjectRoot, Oid, VersionName};
 use ndn_packet::Name;
-use ndn_policy::{PolicyId, Readmit};
-use ndn_refusal::{NextStep, Refused};
+use ndn_policy::{PolicyBody, PolicyId, Readmit};
+use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_signer::StreamLedger as _;
 use ndn_sync::test_kit::Life;
 
 use super::world::{Dev, World, hours_pass, until};
@@ -697,6 +698,118 @@ async fn sw7_a_kept_key_outlives_no_right() {
     assert!(asked() > before);
 }
 
+/// sw13: the first rules of a collection for few name no list of readers yet. A device that has
+/// only those writes nothing in it, in clear or otherwise, shows it as public to nobody, and lets
+/// nobody in; that is told. If the list stays away, for the device that made the collection is
+/// gone, another of the person's makes it, and everything goes on, sealed.
+#[tokio::test(start_paused = true)]
+async fn sw13_nothing_is_written_in_clear_before_the_list_is_there() {
+    for sharing in [Sharing::Private, Sharing::Shared] {
+        let w = World::new().await;
+        let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+        let phone = w.device("alice", "member/phone", EVERYBODY).await;
+        let p = begins(&laptop, [1; 16], sharing).await;
+        let want = heads(&laptop, &p).await;
+        for d in [&laptop, &phone] {
+            let by = laptop.device();
+            d.service.follow(&p, &want, &by).await.unwrap();
+            until(30, async || heads(d, &p).await == want).await;
+        }
+        laptop.killed().await;
+
+        let later = Reason::new(NextStep::RetryLater, 67);
+        for value in ["x", ""] {
+            let path = "/a".parse().unwrap();
+            let value = Bytes::from(value);
+            let e = phone.service.put(&p, &path, &value, &id(), false).await;
+            assert_eq!(e.unwrap_err().reason, later);
+        }
+        let e = phone.put(&p, "/a", &[], "x").await.unwrap_err();
+        assert_eq!(e.reason, Reason::new(NextStep::RetryLater, 4));
+        assert_eq!(phone.service.sharing(&p).await.unwrap(), sharing);
+        assert!(phone.service.members(&p).await.is_err());
+        let e = phone.service.core().parties(&p).await.unwrap_err();
+        assert_eq!(e.reason.next(), NextStep::RetryLater);
+        let shown = phone.service.collections();
+        let waiting = shown.iter().find(|c| c.id == p).unwrap().waiting.clone();
+        assert_eq!(waiting.unwrap().reason, later);
+        // Neither may anybody be let in or go, or be asked in.
+        let e = phone.service.invite(&p, Offer::default()).await;
+        match (e.unwrap_err().reason.next(), sharing) {
+            (NextStep::RetryLater, Sharing::Shared) => {}
+            // Nobody ever is.
+            (NextStep::FixRequest, Sharing::Private) => {}
+            (next, _) => panic!("{next:?}"),
+        }
+        let bob = w.ns("bob");
+        let e = phone.service.let_go(&p, &bob, None, None).await;
+        assert_eq!(e.unwrap_err().reason, later);
+        for write in [true, false] {
+            let who = ndn_access::Admission {
+                person: bob.clone(),
+                write,
+                readmit: Vec::new(),
+            };
+            let e = phone.service.parts().access.admit(&p, &who).await;
+            assert_eq!(e.unwrap_err().reason, later);
+        }
+
+        until(180, async || put(&phone, &p, "/a", "x").await.is_ok()).await;
+        let parts = phone.service.parts();
+        for v in parts.policy.held_data(&p).await.unwrap() {
+            assert!(parts.is_sealed(v.name()).unwrap());
+        }
+        assert_eq!(read(&phone, &p, "/a").await, Some(("x".into(), 1)));
+        let shown = phone.service.collections();
+        assert!(shown.iter().all(|c| c.waiting.is_none()));
+    }
+}
+
+/// sw13: the same for the list of the person's collections, which every device follows before it
+/// is there: another device enters nothing until it can seal it, and then does.
+#[tokio::test(start_paused = true)]
+async fn sw13_nothing_is_entered_in_clear() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "member/phone", EVERYBODY).await;
+    let index = laptop.service.parts().index().unwrap();
+    let root = ObjectRoot::derived(&w.ns("alice"), b"ndn-data/index/1").0;
+    assert_eq!(begins(&laptop, root, Sharing::Private).await, index);
+    until(30, async || !heads(&phone, &index).await.is_empty()).await;
+    let made = phone.service.create([7; 16], Sharing::Private).await;
+    let made = made.unwrap();
+    let entries = |d: &Dev| {
+        let parts = d.service.parts();
+        let all = parts.policy.versions(&index, None).into_iter();
+        let all = all.map(|(v, _)| v).filter(|v| v.keyword() == b"obj");
+        all.collect::<Vec<_>>()
+    };
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(entries(&phone).is_empty());
+    let there = |c: &crate::Collection| c.id == made && c.waiting.is_none();
+    until(180, async || laptop.service.collections().iter().any(there)).await;
+    let parts = phone.service.parts();
+    let all = entries(&phone);
+    assert!(!all.is_empty() && all.iter().all(|v| parts.is_sealed(v.name()).unwrap()));
+}
+
+/// The first rules of a collection, as they are before it has its list; `d` never makes that.
+async fn begins(d: &Dev, root: [u8; 16], sharing: Sharing) -> PolicyId {
+    let me = d.service.parts();
+    let p = crate::make::id_of(&me.me.person, root, sharing);
+    let oid = Oid {
+        root: ObjectRoot(root),
+        readable: p.pid.components()[1..].to_vec(),
+    };
+    let claim = me.objects.ledger();
+    let claim = claim.claim(me.objects.key_digest(), &p.pid, [1; 16]).await;
+    let body = PolicyBody {
+        scope: vec![Name::root()],
+        ..PolicyBody::default()
+    };
+    me.policy.create(&claim.unwrap(), oid, body).await.unwrap()
+}
+
 /// sw8: asked for twice with one root it is one collection, and killed at any write in between
 /// nobody gets to see one that lacks its list.
 #[tokio::test(start_paused = true)]
@@ -714,9 +827,11 @@ async fn sw8_a_collection_is_made_whole_or_not_at_all() {
         .await
         .unwrap();
     assert_eq!(one, two);
-    let e = first.service.create([1; 16], Sharing::Public).await;
-    assert!(is(&e.unwrap_err(), NextStep::FixRequest, 202));
-    assert_eq!(first.service.collections().len(), 1);
+    // For others it is another one: whoever wants it for few never gets one that all may read.
+    let open = first.service.create([1; 16], Sharing::Public).await;
+    let open = open.unwrap();
+    assert_ne!(open, one);
+    assert_eq!(first.service.collections().len(), 2);
     first.service.close().await.unwrap();
     let mut before = first.kept.clone();
     drop(first);
@@ -732,6 +847,9 @@ async fn sw8_a_collection_is_made_whole_or_not_at_all() {
         dev.killed().await;
         let dev = kept.open().await.unwrap();
         for c in dev.service.collections() {
+            if c.id == open {
+                continue;
+            }
             let of = dev.service.parts();
             let heads = of.policy.policy_heads(&c.id).await.unwrap();
             let sealed = heads.iter().all(|v| of.policy.acl_of(v).is_some());

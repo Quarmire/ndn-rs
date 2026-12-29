@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use bytes::Bytes;
-use ndn_object::{KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, VersionName};
+use ndn_object::{KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, VersionName, is_for_few};
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::RecordBound;
@@ -1044,6 +1044,8 @@ fn sealed_step(
             true => own.is_some(),
             false => refs.iter().any(|b| b.acl.is_some()),
         };
+        // Its name says so from the first rules on, which name no list yet.
+        let named = named || v.policy_id().is_some_and(|p| is_for_few(&p.pid));
         return named.then(|| refusal::plain_under_list(name));
     };
     // 2. ACL_REF is a list version of the policy's owner.

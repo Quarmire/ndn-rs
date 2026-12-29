@@ -2,29 +2,31 @@
 //! (`docs/specs/data-service.md`, Making; Letting go).
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::Reader;
 use ndn_data_client::{LetGo, Lost, Members, Sharing};
 use ndn_join::{Code, Offer};
 use ndn_notice::group_of;
-use ndn_object::{ObjectRoot, Oid};
+use ndn_object::{ObjectRoot, Oid, PRIVATE, SHARED, is_for_few};
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{CutBound, PolicyBody, PolicyId, RemovalCut};
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::StreamKey;
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::refusal;
 use crate::service::Parts;
 use crate::store::{self, record};
 
-/// What a private collection's name ends with, behind its root.
-const PRIVATE: &[u8] = b"private";
+/// How long a device that didn't make a collection waits for its list before it gives it one.
+const LISTED_WITHIN: Duration = Duration::from_secs(60);
 
 fn is_private(p: &PolicyId) -> bool {
-    let below = p.pid.components().get(1..).and_then(<[_]>::last);
-    below.is_some_and(|c| c.value[..] == *PRIVATE)
+    let last = p.pid.components().last();
+    is_for_few(&p.pid) && last.is_some_and(|c| c.value[..] == *PRIVATE)
 }
 
 /// What the collection of `owner`'s with this root is called.
@@ -35,11 +37,15 @@ pub(crate) fn id_of(owner: &Name, root: [u8; 16], sharing: Sharing) -> PolicyId 
 }
 
 fn oid_of(root: [u8; 16], sharing: Sharing) -> Oid {
-    let private = sharing == Sharing::Private;
-    let readable = private.then(|| NameComponent::generic(Bytes::from_static(PRIVATE)));
+    let word = match sharing {
+        Sharing::Public => None,
+        Sharing::Private => Some(PRIVATE),
+        _ => Some(SHARED),
+    };
+    let word = word.map(|w| NameComponent::generic(Bytes::from_static(w)));
     Oid {
         root: ObjectRoot(root),
-        readable: readable.into_iter().collect(),
+        readable: word.into_iter().collect(),
     }
 }
 
@@ -111,11 +117,6 @@ impl Parts {
         if !self.is_followed(&p) {
             self.follow_all(vec![p.clone()]).await;
         }
-        // Somebody who wants it for few must not get one that everybody reads.
-        let is = self.sharing(&p).await?;
-        if is != sharing {
-            return Err(refusal::made_otherwise());
-        }
         Ok(p)
     }
 
@@ -124,13 +125,59 @@ impl Parts {
         self.ds.get(&making(p)).is_some()
     }
 
-    /// Give `p` the list it was made for, if it lacks that still: until then anybody could read
-    /// what is written in it.
+    /// Whether `p` is for few and no rules here name a list yet: another device makes it, and
+    /// nothing can be sealed.
+    pub(crate) fn is_unlisted(&self, p: &PolicyId) -> bool {
+        if !is_for_few(&p.pid) {
+            return false;
+        }
+        let mut rules = self.policy.versions(p, Some(&p.pid)).into_iter();
+        !rules.any(|(v, _)| self.policy.acl_of(&v).is_some())
+    }
+
+    /// Give a list to those of this person's collections that another device made and whose list
+    /// didn't come: that device may be gone. Lists made apart become one. When to look again.
+    pub(crate) async fn list_the_unlisted(&self) -> Option<Instant> {
+        let mut own = self.policy.policies();
+        own.retain(|p| p.owner == self.me.person && self.is_unlisted(p));
+        self.unlisted.lock().retain(|p, _| own.contains(p));
+        let mut next: Option<Instant> = None;
+        for p in own {
+            // The one that makes it here, or is told to again at each round.
+            if self.is_unfinished(&p) {
+                continue;
+            }
+            let now = Instant::now();
+            let mut at = *(self.unlisted.lock().entry(p.clone())).or_insert(now + LISTED_WITHIN);
+            if at <= now {
+                let _one = self.making.lock().await;
+                match self.list_first(&p).await {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        tracing::warn!(collection = %p.prefix(), why = %e.why, "it has no list");
+                        at = Instant::now() + LISTED_WITHIN;
+                        self.unlisted.lock().insert(p, at);
+                    }
+                }
+            }
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
+        next
+    }
+
+    /// Give `p` the list it was made for, if it lacks that still: until then nothing can be
+    /// written in it.
     async fn finish(&self, p: &PolicyId) -> Result<(), Refused> {
         let at = making(p);
         if self.ds.get(&at).is_none() {
             return Ok(());
         }
+        self.list_first(p).await?;
+        self.ds.remove(&at);
+        Ok(())
+    }
+
+    async fn list_first(&self, p: &PolicyId) -> Result<(), Refused> {
         let heads = self.policy.policy_heads(p).await?;
         if !heads.iter().any(|v| self.policy.acl_of(v).is_some()) {
             // Of a new store it isn't here yet.
@@ -139,7 +186,6 @@ impl Parts {
             }
             self.access.create_list(p, Vec::new()).await?;
         }
-        self.ds.remove(&at);
         Ok(())
     }
 
@@ -168,6 +214,9 @@ impl Parts {
     pub(crate) async fn sharing(&self, p: &PolicyId) -> Result<Sharing, Refused> {
         if is_private(p) {
             return Ok(Sharing::Private);
+        }
+        if is_for_few(&p.pid) {
+            return Ok(Sharing::Shared);
         }
         let heads = self.policy.policy_heads(p).await?;
         if heads.is_empty() {

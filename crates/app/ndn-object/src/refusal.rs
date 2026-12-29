@@ -156,6 +156,19 @@ pub(crate) fn incomplete(missing: &Name) -> Refused {
     )
 }
 
+/// `RetryLater` 4: a value in clear for a collection whose name says that it is for few.
+pub(crate) fn in_clear(pid: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        4,
+        format!(
+            "what is kept under {pid} is for few, and this value isn't sealed; its list of \
+             readers comes after its first rules, so wait until it is here, then seal the value \
+             for it"
+        ),
+    )
+}
+
 /// `FixLocal` 1: a record unreadable, a failed (sticky) sync, a failed random source.
 pub(crate) fn local(why: impl std::fmt::Display) -> Refused {
     refused(NextStep::FixLocal, 1, why.to_string())
