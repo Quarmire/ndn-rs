@@ -570,10 +570,11 @@ Rules are evaluated in order. The first that applies decides. *Identified* means
    - Otherwise refuse **0x10**.
 7. Otherwise admit a **full link**: a key-expected peer, whether identified or not.
 8. **Introduction links** (§8.6). A refusal of rules 2, 5 or 6 with **0x10** or **0x19**, or of §7.1 with **0x12**, is replaced by admitting the peer on an **introduction link**, when this side did not dial the link and takes introductions (its host named introduction prefixes). If no slot is free (§8.4), refuse **0x16** instead. No other refusal is replaced: a role the policy does not let link, a key a peer entry does not expect.
+9. **Links for a trust context's news** (§8.11). They come before rules 6 and 8: a peer that is Unknown or refused by step 9 or the last case of step 10 of §7.1, and that §8.11 allows one, gets that link and nothing else.
 
 The identities a link is admitted by are what the rest of this spec calls the peer's identities on the link: its routes (§10), presence (§14.8), revocation while linked (§12) and transit (§15.7) apply to each.
 
-A revoked key or issuer is refused in §7.1 before any of these rules, unless another certificate or membership identifies the peer, so it never reaches an enrollment link through them. This includes a peer that sends no certificate, when the side knows a revoked certificate of its key (§7.1).
+A revoked key is refused in §7.1 before any of these rules, unless another certificate or membership identifies the peer, so it never reaches an enrollment link through them. This includes a peer that sends no certificate, when the side knows a revoked certificate of its key (§7.1). A peer whose issuer is revoked, but not its own key, reaches no enrollment link either; it gets the link of rule 9.
 
 Under the default serving policy `own`, rule 5 admits unasked only the devices of the namespaces this side holds a certificate in, and, by a **grant** of their key (§8.7), the one device and namespaces an introduction admitted. A device of a held namespace this side has no certificate in, which earlier versions admitted, is refused with 0x19 unless a peer entry or a grant names it ([Decision 20](#20-decisions), [Decision 36](#20-decisions)).
 
@@ -896,6 +897,29 @@ A device whose collections are policies ([join.md](join.md)) gives its links wha
 6. **The host's part.** A forwarder that validates drops what a person signs whom it doesn't hold: the host has it carry in transit the persons `Host::carry` names, and, from `Host::reach` until `Host::release`, the inviter's `introduction_prefixes`.
 
 Tests: ndn-ext `crates/faces/ndn-link/tests/collections` (jl1–jl12), real QUIC links between devices that each run policies, lists, notices and joins.
+
+### 8.11 Links for a trust context's news
+
+After a recovery the devices of a person hold two versions of their trust context. The recovered device holds the new one, in which every other device's certificate is of a revoked authority. The others hold the old one, in which the recovered device's certificate is of an authority nobody knows. If each only refused the other, the new version would reach none of them. So each admits the other for that trust context alone.
+
+- **Who.** The leaf of the peer's hello is a device certificate of a namespace `ns` held here (step 6 of §7.1), valid now, and `ns`'s held context doesn't revoke it. It then fails because an issuer is revoked (step 9), or because it doesn't validate or its chain isn't complete (step 10). Whoever dialed counts for nothing. Where the link has a peer entry, the peer MUST be what the entry expects: its key and its device, if the entry has them.
+- **Without a certificate.** A device that holds the new version shows none until it is paired again, since the one it has is of a revoked authority. It gets such a link only from a side that has a peer entry with **its key** and a device name under `ns`. A side that dialed the peer has one where the trust context advertises the relay, or its memory of links holds the peer.
+- **Never** a peer that a side knows as revoked itself, by the certificate shown or by its key; nor over the dial of a code (§13.3), or a direct path (§14).
+- **It admits nobody.** Whoever has the old authority's key can certify any key in any device's name. So the peer has no identity on this link, and it gets no certificate over it, neither a new one nor a renewed one. A device comes back by being paired again with a code, over an enrollment link (§8.1), with an empty hello.
+
+| | |
+|---|---|
+| carries, both ways | Interests for names under `/<ns>/32=trust-context`, and their answers: the versions, their metadata and the sync group. Nothing else |
+| route | `ns`, at the cost of a joined route, behind every other route of the namespace. What isn't in the scope is Nacked at once |
+| receive rate limit | `ENROLLMENT_ANSWERS`; of Interests `NEWS_INTERESTS` |
+| slots, idle close | those of enrollment links (§8.4), also for the side that dialed |
+| verdict told | a full verdict |
+
+`NEWS_INTERESTS` lets a device look for every version it may have missed: a recovery numbers on by some sixty, and the walk to the newest tries each number in between.
+
+What crosses is public and carries its own signature: a version counts only by the continuity rule ([trust-context.md](trust-context.md)), whoever gave it. A peer that says "nothing newer", or announces a version that isn't there, costs a bounded walk and changes nothing.
+
+When this side's certificates change (it was paired again), it closes the link with **0x03** (Enrolled), as §8.5 does, and whoever dialed it dials again.
 
 ## 9. NDN packets: datagram framing
 
@@ -1916,6 +1940,7 @@ impl Links {
 | `ENROLLMENT_IDLE` | 120 s (checked every 30 s) | §8.4 |
 | `ENROLLMENT_INTERESTS` | burst 32, 4 per s | §8.1 |
 | `ENROLLMENT_ANSWERS` | burst 512, 128 per s | §8.2 |
+| `NEWS_INTERESTS` | burst 288, 4 per s | §8.11 |
 | scope fragment memory | 32 packets per direction | §8.3 |
 | `DATAGRAM_FLOOR` | 1100 bytes | §9 |
 | `ChannelCaps` | TLV-TYPE 0x044E, one byte; bit 0 = channel frames v1 | §5.2 |
