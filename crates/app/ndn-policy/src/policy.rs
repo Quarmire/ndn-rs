@@ -3558,6 +3558,19 @@ impl Policy {
         p: &PolicyId,
         revoking: &[([u8; 32], RecordBound)],
     ) -> Result<Ratified, Refused> {
+        self.ratify_without(claim, p, revoking, &|_| false).await
+    }
+
+    /// [`ratify`](Self::ratify), and nothing is built on what a key in doubt signed, though it
+    /// isn't marked: whether one is is asked at the very versions that are restated, so that none
+    /// can come after the last look. `doubtful` must ask nothing of this policy.
+    pub async fn ratify_without(
+        &self,
+        claim: &Claim,
+        p: &PolicyId,
+        revoking: &[([u8; 32], RecordBound)],
+        doubtful: &(dyn Fn(&Signer) -> bool + Send + Sync),
+    ) -> Result<Ratified, Refused> {
         if revoking.len() > CHECKPOINTS_MAX {
             return Err(refusal::too_many_keys(format_args!(
                 "{} keys",
@@ -3626,7 +3639,10 @@ impl Policy {
             let inforce: BTreeSet<Name> = a
                 .inforce
                 .iter()
-                .filter(|n| !ks.contains(&st.vers[*n].signer.key_digest))
+                .filter(|n| {
+                    let signer = &st.vers[*n].signer;
+                    !ks.contains(&signer.key_digest) && !doubtful(signer)
+                })
                 .cloned()
                 .collect();
             let h: Vec<Name> = inforce

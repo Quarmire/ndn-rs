@@ -218,6 +218,38 @@ async fn pa22_a_thief_version_after_the_bound_is_neither_restated_nor_merged() {
     assert!(!parents.contains(&pt));
 }
 
+/// Rules by a key that nobody marked yet, but that is in doubt, are not restated under this
+/// device's key: they let nobody in for good.
+#[tokio::test]
+async fn pa22_what_a_key_in_doubt_signed_is_not_restated() {
+    let f = flow().await;
+    let laptops = f.laptop.change(&f.p, body(&[&f.pp.bob, &f.pp.mallory]));
+    let laptops = laptops.await;
+    let phone = Device::new(&f.pp, &f.pp.k2).await;
+    phone.take(&[f.w(&f.pv), f.w(&laptops)]).await;
+    phone.fresh().await;
+    let more = body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]);
+    let thiefs = phone.change(&f.p, more).await;
+    set_clock(2_000);
+    f.root
+        .take(&[f.w(&laptops), phone.wire(thiefs.name())])
+        .await;
+    set_clock(6_000);
+    f.root.mark(&f.pp.k1, 5_000);
+    let claim = f.root.claim(&f.p.pid).await;
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    let run = [(f.pp.k1.digest(), bound)];
+    let doubtful = f.pp.k2.digest();
+    let in_doubt = move |s: &crate::Signer| s.key_digest == doubtful;
+    let made = f.root.policy.ratify_without(&claim, &f.p, &run, &in_doubt);
+    let made = made.await.unwrap();
+    assert_eq!(made.checkpoints.len(), 1);
+    let cp = f.root.policy.body(&made.checkpoints[0]).await.unwrap();
+    assert!(cp.writers.contains(&n("/bob")) && !cp.writers.contains(&n("/carol")));
+}
+
 #[tokio::test]
 async fn pa23_a_merge_carries_the_entry_through_revocation_and_readmit() {
     let f = flow().await;
