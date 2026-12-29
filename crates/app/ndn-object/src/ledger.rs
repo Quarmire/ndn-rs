@@ -32,8 +32,8 @@ const OPEN_MAX: usize = 4;
 const CLAIMS_MAX: usize = 16;
 /// The highest position of a stream.
 const TOP: u64 = 1 << 63;
-/// How long a reservation's ticket holds (L9).
-const TICKET_MS: u64 = 60_000;
+/// How long a reservation holds.
+const RESERVED_MS: u64 = 60_000;
 /// Lanes per (key, `pid`).
 const LANES: u32 = 1 << 16;
 
@@ -607,7 +607,7 @@ impl LocalLedger {
                 first,
                 n,
                 wprev,
-                not_after_ms: now_ms() + TICKET_MS,
+                not_after_ms: now_ms() + RESERVED_MS,
             };
             (res, need)
         };

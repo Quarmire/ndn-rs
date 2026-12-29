@@ -62,7 +62,7 @@ Wraps a `PacketSigner` and counts calls per verb (`sign`, `sign_many`, `sign_int
 packets returned to callers. `calls()` returns a `Calls` snapshot. For tests of code that takes a
 `PacketSigner`.
 
-## 4a. `StreamLedger` (stage 3; SHAPES-DATA-CORE §13.3 L1–L10)
+## 4a. `StreamLedger` (stage 3; SHAPES-DATA-CORE §13.3 L1–L8, L10)
 
 ```rust
 pub struct StreamKey { pub key_digest: [u8; 32], pub pid: Name, pub lane: u16 }   // ordered in this order
@@ -75,7 +75,6 @@ pub trait StreamLedger: Send + Sync {
     fn signed<'a>(&'a self, c: &'a Claim, batch: Vec<Signed>) -> BoxFuture<'a, Result<(), Refused>>;
     fn release<'a>(&'a self, c: &'a Claim) -> BoxFuture<'a, Result<(), Refused>>;
 }
-pub fn ticket_input(r: &Reservation) -> Vec<u8>;
 ```
 
 The in-process ledger is `ndn-object`'s `LocalLedger` (object.md, Ledger). In short:
@@ -92,11 +91,6 @@ The in-process ledger is `ndn-object`'s `LocalLedger` (object.md, Ledger). In sh
 - **`signed`** verifies each version's signature and signer digest under the claim's key and
   checks its position in an open reservation, above `last`, with `WPREV` = `last` (`FixRequest`
   35), then records the batch in one `apply` before it is stored (L5, L6).
-- **Ticket** (stage 7, L9): `HMAC-SHA256(k, ticket_input)[..16]`, `ticket_input` =
-  `"ndn-signer/ticket/1"` ‖ key digest 32 ‖ `pid` Name TLV ‖ lane u16 ‖ epoch u64 ‖ first u64 ‖
-  n u8 ‖ instance 16 ‖ `not_after_ms` u64, big-endian. It binds no `WPREV`. The agent signs under
-  a ticket only for an `OBJECT` whose `O_WSEQ` lies in it, by the ticket's key and `pid`, above
-  its durable per-stream high-water (synced every 64 signatures).
 
 ## 4b. `KeyOpener` (stage 4; SHAPES-DATA-CORE §13.4)
 
@@ -177,8 +171,7 @@ Run at stage 1:
 | s8 | a key store failure is `FixLocal` 1 with the store's text; another trust error is `FixLocal` 2 |
 | s9 | `sign_interest` of `/7=<Name>/20=<MetaInfo>/21=<Content>/22=<SignatureInfo>` is `FixRequest` 1 and the key is not asked; a type-7 component after the first is signed |
 | c1 | frozen corpus `tests/corpus/`: one signed Data (fixed key, compared byte for byte), one signed Interest (fixed key and SignatureTime; compared byte for byte except the Nonce, SignatureNonce, ParametersSha256Digest and SignatureValue values, which `InterestBuilder` draws at random), and the 10 classes' `n = 0` reasons |
-| l0 | `ticket_input`'s layout; `StreamKey` orders by key digest, `pid`, lane (stage 3) |
-| c2 | frozen corpus `tests/corpus/ticket.hex`: `ticket_input` for a fixed reservation (stage 3) |
+| l0 | `StreamKey` orders by key digest, `pid`, lane (stage 3) |
 | ko1 | `Box<dyn KeyOpener>` compiles; `OpenedKey` is not `Clone` (compile-fail doc test); `seal`/`open` round trip; another AAD, key, a damaged byte or a short input is `FixRequest` 67; `Unproven` carries `want` (stage 4) |
 
 Specified here, run at stage 7 against the agent's signer (each must be refused, with the class

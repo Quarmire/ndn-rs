@@ -16,7 +16,7 @@ use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_refusal::Refused;
 
 mod ledger;
-pub use ledger::{Claim, Reservation, Signed, StreamKey, StreamLedger, ticket_input};
+pub use ledger::{Claim, Reservation, Signed, StreamKey, StreamLedger};
 
 mod local;
 pub use local::LocalSigner;

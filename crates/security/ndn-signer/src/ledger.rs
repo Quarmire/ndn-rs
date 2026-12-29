@@ -1,6 +1,6 @@
 //! The writer ledger's interface (`docs/specs/signer.md`, StreamLedger): streams, claims on
-//! them, reservations of positions, and the stage-7 ticket's input. No I/O here; the
-//! in-process ledger is `ndn-object`'s `LocalLedger`.
+//! them, and reservations of positions. No I/O here; the in-process ledger is `ndn-object`'s
+//! `LocalLedger`.
 
 use bytes::Bytes;
 use ndn_packet::Name;
@@ -65,23 +65,4 @@ pub trait StreamLedger: Send + Sync {
 
     /// Frees the claim's lane.
     fn release<'a>(&'a self, c: &'a Claim) -> BoxFuture<'a, Result<(), Refused>>;
-}
-
-/// The input of a reservation's stage-7 ticket, `HMAC-SHA256(k, ticket_input)[..16]`:
-/// `"ndn-signer/ticket/1"` ‖ key digest ‖ `pid` Name TLV ‖ lane u16 ‖ epoch u64 ‖ first u64
-/// ‖ n u8 ‖ instance ‖ `not_after_ms` u64, integers big-endian. It binds no `WPREV`.
-pub fn ticket_input(r: &Reservation) -> Vec<u8> {
-    let s = &r.claim.stream;
-    let pid = s.pid.encode_to_tlv();
-    let mut out = Vec::with_capacity(19 + 32 + pid.len() + 2 + 8 + 8 + 1 + 16 + 8);
-    out.extend_from_slice(b"ndn-signer/ticket/1");
-    out.extend_from_slice(&s.key_digest);
-    out.extend_from_slice(&pid);
-    out.extend_from_slice(&s.lane.to_be_bytes());
-    out.extend_from_slice(&r.claim.epoch.to_be_bytes());
-    out.extend_from_slice(&r.first.to_be_bytes());
-    out.push(r.n);
-    out.extend_from_slice(&r.claim.instance);
-    out.extend_from_slice(&r.not_after_ms.to_be_bytes());
-    out
 }
