@@ -222,17 +222,16 @@ impl Group {
     }
 
     /// When the pauses may end for a change that waits.
-    fn eases_at(&self) -> Option<Instant> {
+    fn eases_at(&self, now: Instant) -> Option<Instant> {
         let full = self.eased.len() >= EASED_MAX;
         let from = full.then(|| self.eased.front().map(|at| *at + EASED_IN));
-        self.ease
-            .then(|| from.flatten().unwrap_or_else(Instant::now))
+        self.ease.then(|| from.flatten().unwrap_or(now))
     }
 
     /// End the pauses for a change since: whatever is in flight is asked for once more too, as
     /// it may have gone out before.
     fn ends_pauses(&mut self, now: Instant) {
-        if self.eases_at().is_none_or(|at| at > now) {
+        if self.eases_at(now).is_none_or(|at| at > now) {
             return;
         }
         self.ease = false;
@@ -1054,7 +1053,7 @@ impl Inner {
         let pauses = st.groups.values().flat_map(|g| {
             let looks = g.claims.values().filter_map(|c| c.until);
             let owed = g.owed.values().filter_map(Queue::next);
-            (looks.chain(owed).chain(g.publish.retry())).chain(g.eases_at())
+            (looks.chain(owed).chain(g.publish.retry())).chain(g.eases_at(now))
         });
         edge.into_iter()
             .chain(pauses)

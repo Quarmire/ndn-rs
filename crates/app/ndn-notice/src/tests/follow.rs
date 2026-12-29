@@ -1768,3 +1768,16 @@ async fn nf10_a_removed_writer_s_ended_certificate_is_kept_and_no_longer_searche
     assert_eq!(c.asked_for(&w.pp.mallory.name), 0);
     let _ = Instant::now();
 }
+
+/// By a clock that runs while it works, too, what ends the pauses is over with one turn: it doesn't
+/// begin turn after turn while nothing happens.
+#[tokio::test]
+async fn what_ends_the_pauses_is_done_with_in_one_turn() {
+    let w = World::new().await;
+    let o = w.device(&w.pp.laptop).await;
+    let (p, _) = o.create("photos", &[&w.pp.bob]).await;
+    o.notices.announced(&p).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waits = (o.notices.inner.st.lock().groups.values()).any(|g| g.ease);
+    assert!(!waits, "the pauses still wait to be ended");
+}
