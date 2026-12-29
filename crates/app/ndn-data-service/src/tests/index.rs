@@ -14,10 +14,11 @@ use ndn_security::{FOLLOWED_GROUPS_MAX, RevocationCut};
 use sha2::{Digest, Sha256};
 
 use super::heads;
-use super::revoke::{at, put};
+use super::revoke::{alerts, asks, at, put, says};
+use super::values::{here, long, whole};
 use super::world::{Dev, World, clock, hours_pass, until};
-use crate::Sharing;
 use crate::apps::Caller;
+use crate::{Event, LostKey, Sharing, Told, What};
 
 const EVERYBODY: &[&str] = &["alice", "bob"];
 
@@ -53,9 +54,7 @@ async fn writes(d: &Dev, path: &Name, value: Bytes) {
 
 /// Whether `p` is entered in the list as `d` has it.
 async fn lists(d: &Dev, p: &PolicyId) -> bool {
-    let kept = d.service.read(&index_of(d), &path_of(p)).await;
-    let value = kept.ok().flatten().and_then(|k| k.value);
-    value.is_some_and(|v| v == p.prefix().encode_to_tlv())
+    d.service.parts().reasons.lists(p)
 }
 
 /// sx1: what the tablet made reaches the phone and the root device, whose service never ran
@@ -144,6 +143,35 @@ async fn sx3_a_joined_collection_appears_too() {
     assert!(!lists(&phone, &other).await && !has(&tablet).contains(&other));
 }
 
+/// sx3: a join is a reason to keep a collection by itself: it is followed from the start, whether
+/// the list names it or not.
+#[tokio::test(start_paused = true)]
+async fn sx3_what_was_joined_is_kept_by_the_join_alone() {
+    let w = World::new().await;
+    let _online = (w.publishes("alice").await, w.publishes("bob").await);
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("bob", "member/phone", EVERYBODY).await;
+    let p = alice.service.create([1; 16], Sharing::Shared).await;
+    let p = p.unwrap();
+    let code = alice.service.invite(&p, Offer::default()).await.unwrap();
+    phone.service.join(&code.text).await.unwrap();
+    let index = index_of(&phone);
+    // Nothing of the join is left to do then.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let mut entries = phone.service.parts().policy.versions(&index, None);
+    entries.retain(|(v, _)| v.keyword() == b"obj");
+    let phone = phone.killed().await;
+    let disk = phone.disk();
+    for (v, _) in entries {
+        for (name, _) in disk.scan_under(v.name(), usize::MAX) {
+            disk.remove(&name);
+        }
+    }
+    disk.sync().unwrap();
+    let phone = phone.open().await.unwrap();
+    assert!(phone.service.parts().kept().contains(&p));
+}
+
 /// sx4: a guest device, and a relay, are told of nothing.
 #[tokio::test(start_paused = true)]
 async fn sx4_a_guest_device_is_told_of_nothing() {
@@ -176,10 +204,10 @@ async fn sx4_without_the_key_no_list_is_made() {
 }
 
 /// sx5, sx6: a stolen tablet writes something else where a collection is entered, removes another
-/// entry, and enters one of its own at a wrong place. What was entered is entered again by who
-/// knows it, a new device finds it, and what lies at a wrong place is followed by nobody.
+/// entry, and enters one of its own at a wrong place. What was entered stays so, also for a new
+/// device, and what lies at a wrong place is followed by nobody.
 #[tokio::test(start_paused = true)]
-async fn sx5_sx6_what_is_wrong_or_removed_is_entered_again() {
+async fn sx5_sx6_what_was_entered_stays_so() {
     let w = World::new().await;
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
     let tablet = w.device("alice", "member/tablet", EVERYBODY).await;
@@ -202,7 +230,7 @@ async fn sx5_sx6_what_is_wrong_or_removed_is_entered_again() {
         let kept = d.service.parts().kept();
         kept.contains(&stranger)
     };
-    // The honest devices are off meanwhile.
+    // The honest devices are off meanwhile, and have nothing to say to it later.
     let laptop = laptop.killed().await;
     writes(&tablet, &path_of(&all[0]), its.clone()).await;
     writes(&tablet, &path_of(&all[1]), Bytes::new()).await;
@@ -222,36 +250,170 @@ async fn sx5_sx6_what_is_wrong_or_removed_is_entered_again() {
     until(120, async || has(&phone) == all).await;
 }
 
-/// A device that takes an entry away again and again makes another sign ever more rarely.
+/// Her whole story. A stolen tablet enters collections of carol's, whose rules name alice, and
+/// joins another by a code. Alice's devices follow them until the tablet is removed; then they
+/// keep what one of them joined, and what the tablet had joined before it was lost, and nothing
+/// of carol's, also after a restart. How many are left the person is told.
 #[tokio::test(start_paused = true)]
-async fn sx6_an_entry_is_written_again_ever_more_rarely() {
-    let w = World::new().await;
+async fn sx7_what_a_stolen_device_listed_is_left() {
+    for made_here in [true, false] {
+        a_stolen_device_lists(made_here).await;
+    }
+}
+
+/// `made_here`: the laptop makes the removal itself; else it hears of it.
+async fn a_stolen_device_lists(made_here: bool) {
+    const ALL: &[&str] = &["alice", "bob", "carol", "dora"];
+    let mut w = World::new().await;
+    let alice = w.people.get_mut("alice").unwrap();
+    let laptop = alice.ns.clone().append("admin").append("laptop");
+    alice.rooted = Some(laptop.append("KEY").append("1"));
+    alice.publish();
+    let laptop = w.device("alice", "admin/laptop", ALL).await;
+    let phone = w.device("alice", "member/phone", ALL).await;
+    let tablet = w.device("alice", "member/tablet", ALL).await;
+    let bob = w.device("bob", "member/phone", ALL).await;
+    let dora = w.device("dora", "member/phone", ALL).await;
+    let shares = async |from: &Dev, with: &Dev, n: u8| {
+        let p = from.service.create([n; 16], Sharing::Shared).await;
+        let p = p.unwrap();
+        let code = from.service.invite(&p, Offer::default()).await.unwrap();
+        with.service.join(&code.text).await.unwrap();
+        p
+    };
+    let notebook = shares(&bob, &laptop, 1).await;
+    let doras = shares(&dora, &tablet, 2).await;
+    let honest: BTreeSet<PolicyId> = [notebook.clone(), doras].into();
+    for d in [&laptop, &phone, &tablet] {
+        until(600, async || has(d) == honest).await;
+    }
+
+    hours_pass(1);
+    let lost_at = clock();
+    hours_pass(1);
+    let carol = w.device("carol", "member/phone", ALL).await;
+    let mut hers = vec![shares(&carol, &tablet, 3).await];
+    for id in ["a", "b"] {
+        let p = carol.create(id, &[w.ns("alice")]).await.unwrap();
+        carol.put(&p, "/a", &[], &"x".repeat(3_000)).await.unwrap();
+        let name = p.prefix().encode_to_tlv();
+        writes(&tablet, &path_of(&p), name).await;
+        hers.push(p);
+    }
+    for d in [&laptop, &phone] {
+        until(600, async || has(d).len() == 5).await;
+        until(600, async || at(d, &hers[2], "/a").await.is_some()).await;
+        // Also one that this device changed or wrote in is no more alice's for that.
+        put(d, &hers[1], "/b", "mine").await.unwrap();
+    }
+    // One value the laptop can't take yet.
+    laptop.kept.leaves(0);
+    let big = carol.put(&hers[2], "/big", &[], &long(1 << 20, 'a')).await;
+    let big = big.unwrap();
+    until(60, async || here(&laptop, &big)).await;
+
+    let key = tablet.service.parts().me.key.clone();
+    let mut cut = RevocationCut::new(key.clone());
+    cut.set_lost_at(lost_at);
+    if made_here {
+        let lost = LostKey {
+            key,
+            digest: None,
+            lost_at,
+        };
+        let ready = asks(&laptop, vec![lost], None).await.unwrap();
+        assert!(ready.told.contains(&Told::CollectionsLeft(3)), "{ready:?}");
+        for kept in ready.kept {
+            cut.set_key_digest(kept.digest);
+            for full in kept.exact {
+                cut.readmit(full).unwrap();
+            }
+        }
+    }
+    let person = w.people.get_mut("alice").unwrap();
+    person.cuts.push(cut);
+    person.publish();
+    tablet.killed().await;
+    if made_here {
+        says(&laptop, Event::Revoked(true)).await;
+    }
+    for d in [&laptop, &phone] {
+        d.kept.agent().contexts.send_replace(w.contexts(ALL));
+    }
+    for d in [&laptop, &phone] {
+        until(1_800, async || has(d) == honest).await;
+    }
+    // Now it could, but wants it no more.
+    laptop.kept.leaves(50 << 30);
+    tokio::time::sleep(Duration::from_secs(1_300)).await;
+    assert!(!whole(&laptop, &big));
+    // The phone is told too, once it has mended what it can.
+    let told = |a: &What| matches!(a, What::Lost { .. });
+    until(1_800, async || alerts(&phone).iter().any(told)).await;
+
+    let laptop = laptop.killed().await.open().await.unwrap();
+    let kept: BTreeSet<PolicyId> = laptop.service.parts().kept().into_iter().collect();
+    let mut all = honest.clone();
+    all.insert(index_of(&laptop));
+    assert_eq!(kept, all);
+    until(60, async || {
+        !laptop
+            .kept
+            .agent()
+            .carried
+            .lock()
+            .1
+            .contains(&w.ns("carol"))
+    })
+    .await;
+    put(&bob, &notebook, "/new", "bob's").await.unwrap();
+    until(600, async || at(&laptop, &notebook, "/new").await.is_some()).await;
+    tokio::time::sleep(Duration::from_secs(1_300)).await;
+    assert_eq!(has(&laptop), honest);
+}
+
+/// Collections in alice's own name that a stolen tablet made after it was lost: that the laptop
+/// changed the rules of one is no reason to keep it, and nothing of one that was left is fetched,
+/// nor is anybody in it asked after.
+#[tokio::test(start_paused = true)]
+async fn sx8_what_a_stolen_device_made_is_left() {
+    let mut w = World::new().await;
+    let alice = w.people.get_mut("alice").unwrap();
+    let laptop = alice.ns.clone().append("admin").append("laptop");
+    alice.rooted = Some(laptop.append("KEY").append("1"));
+    alice.publish();
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
     let tablet = w.device("alice", "member/tablet", EVERYBODY).await;
-    let p = laptop.service.create([1; 16], Sharing::Private).await;
-    let p = p.unwrap();
+    let before = tablet.service.create([1; 16], Sharing::Private).await;
+    let mine = laptop.service.create([2; 16], Sharing::Private).await;
+    let honest: BTreeSet<PolicyId> = [before.unwrap(), mine.unwrap()].into();
     for d in [&laptop, &tablet] {
-        until(120, async || lists(d, &p).await).await;
+        until(600, async || has(d) == honest).await;
     }
-    let index = index_of(&laptop);
-    let signed = || {
-        let me = laptop.service.parts();
-        let own = me.objects.key_digest();
-        let all = me.policy.versions(&index, None).into_iter();
-        all.filter(|(v, s)| s.key_digest == own && v.keyword() == b"obj")
-            .count()
-    };
-    // The tablet itself says no more of it.
-    let before = signed();
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    let begun = tokio::time::Instant::now();
-    while begun.elapsed() < Duration::from_secs(1_800) {
-        writes(&tablet, &path_of(&p), Bytes::new()).await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-    // After 0, 1, 3, 7 and 15 minutes.
-    let times = signed() - before;
-    assert!((2..=6).contains(&times), "{times}");
+    hours_pass(1);
+    let lost_at = clock();
+    hours_pass(1);
+    let theirs = tablet.create("late", &[]).await.unwrap();
+    tablet.put(&theirs, "/a", &[], "x").await.unwrap();
+    let name = theirs.prefix().encode_to_tlv();
+    writes(&tablet, &path_of(&theirs), name).await;
+    until(600, async || at(&laptop, &theirs, "/a").await.is_some()).await;
+    let parts = laptop.service.parts();
+    parts.refresh(&w.ns("alice")).await.unwrap();
+    laptop.let_write(&theirs, &w.ns("bob")).await.unwrap();
+
+    let mut cut = RevocationCut::new(tablet.service.parts().me.key.clone());
+    cut.set_lost_at(lost_at);
+    let person = w.people.get_mut("alice").unwrap();
+    person.cuts.push(cut);
+    person.publish();
+    tablet.killed().await;
+    let now = w.contexts(EVERYBODY);
+    laptop.kept.agent().contexts.send_replace(now);
+    until(1_800, async || has(&laptop) == honest).await;
+    let laptop = laptop.killed().await.open().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    assert_eq!(has(&laptop), honest);
 }
 
 /// What the agent didn't carry when it was found is followed at a later round.

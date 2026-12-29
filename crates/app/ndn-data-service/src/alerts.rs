@@ -148,15 +148,31 @@ impl Alerts {
         self.over(&What::Unrecorded);
     }
 
-    /// `key` was revoked: how many things of its device are lost, or `None` when all that wasn't
-    /// written over is: nobody said since when it was lost, or writing it anew kept failing.
-    pub(crate) fn lost(&self, key: &Name, count: Option<usize>) {
+    /// `key` was revoked: how many things of its device are lost, and how many collections of
+    /// others left that only it named; or `None` when all that wasn't written over is lost:
+    /// nobody said since when the device was, or writing it anew kept failing.
+    pub(crate) fn lost(&self, key: &Name, count: Option<(usize, usize)>) {
         let why = match count {
-            Some(n) => format!(
-                "of what your removed device {key} wrote in your collections, {n} things are not \
-                 here whole, or can't be written anew by you; they are lost, or an older version \
-                 of them shows"
+            Some((0, left)) => format!(
+                "your devices left the collections of others that only your removed device {key} \
+                 had joined, as far as this one knows after it was lost ({left} in all); if one of \
+                 them is yours to keep, ask who shared it for a new invitation"
             ),
+            Some((n, left)) => {
+                let left = match left {
+                    0 => String::new(),
+                    left => format!(
+                        "; and your devices left the collections of others that only it had \
+                         joined ({left} in all): ask who shared one for a new invitation if you \
+                         want it"
+                    ),
+                };
+                format!(
+                    "of what your removed device {key} wrote in your collections, {n} things are \
+                     not here whole, or can't be written anew by you; they are lost, or an older \
+                     version of them shows{left}"
+                )
+            }
             None => format!(
                 "nothing your removed device {key} wrote in your collections counts any more, \
                  and it could not be written anew; look through them, and save again what is \

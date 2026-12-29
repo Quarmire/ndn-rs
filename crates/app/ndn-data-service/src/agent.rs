@@ -121,6 +121,9 @@ pub enum Told {
     OthersLost(usize),
     /// So many things the removed device wrote aren't here, or can't be written anew.
     ThingsLost(usize),
+    /// So many collections of others are left: only the removed device named them, and this one
+    /// had not seen that before it was lost.
+    CollectionsLeft(usize),
 }
 
 impl Told {
@@ -131,13 +134,16 @@ impl Told {
             Told::LeftOut(_) => "left-out",
             Told::OthersLost(_) => "others-lost",
             Told::ThingsLost(_) => "things-lost",
+            Told::CollectionsLeft(_) => "collections-left",
         }
     }
 
     pub fn args(&self) -> Vec<String> {
         match self {
             Told::ReadsLater(person) | Told::LeftOut(person) => vec![person.to_string()],
-            Told::OthersLost(n) | Told::ThingsLost(n) => vec![n.to_string()],
+            Told::OthersLost(n) | Told::ThingsLost(n) | Told::CollectionsLeft(n) => {
+                vec![n.to_string()]
+            }
         }
     }
 }
@@ -159,6 +165,12 @@ impl std::fmt::Display for Told {
                 f,
                 "after it was lost, the removed device changed who may do what; what others wrote \
                  by that will be gone ({n} in all): ask them to save it again"
+            ),
+            Told::CollectionsLeft(n) => write!(
+                f,
+                "your devices leave the collections of others that only the removed device had \
+                 joined, as far as this one knows after it was lost ({n} in all): if one of them \
+                 is yours to keep, ask who shared it for a new invitation"
             ),
             Told::ThingsLost(1) => f.write_str(
                 "1 thing the removed device wrote is not on this one, or can't be written anew by \

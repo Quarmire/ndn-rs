@@ -281,7 +281,7 @@ the alert `Unrecorded` says so, until something went.
   tears and is here. It answers with the full names the cut is to list, each with the key
   that signed it, and with what the person should know (`Told`: a text, and a code with arguments
   for a program with its own words: `reads-later` person, `left-out` person, `things-lost`
-  count, `others-lost` count: what others wrote by rules the lost device made after the loss,
+  count, `collections-left` count (§7e), `others-lost` count: what others wrote by rules the lost device made after the loss,
   which counts nowhere; in B the alert `Lost` counts it too). A refusal: nothing is to be signed.
 - After a removal, made here or elsewhere, whoever is in a list without a key gets theirs at
   once, 10 s at most, and in the next round if theirs isn't found.
@@ -515,12 +515,22 @@ TLV ‖ `ndn-data/index/1`)[..16].
   entered. A device without the person's encryption key makes none until it has it (X5).
 - **X2 An entry** is a value at the path `<32 hex digits>`, the first 16 octets of SHA-256 of the
   collection's Name TLV; the value is that Name TLV. It counts only at its own path, only as this
-  person's, and any of several values at a path counts by itself. That an entry was removed counts
-  nowhere. Each device compares: what it holds that this person owns, writes in or reads, and
-  that isn't entered, it enters. So a crash loses nothing, and what a stolen device overwrites or
-  removes is entered again by any other that has the collection: after 60 s, doubling to an hour,
-  so that this can't make a device sign without end. A collection merely asked for isn't entered.
-- **X3** Every collection entered is followed (§6), first this person's own. A new device gets the
+  person's, and each version there that counts does so by itself, whatever was written over it or
+  removed it: nobody takes an entry away. **A device enters only what it made or joined itself.**
+  That it holds a collection, or that its rules name the person, says nothing: a stolen device may
+  have entered it, joined it by a code, or be the reason why this one changed its rules. What it
+  made it knows by the first version of the rules, what it joined by the join it wrote down. It
+  compares that with the list at each change, so a crash loses nothing; one entry is written again
+  after 60 s, doubling to an hour.
+- **Kept** is a collection as long as there is a reason: an entry that counts, or this device made
+  it, joined it, or was asked for it in this run. When there is none any more, it is left: nothing
+  of it is followed, fetched or carried, and its people aren't asked after; what is stored stays.
+  So what a stolen device entered goes with its removal: an entry a lost key signed counts no more,
+  and the others sign anew only those they first saw before it was lost (§7c). How many collections
+  of others are left by that the person is told: `collections-left`, or the alert `Lost`.
+- **X3** Every collection entered is followed (§6). Places go first to the list, then to the
+  person's own, to those joined or asked for here, to those whose rules name the person, to the
+  others, and last to those of which no rules ever came. A new device gets the
   list first, then the rules, lists and values of all it names. One of another person's needs a way
   to a device that has it, the person's own at least; until then it waits, with the reason, and is
   tried again in each round.
@@ -533,11 +543,10 @@ TLV ‖ `ndn-data/index/1`)[..16].
   told what the person has.
 - **Bounds.** At most 512 collections are followed or wait, whatever is entered. One of which no
   rules ever came here is no more than a name: it takes a place only while nothing else needs it,
-  and waits once something this device holds, makes or joins does. When no entry of it counts any
-  more, it is kept no longer: so what a stolen device entered after it was lost is gone with its
-  removal. *Left:* until then such a device can fill the free places, so that what the person
-  makes on another device appears here late, and what it entered before it was lost stays. It
-  learns the names of all the person's collections, which it could open anyway.
+  and waits once something this device holds, makes or joins does. *Left:* until its removal a
+  stolen admin or member device can fill the free places and the disk down to what stays free, so
+  that what the person makes on another device appears here late; what it entered before it was
+  lost stays. It learns the names of all the person's collections, which it could open anyway.
 - **Removing a device** (§7c) treats the list as any other own collection: what the device
   entered before it was lost is signed anew.
 

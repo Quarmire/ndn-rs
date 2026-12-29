@@ -105,6 +105,7 @@ impl Parts {
             self.policy
                 .create(&claim, oid_of(root, sharing), body)
                 .await?;
+            self.reasons.made(&p);
             self.finish(&p).await?;
         }
         if !self.is_followed(&p) {

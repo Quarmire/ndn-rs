@@ -444,7 +444,11 @@ async fn sr14_rules_a_removed_device_changed_hold_on() {
     }
 }
 
-async fn asks(d: &Dev, lost: Vec<LostKey>, new_enc: Option<Bytes>) -> Result<Ready, Refused> {
+pub(super) async fn asks(
+    d: &Dev,
+    lost: Vec<LostKey>,
+    new_enc: Option<Bytes>,
+) -> Result<Ready, Refused> {
     let (answer, answered) = oneshot::channel();
     let ask = Event::Revoking {
         lost,
@@ -455,7 +459,7 @@ async fn asks(d: &Dev, lost: Vec<LostKey>, new_enc: Option<Bytes>) -> Result<Rea
     answered.await.unwrap()
 }
 
-async fn says(d: &Dev, event: Event) {
+pub(super) async fn says(d: &Dev, event: Event) {
     let tx = d.kept.agent().events.lock().clone().unwrap();
     tx.send(event).await.unwrap();
 }

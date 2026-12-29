@@ -2,20 +2,22 @@
 //! collection appears on all of them (`docs/specs/data-service.md`, §7e). It is a private
 //! collection itself; no program names it, and no guest device follows it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use ndn_access::{Opened, Placed};
 use ndn_cert::{Role, roles};
 use ndn_channel::Core as _;
 use ndn_data_client::Sharing;
 use ndn_notice::Changed;
-use ndn_object::ObjectRoot;
+use ndn_object::{ObjectRoot, VersionName, envelope};
 use ndn_packet::Name;
-use ndn_policy::PolicyId;
+use ndn_policy::{PolicyId, Verdict};
 use ndn_refusal::Refused;
 use ndn_security::FOLLOWED_GROUPS_MAX;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
@@ -31,8 +33,8 @@ const COMES_WITHIN: Duration = Duration::from_secs(10);
 /// How long after a try that failed the next is made: at first, and at most.
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
-/// How long after an entry was written it is written again if it is gone or wrong: at first, and
-/// at most. Whoever takes it away again and again makes this device sign no more than that.
+/// How long after an entry was written it is written again if it doesn't count: at first, and at
+/// most.
 const AGAIN: Duration = Duration::from_secs(60);
 const AGAIN_MAX: Duration = Duration::from_secs(3_600);
 
@@ -69,11 +71,50 @@ fn sooner(a: Option<Instant>, b: Instant) -> Option<Instant> {
     Some(a.map_or(b, |a| a.min(b)))
 }
 
+/// Why a collection is kept here, as this run knows it.
+#[derive(Default)]
+pub(crate) struct Reasons {
+    /// Made on this device.
+    made: Mutex<BTreeSet<PolicyId>>,
+    /// Asked for on this device in this run, whether anybody let the person in or not.
+    asked: Mutex<BTreeSet<PolicyId>>,
+    /// Named by the person's list, as far as that can be read.
+    listed: Mutex<Option<BTreeSet<PolicyId>>>,
+    /// What each version in the list enters: that never changes, only whether it counts.
+    read: Mutex<HashMap<Name, Option<PolicyId>>>,
+}
+
+impl Reasons {
+    pub(crate) fn made(&self, p: &PolicyId) {
+        self.made.lock().insert(p.clone());
+    }
+
+    pub(crate) fn asked(&self, p: &PolicyId) {
+        self.asked.lock().insert(p.clone());
+    }
+
+    /// Those only the person's list names, not this device.
+    pub(crate) fn only_listed(&self) -> BTreeSet<PolicyId> {
+        let mut all = self.listed.lock().clone().unwrap_or_default();
+        let (made, asked) = (self.made.lock(), self.asked.lock());
+        all.retain(|p| !made.contains(p) && !asked.contains(p));
+        all
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lists(&self, p: &PolicyId) -> bool {
+        self.listed
+            .lock()
+            .as_ref()
+            .is_some_and(|all| all.contains(p))
+    }
+}
+
 /// What one run of the service knows of the list.
 #[derive(Default)]
 struct Keeping {
-    /// What is entered, and the epoch at which that was read.
-    read: Option<(u64, BTreeSet<PolicyId>)>,
+    /// The epoch at which it was read.
+    read: Option<u64>,
     /// When this device makes a list, if none came.
     makes: Option<Instant>,
     /// The next try after one that failed.
@@ -126,39 +167,146 @@ impl Parts {
         }
     }
 
-    /// The collections kept here that this person made or was let into.
-    async fn to_enter(&self) -> BTreeSet<PolicyId> {
-        let mut all = BTreeSet::new();
-        for p in self.policy.policies() {
-            if is_index(&p) || self.is_unfinished(&p) {
-                continue;
-            }
-            // One that somebody else's code named and that never let this person in isn't theirs.
-            if p.owner == self.me.person || self.listed(&p).await.contains(&self.me.person) {
-                all.insert(p);
-            }
-        }
+    /// The collections this device made or joined itself: those it enters. Of no other it can
+    /// tell whether the person wanted it: who has a stolen device can write a collection's rules
+    /// so that they name the person, or join one there.
+    fn to_enter(&self) -> BTreeSet<PolicyId> {
+        let mut all = self.reasons.made.lock().clone();
+        all.extend(self.joined_here());
+        all.retain(|p| !is_index(p) && !self.is_unfinished(p));
         all
     }
 
-    /// The collections entered in `index`. Of several values at one path each counts that
-    /// belongs there; that an entry was removed counts nowhere.
-    async fn entries(&self, index: &PolicyId) -> Result<BTreeSet<PolicyId>, Refused> {
-        let core = self.feed.local();
-        let found = core.objects(index, None).await?;
-        let mut all = BTreeSet::new();
-        for o in found.ok_or_else(refusal::on_hold)?.objects {
-            for v in &o.stands.heads {
-                // However it came into the rules, nobody else's counts.
-                if v.writer() != self.me.person {
-                    continue;
-                }
-                if let Ok(value) = core.value(index, v, false).await {
-                    all.extend(entered(&o.path, &value));
-                }
+    pub(crate) fn joined_here(&self) -> BTreeSet<PolicyId> {
+        let all = self.joins().map(|j| j.joined()).unwrap_or_default();
+        all.into_iter().map(|j| j.joined.collection).collect()
+    }
+
+    /// Find those this device made in earlier runs: their first rules are its own. That it
+    /// changed the rules of one says nothing.
+    pub(crate) fn find_made(&self) {
+        for p in self.policy.policies() {
+            if p.owner != self.me.person {
+                continue;
+            }
+            let first = |v: &VersionName| {
+                let wire = self.objects.store().fetch(v.name()).ok().flatten();
+                let read = wire.and_then(|wire| envelope(&wire).ok());
+                read.is_some_and(|e| e.parents.is_empty())
+            };
+            let mut rules = self.policy.versions(&p, Some(&p.pid)).into_iter();
+            if rules.any(|(v, s)| v.keyword() == b"pol" && s.device == self.me.device && first(&v))
+            {
+                self.reasons.made(&p);
             }
         }
+    }
+
+    /// Whether anything but its being here is a reason to keep `p`: the person's list names it, or
+    /// this device made it, joined it or was asked for it. While the list can't be read, that it
+    /// is here is one.
+    pub(crate) fn is_wanted(&self, p: &PolicyId, joined: &BTreeSet<PolicyId>) -> bool {
+        let of = |all: &Mutex<BTreeSet<PolicyId>>| all.lock().contains(p);
+        let listed = self.reasons.listed.lock();
+        is_index(p)
+            || listed.as_ref().is_none_or(|all| all.contains(p))
+            || of(&self.reasons.made)
+            || of(&self.reasons.asked)
+            || joined.contains(p)
+    }
+
+    /// Those of `all` that are [wanted](Self::is_wanted), in the order in which they get a place:
+    /// the list, the person's own, those joined or asked for here, those whose rules name the
+    /// person, the others, and last those that are no more than a name.
+    pub(crate) async fn ranked(&self, all: Vec<PolicyId>) -> Vec<PolicyId> {
+        let (joined, names) = (self.joined_here(), self.only_named());
+        let mut out = Vec::with_capacity(all.len());
+        for p in all.into_iter().filter(|p| self.is_wanted(p, &joined)) {
+            let rank = if is_index(&p) {
+                0
+            } else if names.contains(&p) {
+                5
+            } else if p.owner == self.me.person {
+                1
+            } else if joined.contains(&p) || self.reasons.asked.lock().contains(&p) {
+                2
+            } else if self.listed(&p).await.contains(&self.me.person) {
+                3
+            } else {
+                4
+            };
+            out.push((rank, p));
+        }
+        out.sort();
+        out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// The collections entered in `index`: by any version there that counts and belongs where it
+    /// lies, whatever was written over it or removed it. So nobody takes one away, and what a
+    /// stolen device entered goes when what it signed counts no more.
+    async fn entries(&self, index: &PolicyId) -> Result<BTreeSet<PolicyId>, Refused> {
+        if self.policy.policy_heads(index).await?.is_empty() {
+            return Err(refusal::on_hold());
+        }
+        // If the list opens, whatever of it doesn't now never will here.
+        self.access.agreed(index).await?;
+        let mut all = BTreeSet::new();
+        for (v, _) in self.policy.versions(index, None) {
+            // However they came into the rules, nobody else's counts.
+            if v.keyword() != b"obj"
+                || v.writer() != self.me.person
+                || !matches!(self.policy.judge(&v).await, Verdict::Valid)
+            {
+                continue;
+            }
+            let known = self.reasons.read.lock().get(v.name()).cloned();
+            let enters = match known {
+                Some(enters) => enters,
+                None => {
+                    let Some(enters) = self.reads(&v).await else {
+                        continue;
+                    };
+                    let mut read = self.reasons.read.lock();
+                    read.insert(v.name().clone(), enters.clone());
+                    enters
+                }
+            };
+            all.extend(enters);
+        }
         Ok(all)
+    }
+
+    /// What the version `v` of the list enters, if it can be opened.
+    async fn reads(&self, v: &VersionName) -> Option<Option<PolicyId>> {
+        let at = self.access.open_path(std::slice::from_ref(v)).await.pop()?;
+        let (Ok(Placed::At(path)), Ok(Opened::Value(value))) =
+            (at, self.access.open_value(v).await)
+        else {
+            return None;
+        };
+        Some(entered(&path, &value))
+    }
+
+    /// The collections of others the list names, if it can be read.
+    pub(crate) async fn others_listed(&self) -> BTreeSet<PolicyId> {
+        let Some(index) = self.index() else {
+            return BTreeSet::new();
+        };
+        let mut all = self.entries(&index).await.unwrap_or_default();
+        all.retain(|p| p.owner != self.me.person);
+        all
+    }
+
+    /// Read the list, if it is here and can be: what isn't wanted any more is known then.
+    pub(crate) async fn read_index(&self) -> Result<(), Refused> {
+        let Some(index) = self.index() else {
+            return Ok(());
+        };
+        if self.policy.policies().contains(&index) {
+            let entered = self.entries(&index).await?;
+            *self.reasons.listed.lock() = Some(entered);
+        }
+        Ok(())
     }
 
     /// Whether this device can open what is sealed for its person.
@@ -210,7 +358,7 @@ impl Keeping {
         {
             return Some(tried.next);
         }
-        let mine = me.to_enter().await;
+        let mine = me.to_enter();
         if !made {
             if mine.is_empty() {
                 return None;
@@ -231,8 +379,9 @@ impl Keeping {
         let now = Instant::now();
         let mut next = None;
         let mut missing = Vec::new();
+        let listed = me.reasons.listed.lock().clone().unwrap_or_default();
         for p in mine {
-            if (self.read.as_ref()).is_some_and(|(_, entered)| entered.contains(&p)) {
+            if listed.contains(&p) {
                 continue;
             }
             match self.again.get(&p).filter(|a| now < a.next) {
@@ -263,16 +412,22 @@ impl Keeping {
         next
     }
 
-    /// Read what is entered, if it may be other than it was, and follow what is new.
+    /// Read what is entered, if it may be other than it was, follow what is new, and leave what
+    /// nothing names any more.
     async fn read(&mut self, me: &Parts, index: &PolicyId) -> Result<(), Refused> {
         let epoch = me.feed.local().epoch_of(index)();
-        if self.read.as_ref().is_some_and(|(at, _)| *at == epoch) {
+        if self.read == Some(epoch) {
             return Ok(());
         }
-        let entered = me.entries(index).await?;
-        me.forget_names(&entered).await?;
+        me.read_index().await?;
+        let left = me.leave_unwanted().await?;
+        let entered = me.reasons.listed.lock().clone().unwrap_or_default();
         me.follow_new(&entered).await;
-        self.read = Some((epoch, entered));
+        if left {
+            // Others may have waited for the places.
+            me.follow_waiting().await;
+        }
+        self.read = Some(epoch);
         Ok(())
     }
 }
@@ -286,7 +441,6 @@ impl Parts {
         new.sort_by_key(|p| p.owner != self.me.person);
         new.truncate((2 * FOLLOWED_GROUPS_MAX).saturating_sub(kept.len()));
         if !new.is_empty() {
-            self.named.lock().extend(new.iter().cloned());
             self.follow_all(new).await;
         }
     }

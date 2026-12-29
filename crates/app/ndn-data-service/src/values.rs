@@ -294,6 +294,8 @@ impl Values {
         let now = Instant::now();
         let mut begun = Begun::default();
         let mut waits = false;
+        let kept: HashSet<PolicyId> = me.kept().into_iter().collect();
+        self.owed.retain(|(p, _), _| kept.contains(p));
         while self.running.len() < AT_ONCE
             && let Some((at, v, size)) = self.next(now)
         {

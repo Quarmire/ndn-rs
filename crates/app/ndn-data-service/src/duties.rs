@@ -157,7 +157,14 @@ impl Parts {
         // The agent may have refused it when they changed.
         self.carry_people().await;
         let mut whom = vec![self.me.person.clone()];
-        whom.extend(self.access.refresh_targets().await.unwrap_or_default());
+        let mut listed = self.access.refresh_targets().await.unwrap_or_default();
+        // Not of those in what is here and not kept any more.
+        let mut with = BTreeSet::new();
+        for p in self.followed() {
+            with.extend(self.people(&p).await);
+        }
+        listed.retain(|x| with.contains(x));
+        whom.extend(listed);
         let own = self.own();
         for p in &own {
             whom.extend(self.access.keyless(p).await.unwrap_or_default());

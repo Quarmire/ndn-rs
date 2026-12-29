@@ -453,6 +453,7 @@ impl Parts {
         let keys = tokio::time::timeout(FETCH_WITHIN, self.fetch_readers_keys());
         let (fetched, _) = tokio::join!(lost, keys);
         fetched?;
+        let before = self.others_listed().await;
         let losses = self.mark_lost(run.lost.clone()).await?;
         let (bounds, digests) = (losses.bounds(), losses.digests());
         let mut ready = Ready::default();
@@ -502,6 +503,10 @@ impl Parts {
         if gone > 0 {
             ready.told.push(Told::ThingsLost(gone));
         }
+        let left = self.others_left(&before).await;
+        if left > 0 {
+            ready.told.push(Told::CollectionsLeft(left));
+        }
         let policies = self.policy.policies();
         let others: usize = (policies.iter().map(|p| self.policy.left_out(p, &digests))).sum();
         if others > 0 {
@@ -538,6 +543,15 @@ impl Parts {
             }
         }
         Ok(kept.into_values().collect())
+    }
+
+    /// How many of these collections of others nothing names any more.
+    async fn others_left(&self, before: &BTreeSet<PolicyId>) -> usize {
+        let (now, joined) = (self.others_listed().await, self.joined_here());
+        let left = before
+            .iter()
+            .filter(|p| !now.contains(p) && !joined.contains(p));
+        left.count()
     }
 
     /// The revocation was `signed`, or won't be.
@@ -735,6 +749,7 @@ impl Parts {
             }
         }
         if !lost.is_empty() {
+            let before = self.others_listed().await;
             let losses = self.mark_lost(lost).await?;
             let listed = |p: &PolicyId| {
                 let pol = NameComponent::keyword(Bytes::from_static(b"pol"));
@@ -777,10 +792,11 @@ impl Parts {
                 return Err(e);
             }
             self.synced().await?;
-            if gone > 0
+            let left = self.others_left(&before).await;
+            if gone + left > 0
                 && let Some(l) = losses.lost.first()
             {
-                self.alerts.lost(&l.key, Some(gone));
+                self.alerts.lost(&l.key, Some((gone, left)));
             }
         }
         self.settled(&keys).await

@@ -41,7 +41,7 @@ use crate::durable;
 use crate::duties::Splits;
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
-use crate::index::is_index;
+use crate::index::{Reasons, is_index};
 use crate::keys::AgentKeys;
 use crate::live::Lives;
 use crate::peer::Peer;
@@ -183,8 +183,8 @@ pub(crate) struct Parts {
     crowd: usize,
     /// The followed collections, and why nothing of one comes or goes.
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
-    /// Those of them that the person's list named, and nobody here asked for.
-    pub(crate) named: Mutex<BTreeSet<PolicyId>>,
+    /// Why each is.
+    pub(crate) reasons: Reasons,
     /// What the agent carries, held while that and the followed collections change.
     pub(crate) carried: tokio::sync::Mutex<(BTreeSet<Name>, BTreeSet<Name>)>,
     /// The prefixes of lists answered for.
@@ -473,7 +473,7 @@ impl Service {
             splits: watch::Sender::new(Arc::default()),
             feed,
             followed: Mutex::default(),
-            named: Mutex::default(),
+            reasons: Reasons::default(),
             carried: tokio::sync::Mutex::default(),
             serving: Mutex::default(),
             guards: Mutex::default(),
@@ -767,14 +767,19 @@ impl Parts {
         self.serve().await?;
         self.serve_lists().await;
         self.end_what_was_left().await;
-        let mut all: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
-        all.extend(self.index());
-        self.follow_finished(all.into_iter().collect()).await;
         self.renew_anchor().await;
         let me = Arc::downgrade(self);
         let joins = Joins::open(self.for_joins(), joins).await?;
         let (surface, changes) = (joins.surface(), self.feed.changes());
         let _ = self.joins.set(joins);
+        // Before anything is followed: what is here may be a thief's.
+        self.find_made();
+        if let Err(e) = self.read_index().await {
+            tracing::debug!(why = %e.why, "the list of collections can't be read yet");
+        }
+        let mut all: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
+        all.extend(self.index());
+        self.follow_finished(all.into_iter().collect()).await;
         self.run(Self::tell_links(me.clone(), surface, changes));
         self.run(Self::fetch_values(me.clone(), self.feed.changes()));
         self.run(Self::take_revocations(me.clone()));
@@ -881,7 +886,12 @@ impl Parts {
                 return;
             }
         };
+        let owners: BTreeSet<Name> = self.kept().into_iter().map(|p| p.owner).collect();
         for prefix in prefixes {
+            let own = prefix.has_prefix(&self.me.person);
+            if !own && !owners.iter().any(|o| prefix.has_prefix(o)) {
+                continue;
+            }
             if self.serving.lock().insert(prefix.clone()) {
                 self.serve_store(prefix);
             }
@@ -890,11 +900,10 @@ impl Parts {
 
     /// Follow all of these, asking the agent once; one by one if it carries them all for no
     /// asking again. Those that can't be are kept with the reason; if the links can't name them
-    /// all, first those that are no more than a name, then another person's before one's own, and
-    /// the list of all of them last.
+    /// all, the last ones in [`ranked`](Self::ranked). What isn't wanted is passed over.
     pub(crate) async fn follow_all(&self, mut all: Vec<PolicyId>) {
+        all = self.ranked(all).await;
         let names = self.only_named();
-        all.sort_by_key(|p| (!is_index(p), names.contains(p), p.owner != self.me.person));
         let mut over = BTreeMap::new();
         let mut gives_way = Vec::new();
         let done = {
@@ -937,7 +946,7 @@ impl Parts {
                 (Some(e), _) => Err(e),
                 (None, Ok(())) => self.join_carried(&p).await,
                 (None, Err(e)) if e.reason.next() == NextStep::RetryLater => Err(e.clone()),
-                (None, Err(_)) => self.follow(&p).await,
+                (None, Err(_)) => self.follow_one(&p).await,
             };
             if let Err(e) = done {
                 tracing::warn!(collection = %p.prefix(), why = %e.why, "nothing of it comes or goes");
@@ -979,12 +988,13 @@ impl Parts {
         make_room(&mut groups, more, &self.only_named(), &mut Vec::new())
     }
 
-    /// The collections known only by the person's list: no rules of theirs ever came here.
+    /// The collections known only by the person's list: no rules of theirs ever came here, and
+    /// nobody asked for them on this device.
     pub(crate) fn only_named(&self) -> BTreeSet<PolicyId> {
-        let mut names = self.named.lock().clone();
-        if !names.is_empty() {
-            let held = self.policy.policies();
-            held.iter().for_each(|p| _ = names.remove(p));
+        let mut names = self.reasons.only_listed();
+        let held = self.policy.policies().into_iter();
+        for p in held.chain(self.joined_here()) {
+            names.remove(&p);
         }
         names
     }
@@ -998,31 +1008,40 @@ impl Parts {
         }
     }
 
-    /// Keep those of the names no more that aren't in `entered`: whoever entered them was
-    /// removed, or did so after their device was lost.
-    pub(crate) async fn forget_names(&self, entered: &BTreeSet<PolicyId>) -> Result<(), Refused> {
-        let gone: Vec<PolicyId> = self.only_named().difference(entered).cloned().collect();
+    /// Leave what nothing is a reason to keep any more: whoever entered it in the list was
+    /// removed, or did so after their device was lost. What is stored of it stays. Whether there
+    /// was any.
+    pub(crate) async fn leave_unwanted(&self) -> Result<bool, Refused> {
+        let joined = self.joined_here();
+        let mut gone = self.kept();
+        gone.retain(|p| !self.is_wanted(p, &joined));
         if gone.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let mut carried = self.carried.lock().await;
-        let (mut groups, persons) = carried.clone();
-        gone.iter().for_each(|p| _ = groups.remove(&group_of(p)));
-        self.carry(&mut carried, groups, persons).await?;
-        for p in &gone {
-            self.notices.leave(p).await;
-            self.followed.lock().remove(p);
-            self.named.lock().remove(p);
+        {
+            let mut carried = self.carried.lock().await;
+            let (mut groups, persons) = carried.clone();
+            gone.iter().for_each(|p| _ = groups.remove(&group_of(p)));
+            self.carry(&mut carried, groups, persons).await?;
+            for p in &gone {
+                self.notices.leave(p).await;
+                self.followed.lock().remove(p);
+            }
         }
-        Ok(())
+        self.carry_people().await;
+        Ok(true)
     }
 
+    /// Follow `p`, for which somebody asked here.
     pub(crate) async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {
+        self.reasons.asked(p);
+        self.follow_one(p).await
+    }
+
+    async fn follow_one(&self, p: &PolicyId) -> Result<(), Refused> {
         if self.stop.is_cancelled() {
             return Err(refusal::ended());
         }
-        // Asked for by itself it is more than a name.
-        self.named.lock().remove(p);
         let mut carried = self.carried.lock().await;
         let mut groups = carried.0.clone();
         let mut gives_way = Vec::new();
@@ -1052,8 +1071,7 @@ impl Parts {
     /// own: of those nobody.
     async fn gather(&self, more: &[PolicyId]) -> (BTreeSet<Name>, BTreeMap<PolicyId, Refused>) {
         let (mut persons, mut crowded) = (BTreeSet::new(), BTreeMap::new());
-        let mut all = self.followed();
-        all.sort_by_key(|p| p.owner != self.me.person);
+        let mut all = self.ranked(self.followed()).await;
         all.extend(more.iter().cloned());
         for p in all {
             let people = self.people(&p).await;

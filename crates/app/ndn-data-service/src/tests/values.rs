@@ -14,17 +14,17 @@ const MIB: usize = 1 << 20;
 const EVERYBODY: &[&str] = &["alice", "bob", "carol"];
 
 /// `octets` that no other value of these has.
-fn long(octets: usize, letter: char) -> String {
+pub(super) fn long(octets: usize, letter: char) -> String {
     letter.to_string().repeat(octets)
 }
 
-fn whole(d: &Dev, v: &VersionName) -> bool {
+pub(super) fn whole(d: &Dev, v: &VersionName) -> bool {
     let me = d.service.parts();
     let versions = me.objects.store().fetch(v.name());
     versions.is_ok_and(|w| w.is_some()) && me.objects.lacks(v).unwrap().is_none()
 }
 
-fn here(d: &Dev, v: &VersionName) -> bool {
+pub(super) fn here(d: &Dev, v: &VersionName) -> bool {
     let store = d.service.parts().objects.store();
     store.fetch(v.name()).is_ok_and(|w| w.is_some())
 }
