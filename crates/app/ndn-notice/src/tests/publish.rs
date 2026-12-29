@@ -710,6 +710,33 @@ async fn np7_no_ask_brings_out_a_notice_before_it_is_announced() {
     };
 }
 
+/// The turn that a version's admission began can end before the version was judged. Whoever
+/// judges it then, the change is told, with nothing else coming in.
+#[tokio::test(start_paused = true)]
+async fn nw4_what_counts_after_the_turn_of_its_admission_is_told_too() {
+    let w = World::new().await;
+    let o = w.device(&w.pp.laptop).await;
+    let (p, pv) = o.create("photos", &[]).await;
+    o.notices.announced(&p).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    o.notices.take_changed();
+    let v = {
+        let _turn = o.notices.inner.busy.lock().await;
+        let v = o.put(&pv, "a", b"a").await;
+        o.policy.refresh().await.unwrap();
+        let admitted = *o.objects.store().admissions().borrow();
+        o.notices.inner.st.lock().admitted = admitted;
+        v
+    };
+    until("it is told of", LONG, async || {
+        let Changed::These(x) = o.notices.take_changed() else {
+            panic!("everything was told before")
+        };
+        x.contains(&(p.clone(), v.pid()))
+    })
+    .await;
+}
+
 /// `rx` ticks within a minute.
 async fn ticks(rx: &mut tokio::sync::watch::Receiver<u64>, what: &str) {
     let r = tokio::time::timeout(std::time::Duration::from_secs(60), rx.changed()).await;

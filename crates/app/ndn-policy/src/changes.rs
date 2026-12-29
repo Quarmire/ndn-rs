@@ -242,6 +242,12 @@ impl Policy {
         tick(&self.st());
     }
 
+    /// Whether [`take_changed`](Self::take_changed) has something to tell.
+    pub fn has_changed(&self) -> bool {
+        let q = &self.st().changed;
+        q.all || !q.order.is_empty()
+    }
+
     /// The objects of which a version, of any kind, became valid or stopped being valid since
     /// the last call; call it after [`refresh`](Policy::refresh), then read their heads. At
     /// most 4,096, past which, and at the first call after `open`, it answers

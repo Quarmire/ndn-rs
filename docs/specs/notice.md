@@ -172,8 +172,8 @@ have numbered its notices past any the device could still make. `take_changed()`
 `Policy::take_changed`, which these notices empty; it has one caller, as it empties its own queue.
 `changes()` is the policy's `changes` ([policy.md](policy.md) §7a), ticking once more when a change
 is in `take_changed`'s queue: for every `pol`, `acl` or `key` version admitted, every object changed
-and every hold that begins or ends, whether anybody empties the queue or not. Any number may wait
-on it, and several changes may share one tick.
+and every hold that begins or ends, whether anybody empties the queue or not, and whoever had the
+version judged. Any number may wait on it, and several changes may share one tick.
 `take_alerts()`: at most 64 forks. After its certificate was renewed the host calls `renewed()`.
 
 `records` keeps when each device was last heard and how far own versions were announced: neither

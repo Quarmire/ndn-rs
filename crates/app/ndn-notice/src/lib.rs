@@ -1014,11 +1014,23 @@ impl Inner {
         st.alerts.push_back(a);
     }
 
+    /// Until the policy has a change to tell of.
+    async fn moved(&self, ticks: &mut watch::Receiver<u64>) {
+        while ticks.changed().await.is_ok() {
+            if self.policy.has_changed() {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
     /// Work until stopped: each turn does what can be done, then waits for something to happen.
     async fn run(self: Arc<Self>) {
         let mut admitted = self.objects.store().admissions();
+        let mut ticks = self.policy.changes();
         while !self.stop.is_cancelled() {
             admitted.borrow_and_update();
+            ticks.borrow_and_update();
             self.turn().await;
             let now = Instant::now();
             let until = self.next_event(now);
@@ -1026,6 +1038,7 @@ impl Inner {
                 () = self.stop.cancelled() => return,
                 () = self.wake.notified() => {}
                 r = admitted.changed() => if r.is_err() { return },
+                () = self.moved(&mut ticks) => {}
                 () = rt::sleep(until.saturating_duration_since(now)) => {}
             }
         }
@@ -1070,7 +1083,10 @@ impl Inner {
         let admitted = *self.objects.store().admissions().borrow();
         let weigh = {
             let mut st = self.st.lock();
-            let news = std::mem::replace(&mut st.admitted, admitted) != admitted;
+            // Whoever judges a version may find a change: the turn that its admission began can
+            // be over by then.
+            let news = std::mem::replace(&mut st.admitted, admitted) != admitted
+                || self.policy.has_changed();
             if !(std::mem::take(&mut st.judge) | news | edge) {
                 return;
             }
