@@ -7,6 +7,10 @@
 //! Interest stays pending, as NFD leaves it, and leaves with the next repeat of it
 //! ([`PitEntry::upstream_lost`]).
 //!
+//! A signed Interest is left to who signed it: a command may have been carried out and only its
+//! answer lost, and the same signature a second time is refused as a replay, by its producer
+//! (management) or by a forwarder on the way.
+//!
 //! [`PitEntry::upstream_lost`]: ndn_store::PitEntry::upstream_lost
 
 use smallvec::SmallVec;
@@ -36,26 +40,10 @@ impl PacketDispatcher {
         let Some((name, waiting)) = waiting.flatten() else {
             return;
         };
-        let Some(fib) = self.strategy.fib.lpm(&name) else {
-            return;
-        };
-        let mut others = fib
-            .nexthops
-            .iter()
-            .map(|n| n.face_id)
-            .filter(|f| *f != lost);
-        if others.clone().next().is_none() {
-            return;
-        }
         let answers_own = |f: FaceId| {
             let face = self.face_table.get(f);
             face.is_some_and(|f| f.receives_answer_tokens())
         };
-        // Who is asked now may have had the Interest from the lost face, and would take its nonce
-        // on another for a loop. A program that answers each asker on its own knows an asker by
-        // the nonce, and had it from nobody else.
-        let same_nonce = others.any(answers_own);
-
         let now = self.strategy.runtime.unix_nanos();
         // The newest first: it lives longest. The next one if the strategy sends nothing for it,
         // whose own face may be the only one left to ask.
@@ -83,16 +71,33 @@ impl PacketDispatcher {
                     Some(to)
                 }
             };
-            let nonce = if same_nonce {
-                r.nonce
-            } else {
-                let fresh = ndn_packet::encode::next_nonce();
-                pit.with_entry_mut(&token, |e| e.nonces_seen.push(fresh));
-                fresh
-            };
-            let Some(mut ctx) = rebuilt(r, &name, nonce, now) else {
+            let Some(mut ctx) = rebuilt(r, &name, r.nonce, now) else {
                 return;
             };
+            if matches!(&ctx.packet, DecodedPacket::Interest(i) if i.sig_info().is_some()) {
+                return;
+            }
+            let to = self.strategy.fib_lookup_name(&mut ctx, &name);
+            let Some(fib) = self.strategy.fib.lpm(&to) else {
+                continue;
+            };
+            let mut others: SmallVec<[FaceId; 4]> =
+                fib.nexthops.iter().map(|n| n.face_id).collect();
+            others.retain(|f| *f != lost);
+            if others.is_empty() {
+                continue;
+            }
+            // Who is asked now may have had the Interest from the lost face, and would take its
+            // nonce on another for a loop. A program that answers each asker on its own knows an
+            // asker by the nonce, and had it from nobody else.
+            if !others.iter().any(|f| answers_own(*f)) {
+                let fresh = ndn_packet::encode::next_nonce();
+                pit.with_entry_mut(&token, |e| e.nonces_seen.push(fresh));
+                let Some(renewed) = rebuilt(r, &name, fresh, now) else {
+                    return;
+                };
+                ctx = renewed;
+            }
             ctx.pit_token = Some(token);
             ctx.tags.insert(LostUpstreamTag(lost));
             if let Some(answerers) = answerers {
@@ -113,8 +118,14 @@ impl PacketDispatcher {
 /// The Interest of the in-record `r` of the entry `name`, with `nonce`, for the time it has left.
 fn rebuilt(r: &InRecord, name: &ndn_packet::Name, nonce: u32, now: u64) -> Option<PacketContext> {
     let left = (r.expires_at - now).div_ceil(1_000_000);
-    let parameters = r.parameters.as_ref();
-    let wire = ndn_packet::Nack::pending_interest_wire(name, &r.selector, nonce, left, parameters);
+    let wire = ndn_packet::Nack::pending_interest_wire(
+        name,
+        &r.selector,
+        nonce,
+        left,
+        &r.forwarding,
+        r.parameters.as_ref(),
+    );
     let interest = Interest::decode(wire.clone()).ok()?;
     let mut ctx = PacketContext::new(wire, FaceId(r.face_id), now);
     ctx.name = Some(interest.name.clone());

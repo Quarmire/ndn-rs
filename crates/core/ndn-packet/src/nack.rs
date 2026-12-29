@@ -1,5 +1,6 @@
 use bytes::Bytes;
 
+use crate::interest::ForwardingFields;
 use crate::{Interest, Name, PacketError, Selector, tlv_type};
 
 /// NDNLPv2 `NackReason` (NFD wiki "NDNLPv2"). Only `NoRoute=150`,
@@ -277,23 +278,27 @@ impl Nack {
         nonce: u32,
         parameters: Option<&Bytes>,
     ) -> Bytes {
-        Self::rebuilt_interest(name, selector, nonce, None, parameters)
+        let fields = ForwardingFields::default();
+        Self::rebuilt_interest(name, selector, nonce, None, &fields, parameters)
     }
 
     /// The Interest a forwarder sends upstream *again* — to another nexthop
-    /// after a Nack — rebuilt from what its PIT kept of the downstream's
-    /// Interest: [`interest_wire`](Self::interest_wire) plus the
-    /// `InterestLifetime` the entry has left (`lifetime_ms`, at least 1), so
-    /// the new upstream holds the Interest no longer than this forwarder does.
+    /// after a Nack, or when the first is gone — rebuilt from what its PIT
+    /// kept of the downstream's Interest: [`interest_wire`](Self::interest_wire)
+    /// plus the `InterestLifetime` the entry has left (`lifetime_ms`, at least
+    /// 1), so the new upstream holds the Interest no longer than this
+    /// forwarder does, and `fields`, so it goes the same way and no farther.
     /// Nothing of what a Nack enclosed is used.
     pub fn pending_interest_wire(
         name: &Name,
         selector: &Selector,
         nonce: u32,
         lifetime_ms: u64,
+        fields: &ForwardingFields,
         parameters: Option<&Bytes>,
     ) -> Bytes {
-        Self::rebuilt_interest(name, selector, nonce, Some(lifetime_ms.max(1)), parameters)
+        let lifetime_ms = Some(lifetime_ms.max(1));
+        Self::rebuilt_interest(name, selector, nonce, lifetime_ms, fields, parameters)
     }
 
     fn rebuilt_interest(
@@ -301,6 +306,7 @@ impl Nack {
         selector: &Selector,
         nonce: u32,
         lifetime_ms: Option<u64>,
+        fields: &ForwardingFields,
         parameters: Option<&Bytes>,
     ) -> Bytes {
         let mut w = ndn_tlv::TlvWriter::new();
@@ -312,10 +318,16 @@ impl Nack {
             if selector.must_be_fresh {
                 w.write_tlv(tlv_type::MUST_BE_FRESH, &[]);
             }
+            if let Some(routes) = &fields.routes {
+                w.write_raw(routes);
+            }
             w.write_tlv(tlv_type::NONCE, &nonce.to_be_bytes());
             if let Some(ms) = lifetime_ms {
                 let (buf, len) = crate::lp::nni(ms);
                 w.write_tlv(tlv_type::INTEREST_LIFETIME, &buf[..len]);
+            }
+            if let Some(hops) = fields.hop_limit {
+                w.write_tlv(tlv_type::HOP_LIMIT, &[hops]);
             }
             if let Some(parameters) = parameters {
                 w.write_raw(parameters);
@@ -453,6 +465,7 @@ mod tests {
             original.selectors(),
             0x0102_0304,
             2_500,
+            &original.forwarding_fields(),
             Some(&portion),
         );
         let rebuilt = Interest::decode(wire).unwrap();
@@ -465,7 +478,9 @@ mod tests {
         );
         assert_eq!(rebuilt.parameters_portion(), Some(portion));
 
-        let zero = Nack::pending_interest_wire(&original.name, original.selectors(), 1, 0, None);
+        let none = ForwardingFields::default();
+        let zero =
+            Nack::pending_interest_wire(&original.name, original.selectors(), 1, 0, &none, None);
         assert_eq!(
             Interest::decode(zero).unwrap().lifetime(),
             Some(core::time::Duration::from_millis(1)),

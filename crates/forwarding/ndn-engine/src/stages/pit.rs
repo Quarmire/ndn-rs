@@ -167,6 +167,7 @@ impl PitCheckStage {
             .is_some()
             .then(|| interest.parameters_portion())
             .flatten();
+        let forwarding = interest.forwarding_fields();
 
         if let Some(dnl) = self.dead_nonce_list.as_ref() {
             let fp = NonceFingerprint::new(name_hash, nonce);
@@ -272,7 +273,7 @@ impl PitCheckStage {
                 // Each aggregated persistent subscriber owns its own
                 // `PersistentState` (own credit, own deadline). Mixing
                 // regimes inside one entry is prevented by the discriminator.
-                entry.add_in_record_with_persistent(
+                let record = entry.add_in_record_with_persistent(
                     ctx.face_id.0,
                     nonce,
                     expires_at,
@@ -281,6 +282,7 @@ impl PitCheckStage {
                     persistent.clone(),
                     parameters.clone(),
                 );
+                record.forwarding = forwarding.clone();
                 // Extend entry deadline to cover the longest live in-record.
                 if let Some(ref ps) = persistent
                     && ps.reap_at > entry.expires_at
@@ -392,7 +394,7 @@ impl PitCheckStage {
                     // authoritative.
                     entry.persistent = Some(ps.clone());
                 }
-                entry.add_in_record_with_persistent(
+                let record = entry.add_in_record_with_persistent(
                     ctx.face_id.0,
                     nonce,
                     deadline_after_ms(now_ns, lifetime_ms),
@@ -401,6 +403,7 @@ impl PitCheckStage {
                     persistent.clone(),
                     parameters.clone(),
                 );
+                record.forwarding = forwarding.clone();
                 (entry, CheckResult::Inserted)
             },
         );

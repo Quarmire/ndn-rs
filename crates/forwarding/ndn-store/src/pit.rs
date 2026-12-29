@@ -191,6 +191,9 @@ pub struct InRecord {
     /// Nack carries. A slice of the received packet, held until the entry
     /// is consumed.
     pub parameters: Option<bytes::Bytes>,
+    /// Its hint and hop limit, as this forwarder sends them on: for the
+    /// Interest sent again to another upstream.
+    pub forwarding: ndn_packet::interest::ForwardingFields,
 }
 
 /// NFD `RetxSuppressionExponential` defaults
@@ -325,13 +328,14 @@ impl PitEntry {
             selector,
             None,
             None,
-        )
+        );
     }
 
     /// Add an in-record with optional persistent state and the Interest's
     /// parameters portion ([`InRecord::parameters`]). When `persistent` is
     /// `Some`, the entry survives until every persistent in-record exhausts
-    /// its credit or the reaper fires.
+    /// its credit or the reaper fires. The record made, for what else is known
+    /// of the Interest.
     #[allow(clippy::too_many_arguments)]
     pub fn add_in_record_with_persistent(
         &mut self,
@@ -342,7 +346,7 @@ impl PitEntry {
         selector: Selector,
         persistent: Option<PersistentState>,
         parameters: Option<bytes::Bytes>,
-    ) {
+    ) -> &mut InRecord {
         self.add_in_record_inner(
             face_id,
             nonce,
@@ -377,7 +381,7 @@ impl PitEntry {
             persistent,
             trace_ids,
             None,
-        )
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -391,7 +395,10 @@ impl PitEntry {
         persistent: Option<PersistentState>,
         trace_ids: SmallVec<[TraceId; 1]>,
         parameters: Option<bytes::Bytes>,
-    ) {
+    ) -> &mut InRecord {
+        if !self.nonces_seen.contains(&nonce) {
+            self.nonces_seen.push(nonce);
+        }
         self.in_records.push(InRecord {
             face_id,
             nonce,
@@ -401,10 +408,9 @@ impl PitEntry {
             persistent,
             trace_ids,
             parameters,
+            forwarding: Default::default(),
         });
-        if !self.nonces_seen.contains(&nonce) {
-            self.nonces_seen.push(nonce);
-        }
+        self.in_records.last_mut().expect("just pushed")
     }
 
     pub fn is_persistent(&self) -> bool {

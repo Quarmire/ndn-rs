@@ -205,7 +205,7 @@ impl StrategyStage {
     /// from here on, by this forwarder and every one after it. One whose
     /// hint has not is forwarded toward the first delegation the FIB
     /// resolves. The PIT still keys on the Interest name.
-    fn fib_lookup_name(&self, ctx: &mut PacketContext, interest_name: &Name) -> Name {
+    pub(crate) fn fib_lookup_name(&self, ctx: &mut PacketContext, interest_name: &Name) -> Name {
         let delegation = {
             let DecodedPacket::Interest(i) = &ctx.packet else {
                 return interest_name.clone();

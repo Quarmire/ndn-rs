@@ -241,6 +241,66 @@ async fn what_was_asked_of_one_face_alone_is_asked_of_no_other() {
     rig.shutdown.shutdown().await;
 }
 
+/// What the Interest said of its way it says again: where it goes (its hint, not its name, which
+/// is routed elsewhere here), how far it may go, and the way back for its producer.
+#[tokio::test]
+async fn it_is_asked_again_with_its_hint_and_no_farther_than_it_might_go() {
+    for strategy in strategies() {
+        for hops in [8, 1] {
+            let what = format!("{}, {hops} hops", strategy.name());
+            let rig = Rig::new(Arc::clone(&strategy), 16).await;
+            let lost = rig.upstream(LOST, 0, 16);
+            let far: Name = "/far".parse().unwrap();
+            rig.engine
+                .strategy_table()
+                .insert(&far, Arc::clone(&strategy));
+            let (elsewhere, elsewhere_end) = InProcFace::new(FaceId(9), 16);
+            rig.engine
+                .add_face(Link(elsewhere), CancellationToken::new());
+            rig.engine.fib().add_nexthop(&far, FaceId(9), 0);
+
+            let back: Name = "/rfx/12345678".parse().unwrap();
+            let wire = InterestBuilder::new(far.append("x"))
+                .forwarding_hint(vec![rig.prefix.clone()])
+                .reflexive_name(back)
+                .hop_limit(hops)
+                .app_parameters(b"p".to_vec())
+                .build();
+            rig.app.send(wire).await.unwrap();
+            let first = asked(&lost).await.expect("asked at first");
+            assert_eq!(first.hop_limit(), Some(hops - 1));
+            let kept = rig.upstream(KEPT, 10, 16);
+            rig.engine.remove_face(LOST);
+            let again = asked(&kept).await;
+            let again = again.unwrap_or_else(|| panic!("{what}: nobody else was asked"));
+            assert_eq!(again.name, first.name, "{what}");
+            assert_eq!(again.hop_limit(), first.hop_limit(), "{what}");
+            assert!(first.forwarding_hint().is_some() && first.reflexive_name().is_some());
+            assert_eq!(again.forwarding_hint(), first.forwarding_hint(), "{what}");
+            assert_eq!(again.reflexive_name(), first.reflexive_name(), "{what}");
+            assert_eq!(again.app_parameters(), first.app_parameters(), "{what}");
+            assert!(silent(&elsewhere_end).await, "{what}: asked by its name");
+            rig.shutdown.shutdown().await;
+        }
+    }
+}
+
+/// A command may have been carried out before its face went, and only the answer lost. The same
+/// signature a second time is refused as a replay: who asked would hear that it failed.
+#[tokio::test]
+async fn a_signed_interest_is_left_to_who_signed_it() {
+    let rig = Rig::new(Arc::new(BestRouteStrategy::new()), 16).await;
+    let lost = rig.upstream(LOST, 0, 16);
+    let kept = rig.upstream(KEPT, 10, 16);
+    let command = rig.ask("command").app_parameters(b"do".to_vec());
+    rig.app.send(command.sign_digest_sha256()).await.unwrap();
+    assert!(asked(&lost).await.is_some(), "asked at first");
+    rig.engine.remove_face(LOST);
+    assert!(silent(&kept).await, "the same signature was sent again");
+    assert!(silent(&rig.app).await, "told that there is nothing");
+    rig.shutdown.shutdown().await;
+}
+
 /// Thousands waited on the face: each is asked of the other once, and another's packets do not
 /// wait for all of them.
 #[tokio::test]

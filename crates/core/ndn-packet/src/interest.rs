@@ -1,6 +1,7 @@
 use core::time::Duration;
 
 #[cfg(all(not(feature = "std"), not(target_arch = "wasm32")))]
+use alloc::boxed::Box;
 use alloc::format;
 #[cfg(all(not(feature = "std"), not(target_arch = "wasm32")))]
 use alloc::vec::Vec;
@@ -194,10 +195,47 @@ impl Interest {
         decode_parameters_portion(&self.raw).ok().flatten()
     }
 
+    /// What a forwarder that sends the Interest again must say of its way.
+    pub fn forwarding_fields(&self) -> ForwardingFields {
+        let routed = self.forwarding_hint().is_some() || self.reflexive_name().is_some();
+        ForwardingFields {
+            routes: routed
+                .then(|| copy_route_elements(&self.raw).ok())
+                .flatten(),
+            hop_limit: self.hop_limit(),
+        }
+    }
+
     /// The full on-wire Interest bytes (empty for an unencoded [`Interest::new`]).
     pub fn raw(&self) -> &Bytes {
         &self.raw
     }
+}
+
+/// The elements of an Interest that say where it goes and how far, which
+/// neither its name nor its parameters carry ([`Interest::forwarding_fields`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForwardingFields {
+    /// The `ForwardingHint` and the reflexive name, as on the wire.
+    pub routes: Option<Box<[u8]>>,
+    /// The `HopLimit`.
+    pub hop_limit: Option<u8>,
+}
+
+/// The `ForwardingHint` and `REFLEXIVE_NAME` elements of `raw`, one after the
+/// other.
+fn copy_route_elements(raw: &Bytes) -> Result<Box<[u8]>, PacketError> {
+    let (_, value) = TlvReader::new(raw.clone()).read_tlv()?;
+    let mut inner = TlvReader::new(value.clone());
+    let mut routes = Vec::new();
+    while !inner.is_empty() {
+        let start = inner.position();
+        let (typ, _) = inner.read_tlv()?;
+        if typ == tlv_type::FORWARDING_HINT || typ == tlv_type::REFLEXIVE_NAME {
+            routes.extend_from_slice(&value[start..inner.position()]);
+        }
+    }
+    Ok(routes.into_boxed_slice())
 }
 
 /// Single-pass structural validation of the Interest body (positioned past

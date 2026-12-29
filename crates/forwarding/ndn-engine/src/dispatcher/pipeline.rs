@@ -40,6 +40,7 @@ struct FailoverAsk {
     face: FaceId,
     selector: ndn_packet::Selector,
     parameters: Option<bytes::Bytes>,
+    forwarding: ndn_packet::interest::ForwardingFields,
     left_ns: u64,
     nonce: u32,
 }
@@ -629,6 +630,12 @@ impl PacketDispatcher {
                                 face: FaceId(r.face_id),
                                 selector: r.selector.clone(),
                                 parameters: r.parameters.clone(),
+                                // By its name, as `fib` above: without the hint, which may
+                                // have been taken off here for good.
+                                forwarding: ndn_packet::interest::ForwardingFields {
+                                    routes: None,
+                                    hop_limit: r.forwarding.hop_limit,
+                                },
                                 left_ns: r.expires_at.saturating_sub(now),
                                 nonce: r.nonce,
                             })
@@ -668,6 +675,7 @@ impl PacketDispatcher {
                             &ask.selector,
                             sent_nonce,
                             ask.left_ns.div_ceil(1_000_000),
+                            &ask.forwarding,
                             ask.parameters.as_ref(),
                         );
                         self.strategy.pit.with_entry_mut(&token, |e| {
