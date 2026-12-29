@@ -72,7 +72,8 @@ pub enum Event {
         answer: oneshot::Sender<bool>,
     },
     /// Which of the collections kept here `person` owns, may write in or may read, also those
-    /// that wait: their prefixes. Their trust context isn't to be forgotten while there are any.
+    /// that wait: their prefixes. One of which it can't be told now who is in it is named, too.
+    /// Their trust context isn't to be forgotten while there are any.
     Lists {
         person: Name,
         answer: oneshot::Sender<Vec<Name>>,

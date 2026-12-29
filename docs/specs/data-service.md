@@ -259,7 +259,8 @@ the alert `Unrecorded` says so, until something went.
   are revoked in the context held, or it is undone.
 - `Wrote`: whether anything kept here was signed with a key. It isn't to be ended then.
 - `Lists`: the collections kept here, also those that wait, that a person owns, writes in or
-  reads. Their trust context isn't to be forgotten while there are any.
+  reads, and each of which it can't be told now who is in it. Their trust context isn't to be
+  forgotten while there are any.
 - **B Before a revocation made elsewhere is taken.** A version of the own context that revokes a
   device key not treated yet is held back from the service's keyring, also at a start. The keys
   are marked from the time their cuts say; the rules of each own collection the cuts list no

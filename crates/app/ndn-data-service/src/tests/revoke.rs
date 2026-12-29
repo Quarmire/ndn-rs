@@ -165,6 +165,16 @@ async fn lists_names_who_is_in_a_collection() {
     let (laptop, bob) = (&f.laptop.service, f.w.ns("bob"));
     laptop.let_go(&f.p, &bob, None, None).await.unwrap();
     assert!(lists(&f.laptop, "bob").await.is_empty());
+    // Whom the lists name can't be told now, nor who is in one whose rules aren't here yet.
+    let kept = f.tablet.kept.clone();
+    f.tablet.service.close().await.unwrap();
+    kept.agent().locked.store(true, Ordering::SeqCst);
+    let tablet = kept.open().await.unwrap();
+    assert_eq!(lists(&tablet, "carol").await, [f.p.prefix()]);
+    let new = f.bob.create("new", &[]).await.unwrap();
+    let nowhere = f.w.ns("dora").append("off");
+    laptop.follow(&new, &[], &nowhere).await.unwrap();
+    assert_eq!(lists(&f.laptop, "carol").await, [new.prefix()]);
 }
 
 /// sr6: a revocation made without this service's help. What the removed phone wrote stands on

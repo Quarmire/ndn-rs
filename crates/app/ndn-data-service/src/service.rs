@@ -988,15 +988,30 @@ impl Parts {
         all
     }
 
-    /// The prefixes of the collections kept here that `person` is in.
+    /// The prefixes of the collections kept here that `person` is in, or may be: while it can't
+    /// be told who is in one, anybody may.
     async fn that_list(&self, person: &Name) -> Vec<Name> {
+        let mut all = BTreeSet::from_iter(self.kept());
+        all.extend(self.policy.policies());
         let mut of = Vec::new();
-        for p in self.policy.policies() {
-            if self.listed(&p).await.contains(person) {
+        for p in all {
+            if p.owner == *person || (self.everybody(&p).await).is_none_or(|x| x.contains(person)) {
                 of.push(p.prefix());
             }
         }
         of
+    }
+
+    /// Everybody whom the rules or some list of `p` name, if they all can be read now.
+    async fn everybody(&self, p: &PolicyId) -> Option<BTreeSet<Name>> {
+        let writers = self.policy.members(p).await.ok()?.writers;
+        // None: its rules aren't here, or not settled.
+        if writers.is_empty() || self.policy.policy_heads(p).await.ok()?.is_empty() {
+            return None;
+        }
+        let r = self.access.readers(p).await.ok()?;
+        let readers = [r.agreed, r.confirm, r.elsewhere].into_iter().flatten();
+        Some(readers.map(|r| r.person).chain(writers).collect())
     }
 
     /// The owner of `p`, who may write in it, and who may read it.
