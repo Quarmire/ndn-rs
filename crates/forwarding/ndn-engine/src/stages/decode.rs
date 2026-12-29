@@ -74,6 +74,9 @@ pub struct TlvDecodeStage {
     /// Engine face state, read to gate privileged ingress local fields
     /// (NextHopFaceId) on the ingress face's `LocalFields` option.
     face_states: Arc<DashMap<FaceId, crate::engine::FaceState>>,
+    /// Told when a face begins to hold a partial group: the expiry task's timer
+    /// starts. Every group times out equally late, so a later one never moves it.
+    pub(crate) group_begun: Arc<tokio::sync::Notify>,
     /// Clock for the per-face reassembly buffers this stage creates; `None`
     /// keeps them on the system clock. The engine sets its runtime clock.
     reassembly_clock: Option<ReassemblyClock>,
@@ -104,6 +107,7 @@ impl TlvDecodeStage {
             reassembly,
             face_options: DashMap::new(),
             face_states,
+            group_begun: Arc::default(),
             reassembly_clock: None,
         }
     }
@@ -192,13 +196,20 @@ impl TlvDecodeStage {
         // `endpoint_id` (from the link-layer sender; 0 for unicast) keys
         // reassembly per-sender so concurrent fragmenting peers on a
         // multi-access face don't alias overlapping sequences.
-        Ok(rb.process(
+        let none = rb.pending_count() == 0;
+        let whole = rb.process(
             endpoint_id,
             base_seq,
             hdr.frag_index,
             hdr.frag_count,
             fragment,
-        ))
+        );
+        if none && rb.pending_count() > 0 {
+            // The group is in, and the notice is kept if the task is busy: it
+            // finds one or the other.
+            self.group_begun.notify_one();
+        }
+        Ok(whole)
     }
 
     /// One-shot inbound decode entrypoint: NDNLPv2 fragment fast-path followed

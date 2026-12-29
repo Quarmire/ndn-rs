@@ -88,6 +88,8 @@ struct Shared {
     reused: AtomicU64,
     returned: AtomicU64,
     freed: AtomicU64,
+    /// Told when the first idle buffer is kept.
+    holds: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -136,6 +138,10 @@ impl Shared {
                 st.bytes += capacity;
                 let generation = st.generation;
                 st.idle.push(Idle { buf, generation });
+                if st.idle.len() == 1 {
+                    // Under the lock, and kept for a sweeper that is not waiting yet.
+                    self.holds.notify_one();
+                }
                 true
             }
         };
@@ -183,7 +189,17 @@ impl FramePool {
             reused: AtomicU64::new(0),
             returned: AtomicU64::new(0),
             freed: AtomicU64::new(0),
+            holds: tokio::sync::Notify::new(),
         }))
+    }
+
+    /// Resolves once the pool holds an idle buffer, at once if it does: what the
+    /// timer that calls [`sweep`](Self::sweep) waits for, so that it does not run
+    /// for an empty pool (one waiter).
+    pub async fn holds_idle(&self) {
+        while self.0.lock().idle.is_empty() {
+            self.0.holds.notified().await;
+        }
     }
 
     /// The octets of idle buffers this pool keeps at most.

@@ -145,7 +145,8 @@ pub trait DiscoveryProtocol: Send + Sync + 'static {
 
     fn on_tick(&self, now: Instant, ctx: &dyn DiscoveryContext);
 
-    /// Default 100ms.
+    /// How often [`Self::on_tick`] is called: 100 ms by default, and never for
+    /// `Duration::MAX`.
     fn tick_interval(&self) -> Duration {
         Duration::from_millis(100)
     }

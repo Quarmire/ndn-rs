@@ -187,12 +187,12 @@ pub trait LinkService: Send + Sync + 'static {
     /// return anyway.
     fn wire_clock(&self, _clock: Arc<dyn ndn_runtime::Now>) {}
 
-    /// Handle for the per-face tick task to pump retransmissions.
+    /// Handle for the face's sender to pump retransmissions.
     fn reliability_feature_handle(&self) -> Option<Arc<features::ReliabilityFeature>> {
         None
     }
 
-    /// Handle for the per-face tick task to emit A-LAL idle beacons (CCLF).
+    /// Handle for the face's sender to emit A-LAL idle beacons (CCLF).
     fn a_lal_feature_handle(&self) -> Option<Arc<features::AlalFeature>> {
         None
     }
@@ -697,6 +697,7 @@ impl LinkService for LpLinkService {
 
     fn wire_clock(&self, clock: Arc<dyn ndn_runtime::Now>) {
         self.reliability_feature.set_clock(Arc::clone(&clock));
+        self.a_lal_feature.set_clock(Arc::clone(&clock));
         self.congestion_marking_feature.set_clock(clock);
     }
 

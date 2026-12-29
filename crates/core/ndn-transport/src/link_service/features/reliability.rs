@@ -4,12 +4,15 @@
 //! - `on_egress` records already-LP-wrapped wires for retransmission.
 //! - `on_ingress` feeds inbound LP bytes so Acks consume tracked entries.
 //! - `take_retransmissions` pulls retx wires and bumps `n_lp_resent_packets`.
+//! - `owed` wakes the face's sender when something begins to be owed (an Ack, a
+//!   frame in flight), so that it sleeps while nothing is.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use portable_atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use tokio::sync::Notify;
 
 use super::super::feature::{
     EgressCtx, InboundLpFrame, IngressCtx, LinkServiceFeature, OutboundLpFrame,
@@ -35,6 +38,10 @@ use crate::reliability::{LpReliability, ReliabilityConfig};
 /// CHILD_INHERIT, neither of which is about MTU.
 const DEFAULT_RELIABILITY_MTU: usize = 8800;
 
+/// The RTO must fall this far below the one the sender's timer was set by to
+/// move that timer: retransmissions come up to this long after the RTO anyway.
+const RTO_FELL_BY_US: u64 = 50_000;
+
 /// Per-feature reliability state. Constructed disabled; flipping the
 /// switch does not lose unacked entries.
 pub struct ReliabilityFeature {
@@ -42,6 +49,18 @@ pub struct ReliabilityFeature {
     state: Mutex<LpReliability>,
     /// Total LP frames re-emitted by `take_retransmissions`.
     n_lp_resent_packets: AtomicU64,
+    /// Told when one of the three below is set. They are set under `state`'s
+    /// lock and with no wait in between, and a notice given while the sender is
+    /// busy is kept for it, so what comes to be owed is never slept through.
+    owed: Notify,
+    /// Acks wait to be sent; the sender's Ack timer runs or is about to.
+    acks_wait: AtomicBool,
+    /// Frames are in flight; the sender's retransmission timer runs or is about to.
+    in_flight: AtomicBool,
+    /// The retransmission timer is to be set anew.
+    retransmit_moved: AtomicBool,
+    /// The RTO (µs) that timer was set by.
+    timed_by_rto: AtomicU64,
 }
 
 impl ReliabilityFeature {
@@ -54,6 +73,76 @@ impl ReliabilityFeature {
             enabled: AtomicBool::new(false),
             state: Mutex::new(LpReliability::from_config(DEFAULT_RELIABILITY_MTU, config)),
             n_lp_resent_packets: AtomicU64::new(0),
+            owed: Notify::new(),
+            acks_wait: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
+            retransmit_moved: AtomicBool::new(false),
+            timed_by_rto: AtomicU64::new(0),
+        }
+    }
+
+    /// Resolves once an Ack or a frame in flight came to be owed, or the
+    /// retransmission timer is to move, since the last time it resolved (one
+    /// waiter: the face's sender).
+    pub async fn owed(&self) {
+        self.owed.notified().await;
+    }
+
+    /// Whether Acks wait: they go out with the next frame, or on their own at
+    /// the end of the sender's Ack delay.
+    pub fn acks_wait(&self) -> bool {
+        self.acks_wait.load(Ordering::Acquire)
+    }
+
+    /// The Ack delay is over and [`Self::take_acks`] is called next: an Ack
+    /// that comes to wait from now on is told of anew.
+    pub fn acks_go(&self) {
+        self.acks_wait.store(false, Ordering::Release);
+    }
+
+    /// Whether the retransmission timer is to be set anew
+    /// ([`Self::retransmit_in`]), once.
+    pub fn retransmit_moved(&self) -> bool {
+        self.retransmit_moved.load(Ordering::Acquire)
+            && self.retransmit_moved.swap(false, Ordering::AcqRel)
+    }
+
+    /// How long until a frame in flight is due for retransmission; `None` when
+    /// none is in flight, and the next that is, is told of.
+    pub fn retransmit_in(&self) -> Option<std::time::Duration> {
+        let s = self.state.lock().unwrap();
+        let due = s.retransmit_in();
+        self.in_flight.store(due.is_some(), Ordering::Release);
+        self.timed_by_rto.store(s.rto_us(), Ordering::Release);
+        due
+    }
+
+    /// Frames were sent (`s` is locked): the timer runs from the first in flight.
+    fn sent(&self, s: &LpReliability) {
+        if !self.in_flight.load(Ordering::Acquire) && s.unacked_count() > 0 {
+            self.in_flight.store(true, Ordering::Release);
+            self.retransmit_moved.store(true, Ordering::Release);
+            self.owed.notify_one();
+        }
+    }
+
+    /// A frame was received (`s` is locked).
+    fn received(&self, s: &LpReliability) {
+        let mut tell = false;
+        if !self.acks_wait.load(Ordering::Acquire) && s.acks_pending() > 0 {
+            self.acks_wait.store(true, Ordering::Release);
+            tell = true;
+        }
+        // The timer was set by an RTO that is far too long by now.
+        if self.in_flight.load(Ordering::Acquire)
+            && s.rto_us() + RTO_FELL_BY_US < self.timed_by_rto.load(Ordering::Acquire)
+        {
+            self.timed_by_rto.store(s.rto_us(), Ordering::Release);
+            self.retransmit_moved.store(true, Ordering::Release);
+            tell = true;
+        }
+        if tell {
+            self.owed.notify_one();
         }
     }
 
@@ -150,10 +239,10 @@ impl ReliabilityFeature {
         if !self.is_enabled() {
             return Vec::new();
         }
-        self.state
-            .lock()
-            .unwrap()
-            .on_send_within(payload, limit.unwrap_or(usize::MAX))
+        let mut s = self.state.lock().unwrap();
+        let wires = s.on_send_within(payload, limit.unwrap_or(usize::MAX));
+        self.sent(&s);
+        wires
     }
 
     /// Fragment `payload` to `mtu` for reliable egress: every fragment gets its
@@ -169,12 +258,15 @@ impl ReliabilityFeature {
     ///
     /// NOT gated on `is_enabled` -- see [`Self::take_retransmissions`].
     pub fn frame_fragments(&self, payload: &[u8], mtu: usize) -> Vec<Bytes> {
-        self.state.lock().unwrap().on_send_at(payload, mtu)
+        let mut s = self.state.lock().unwrap();
+        let wires = s.on_send_at(payload, mtu);
+        self.sent(&s);
+        wires
     }
 
     /// Standalone Ack frame for received reliable frames that no outgoing
-    /// frame has piggybacked yet, pumped on the engine's 5 ms idle-Ack tick
-    /// (NFD's `idleAckTimerPeriod`). Carries as many pending Acks as fit in
+    /// frame has piggybacked yet, pumped at the end of the engine's 5 ms Ack
+    /// delay (NFD's `idleAckTimerPeriod`). Carries as many pending Acks as fit in
     /// the MTU and in `limit`, the largest frame the transport takes now; call
     /// until `None` to drain them all.
     ///
@@ -193,7 +285,10 @@ impl ReliabilityFeature {
     /// path, which does not run the LinkService feature pipeline; the socket
     /// recv path drives the same state via [`LinkServiceFeature::on_ingress`].
     pub fn note_receive(&self, raw: &[u8]) -> bool {
-        self.state.lock().unwrap().on_receive(raw)
+        let mut s = self.state.lock().unwrap();
+        let duplicate = s.on_receive(raw);
+        self.received(&s);
+        duplicate
     }
 
     /// Frames that ack ordering has declared lost, ready to resend immediately
@@ -272,7 +367,7 @@ impl LinkServiceFeature for ReliabilityFeature {
     }
 }
 
-/// Shared handle the engine's tick loop holds.
+/// Shared handle the face's sender holds.
 pub type SharedReliabilityFeature = Arc<ReliabilityFeature>;
 
 #[cfg(test)]

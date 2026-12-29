@@ -86,9 +86,10 @@ ndn-face-local = { workspace = true }
 ndn-fwd-core   = { workspace = true }
 ndn-pathcontrol = { workspace = true }
 # FaceFactory seam end-to-end: the reference UdpFaceFactory + a real UDP peer
-# in tests/face_factory.rs. `net` gives the test tokio::net::UdpSocket.
+# in tests/face_factory.rs. `net` gives the test tokio::net::UdpSocket, `test-util`
+# the paused virtual time of tests/idle.rs.
 ndn-face       = { workspace = true }
-tokio          = { workspace = true, features = ["net", "macros", "rt-multi-thread", "time"] }
+tokio          = { workspace = true, features = ["net", "macros", "rt-multi-thread", "time", "test-util"] }
 
 [[test]]
 name = "suite"

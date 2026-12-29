@@ -249,6 +249,8 @@ impl PitCheckStage {
             /// token-receiving nexthop on its own (`NewLocalDownstreamTag`).
             NewLocalDownstream,
         }
+        // An entry past its deadline is no entry to join.
+        self.pit.lapse(&token, now_ns);
         // Atomic check-and-insert: holding the per-shard write lock across
         // lookup and insert prevents two concurrent same-name Interests on
         // the parallel pipeline path from both falling through to insert.
@@ -882,6 +884,7 @@ impl PitMatchStage {
             Delivered(Box<InRecord>, Arc<ndn_packet::Name>, bool),
         }
         let arrival_face = ctx.face_id.0;
+        self.pit.lapse(&key, ctx.arrival);
         let outcome = self
             .pit
             .with_entry_mut(&key, |e| {
@@ -967,6 +970,8 @@ impl PitMatchStage {
         mut interests: Option<&mut SmallVec<[DownstreamInterest; 1]>>,
         now_ns: u64,
     ) {
+        // An Interest past its deadline is not answered.
+        self.pit.lapse(token, now_ns);
         // Persistent-aware path: per-subscriber credit pools, survives until
         // exhausted (mirrors the classic persistent-Interest semantics).
         let probe = self.pit.with_entry_mut(token, |entry| {

@@ -600,6 +600,9 @@ pub struct Pit {
     next_expiry: AtomicU64,
     /// Woken when an insert lowers `next_expiry`.
     expiry_moved: Notify,
+    /// Entries found expired where they were looked up ([`Self::lapse`]), for
+    /// the next drain.
+    lapsed: std::sync::Mutex<Vec<(PitToken, PitEntry)>>,
     /// The latest deadline (ns, the arrival clock) of any Interest by full
     /// name (`<N>/sha256digest=<d>`) admitted into this table, so Data is
     /// hashed for its full name only while such an entry may be live
@@ -627,6 +630,7 @@ impl Pit {
             orphans: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_expiry: AtomicU64::new(u64::MAX),
             expiry_moved: Notify::new(),
+            lapsed: Default::default(),
             full_name_until: AtomicU64::new(0),
             past: Default::default(),
             past_until: AtomicU64::new(0),
@@ -718,6 +722,25 @@ impl Pit {
     /// (one waiter: the expiry task).
     pub async fn expiry_moved(&self) {
         self.expiry_moved.notified().await;
+    }
+
+    /// Before the entry at `token` is used at `now_ns`: one that expired is
+    /// absent, whether or not the expiry task came by (its timer stands still
+    /// while the device sleeps, the deadlines do not). It is taken out here,
+    /// and the task is woken to do the rest as for any other.
+    pub fn lapse(&self, token: &PitToken, now_ns: u64) {
+        if self.next_expiry() > now_ns {
+            return;
+        }
+        if let Some(entry) = self.remove_if(token, |e| e.expires_at <= now_ns) {
+            let at = entry.expires_at;
+            let mut lapsed = self.lapsed.lock().unwrap_or_else(|e| e.into_inner());
+            lapsed.push((*token, entry));
+            drop(lapsed);
+            // After the push: a drain in between left `next_expiry` past it.
+            self.note_expiry(at);
+        }
+        self.expiry_moved.notify_one();
     }
 
     pub fn insert(&self, token: PitToken, entry: PitEntry) {
@@ -1021,6 +1044,8 @@ impl Pit {
         // Reset before the scan: an entry inserted during it lowers the value
         // again itself, whether or not the scan sees it.
         self.next_expiry.store(u64::MAX, Ordering::SeqCst);
+        let mut lapsed =
+            std::mem::take(&mut *self.lapsed.lock().unwrap_or_else(|e| e.into_inner()));
         let mut soonest = u64::MAX;
         let mut expiring = |expires_at: u64| {
             if expires_at > now_ns {
@@ -1067,7 +1092,8 @@ impl Pit {
             out
         };
         self.next_expiry.fetch_min(soonest, Ordering::SeqCst);
-        out
+        lapsed.extend(out);
+        lapsed
     }
 
     pub fn len(&self) -> usize {

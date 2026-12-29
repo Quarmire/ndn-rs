@@ -35,6 +35,11 @@ impl DiscoveryProtocol for NoDiscovery {
     }
 
     fn on_tick(&self, _now: Instant, _ctx: &dyn DiscoveryContext) {}
+
+    /// None: it does nothing at one.
+    fn tick_interval(&self) -> std::time::Duration {
+        std::time::Duration::MAX
+    }
 }
 
 #[cfg(test)]

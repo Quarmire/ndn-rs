@@ -17,14 +17,80 @@ use crate::rib::Rib;
 use std::sync::atomic::Ordering;
 
 /// The dead nonce list's purge and the orphaned subscription budgets' reap need no precision:
-/// the list treats expired entries as absent anyway (and bounds itself on insert), and the
-/// budgets carry minute-scale deadlines. They run at most this far apart, and the PIT task never
-/// sleeps longer, which also bounds how long a wall-clock step can delay it.
-const HOUSEKEEPING: Duration = Duration::from_secs(1);
+/// both treat what expired as absent anyway, and the list bounds itself on insert. They run this
+/// long after the PIT task found something in them, and not while both are empty.
+const HOUSEKEEPING: Duration = Duration::from_secs(30);
+
+/// Side-route sinks, breadcrumbs and reflexive routes count in their caps until they are swept;
+/// what lapsed is used by nothing meanwhile. Each sweep reads the whole table, so two are at
+/// least this far apart.
+const SWEEP_APART: Duration = Duration::from_secs(1);
+
+/// The soonest deadline of a table's entries (ns; `u64::MAX`: none), for the one task that sleeps
+/// until it. It may be early (its entry went, or was renewed), never late: an entry is put in
+/// before it is noted, a sweep resets before it reads the table, and a notice is kept for a task
+/// that is not waiting yet.
+#[derive(Debug)]
+pub(crate) struct Soonest {
+    at: portable_atomic::AtomicU64,
+    moved: tokio::sync::Notify,
+}
+
+impl Default for Soonest {
+    fn default() -> Self {
+        Self {
+            at: portable_atomic::AtomicU64::new(u64::MAX),
+            moved: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl Soonest {
+    /// An entry with the deadline `at` is in: the task is told if it sleeps past that.
+    pub(crate) fn note(&self, at: u64) {
+        if self.at.fetch_min(at, Ordering::SeqCst) > at {
+            self.moved.notify_one();
+        }
+    }
+
+    /// The sweep, which is the task, left an entry with the deadline `at`.
+    pub(crate) fn left(&self, at: u64) {
+        self.at.fetch_min(at, Ordering::SeqCst);
+    }
+
+    /// A sweep begins: nothing is known.
+    pub(crate) fn reset(&self) {
+        self.at.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    /// Wake the task for another reason than a deadline.
+    pub(crate) fn tell(&self) {
+        self.moved.notify_one();
+    }
+
+    /// How long until it at `now`, a reading of the same clock; `None`: nothing expires.
+    fn wait(&self, now: u64) -> Option<Duration> {
+        let at = self.at.load(Ordering::SeqCst);
+        (at != u64::MAX).then(|| Duration::from_nanos(at.saturating_sub(now)))
+    }
+
+    async fn moved(&self) {
+        self.moved.notified().await;
+    }
+}
+
+/// Sleep for `wait` on `runtime`, or for good.
+pub(crate) async fn sleep_or_never(runtime: &dyn Runtime, wait: Option<Duration>) {
+    match wait {
+        Some(wait) => runtime.sleep(wait).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Expires PIT entries at their deadlines: the task sleeps until the soonest one the PIT may
-/// hold ([`Pit::next_expiry`]), woken earlier when an entry expiring sooner comes in, and wakes
-/// at most every housekeeping second otherwise. An idle forwarder does not spin.
+/// hold ([`Pit::next_expiry`]), woken earlier when an entry expiring sooner comes in or one is
+/// found expired ([`Pit::lapse`]: the wall clock was stepped, the device slept). With nothing
+/// pending it does not wake.
 #[tracing::instrument(
     level = "info",
     target = "engine",
@@ -41,18 +107,20 @@ pub async fn run_expiry_task(
 ) {
     // Housekeeping goes by the monotonic clock, PIT deadlines by the wall clock they are set in
     // (epoch ns via the runtime seam, so a virtual runtime drives PIT expiry deterministically).
-    let mut housekeeping_at = runtime.now() + HOUSEKEEPING;
+    let mut housekeeping_at = None;
     loop {
-        let to_expiry =
-            Duration::from_nanos(pit.next_expiry().saturating_sub(runtime.unix_nanos()));
-        let to_housekeeping = housekeeping_at.saturating_duration_since(runtime.now());
-        let sleep = runtime.sleep(to_expiry.min(to_housekeeping));
+        let soonest = pit.next_expiry();
+        let to_expiry = (soonest != u64::MAX)
+            .then(|| Duration::from_nanos(soonest.saturating_sub(runtime.unix_nanos())));
+        let to_housekeeping = housekeeping_at
+            .map(|at: ndn_runtime::Instant| at.saturating_duration_since(runtime.now()));
+        let wait = to_expiry.into_iter().chain(to_housekeeping).min();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             // An entry expiring sooner came in: sleep until it instead.
             _ = pit.expiry_moved() => continue,
-            _ = sleep => {}
+            _ = sleep_or_never(&*runtime, wait) => {}
         }
         let now = runtime.unix_nanos();
         if pit.next_expiry() <= now {
@@ -74,16 +142,53 @@ pub async fn run_expiry_task(
                 }
             }
         }
-        if runtime.now() >= housekeeping_at {
+        if housekeeping_at.is_some_and(|at| runtime.now() >= at) {
             pit.reap_orphans(now);
             if let Some(dnl) = dead_nonce_list.as_ref() {
                 dnl.purge_expired(now);
             }
-            housekeeping_at = runtime.now() + HOUSEKEEPING;
+            housekeeping_at = None;
+        }
+        // What is kept there came from a PIT entry, and this task wakes at each entry's deadline
+        // though the entry went before it: it always looks here once more after the last came in.
+        let keeps =
+            pit.orphan_count() > 0 || dead_nonce_list.as_ref().is_some_and(|dnl| !dnl.is_empty());
+        if housekeeping_at.is_none() && keeps {
+            housekeeping_at = Some(runtime.now() + HOUSEKEEPING);
         }
     }
 }
 
+/// Drops the partial groups of fragments that timed out, when the first of them does; `begun` is
+/// told when a face begins to hold one. With none held it does not wake.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn run_reassembly_expiry_task(
+    reassembly: Arc<DashMap<FaceId, ndn_packet::fragment::ReassemblyBuffer>>,
+    begun: Arc<tokio::sync::Notify>,
+    cancel: CancellationToken,
+    runtime: Arc<dyn Runtime>,
+) {
+    let mut wait = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = begun.notified(), if wait.is_none() => {}
+            _ = sleep_or_never(&*runtime, wait) => {
+                for mut buffer in reassembly.iter_mut() {
+                    buffer.purge_expired();
+                }
+            }
+        }
+        let first = reassembly.iter().filter_map(|b| b.expires_in()).min();
+        // A sweep reads every group: groups that end one after another end together.
+        wait = first.map(|wait| wait.max(SWEEP_APART));
+    }
+}
+
+/// Drops the routes whose deadline passed: a RIB route at its deadline, as its nexthop in the FIB
+/// says none; reflexive and side routes, which are checked where they are used, soon after theirs.
+/// With none that expires it does not wake.
 #[tracing::instrument(
     level = "info",
     target = "engine",
@@ -102,45 +207,68 @@ pub async fn run_rib_expiry_task(
     cancel: CancellationToken,
     runtime: Arc<dyn Runtime>,
 ) {
-    let interval = Duration::from_secs(1);
+    let is_due = |wait: Option<Duration>| wait.is_some_and(|wait| wait.is_zero());
+    let mut swept_at: Option<ndn_runtime::Instant> = None;
     loop {
-        let sleep = runtime.sleep(interval);
-        tokio::select! {
-            biased;            _ = cancel.cancelled() => break,
-            _ = sleep => {
-                let affected = rib.drain_expired(runtime.now());
-                if !affected.is_empty() {
-                    tracing::debug!(target: t::ENGINE, count = affected.len(), "RIB entries expired");
-                    for prefix in &affected {
-                        rib.apply_to_fib(prefix, &fib);
-                    }
-                }
-                // GC expired reflexive reverse-routes (W-RF-3). Lookup already
-                // treats expired routes as absent; this just frees memory.
-                let swept = reflexive.sweep(runtime.unix_nanos());
-                if swept > 0 {
-                    tracing::debug!(target: t::ENGINE, count = swept, "reflexive routes expired");
-                }
-                // Channel routes: sinks that got no `Keep` within their TTL
-                // lapse (on the table's monotonic clock, not the wall clock), and
-                // the routes of faces that left the table go.
-                let lapsed = side.sweep(side.now());
-                if lapsed > 0 {
-                    tracing::debug!(target: t::ENGINE, count = lapsed, "side-route sinks lapsed");
-                }
-                side.drop_gone_faces(&face_table);
-                // The rings of a registrant that left (by any path that did not go through the
-                // engine's `remove_face`) go with it: their faces are removed as it would.
-                for ring in side.take_orphan_rings() {
-                    if let Some((_, state)) = face_states.remove(&ring) {
-                        state.cancel.cancel();
-                    }
-                    rib.handle_face_down(ring, &fib);
-                    fib.remove_face(ring);
-                    face_table.remove(ring);
-                    side.remove_face(ring);
+        // The rings of a registrant that left (by any path that did not go through the
+        // engine's `remove_face`) go with it: their faces are removed as it would.
+        for ring in side.take_orphan_rings() {
+            if let Some((_, state)) = face_states.remove(&ring) {
+                state.cancel.cancel();
+            }
+            rib.handle_face_down(ring, &fib);
+            fib.remove_face(ring);
+            face_table.remove(ring);
+            side.remove_face(ring);
+        }
+        let now = runtime.now();
+        let to_route = rib
+            .next_expiry()
+            .map(|at| at.saturating_duration_since(now));
+        let rest = swept_at.map_or(Duration::ZERO, |at| {
+            (at + SWEEP_APART).saturating_duration_since(now)
+        });
+        let to_reflexive = reflexive.soonest.wait(runtime.unix_nanos());
+        let to_side = side.soonest.wait(side.now());
+        let to_sweep = to_reflexive.into_iter().chain(to_side).min();
+        let to_sweep = to_sweep.map(|wait| wait.max(rest));
+        if is_due(to_route) {
+            let affected = rib.drain_expired(now);
+            if !affected.is_empty() {
+                tracing::debug!(target: t::ENGINE, count = affected.len(), "RIB entries expired");
+                for prefix in &affected {
+                    rib.apply_to_fib(prefix, &fib);
                 }
             }
+        }
+        if is_due(to_sweep) {
+            swept_at = Some(now);
+            // GC expired reflexive reverse-routes (W-RF-3). Lookup already
+            // treats expired routes as absent; this just frees memory.
+            let swept = reflexive.sweep(runtime.unix_nanos());
+            if swept > 0 {
+                tracing::debug!(target: t::ENGINE, count = swept, "reflexive routes expired");
+            }
+            // Channel routes: sinks that got no `Keep` within their TTL
+            // lapse (on the table's monotonic clock, not the wall clock), and
+            // the routes of faces that left the table go.
+            let lapsed = side.sweep(side.now());
+            if lapsed > 0 {
+                tracing::debug!(target: t::ENGINE, count = lapsed, "side-route sinks lapsed");
+            }
+            side.drop_gone_faces(&face_table);
+        }
+        if is_due(to_route) || is_due(to_sweep) {
+            continue;
+        }
+        let wait = to_route.into_iter().chain(to_sweep).min();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = rib.expiry_moved() => {}
+            _ = reflexive.soonest.moved() => {}
+            _ = side.soonest.moved() => {}
+            _ = sleep_or_never(&*runtime, wait) => {}
         }
     }
 }

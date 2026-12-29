@@ -35,6 +35,8 @@ mod forwarding_conformance;
 mod forwarding_hint;
 #[path = "full_face.rs"]
 mod full_face;
+#[path = "idle.rs"]
+mod idle;
 #[path = "incoming_face_id_local_fields.rs"]
 mod incoming_face_id_local_fields;
 #[path = "local_data_validation.rs"]

@@ -1377,8 +1377,8 @@ impl ShutdownHandle {
 }
 
 /// Per-face outbound send task, preserving per-face ordering (critical for
-/// TCP TLV framing). For reliability-enabled faces (unicast UDP), a 50ms tick
-/// drives retransmit and Ack flushing.
+/// TCP TLV framing). It also sends the Acks owed, the retransmissions and the
+/// idle beacon, each at its deadline; with none of them owed it sleeps.
 pub(crate) async fn run_face_sender(
     face: Arc<ndn_transport::Face>,
     mut rx: mpsc::Receiver<EgressItem>,
@@ -1403,15 +1403,15 @@ pub(crate) async fn run_face_sender(
     let scheduler = face_states.get(&face_id).and_then(|s| s.scheduler.clone());
     // LP reliability (RTT samples, RTO expiry, duplicate window) and congestion
     // marking time themselves on the engine's runtime, like everything else in
-    // the engine. The retx tick below already sleeps on the runtime; with the
+    // the engine. The timers below already sleep on the runtime; with the
     // features on the host clock, a simulated link's RTO elapsed in however
     // much wall time the simulator took, not in virtual time.
     face.link_service
         .wire_clock(Arc::clone(&runtime) as Arc<dyn ndn_runtime::Now>);
     // NDNLPv2 reliability lives entirely in the per-face `ReliabilityFeature`
     // (runtime-mutable via `faces/update` / discovery enablement). The send arm
-    // frames through it when enabled; the retx tick pumps its retransmissions
-    // and Acks. `take_*` are empty when disabled, so the tick is cheap.
+    // frames through it when enabled; the timers below pump its retransmissions
+    // and Acks, and run only while it owes any.
     let lp_reliability_feature = face.link_service.reliability_feature_handle();
     // Fragment below the path MTU on DATAGRAM faces only.
     //
@@ -1455,17 +1455,13 @@ pub(crate) async fn run_face_sender(
             feature.apply_config(ndn_transport::reliability::ReliabilityConfig::wifi());
         }
     }
-    // A-LAL idle-fallback beacon (CCLF): the tick emits a beacon on a face that
-    // has been silent for the configured interval. Disabled unless a beacon is
-    // installed, so the tick stays cheap.
+    // A-LAL idle-fallback beacon (CCLF): emitted on a face that has been silent
+    // for the configured interval. No timer runs unless a beacon is installed.
     let a_lal_feature = face.link_service.a_lal_feature_handle();
 
-    // Retransmit / Ack pump interval. This bounds BOTH how fast a lost frame
-    // can be resent AND how long a standalone Ack waits — and a late Ack
-    // inflates the peer's RTT sample, which inflates its RTO, so an oversized
-    // tick feeds back into slower recovery.
-    //
-    // Two cadences on one timer, matching NFD's LpReliability.
+    // How long a standalone Ack waits, and how far apart retransmissions are at
+    // least. A late Ack inflates the peer's RTT sample, which inflates its RTO,
+    // so an oversized delay feeds back into slower recovery.
     //
     // NFD flushes pending Acks on `idleAckTimerPeriod` = 5 ms and runs
     // retransmission off the per-fragment RTO. We had BOTH bound to this one
@@ -1483,11 +1479,12 @@ pub(crate) async fn run_face_sender(
     // spurious (the GCS logged 6795 duplicates against 14850 retransmits in
     // 120 s). So the acks were not being LOST, they were being BATCHED.
     //
-    // Tick at NFD's 5 ms and flush Acks every tick; pump retransmissions every
-    // RETX_TICKS-th tick so the retransmission cadence is unchanged at 50 ms.
-    let ack_tick_dur = std::time::Duration::from_millis(5);
-    const RETX_TICKS: u32 = 10;
-    let retx_tick_dur = ack_tick_dur;
+    // An Ack no frame has piggybacked within NFD's 5 ms goes out alone. Frames
+    // past their RTO are retransmitted a batch each 50 ms, the first 50 ms after
+    // there was a frame in flight: on a local radio the RTO is a few ms, and an
+    // Ack held back at the peer or behind other traffic takes as long.
+    const ACK_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+    const RETX_APART: std::time::Duration = std::time::Duration::from_millis(50);
 
     let handle_send_error = |e: ndn_transport::FaceError| -> bool {
         // ICMP-derived errors say "the peer is unreachable right now", not
@@ -1541,11 +1538,12 @@ pub(crate) async fn run_face_sender(
         }
     };
 
-    // Fixed-deadline tick, NOT a fresh timer per iteration.
+    // Fixed deadlines, looked at before each egress item, NOT a fresh timer per
+    // iteration.
     //
-    // `select!` is `biased` with egress polled before the tick, so recreating
-    // the sleep each pass let any packet reset it: the tick then fired only in
-    // an idle gap >= `retx_tick_dur` and was starved exactly when the link was
+    // `select!` is `biased` with egress polled before the timer, so recreating
+    // the sleep each pass let any packet reset it: it then fired only in an
+    // idle gap and was starved exactly when the link was
     // busy — i.e. when recovery matters. Measured consequence on the fleet:
     // Acks flushed only in lulls, so RTT samples were too sparse for the RTO to
     // converge (faces sat at the 1 s initial value), and retransmission latency
@@ -1553,17 +1551,101 @@ pub(crate) async fn run_face_sender(
     // that an in-order stream turns into bursts. NFD has no such coupling: its
     // LpReliability timers are scheduled independently of egress activity.
     //
-    // Holding an absolute deadline makes the tick fire on schedule no matter
-    // how busy egress is; a pass consumed by egress just shortens the next
-    // sleep instead of restarting it.
-    let tick_nanos = retx_tick_dur.as_nanos() as u64;
-    let mut next_tick = runtime.unix_nanos().saturating_add(tick_nanos);
-    let mut tick_count: u32 = 0;
+    // Absolute deadlines are met no matter how busy egress is. A deadline is
+    // `None` while nothing is owed; the feature then tells of what comes to be
+    // owed, and keeps the notice while this loop is elsewhere.
+    let reliability = lp_reliability_feature.as_deref();
+    let a_lal = a_lal_feature.as_deref();
+    let mut acks_at = None;
+    let mut retx_at = None;
+    let mut beacon_at = a_lal
+        .and_then(|a| a.beacon_in())
+        .map(|wait| runtime.now() + wait);
+    // The notices, waited for across packets and not taken up anew for every one. One that comes
+    // while a packet is sent stays with its future until the next pass.
+    let owes = || async {
+        match reliability {
+            Some(feature) => feature.owed().await,
+            None => std::future::pending().await,
+        }
+    };
+    let beacon_changes = || async {
+        match a_lal {
+            Some(a) => a.beacon_set().await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut owed = std::pin::pin!(owes());
+    let mut beacon_set = std::pin::pin!(beacon_changes());
+    // The timer that runs, and until when: kept while that stays the next deadline.
+    let mut timer: Option<(ndn_runtime::Instant, ndn_runtime::BoxFuture)> = None;
     loop {
-        let until = std::time::Duration::from_nanos(next_tick.saturating_sub(runtime.unix_nanos()));
-        let retx_sleep = runtime.sleep(until);
+        if let Some(feature) = reliability {
+            if acks_at.is_none() && feature.acks_wait() {
+                acks_at = Some(runtime.now() + ACK_DELAY);
+            }
+            if feature.retransmit_moved() {
+                let left = feature.retransmit_in();
+                retx_at = left.map(|wait| runtime.now() + wait.max(RETX_APART));
+            }
+        }
+        let next = [acks_at, retx_at, beacon_at].into_iter().flatten().min();
+        let wait = next.map(|at| at.saturating_duration_since(runtime.now()));
+        if wait.is_some_and(|wait| wait.is_zero()) {
+            let now = runtime.now();
+            let due = |at: Option<ndn_runtime::Instant>| at.is_some_and(|at| at <= now);
+            if let Some(feature) = reliability {
+                if due(retx_at) {
+                    // The limit is read now, not at framing: a path's frame
+                    // size can fall between the two (a QUIC link's datagram
+                    // size does), and a retransmission goes out as it is.
+                    for wire in feature.take_retransmissions(face.transport.send_mtu()) {
+                        if let Err(e) = face.send_bytes(wire).await
+                            && handle_send_error(e)
+                        {
+                            return;
+                        }
+                    }
+                    let left = feature.retransmit_in();
+                    retx_at = left.map(|wait| now + wait.max(RETX_APART));
+                }
+                if due(acks_at) {
+                    acks_at = None;
+                    // Before they are taken: one that comes meanwhile is told of.
+                    feature.acks_go();
+                    // Acks no outgoing frame has piggybacked go out, all of them
+                    // batched into as few packets as the MTU allows -- normally
+                    // one. The recv path does not Ack per frame; this and
+                    // `on_send`'s piggybacking are the only Ack emitters.
+                    while let Some(ack) = feature.take_acks(face.transport.send_mtu()) {
+                        let _ = face.send_bytes(ack).await;
+                    }
+                }
+            }
+            if let Some(a) = a_lal
+                && due(beacon_at)
+            {
+                // Egress since the timer was set put the beacon off.
+                if let Some(beacon) = a.due_beacon()
+                    && let Err(e) = face.send_bytes(beacon).await
+                    && handle_send_error(e)
+                {
+                    return;
+                }
+                // Still due: its source had none. It is asked again an interval on.
+                beacon_at = a.beacon_in().map(|wait| {
+                    let wait = Some(wait).filter(|wait| !wait.is_zero());
+                    runtime.now() + wait.or(a.beacon_interval()).unwrap_or_default()
+                });
+            }
+            continue;
+        }
+        if timer.as_ref().map(|(at, _)| *at) != next {
+            timer = next.zip(wait).map(|(at, wait)| (at, runtime.sleep(wait)));
+        }
         tokio::select! {
-            biased;            _ = cancel.cancelled() => break,
+            biased;
+            _ = cancel.cancelled() => break,
             item = async {
                 match scheduler.as_ref() {
                     Some(s) => s.dequeue().await,
@@ -1684,45 +1766,20 @@ pub(crate) async fn run_face_sender(
                     }
                 }
             },
-            _ = retx_sleep, if lp_reliability_feature.is_some()
-                || a_lal_feature.as_ref().is_some_and(|a| a.is_beacon_enabled()) => {
-                next_tick = runtime.unix_nanos().saturating_add(tick_nanos);
-                // Pump the reliability feature's retransmissions and standalone
-                // Acks onto the egress path. Both are empty when disabled.
-                tick_count = tick_count.wrapping_add(1);
-                if let Some(feature) = lp_reliability_feature.as_ref() {
-                    // Retransmissions keep the original 50 ms cadence.
-                    if tick_count.is_multiple_of(RETX_TICKS) {
-                        // The limit is read now, not at framing: a path's frame
-                        // size can fall between the two (a QUIC link's datagram
-                        // size does), and a retransmission goes out as it is.
-                        for wire in feature.take_retransmissions(face.transport.send_mtu()) {
-                            if let Err(e) = face.send_bytes(wire).await
-                                && handle_send_error(e)
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    // Acks no outgoing frame has piggybacked go out every tick
-                    // (5 ms, NFD's idleAckTimerPeriod), all of them batched into
-                    // as few packets as the MTU allows -- normally one. The recv
-                    // path no longer Acks per frame; this tick and `on_send`'s
-                    // piggybacking are the only Ack emitters.
-                    while let Some(ack) = feature.take_acks(face.transport.send_mtu()) {
-                        let _ = face.send_bytes(ack).await;
-                    }
-                }
-                // A-LAL idle beacon: emit when the face has been silent for the
-                // configured interval (a no-op otherwise).
-                if let Some(a) = a_lal_feature.as_ref()
-                    && let Some(beacon) = a.due_beacon()
-                    && let Err(e) = face.send_bytes(beacon).await
-                    && handle_send_error(e)
-                {
-                    return;
-                }
+            // An Ack or a frame in flight came to be owed: its deadline is set above.
+            () = &mut owed => owed.set(owes()),
+            () = &mut beacon_set => {
+                beacon_set.set(beacon_changes());
+                beacon_at = a_lal
+                    .and_then(|a| a.beacon_in())
+                    .map(|wait| runtime.now() + wait);
             }
+            () = async {
+                match timer.as_mut() {
+                    Some((_, sleep)) => sleep.await,
+                    None => std::future::pending().await,
+                }
+            } => timer = None,
         }
     }
 }

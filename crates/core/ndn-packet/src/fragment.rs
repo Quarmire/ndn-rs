@@ -175,6 +175,14 @@ impl ReassemblyBuffer {
         }
 
         let key = (endpoint_id, seq);
+        // A group past its timeout that was not purged yet is absent.
+        if let Some(held) = self.pending.get(&key)
+            && (self.clock)().saturating_duration_since(held.created) >= self.timeout
+            && let Some(late) = self.pending.remove(&key)
+        {
+            self.stats.timed_out += 1;
+            self.stats.fragments_wasted += late.received as u64;
+        }
         // New keys honor the cap: purge expired entries, then evict the
         // oldest if still over. Continuing fragment groups bypass the check.
         if !self.pending.contains_key(&key) && self.pending.len() >= MAX_PENDING_PACKETS {
@@ -242,6 +250,14 @@ impl ReassemblyBuffer {
         });
         self.stats.timed_out += timed_out;
         self.stats.fragments_wasted += wasted;
+    }
+
+    /// How long until the first partial group times out (zero: one has); `None`
+    /// when there is none.
+    pub fn expires_in(&self) -> Option<Duration> {
+        let oldest = self.pending.values().map(|v| v.created).min()?;
+        let age = (self.clock)().saturating_duration_since(oldest);
+        Some(self.timeout.saturating_sub(age))
     }
 
     pub fn pending_count(&self) -> usize {

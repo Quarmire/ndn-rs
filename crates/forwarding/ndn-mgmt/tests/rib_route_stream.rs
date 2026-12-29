@@ -367,6 +367,12 @@ async fn node_over_ipc(d: &Daemon, device: &str, seed: u8) -> Node {
 #[tokio::test]
 async fn a_node_over_ipc_announces_when_a_link_route_for_a_spaces_group_comes_up() {
     let d = daemon().await;
+    // As the host of a namespace has it: what is announced to the group goes to every face routed
+    // for it, not to the cheapest one.
+    let multicast = ndn_strategy::MulticastStrategy::new();
+    d.engine
+        .strategy_table()
+        .insert(&n("/alice/32=sync"), Arc::new(multicast));
     let space = n("/alice/32=data/notes");
     let node = node_over_ipc(&d, "/alice/laptop", 7).await;
     let _heap = node

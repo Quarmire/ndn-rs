@@ -105,6 +105,8 @@ pub struct ReflexiveTable {
     refused: AtomicU64,
     expired: AtomicU64,
     lookup_hits: AtomicU64,
+    /// When the first route expires (epoch ns), for the sweep.
+    pub(crate) soonest: crate::expiry::Soonest,
 }
 
 // Time (epoch ns) is supplied by the caller — `ctx.arrival` on the data plane, the sweep
@@ -124,6 +126,7 @@ impl ReflexiveTable {
             refused: AtomicU64::new(0),
             expired: AtomicU64::new(0),
             lookup_hits: AtomicU64::new(0),
+            soonest: Default::default(),
         }
     }
 
@@ -204,7 +207,9 @@ impl ReflexiveTable {
                 true
             }
         });
-        if !installed {
+        if installed {
+            self.soonest.note(expiry_ns);
+        } else {
             self.refused.fetch_add(1, Ordering::Relaxed);
         }
         installed
@@ -250,13 +255,15 @@ impl ReflexiveTable {
 
     /// Drop expired routes (as of `now_ns`, epoch ns). Returns the number removed.
     pub fn sweep(&self, now: u64) -> usize {
+        self.soonest.reset();
         let mut removed = 0;
         for (name, route) in self.routes.dump() {
-            if route.expiry_ns <= now
-                && self
-                    .routes
-                    .remove_if(&name, |current| Arc::ptr_eq(current, &route))
-                    .is_some()
+            if route.expiry_ns > now {
+                self.soonest.left(route.expiry_ns);
+            } else if self
+                .routes
+                .remove_if(&name, |current| Arc::ptr_eq(current, &route))
+                .is_some()
             {
                 self.decrement(route.face_id);
                 removed += 1;

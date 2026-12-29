@@ -222,6 +222,10 @@ impl PendingQueue {
 pub struct ValidationStage {
     pub validator: Option<Arc<Validator>>,
     pending: Arc<Mutex<PendingQueue>>,
+    /// Told when Data was queued (after it is in the queue).
+    queued: tokio::sync::Notify,
+    /// Told when a certificate's fetch ended, well or not.
+    fetched: Arc<tokio::sync::Notify>,
     pub runtime: Arc<dyn Runtime>,
     stats: Arc<ValidationStats>,
     /// Namespaces carried in transit, unvalidated (see [`crate::transit`]).
@@ -240,6 +244,8 @@ impl ValidationStage {
         Self {
             validator,
             pending: Arc::new(Mutex::new(PendingQueue::new(&config))),
+            queued: tokio::sync::Notify::new(),
+            fetched: Arc::default(),
             runtime,
             stats: Arc::new(ValidationStats::default()),
             transit: Arc::default(),
@@ -259,6 +265,8 @@ impl ValidationStage {
             pending: Arc::new(Mutex::new(
                 PendingQueue::new(&PendingQueueConfig::default()),
             )),
+            queued: tokio::sync::Notify::new(),
+            fetched: Arc::default(),
             runtime: ndn_runtime::default_runtime(),
             stats: Arc::new(ValidationStats::default()),
             transit: Arc::default(),
@@ -287,8 +295,10 @@ impl ValidationStage {
             ndn_security::check_fetchable(cert_name)?;
             let fetcher = Arc::clone(fetcher);
             let cn = Arc::clone(cert_name);
+            let fetched = Arc::clone(&self.fetched);
             self.runtime.spawn(Box::pin(async move {
                 let _ = fetcher.fetch_missing(&cn, Some(in_face.0)).await;
+                fetched.notify_one();
             }));
             return Ok(true);
         }
@@ -406,6 +416,7 @@ impl ValidationStage {
                 let mut pending = self.pending.lock().await;
                 let deadline = pending.deadline_from(now);
                 pending.push(ctx, cert_name, deadline, fetched);
+                self.queued.notify_one();
                 Action::Drop(DropReason::ValidationPending)
             }
             // `validate_durable_cached` names the missing certificate of every
@@ -421,6 +432,21 @@ impl ValidationStage {
                 Action::Refuse(ctx, refusal)
             }
         }
+    }
+
+    /// Resolves once Data waits for a certificate, at once if some does (one
+    /// waiter: the drain task). The notice comes after the Data is queued and is
+    /// kept, so one of the two is seen.
+    pub(crate) async fn data_waits(&self) {
+        while self.pending.lock().await.entries.is_empty() {
+            self.queued.notified().await;
+        }
+    }
+
+    /// Resolves once the fetch of a certificate has ended since the last time it
+    /// resolved: what waits for it is looked at now.
+    pub(crate) async fn fetch_ended(&self) {
+        self.fetched.notified().await;
     }
 
     pub async fn drain_pending(&self) -> Vec<Action> {

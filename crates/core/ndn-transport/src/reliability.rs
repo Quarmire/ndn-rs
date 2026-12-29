@@ -668,6 +668,14 @@ impl LpReliability {
         self.duplicate_frames
     }
 
+    /// How long until the first frame in flight reaches its RTO (zero: one has);
+    /// `None` when none is in flight. Looks at every frame in flight.
+    pub fn retransmit_in(&self) -> Option<std::time::Duration> {
+        let oldest = self.unacked.values().map(|entry| entry.last_sent).min()?;
+        let rto = std::time::Duration::from_micros(self.rto_us);
+        Some(rto.saturating_sub(self.clock.now().duration_since(oldest)))
+    }
+
     /// Returns wire packets due for retransmission.
     ///
     /// `limit` is the largest frame the transport takes now. A frame framed

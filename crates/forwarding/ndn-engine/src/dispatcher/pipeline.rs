@@ -1090,13 +1090,25 @@ impl PacketDispatcher {
     }
 
     pub(super) async fn run_validation_drain(&self, cancel: CancellationToken) {
+        // How long a certificate that came by another way than its fetch may go
+        // unseen, while Data waits (a few seconds at most).
         let tick_dur = Duration::from_millis(100);
 
         loop {
-            let sleep = self.runtime.sleep(tick_dur);
             tokio::select! {
-                biased;                _ = cancel.cancelled() => break,
-                _ = sleep => {
+                biased;
+                _ = cancel.cancelled() => break,
+                () = self.validation.data_waits() => {}
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = async {
+                    tokio::select! {
+                        () = self.validation.fetch_ended() => {}
+                        () = self.runtime.sleep(tick_dur) => {}
+                    }
+                } => {
                     let actions = self.validation.drain_pending().await;
                     for action in actions {
                         match action {

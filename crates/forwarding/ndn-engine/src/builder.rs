@@ -846,6 +846,7 @@ impl EngineBuilder {
             path_control,
         };
 
+        let groups_begun = Arc::clone(&dispatcher.decode.group_begun);
         let inbox = dispatcher.spawn(cancel.clone(), &mut tasks);
 
         let _ = inner.inbox.set(inbox);
@@ -856,27 +857,15 @@ impl EngineBuilder {
         // (`MAX_PENDING_PACKETS` = 1024), so without this the timeout is
         // effectively inert: groups abandoned because a fragment was lost sit
         // until the table fills, and `timed_out` / `fragments_wasted` read zero
-        // no matter how much traffic is actually being abandoned. Sweeping on
-        // the timeout interval bounds the dwell and makes the counters mean
-        // what they say.
-        {
-            let reassembly_clone = Arc::clone(&reassembly);
-            let cancel_clone = cancel.clone();
-            let runtime_clone = Arc::clone(&runtime);
-            let sweep = ndn_packet::fragment::DEFAULT_REASSEMBLY_TIMEOUT;
-            tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_clone.cancelled() => break,
-                        _ = runtime_clone.sleep(sweep) => {}
-                    }
-                    for mut entry in reassembly_clone.iter_mut() {
-                        entry.purge_expired();
-                    }
-                }
-            });
-        }
+        // no matter how much traffic is actually being abandoned. Sweeping when
+        // the first group times out bounds the dwell and makes the counters mean
+        // what they say; with no group there is no timer.
+        tasks.spawn(crate::expiry::run_reassembly_expiry_task(
+            Arc::clone(&reassembly),
+            groups_begun,
+            cancel.clone(),
+            Arc::clone(&runtime),
+        ));
 
         {
             let face_states_clone = Arc::clone(&face_states);
@@ -904,11 +893,11 @@ impl EngineBuilder {
             });
         }
 
-        {
+        let tick_dur = discovery.tick_interval();
+        if tick_dur < std::time::Duration::MAX {
             let d = Arc::clone(&discovery);
             let ctx = Arc::clone(&discovery_ctx);
             let cancel_clone = cancel.clone();
-            let tick_dur = discovery.tick_interval();
             let runtime_for_tick = Arc::clone(&runtime);
             tasks.spawn(
                 async move {
@@ -1078,9 +1067,13 @@ mod tests {
     /// Inject `wire` as if it arrived on `face`.
     async fn inject(engine: &ForwarderEngine, wire: bytes::Bytes, face: ndn_transport::FaceId) {
         engine
-            .inject_packet(wire, face, 0, ndn_discovery_core::InboundMeta::none())
+            .inject_packet(wire, face, now(), ndn_discovery_core::InboundMeta::none())
             .await
             .expect("inject");
+    }
+
+    fn now() -> u64 {
+        ndn_runtime::default_runtime().unix_nanos()
     }
 
     /// True iff a bare Interest named `expect` is delivered on `rx` within
@@ -1249,7 +1242,7 @@ mod tests {
             .inject_packet(
                 wire,
                 ndn_transport::FaceId(42),
-                0,
+                now(),
                 ndn_discovery_core::InboundMeta::none(),
             )
             .await
@@ -1257,7 +1250,7 @@ mod tests {
 
         let mut found = None;
         for _ in 0..100 {
-            if let Some(f) = engine.reflexive().lookup(&rname, 0) {
+            if let Some(f) = engine.reflexive().lookup(&rname, now()) {
                 found = Some(f);
                 break;
             }
@@ -1293,12 +1286,12 @@ mod tests {
             .build();
         inject(&engine, i1, consumer_id).await;
         for _ in 0..100 {
-            if engine.reflexive().lookup(&rname, 0).is_some() {
+            if engine.reflexive().lookup(&rname, now()).is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(engine.reflexive().lookup(&rname, 0), Some(consumer_id));
+        assert_eq!(engine.reflexive().lookup(&rname, now()), Some(consumer_id));
 
         // I2 named under R, from a different face, must be reverse-routed to the
         // consumer face.
@@ -1336,7 +1329,7 @@ mod tests {
             .build();
         inject(&engine, i1, consumer_id).await;
         for _ in 0..100 {
-            if engine.reflexive().lookup(&rname, 0).is_some() {
+            if engine.reflexive().lookup(&rname, now()).is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1382,7 +1375,7 @@ mod tests {
             .build();
         inject(&engine, i1, consumer_id).await;
         for _ in 0..100 {
-            if engine.reflexive().lookup(&rname, 0).is_some() {
+            if engine.reflexive().lookup(&rname, now()).is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;

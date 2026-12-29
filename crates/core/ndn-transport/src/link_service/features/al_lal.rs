@@ -14,7 +14,8 @@
 //! Like [`super::trace_context`], a source/sink may be set **per face** or
 //! installed **process-globally**; the per-face value takes priority. The
 //! feature is **inert** (no wire change, no sink call) until something is
-//! installed, so a default-composed face does nothing differently. The global
+//! installed, so a default-composed face does nothing differently (its sender
+//! sets no beacon timer). The global
 //! seam is how the native engine wires CCLF without threading handles: the
 //! `CclfStrategy` installs the global ingress sink (→ its neighbor table) and
 //! the app installs the global presence source (the node's Name).
@@ -22,6 +23,7 @@
 use portable_atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 // `web_time::Instant` is `std::time::Instant` on native and a `performance.now()`
 // shim on wasm32 — raw `std::time::Instant::now()` panics in the browser
@@ -59,7 +61,7 @@ pub fn install_global_presence_sink(sink: PresenceSink) {
 }
 
 /// A-LAL feature: presence piggyback (egress) + neighbor observation (ingress)
-/// + idle-fallback beacon (per-face engine tick).
+/// + idle-fallback beacon (a timer of the face's sender).
 pub struct AlalFeature {
     /// Per-face presence override (a fixed Name wire); falls back to the global
     /// source when unset.
@@ -72,8 +74,13 @@ pub struct AlalFeature {
     beacon: RwLock<Option<PresenceSource>>,
     /// Beacon interval in ms; `0` disables the idle beacon (the default).
     beacon_interval_ms: AtomicU64,
-    /// Per-face monotonic clock origin + last-egress stamp (ms since origin).
+    /// Told when the beacon is set: the sender's beacon timer is to be set anew.
+    beacon_set: tokio::sync::Notify,
+    /// The clock the stamp below is taken by and its origin: the engine's, once
+    /// it wired the face; the system's until then.
+    clock: OnceLock<(Arc<dyn ndn_runtime::Now>, Instant)>,
     start: Instant,
+    /// Last-egress stamp (ms since the origin).
     last_activity_ms: AtomicU64,
 }
 
@@ -85,8 +92,19 @@ impl AlalFeature {
             active: AtomicBool::new(false),
             beacon: RwLock::new(None),
             beacon_interval_ms: AtomicU64::new(0),
+            beacon_set: tokio::sync::Notify::new(),
+            clock: OnceLock::new(),
             start: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Read time from `clock` from now on, the silence counted from now (the
+    /// engine passes its runtime once, when it wires the face).
+    pub fn set_clock(&self, clock: Arc<dyn ndn_runtime::Now>) {
+        let origin = clock.now();
+        if self.clock.set((clock, origin)).is_ok() {
+            self.last_activity_ms.store(0, Ordering::Relaxed);
         }
     }
 
@@ -100,15 +118,37 @@ impl AlalFeature {
         }
         self.beacon_interval_ms
             .store(interval_ms, Ordering::Relaxed);
+        // After the store, and kept for a sender that is busy: it sees the new interval.
+        self.beacon_set.notify_one();
     }
 
-    /// Whether the idle beacon is enabled (so the engine tick should run).
-    pub fn is_beacon_enabled(&self) -> bool {
-        self.beacon_interval_ms.load(Ordering::Relaxed) > 0
+    /// Resolves once [`Self::set_beacon`] was called since the last time it
+    /// resolved (one waiter: the face's sender).
+    pub async fn beacon_set(&self) {
+        self.beacon_set.notified().await;
+    }
+
+    /// How long until the idle beacon is due if the face stays silent (zero: it
+    /// is); `None` while the beacon is disabled. Egress meanwhile puts it off.
+    pub fn beacon_in(&self) -> Option<Duration> {
+        let interval = self.beacon_interval()?;
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        let silent = Duration::from_millis(self.elapsed_ms().saturating_sub(last));
+        Some(interval.saturating_sub(silent))
+    }
+
+    /// The silence after which the idle beacon is due; `None` while it is disabled.
+    pub fn beacon_interval(&self) -> Option<Duration> {
+        let interval = self.beacon_interval_ms.load(Ordering::Relaxed);
+        (interval > 0).then(|| Duration::from_millis(interval))
     }
 
     fn elapsed_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        let elapsed = match self.clock.get() {
+            Some((clock, origin)) => clock.now().saturating_duration_since(*origin),
+            None => self.start.elapsed(),
+        };
+        elapsed.as_millis() as u64
     }
 
     fn note_activity(&self) {
@@ -118,7 +158,7 @@ impl AlalFeature {
 
     /// If the idle beacon is due (enabled, a source is set, and the face has
     /// been silent for the interval), return the beacon wire to send and reset
-    /// the idle timer. Called by the per-face engine tick.
+    /// the idle timer. Called by the face's sender when [`Self::beacon_in`] says so.
     pub fn due_beacon(&self) -> Option<Bytes> {
         let interval = self.beacon_interval_ms.load(Ordering::Relaxed);
         if interval == 0 {

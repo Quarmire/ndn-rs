@@ -77,7 +77,7 @@
 //! - A face that goes down takes its routes with it
 //!   ([`remove_face`](SideTable::remove_face), called at every site where the
 //!   engine drops a face; [`drop_gone_faces`](SideTable::drop_gone_faces) in the
-//!   1 s sweep catches any other).
+//!   sweep catches any other).
 //! - **Quarantine.** A barred face has the frames it **sends** dropped
 //!   (`quarantined`) and no route installed from it; the NDN traffic over it is not
 //!   the table's and goes on. Its `UP` records (`Keep`, `Unsub`) are its own sinks'
@@ -1115,6 +1115,8 @@ pub struct SideTable {
     ring_count: AtomicUsize,
     /// Ring faces whose registrant left, for the engine to remove ([`take_orphan_rings`]).
     orphans: Mutex<Vec<FaceId>>,
+    /// When there is first something to sweep (this table's clock).
+    pub(crate) soonest: crate::expiry::Soonest,
     /// Notified when a ring route's datagram hold is set: what the hold waker
     /// ([`run_hold_waker`]) parks on.
     held: tokio::sync::Notify,
@@ -1149,6 +1151,7 @@ impl SideTable {
             rings: Mutex::new(Rings::default()),
             ring_count: AtomicUsize::new(0),
             orphans: Mutex::new(Vec::new()),
+            soonest: Default::default(),
             held: tokio::sync::Notify::new(),
         }
     }
@@ -1389,6 +1392,8 @@ impl SideTable {
                     } else if pinned == s.pinned {
                         s.ttl_ns.store(ttl_ns, Ordering::Relaxed);
                         s.refresh(now);
+                        // The new lifetime may be the shorter one.
+                        self.soonest.note(now.saturating_add(ttl_ns));
                     }
                     return Ok(());
                 }
@@ -1433,6 +1438,9 @@ impl SideTable {
                 q.routes += 1;
                 q.sinks += 1;
             }
+        }
+        if !pinned {
+            self.soonest.note(now.saturating_add(ttl_ns));
         }
         Ok(())
     }
@@ -1783,6 +1791,7 @@ impl SideTable {
             }
             pit.insert(key, crumb);
         }
+        self.soonest.note(crumb.expires);
         // The breadcrumb is in before the frame goes: an answer may come back before this
         // returns. A forward that fails takes it out again, if it is still ours.
         let len = frame.len() as u64;
@@ -2130,14 +2139,21 @@ impl SideTable {
             .retain(|key, c| c.face != face && !sourceless.contains(&key.0));
         if let Some(e) = self.faces.get(&face) {
             e.set_rate(None, 0);
+            drop(e);
+            // Its state is the sweep's to forget.
+            self.soonest.note(self.now());
         }
     }
 
     /// Drop the sinks that lapsed (no `Keep` within their TTL) as of `now`
     /// (ns), and the routes left without any; also forget bar history that is
     /// an hour old. Returns the number of sinks removed. The engine calls it
-    /// every second.
+    /// when the first sink or breadcrumb lapses and when a face went, at most
+    /// once a second; until then what lapsed counts in the caps and is used by
+    /// nothing.
     pub fn sweep(&self, now: u64) -> usize {
+        // Reset before the scan: what is installed during it lowers it again.
+        self.soonest.reset();
         let mut removed = 0;
         {
             let mut q = self.quota.lock().unwrap();
@@ -2147,6 +2163,9 @@ impl SideTable {
                         s.expires.load(Ordering::Relaxed) > now
                     })
                     .0;
+                for sink in route.sinks.load().iter().filter(|s| !s.pinned) {
+                    self.soonest.left(sink.expires.load(Ordering::Relaxed));
+                }
             }
         }
         self.counters
@@ -2166,11 +2185,15 @@ impl SideTable {
                 || e.ring_bound.load(Ordering::Relaxed)
                 || Arc::strong_count(e) > 1
         });
-        self.pit.lock().unwrap().retain(|_, c| c.expires > now);
+        let mut pit = self.pit.lock().unwrap();
+        pit.retain(|_, c| c.expires > now);
+        if let Some(at) = pit.crumbs.values().map(|c| c.expires).min() {
+            self.soonest.left(at);
+        }
         removed
     }
 
-    /// Drop the routes and sinks whose face is no longer in `faces`: the 1 s
+    /// Drop the routes and sinks whose face is no longer in `faces`: the
     /// sweep's catch for any face that left without a `remove_face`.
     pub fn drop_gone_faces(&self, faces: &FaceTable) {
         let mut sourceless = HashSet::new();
@@ -2659,6 +2682,8 @@ impl SideTable {
                 self.remove_route(q, id, &route);
             }
             self.orphans.lock().unwrap().push(binding.ring);
+            // The engine's task takes what the caller does not.
+            self.soonest.tell();
         }
     }
 

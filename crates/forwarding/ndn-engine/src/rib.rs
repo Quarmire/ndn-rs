@@ -74,6 +74,11 @@ const ROUTE_EVENTS: usize = 256;
 /// unregistration, its face going down, its expiry, or a flush.
 pub struct Rib {
     routes: DashMap<Name, Vec<RibRoute>>,
+    /// No route expires before this (`None`: none does). It may be early (the
+    /// route it was set for went, or was renewed), never late.
+    next_expiry: Mutex<Option<Instant>>,
+    /// Told when a route lowers it.
+    expiry_moved: tokio::sync::Notify,
     /// The faces [`Self::install`] last wrote into the FIB at each prefix:
     /// what the RIB owns there. A nexthop in the entry that is not one of
     /// these was written to the FIB directly and is never removed by the RIB.
@@ -100,6 +105,8 @@ impl Rib {
     pub fn new() -> Self {
         Self {
             routes: DashMap::new(),
+            next_expiry: Mutex::new(None),
+            expiry_moved: tokio::sync::Notify::new(),
             written: DashMap::new(),
             up: broadcast::channel(ROUTE_EVENTS).0,
             readvertise: Mutex::new(Readvertise::default()),
@@ -192,6 +199,38 @@ impl Rib {
         if crate::reflexive::in_reflexive_namespace(prefix) {
             return false;
         }
+        let expires_at = route.expires_at;
+        let changed = self.put(prefix, route);
+        // After the route is in: a drain in between has seen it, or is told.
+        if let Some(at) = expires_at {
+            self.note_expiry(at);
+        }
+        changed
+    }
+
+    /// Lower [`Self::next_expiry`] to `at`, telling the expiry task if it did.
+    fn note_expiry(&self, at: Instant) {
+        let mut next = self.next_expiry.lock().expect("expiry lock poisoned");
+        if next.is_none_or(|next| at < next) {
+            *next = Some(at);
+            self.expiry_moved.notify_one();
+        }
+    }
+
+    /// No route expires before this; `None` when none does. The expiry task
+    /// sleeps until then: a nexthop in the FIB says no deadline, so its route's
+    /// is kept to the moment.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        *self.next_expiry.lock().expect("expiry lock poisoned")
+    }
+
+    /// Resolves once a route lowered [`Self::next_expiry`] since the last time
+    /// it did (one waiter: the expiry task).
+    pub async fn expiry_moved(&self) {
+        self.expiry_moved.notified().await;
+    }
+
+    fn put(&self, prefix: &Name, route: RibRoute) -> bool {
         let mut entry = self.routes.entry(prefix.clone()).or_default();
         let routes = entry.value_mut();
         if let Some(existing) = routes
@@ -313,7 +352,17 @@ impl Rib {
     /// Remove routes expired as of `now` (monotonic, from the runtime — deterministic under
     /// a virtual runtime). (ndn-lab slice 0c.)
     pub fn drain_expired(&self, now: Instant) -> Vec<Name> {
-        self.retain_routes(|r| r.expires_at.is_none_or(|exp| exp > now))
+        // Reset before the scan: a route added during it lowers it again.
+        *self.next_expiry.lock().expect("expiry lock poisoned") = None;
+        let affected = self.retain_routes(|r| r.expires_at.is_none_or(|exp| exp > now));
+        let expiring = |routes: &Vec<RibRoute>| routes.iter().filter_map(|r| r.expires_at).min();
+        let soonest = self.routes.iter().filter_map(|e| expiring(&e)).min();
+        if let Some(at) = soonest {
+            // No notice: the task that sleeps until it is the caller.
+            let mut next = self.next_expiry.lock().expect("expiry lock poisoned");
+            *next = Some(next.map_or(at, |next| next.min(at)));
+        }
+        affected
     }
 
     /// Keep only the routes satisfying `keep`; returns the prefixes that lost
