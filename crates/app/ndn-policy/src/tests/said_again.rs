@@ -243,9 +243,9 @@ async fn by3_a_revoked_writer_is_shown_no_more() {
     assert_eq!(w.of(&x).await, None);
 }
 
-/// by3: what is beneath is looked at once each, and no answer takes more than its steps.
+/// by5: what is beneath is looked at once each, and no answer takes more than its steps.
 #[tokio::test]
-async fn by3_a_walk_has_an_end() {
+async fn by5_a_walk_has_an_end() {
     let w = by().await;
     let v0 = w.writes(CAROL, &[]).await;
     let mut last = w.writes(LOST, &[&v0]).await;
@@ -257,7 +257,7 @@ async fn by3_a_walk_has_an_end() {
         level.push(last.clone());
     }
     let x = w.says_again(ALICE, &[&last, &v0]).await;
-    // 42 versions, looked at once for BY2 and once for BY6, and `x`.
+    // 42 versions, looked at once each, and `x`.
     let within = async |said_steps: usize| {
         w.d.policy.set_caps(Caps {
             said_steps,
@@ -266,8 +266,64 @@ async fn by3_a_walk_has_an_end() {
         w.d.policy.st().said = Default::default();
         w.of(&x).await
     };
-    assert_eq!(within(100).await, Some(last));
-    assert_eq!(within(60).await, None);
+    assert_eq!(within(45).await, Some(last));
+    assert_eq!(within(40).await, None);
+}
+
+/// by5: Carol's 3,000 versions, a lost device's one in the middle of them, against the 4,096
+/// steps, both a tenth here: what is said again stays hers, also beside another head that
+/// branched off just before the end.
+#[tokio::test]
+async fn by5_a_long_history_does_not_hide_whose_it_is() {
+    let w = by().await;
+    w.d.policy.set_caps(Caps {
+        said_steps: Caps::DEFAULT.said_steps / 10,
+        ..Caps::DEFAULT
+    });
+    let mut all: Vec<VersionName> = Vec::new();
+    for i in 0..300 {
+        let on: Vec<&VersionName> = all.last().into_iter().collect();
+        let who = if i == 150 { LOST } else { CAROL };
+        all.push(w.writes(who, &on).await);
+    }
+    let (before, last) = (&all[149], &all[299]);
+    assert_eq!(w.heads().await.len(), 2);
+    let x = w.says_again(ALICE, &[last, before]).await;
+    assert_eq!(w.of(&x).await, Some(last.clone()));
+    let bobs = w.writes(BOB, &[&all[290]]).await;
+    assert_eq!(w.heads().await.len(), 2);
+    assert_eq!(w.of(&x).await, Some(last.clone()));
+    // Whoever wrote on ends it, however far away.
+    let mut on = bobs;
+    for _ in 0..100 {
+        on = w.writes(BOB, &[&on]).await;
+    }
+    assert_eq!(w.of(&x).await, Some(last.clone()));
+    w.writes(BOB, &[&on, last]).await;
+    assert_eq!(w.of(&x).await, None);
+}
+
+/// sr12: two values stand beside one another because what lay between doesn't count, and that
+/// was so before. A loss of somebody else's who wrote there once leaves it so.
+#[tokio::test]
+async fn sr12_a_conflict_the_loss_did_not_make_stays() {
+    let w = by().await;
+    let v0 = w.writes(CAROL, &[]).await;
+    let v1 = w.writes(BOB, &[&v0]).await;
+    let v2 = w.writes(LOST, &[&v1]).await;
+    let v3 = w.writes(BOB, &[&v2]).await;
+    let mut both = [v1.name().clone(), v3.name().clone()];
+    both.sort();
+    let heads = async || {
+        let mut heads = w.heads().await;
+        heads.sort();
+        heads
+    };
+    assert_eq!(heads().await, both);
+    let keys = [w.pens[CAROL].key.digest()].into();
+    assert_eq!(w.d.policy.torn(&w.p, &keys).await.unwrap(), []);
+    loses(&w, &[CAROL]).await;
+    assert_eq!(heads().await, both);
 }
 
 /// What stands of the object: each value, and whose it is shown to be.

@@ -3,7 +3,7 @@
 //! when it could not have been written for any other reason than that a version between was
 //! revoked.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN, PARENTS_MAX, VersionName};
 use ndn_packet::Name;
@@ -63,54 +63,83 @@ struct Walk<'a> {
 /// More steps than one answer may take.
 struct TooFar;
 
-impl Walk<'_> {
-    /// Every version that `from` was built on, as far as the versions between are held and
-    /// `through` lets it pass. A version's name has the digest of its content, so what it names
-    /// needs no signature looked at.
-    fn beneath(
-        &mut self,
-        from: &Name,
-        through: impl Fn(&Name) -> bool,
-    ) -> Result<HashSet<Name>, TooFar> {
-        let mut found = HashSet::new();
-        let mut next = vec![from];
-        while let Some(v) = next.pop() {
-            self.left = self.left.checked_sub(1).ok_or(TooFar)?;
-            let Some(v) = self.st.vers.get(v).filter(|_| through(v)) else {
-                continue;
-            };
-            for q in &v.parents {
-                if found.insert(q.clone()) {
-                    next.push(q);
-                }
+/// Every held version that `from` was built on, whether those between count or not. A version's
+/// name has the digest of its content, so what it names needs no signature looked at.
+fn beneath<'a>(st: &'a State, from: &'a Name) -> HashSet<&'a Name> {
+    let mut found = HashSet::new();
+    let mut next = vec![from];
+    while let Some(v) = next.pop() {
+        for q in st.vers.get(v).into_iter().flat_map(|v| &v.parents) {
+            if found.insert(q) {
+                next.push(q);
             }
         }
-        Ok(found)
+    }
+    found
+}
+
+fn repeats(v: &Ver, h: &Name) -> bool {
+    v.kind == KIND_SAID_AGAIN && v.parents.first() == Some(h)
+}
+
+impl<'a> Walk<'a> {
+    fn step(&mut self) -> Result<(), TooFar> {
+        self.left = self.left.checked_sub(1).ok_or(TooFar)?;
+        Ok(())
     }
 
-    /// BY2: `x` repeats `h`, and whatever else it names lies `beneath` that, or repeats it in the
-    /// same way.
-    fn repeats(&mut self, x: &Ver, h: &Name, beneath: &HashSet<Name>) -> Result<bool, TooFar> {
+    /// What `x`, which repeats `h`, and the versions it names that repeat `h` too, name besides:
+    /// all of it has to lie beneath `h` (BY2).
+    fn named(&mut self, x: &'a Ver, h: &Name) -> Result<HashSet<&'a Name>, TooFar> {
+        let mut named = HashSet::new();
         let mut seen = HashSet::new();
         let mut next = vec![x];
         while let Some(v) = next.pop() {
-            self.left = self.left.checked_sub(1).ok_or(TooFar)?;
-            if v.kind != KIND_SAID_AGAIN || v.parents.first() != Some(h) {
-                return Ok(false);
-            }
-            for q in v.parents[1..].iter().filter(|q| !beneath.contains(*q)) {
-                match self.st.vers.get(q) {
+            self.step()?;
+            for q in &v.parents[1..] {
+                match self.st.vers.get(q).filter(|row| repeats(row, h)) {
                     Some(row) if seen.insert(q) => next.push(row),
                     Some(_) => {}
-                    None => return Ok(false),
+                    None => {
+                        named.insert(q);
+                    }
                 }
             }
         }
-        Ok(true)
+        Ok(named)
+    }
+
+    /// Go down from `next`, the nearest first, through what `through` lets pass, until all of
+    /// `wanted` is found. What was `seen` isn't looked at again. Gives where it didn't pass.
+    fn down(
+        &mut self,
+        next: Vec<&'a Name>,
+        through: impl Fn(&Name) -> bool,
+        wanted: &mut HashSet<&'a Name>,
+        seen: &mut HashSet<&'a Name>,
+    ) -> Result<Vec<&'a Name>, TooFar> {
+        let mut stopped = Vec::new();
+        let mut next = VecDeque::from(next);
+        while !wanted.is_empty()
+            && let Some(at) = next.pop_front()
+        {
+            self.step()?;
+            if !through(at) {
+                stopped.push(at);
+                continue;
+            }
+            for q in self.st.vers.get(at).into_iter().flat_map(|v| &v.parents) {
+                if seen.insert(q) {
+                    wanted.remove(q);
+                    next.push_back(q);
+                }
+            }
+        }
+        Ok(stopped)
     }
 
     /// BY1 to BY3 and BY6 for the held version `x` of `p`.
-    fn answer(&mut self, p: &PolicyId, x: &Ver) -> Result<Answer, TooFar> {
+    fn answer(&mut self, p: &PolicyId, x: &'a Ver) -> Result<Answer, TooFar> {
         let st = self.st;
         let Some(heads) = st.heads.get(&(p.clone(), x.v.pid())) else {
             return Ok(None);
@@ -123,28 +152,37 @@ impl Walk<'_> {
             return Ok(None);
         };
         let of = h.v.name();
-        let beneath = self.beneath(of, |_| true)?;
-        if !self.repeats(x, of, &beneath)? {
-            return Ok(None);
-        }
-        // BY6: something `h` was built on only through a version that is here and doesn't count.
-        let counted = self.beneath(of, |v| heads.counts(v))?;
-        let torn = |q: &&Name| {
-            beneath.contains(*q)
-                && !counted.contains(*q)
-                && st.vers.get(*q).is_some_and(|q| q.kind != KIND_SAID_AGAIN)
-        };
-        if !x.parents[1..].iter().any(|q| torn(&q)) {
-            return Ok(None);
-        }
-        // BY3.
+        let mut wanted = self.named(x, of)?;
+        let mut others = Vec::new();
         for other in heads.standing().filter(|v| *v != x.v.name()) {
-            let Some(v) = st.vers.get(other) else {
-                continue;
-            };
-            if !self.repeats(v, of, &beneath)? && self.beneath(other, |_| true)?.contains(of) {
-                return Ok(None);
+            match st.vers.get(other) {
+                // BY3: it has `h` beneath it, which is well only if it fulfils BY2.
+                Some(v) if repeats(v, of) => wanted.extend(self.named(v, of)?),
+                Some(_) => others.push(other),
+                None => {}
             }
+        }
+        // What `h` was built on by versions alone that count, then what else.
+        let mut seen = HashSet::from([of]);
+        let counts = |v: &Name| heads.counts(v);
+        let stopped = self.down(vec![of], counts, &mut wanted, &mut seen)?;
+        // BY6: something `h` was built on only through a version that doesn't count.
+        let torn = |q: &Name| {
+            wanted.contains(q) && st.vers.get(q).is_some_and(|q| q.kind != KIND_SAID_AGAIN)
+        };
+        if !x.parents[1..].iter().any(torn) {
+            return Ok(None);
+        }
+        self.down(stopped, |_| true, &mut wanted, &mut seen)?;
+        if !wanted.is_empty() {
+            return Ok(None);
+        }
+        // BY3. What `h` was built on was not built on `h`.
+        seen.remove(of);
+        let mut h_too = HashSet::from([of]);
+        self.down(others, |_| true, &mut h_too, &mut seen)?;
+        if h_too.is_empty() {
+            return Ok(None);
         }
         Ok(Some((h.v.clone(), h.signer.clone())))
     }
@@ -276,19 +314,17 @@ impl Policy {
             };
             let stays = || set.counting().filter(|(n, _)| !by_lost(n));
             let named: HashSet<&Name> = stays().flat_map(|(_, parents)| parents).collect();
+            // What stands already beside a head stood beside it before, too.
+            let now: HashSet<&Name> = set.standing().collect();
             let then: BTreeSet<&Name> = stays()
                 .map(|(n, _)| n)
-                .filter(|n| !named.contains(n))
+                .filter(|n| !named.contains(n) && !now.contains(n))
                 .collect();
             for head in set.standing().filter_map(|n| st.vers.get(n)) {
                 let name = head.v.name();
-                let mut walk = Walk {
-                    st: &st,
-                    left: usize::MAX,
-                };
-                let below = walk.beneath(name, |_| true).unwrap_or_default();
+                let below = beneath(&st, name);
                 let beneath: Vec<VersionName> = (then.iter())
-                    .filter(|n| below.contains(**n))
+                    .filter(|n| below.contains(*n))
                     .filter_map(|n| st.vers.get(*n))
                     .map(|v| v.v.clone())
                     .collect();
