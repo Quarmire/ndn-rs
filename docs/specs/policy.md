@@ -501,7 +501,7 @@ and ranked as any other. Its value is shown as `h`'s signer's only if all of thi
   fulfil BY2. Else `h`'s signer wrote on.
 - **BY4** The value is the same. That is for who reads values ([ndn-channel.md](ndn-channel.md) K7).
 - **BY5** One answer looks at 4,096 versions at most, else it is no. It goes down from `h` only
-  until all it asks for is found, not through the whole history. Answers are kept, 4,096 of
+  until all it asks for is found, not through the whole history. Answers are kept, 16,384 of
   them, until a version of the object comes, or begins or ceases to count; then `take_changed`
   tells the object, though its heads may be the same. `touched(p, oid)` has it told when
   something else came that BY4 needs.
