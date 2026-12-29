@@ -286,7 +286,9 @@ group lie under one owner.
   its members change, and go with it.
 - **SL3a** `ndn_join::Telling` finds what to tell: everything once, behind a reset, then only what
   changed. If a command is refused or isn't answered, everything is told again, with the
-  departures whose time isn't over: the reset takes those from the table too.
+  departures whose time isn't over: the reset takes those from the table too. A collection that
+  gets its first grant is told with all its marks. Now and then the host MUST have everything
+  compared with what was told (`Changed::All`), so that a change it missed isn't missing for good.
 - **SL4** Another's name with a known mark would need a second preimage of 128 bits, and what the
   peer would get is a packet it names in full.
 

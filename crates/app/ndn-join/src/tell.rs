@@ -21,7 +21,10 @@ pub struct Telling {
     /// Whether anything was told that still counts.
     begun: bool,
     collections: BTreeMap<Name, Arc<Collection>>,
+    /// The marks told of each folder with a grant.
     known: BTreeMap<Name, BTreeSet<Mark>>,
+    /// Of these, the versions that weren't held then: that of a value they name wasn't told.
+    bare: BTreeSet<Mark>,
     routes: Routes,
     open_until: u64,
     /// By key and folder.
@@ -92,6 +95,9 @@ impl Telling {
                     let folder = folder.clone();
                     out.push(LinkChange::Known { folder, marks });
                 }
+            } else {
+                // The table drops them too, and what changes until the next grant isn't looked at.
+                self.known.remove(folder);
             }
         }
         self.collections = now.into_iter().map(|(f, (_, c))| (f, c)).collect();
@@ -143,13 +149,22 @@ impl Telling {
         let told = self.known.entry(folder.clone()).or_default();
         let mut marks = Vec::new();
         for (v, _) in versions {
-            let Some(mark) = mark_of(v.name()).filter(|m| !told.contains(m)) else {
+            let Some(mark) = mark_of(v.name()) else {
                 continue;
             };
-            told.insert(mark);
-            marks.push(mark);
-            let held = (inner.parts.objects.store().fetch(v.name())).ok().flatten();
-            let payload = held.and_then(|w| ndn_object::envelope(&w).ok()?.blob);
+            let new = told.insert(mark);
+            if !new && !self.bare.contains(&mark) {
+                continue;
+            }
+            if new {
+                marks.push(mark);
+            }
+            let Some(held) = (inner.parts.objects.store().fetch(v.name())).ok().flatten() else {
+                self.bare.insert(mark);
+                continue;
+            };
+            self.bare.remove(&mark);
+            let payload = ndn_object::envelope(&held).ok().and_then(|e| e.blob);
             let value = payload.and_then(|(_, digest)| digest.first_chunk().copied());
             marks.extend(value);
         }

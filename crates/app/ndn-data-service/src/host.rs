@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ndn_join::{Adoption, Anchor, Host, Surface, Telling};
+use ndn_notice::Changed;
 use ndn_packet::Name;
 use ndn_pair_code::LinkHint;
 use ndn_policy::PolicyId;
@@ -60,12 +61,17 @@ impl Parts {
     }
 
     /// Tell the links what the codes and joins say, at each change; everything again when they
-    /// did not take it.
+    /// did not take it. At each round all of it is compared with what they were told.
     pub(crate) async fn tell_links(me: Weak<Parts>, joins: Surface, changed: Changes) {
         let mut telling = Telling::default();
         let mut number = 0;
         let mut pause = PAUSE;
         let (mut views, mut ticks) = (joins.changes(), changed.ticks());
+        let mut rounds = {
+            let Some(me) = me.upgrade() else { return };
+            me.rounds.subscribe()
+        };
+        let mut compare = false;
         loop {
             {
                 let Some(me) = me.upgrade() else { return };
@@ -75,7 +81,11 @@ impl Parts {
                 let mut told: Vec<LinkChange> = (entries.into_iter())
                     .filter_map(|e| telling.entry(e))
                     .collect();
-                told.extend(telling.changes(&joins, &changed.take()));
+                let since = match (changed.take(), compare) {
+                    (_, true) => Changed::All,
+                    (since, false) => since,
+                };
+                told.extend(telling.changes(&joins, &since));
                 let mut refused = None;
                 for command in encode(number, &told) {
                     number += 1;
@@ -90,9 +100,14 @@ impl Parts {
                     if (told.iter()).any(|c| matches!(c, LinkChange::Collection(_))) {
                         me.notices.ways_changed();
                     }
+                    compare = false;
                     tokio::select! {
                         r = views.changed() => if r.is_err() { return },
                         r = ticks.changed() => if r.is_err() { return },
+                        r = rounds.changed() => match r {
+                            Ok(()) => compare = true,
+                            Err(_) => return,
+                        },
                         () = me.hosted.entered.notified() => {}
                     }
                     continue;

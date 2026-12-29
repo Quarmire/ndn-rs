@@ -5,14 +5,21 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 use ndn_security::secure_fs;
 use ndn_sync::{BackendStore, DataStore, StoreOp};
+use tokio::time::Instant;
 
 use crate::refusal;
+
+/// How long whoever had the store before may take to let go of it: a killed program's lock ends
+/// a moment after the program.
+const LETS_GO_WITHIN: Duration = Duration::from_secs(5);
+const LOOKED_EVERY: Duration = Duration::from_millis(50);
 
 /// `/localhost/ndn-data/<kind>`.
 pub(crate) fn record(kind: &str) -> Name {
@@ -58,17 +65,20 @@ impl DataStore for Locked {
     }
 }
 
-/// Open the store in `dir`, made when it isn't there. `FixLocal` 192 while another program has
-/// it.
-pub(crate) fn open(dir: &Path) -> Result<Arc<dyn DataStore>, Refused> {
+/// Open the store in `dir`, made when it isn't there. `FixLocal` 192 if another program keeps it
+/// for [`LETS_GO_WITHIN`].
+pub(crate) async fn open(dir: &Path) -> Result<Arc<dyn DataStore>, Refused> {
     let failed = |what: &str, e: std::io::Error| {
         refusal::store_failed(format_args!("{what} {}", dir.display()), e)
     };
     secure_fs::create_private_dir_all(dir).map_err(|e| failed("cannot make the directory", e))?;
     let lock = File::create(dir.join("lock")).map_err(|e| failed("cannot lock", e))?;
-    let mine = secure_fs::try_lock_file(&lock).map_err(|e| failed("cannot lock", e))?;
-    if !mine {
-        return Err(refusal::store_taken(dir));
+    let until = Instant::now() + LETS_GO_WITHIN;
+    while !secure_fs::try_lock_file(&lock).map_err(|e| failed("cannot lock", e))? {
+        if Instant::now() >= until {
+            return Err(refusal::store_taken(dir));
+        }
+        tokio::time::sleep(LOOKED_EVERY).await;
     }
     let inner = BackendStore::open_fjall(dir.join("store"))
         .map_err(|e| failed("cannot open the store in", e))?;

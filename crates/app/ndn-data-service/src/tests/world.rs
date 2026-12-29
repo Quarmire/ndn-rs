@@ -338,6 +338,8 @@ pub(crate) struct TestAgent {
     /// Answers for the links; the next commands it refuses, and the entries it gave them.
     pub(crate) table: Table,
     pub(crate) no_links: AtomicU64,
+    /// Before the links look at a command.
+    pub(crate) links: Gate,
     pub(crate) entries: Mutex<Vec<Entry>>,
     /// It has the person's keys and can't use them now.
     pub(crate) locked: AtomicBool,
@@ -552,6 +554,7 @@ impl Agent for TestAgent {
     }
     fn links<'a>(&'a self, command: &'a Bytes) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
+            self.links.pass().await;
             let left = self.no_links.load(Ordering::SeqCst);
             if left > 0 {
                 self.no_links.store(left - 1, Ordering::SeqCst);
@@ -781,6 +784,7 @@ impl World {
             locked: AtomicBool::new(false),
             pib: Arc::clone(&pib),
             opens: Gate::default(),
+            links: Gate::default(),
             signs: Arc::default(),
             signs_not: Arc::default(),
             opened: AtomicU64::new(0),

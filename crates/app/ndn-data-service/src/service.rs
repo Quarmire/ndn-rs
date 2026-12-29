@@ -247,9 +247,9 @@ fn own_chain(me: &Me, chain: &[Bytes]) -> Result<Vec<Certificate>, Refused> {
 
 impl Service {
     /// Open the person's collections on this device. Refused while another program keeps them
-    /// here, or as this device's anywhere.
+    /// here, which is given a few seconds to end, or as this device's anywhere.
     pub async fn open(cfg: Config, agent: Arc<dyn Agent>) -> Result<Service, Refused> {
-        let ds = store::open(&cfg.dir)?;
+        let ds = store::open(&cfg.dir).await?;
         let dir = cfg.dir;
         let measure = move || {
             let disk = fs4::statvfs(&dir)?;

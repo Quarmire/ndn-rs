@@ -3,6 +3,7 @@
 mod apps;
 mod data;
 mod duties;
+mod links;
 mod recovery;
 mod remote;
 mod revoke;
@@ -49,7 +50,7 @@ fn count(changed: &Changed, p: &PolicyId, path: &str) -> usize {
 
 /// so1: two services for one device number the same versions. One store has one lock, and one
 /// device one role, whatever the store.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn so1_one_service_for_one_store_and_one_device() {
     let w = World::new().await;
     let kept = w.kept("alice", "admin/laptop", &["alice"]).await;
@@ -67,7 +68,15 @@ async fn so1_one_service_for_one_store_and_one_device() {
     first.close().await.unwrap();
     assert_eq!(first.ended().await, Ended::Closed);
     drop(first);
+    let first = open(&dir).await.unwrap();
+    first.close().await.unwrap();
+    // The lock of a program that was killed ends a moment after it.
+    let ends = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(first);
+    });
     open(&dir).await.unwrap().close().await.unwrap();
+    ends.await.unwrap();
 }
 
 /// so2: what this device wrote in a former run stands at once, with nobody else there. Without
