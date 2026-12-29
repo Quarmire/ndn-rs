@@ -176,6 +176,7 @@ async fn cl14_an_app_stores_as_much_as_it_may() {
     let empty = Bytes::new();
     let e = put(&alice, &empty).await.unwrap_err();
     assert!(is(&e, NextStep::FixLocal, 200), "{e}");
+    assert!(e.why.contains("the 10 KB it may"), "{e}");
     // The person's own programs aren't held to it.
     let own = alice.service.put(&p, &path, &empty, &random(), false).await;
     assert!(own.unwrap().is_some());

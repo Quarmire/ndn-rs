@@ -189,9 +189,11 @@ pub(crate) fn not_allowed() -> Refused {
 
 /// `FixLocal` 200: an app stored as much as it may.
 pub(crate) fn stored_enough(app: &str, most: u64) -> Refused {
-    let may = match most / 1_000_000_000 {
-        0 => format!("{} MB", most / 1_000_000),
-        gb => format!("{gb} GB"),
+    let may = match most {
+        0..1_000 => format!("{most} octets"),
+        1_000..1_000_000 => format!("{} KB", most / 1_000),
+        1_000_000..1_000_000_000 => format!("{} MB", most / 1_000_000),
+        _ => format!("{} GB", most / 1_000_000_000),
     };
     let why = format!(
         "this app has stored the {may} it may; to allow more: ndn-agent allow {app} storage {}GB",
