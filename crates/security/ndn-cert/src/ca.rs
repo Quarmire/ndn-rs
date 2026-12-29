@@ -936,6 +936,7 @@ impl CaState {
         let asked: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(body).into();
         if let Some(last) = self.answered.get(request_id)
             && last.0 == asked
+            && last.2 >= now_secs()
         {
             return Ok(last.1.clone());
         }
