@@ -137,6 +137,29 @@ async fn p2_failed_sync_is_sticky_and_signs_nothing() {
     );
 }
 
+/// However often a signature is refused, as by a locked keyring, the next version can be put;
+/// and the positions nothing was signed at stay unused.
+#[tokio::test]
+async fn p3_refused_signatures_block_no_later_put() {
+    let (_, s) = test_store();
+    let refusing = TestSigner::new(7, KEY);
+    let own = refusing.public();
+    let a = objects(&s, Arc::new(RefuseSecond(refusing)), own).unwrap();
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    for _ in 0..6 {
+        let two = vec![
+            data_draft(&a, "x", &p, vec![1]).await,
+            data_draft(&a, "y", &p, vec![2]).await,
+        ];
+        let e = a.put_many(two).await.unwrap_err();
+        assert_eq!(e.reason, refuse().reason);
+    }
+    let v = a.put(data_draft(&a, "x", &p, vec![1]).await).await.unwrap();
+    let (first, last) = (envelope(&s, &p), envelope(&s, &v));
+    assert_eq!(last.wprev.as_ref(), Some(p.name()));
+    assert_eq!(last.seq, first.seq + 13);
+}
+
 #[tokio::test]
 async fn p3_put_many_all_or_nothing() {
     let (ts, s) = test_store();

@@ -361,7 +361,8 @@ Rules:
      open reservation is released; else `RetryLater` 35); all lanes live `RetryLater` 34. A
      verb with another epoch or instance is `FixLocal` 32 and writes nothing.
    - **Reservations** (L3, L4): `reserve(c, n)`, `n` in 1..=64 (`FixRequest` 33), at most 4
-     open per claim (`RetryLater` 36), past 2^63 `FixLocal` 33. When the last position passes
+     open per claim (`RetryLater` 36), past 2^63 `FixLocal` 33. When the signer refuses, `put`
+     closes its reservation and the positions stay unused. When the last position passes
      the synced `R`, `R` = last + 64 (never below an `R` written) is written with `last` and
      synced **before** `reserve` returns. A failed sync is the store's last (`FixLocal` 1). Each
      stream is read by key when first used; it resumes at `max(R, last.wseq) + 1`.

@@ -668,10 +668,18 @@ impl Objects {
                 continue;
             }
             let signed = if many {
-                self.inner.signer.sign_many(builders).await?
+                self.inner.signer.sign_many(builders).await
             } else {
                 let b = builders.pop().unwrap_or_else(|| unreachable!());
-                vec![self.inner.signer.sign(b).await?]
+                self.inner.signer.sign(b).await.map(|wire| vec![wire])
+            };
+            let signed = match signed {
+                Ok(signed) => signed,
+                Err(e) => {
+                    self.unused_roots(&ready);
+                    ledger.unused(&res)?;
+                    return Err(e);
+                }
             };
             // Pieces first: content-addressed, so a kill before the versions leaves a
             // recorded version's value whole (L7).

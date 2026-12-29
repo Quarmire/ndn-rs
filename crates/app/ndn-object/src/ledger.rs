@@ -782,6 +782,22 @@ impl LocalLedger {
         Ok(Some(reserved))
     }
 
+    /// Nothing was signed at the positions of `res`, and nothing will be: they stay unused, and
+    /// their reservations are open no more.
+    pub(crate) fn unused(&self, res: &[Reservation]) -> Result<(), Refused> {
+        let mut st = self.st.lock();
+        let mut ops = Vec::new();
+        for r in res {
+            if let Some(rec) = self.claim_rec(&mut st, &r.claim.stream)? {
+                rec.open.retain(|(first, _)| *first != r.first);
+            }
+            let at = rec_key("open", &r.claim.stream, Some(r.first));
+            ops.push(StoreOp::Remove(at));
+        }
+        self.store.ds().apply(ops);
+        Ok(())
+    }
+
     async fn release_inner(&self, c: &Claim) -> Result<(), Refused> {
         let _v = self.verbs.lock().await;
         self.check_failed()?;
