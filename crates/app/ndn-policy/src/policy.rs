@@ -1344,21 +1344,43 @@ impl Policy {
         false
     }
 
-    /// How many versions of `p` that others wrote count nowhere once the keys `lost` are revoked,
-    /// and nothing was built on them: they were written under rules of such a key that nobody
-    /// names, as those a thief made.
+    /// How many versions of `p` that others wrote count nowhere once the keys `lost` are revoked:
+    /// they were written under rules of such a key that nobody names, as those a thief made. Those
+    /// beneath a version that counts are replaced anyway, and aren't among them.
     pub fn left_out(&self, p: &PolicyId, lost: &BTreeSet<[u8; 32]>) -> usize {
         let st = self.st();
-        let theirs = |v: &Ver| lost.contains(&v.signer.key_digest);
-        let named = |x: &Ver| self.vouched(&st, p, x.v.name()) || self.is_listed(p, x);
+        let mut nobodys: HashMap<&Name, bool> = HashMap::new();
+        let mut unnamed = |pv: &'_ Name| {
+            let (pv, x) = match (st.vers.get_key_value(pv), st.verified.get_key_value(pv)) {
+                (Some((pv, x)), _) => (pv, Some(x)),
+                (None, Some((pv, x))) if lost.contains(&x.signer.key_digest) => (pv, None),
+                _ => return false,
+            };
+            *nobodys.entry(pv).or_insert_with(|| {
+                x.is_none_or(|x| lost.contains(&x.signer.key_digest) && !self.is_listed(p, x))
+                    && !self.vouched(&st, p, pv)
+            })
+        };
+        let (mut out, mut above): (HashSet<&Name>, Vec<&Ver>) = Default::default();
         let versions = st.members.get(p).into_iter().flatten();
-        let versions = versions.filter_map(|n| st.vers.get(n));
-        let others = versions.filter(|v| v.kind >= KIND_DATA_MIN && !theirs(v));
-        others
-            .filter(|v| st.children.get(v.v.name()).is_none_or(|c| c.is_empty()))
-            .filter_map(|v| st.vers.get(v.policy.as_ref()?))
-            .filter(|x| theirs(x) && !named(x))
-            .count()
+        for v in versions.filter_map(|n| st.vers.get(n)) {
+            if v.kind < KIND_DATA_MIN || lost.contains(&v.signer.key_digest) {
+                continue;
+            }
+            match v.policy.as_ref().is_some_and(&mut unnamed) {
+                true => _ = out.insert(v.v.name()),
+                false => above.push(v),
+            }
+        }
+        // Only what is left out is walked: the others are in `above` themselves.
+        while let Some(v) = above.pop() {
+            for q in &v.parents {
+                if out.remove(q) {
+                    above.extend(st.vers.get(q));
+                }
+            }
+        }
+        out.len()
     }
 
     /// Take in rules or a list of `O`'s that no certificate held shows to be signed by the key

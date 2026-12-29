@@ -426,6 +426,62 @@ async fn pa26_late_joiner_with_a_revoked_key_pv() {
     assert!(valid(&e.judge(&dd).await), "the same verdict again");
 }
 
+/// Bob writes three times by rules a thief made, each over the last: three things are lost, and
+/// none once a version that counts stands over them. Rules that the revocation lists count also
+/// where the tombstones are full, for they are kept whole.
+#[tokio::test]
+async fn pa26_what_went_by_a_thiefs_rules_is_counted() {
+    let f = flow().await;
+    set_clock(8_000);
+    let po = oid(&n("/o"), "photos");
+    let over = vec![f.pv.clone()];
+    let (p2, p2w) = Pen::new(&f.pp.k1).pol(&po, over, &body(&[&f.pp.bob])).await;
+    let bob = Pen::new(&f.pp.bob);
+    let o = oid(&n("/bob"), "b");
+    let (mut wires, mut last) = (vec![f.w(&f.pv), p2w.clone()], Vec::new());
+    for i in 1..=3 {
+        let (v, w) = bob
+            .put(&p2, &o, ndn_object::KIND_DATA_MIN, last, i, b"b")
+            .await;
+        wires.push(w);
+        last = vec![v];
+    }
+    let d = Device::new(&f.pp, &f.pp.k3).await;
+    d.take(&wires).await;
+    let lost = [f.pp.k1.digest()].into();
+    d.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+    assert_eq!(d.policy.left_out(&f.p, &lost), 3);
+    let (_, on) = bob
+        .put(&f.pv, &o, ndn_object::KIND_DATA_MIN, last.clone(), 4, b"b")
+        .await;
+    let (_, names) = Pen::new(&f.pp.k2)
+        .pol(&po, vec![f.pv.clone()], &body(&[&f.pp.bob]))
+        .await;
+    d.take(&[on, names]).await;
+    assert_eq!(d.policy.left_out(&f.p, &lost), 0);
+
+    let e = Device::new(&f.pp, &f.pp.k3).await;
+    e.policy.set_caps(Caps {
+        tombs_per_key: 1,
+        verified_per_key: 4,
+        ..Caps::DEFAULT
+    });
+    let digest = ndn_packet::Data::decode(p2w).unwrap().implicit_digest();
+    let listed = p2.name().clone().append_implicit_digest(digest);
+    e.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[listed]));
+    for i in 0..3u8 {
+        let other = oid(&n("/o"), &format!("t{i}"));
+        let (_, w) = Pen::new(&f.pp.k1).pol(&other, vec![], &body(&[])).await;
+        e.take(&[w]).await;
+    }
+    let mine = oid(&n("/o"), "photos");
+    let writers = body(&[&f.pp.bob]);
+    let (_, head) = Pen::new(&f.pp.k2).pol(&mine, vec![], &writers).await;
+    wires.push(head);
+    e.take(&wires).await;
+    assert!(valid(&e.judge(&last[0]).await));
+}
+
 #[tokio::test]
 async fn pa27_a_lagging_device_and_the_root_report() {
     let f = flow().await;
