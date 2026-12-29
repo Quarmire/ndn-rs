@@ -372,7 +372,7 @@ async fn pj12_a_lost_root_takes_nobody_else_s_values_with_it() {
 
     // The recovery: another root, which certifies the devices that are left.
     let root = Key::new("/o/KEY/9", 90);
-    let recovers = |d: &Device| {
+    let replaces = |d: &Device| {
         let mut cut = ndn_security::RevocationCut::new(pp.k1.name.clone());
         cut.set_lost_at(5_000);
         let ctx = context(&root, 2)
@@ -380,9 +380,15 @@ async fn pj12_a_lost_root_takes_nobody_else_s_values_with_it() {
             .with_revocation(pp.k1.name.clone())
             .with_revocation_cut(cut);
         d.adopt(ctx);
+    };
+    let certifies = |d: &Device| {
         for key in [&pp.k2, &pp.k3] {
             d.certs.insert(key.certified_by(&root, 0, u64::MAX));
         }
+    };
+    let recovers = |d: &Device| {
+        replaces(d);
+        certifies(d);
     };
     let stands = async |d: &Device| {
         let heads = d.policy.policy_heads(p).await.unwrap();
@@ -395,9 +401,20 @@ async fn pj12_a_lost_root_takes_nobody_else_s_values_with_it() {
     };
     recovers(&held);
     // The list went with its key, and is fetched again for the rules that name it.
-    held.take(&[checkpoint.clone(), laptop.wire(a.name())])
-        .await;
+    assert!(!held.policy.takes_again(a.name()).await);
+    held.take(std::slice::from_ref(&checkpoint)).await;
+    assert!(held.policy.takes_again(a.name()).await);
+    held.take(&[laptop.wire(a.name())]).await;
+    assert!(!held.policy.takes_again(a.name()).await);
     stands(&held).await;
+    // Where the rules that name it are held, it stays until their signer's new certificate is.
+    let knows = Device::new(pp, &pp.alice).await;
+    knows.take(&there).await;
+    knows.take(std::slice::from_ref(&checkpoint)).await;
+    replaces(&knows);
+    assert!(knows.policy.policy_heads(p).await.unwrap().is_empty());
+    certifies(&knows);
+    stands(&knows).await;
     let certs = Arc::clone(&held.certs);
     let held = held.restart(certs).await;
     stands(&held).await;

@@ -365,8 +365,12 @@ impl Inner {
     async fn lacks(&self, v: &VersionName) -> Option<Owe> {
         match self.objects.store().fetch(v.name()) {
             Ok(None) => Some(Owe::Version(v.name().clone())),
-            // Forgotten by the person: not fetched back.
-            Err(_) => None,
+            // Forgotten by the person: not fetched back. A list that went with its key is, once
+            // something names it.
+            Err(_) => {
+                let again = self.policy.takes_again(v.name()).await;
+                again.then(|| Owe::Version(v.name().clone()))
+            }
             Ok(Some(_)) => match self.objects.value(v, None).await {
                 Ok(_) if v.keyword() != b"pol" => None,
                 // Held whole and wanted all the same: its body is read at another admission.

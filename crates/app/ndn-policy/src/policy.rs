@@ -1932,6 +1932,29 @@ impl Policy {
         Some(copies.iter().any(named) || self.referenced(&self.st(), p, a))
     }
 
+    /// Whether the content of the list `a` went with its key, and rules or a key packet that
+    /// count now name it: the next copy is taken whole, though the store says it was forgotten.
+    pub async fn takes_again(&self, a: &Name) -> bool {
+        let gone = |v: &&Ver| v.kind == KIND_ACL && matches!(v.body, Body::Tomb);
+        let of = self.st().vers.get(a).filter(gone).and_then(Ver::policy_id);
+        let Some(p) = of else { return false };
+        self.ensure_auth(&p).await.is_ok() && self.referenced(&self.st(), &p, a)
+    }
+
+    /// Whether rules or a key packet of `p` name the list `a` that a key signed which isn't
+    /// revoked, in force now or not: its certificate may still be on its way, as after a
+    /// recovery, and what is dropped is dropped for good.
+    fn may_be_referenced(&self, st: &State, p: &PolicyId, a: &Name) -> bool {
+        let packets = st.packets.get(a).into_iter().flatten();
+        let rules = st.pols.get(p).into_iter().flatten();
+        let named = (rules.filter_map(|n| st.vers.get(n))).filter(|v| v.acl.as_ref() == Some(a));
+        (named.chain(packets.filter_map(|k| st.vers.get(k)))).any(|v| {
+            v.v.writer() == p.owner
+                && v.signer.person == p.owner
+                && self.key_state(&v.signer, &p.owner).is_none()
+        })
+    }
+
     /// Whether an authenticated reference names list version `a` of `p`: the `P_ACL` of an
     /// in-force version, or the `<A vd>` of a held in-force key packet (steps 3–5 and 7 on
     /// the held envelope, step 2 having passed at its admission).
@@ -2804,7 +2827,7 @@ impl Policy {
                             .iter()
                             .any(|c| exact.contains(&n.clone().append_implicit_digest(c.0)))
                             || self.pre_bound(&v.signer, &n)
-                            || self.referenced(&st, p, &n)
+                            || self.may_be_referenced(&st, p, &n)
                     }
                     KIND_POL => {
                         (rk6.contains(&k) && self.pre_bound(&v.signer, &n))
