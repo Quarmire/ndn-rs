@@ -55,8 +55,16 @@ jobs:
         with:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # A failure's lines go into an annotation, which can be read without a
+      # login; the log can't.
       - name: nextest (unit + integration)
-        run: cargo nextest run --workspace --profile ci
+        run: |
+          set -o pipefail
+          cargo nextest run --workspace --profile ci 2>&1 | tee "$RUNNER_TEMP/out" && exit 0
+          say() { echo "::error title=$1::$(perl -pe 's/\e\[[0-9;]*m//g; s/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')"; }
+          grep -E '^ *(TRY [0-9]+ )?(FAIL|TIMEOUT|TMT|SIG|ABORT|LEAK-FAIL|Summary)|^error' "$RUNNER_TEMP/out" | sort -u | head -40 | cut -c1-140 | say "what failed"
+          grep -E -A3 'panicked at|^error' "$RUNNER_TEMP/out" | head -60 | cut -c1-160 | head -c 3500 | say "why"
+          exit 1
       - name: doctests (nextest does not run these)
         run: cargo test --workspace --doc
 
