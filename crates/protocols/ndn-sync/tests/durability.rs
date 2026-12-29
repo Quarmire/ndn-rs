@@ -780,7 +780,8 @@ fn build_shadow_lib(dir: &Path) -> PathBuf {
 
 const IMAGES: u64 = 64;
 
-fn power_loss_keeps_everything_before_sync(engine: Engine) {
+/// The writer is killed once a sync covered commit `history` and commits went on past it.
+fn power_loss_keeps_everything_before_sync(engine: Engine, history: i64) {
     let seed = 0x7077_726c ^ engine as u64;
     let mut rng = fastrand::Rng::with_seed(seed);
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -812,9 +813,8 @@ fn power_loss_keeps_everything_before_sync(engine: Engine) {
         }
         true
     };
-    // Kill once a sync covered a fair history and commits went on past it
-    // (sync points are 11 and 13 commits apart).
-    while !(synced >= 120 && committed >= synced + 5) {
+    // Sync points are at most 13 commits apart.
+    while !(synced >= history && committed >= synced + 5) {
         let line = w.next();
         if !note(&line, &mut synced, &mut committed) {
             w.other.push(line);
@@ -861,6 +861,21 @@ fn power_loss_keeps_everything_before_sync(engine: Engine) {
         failures.join("\n  ")
     );
 
+    if matches!(engine, Engine::Sqlite) && history > HISTORY {
+        // The number of times the log began anew, in its header (SQLite's file format, §4.1).
+        let log = killed
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("store.sqlite-wal"));
+        let log = &log.expect("the log of the store").now;
+        assert_ne!(
+            log[12..16],
+            [0; 4],
+            "a log of {} octets after {committed} commits never began anew; make the history longer",
+            log.len()
+        );
+    }
+
     // No power cut: the files the OS held hold every reported commit.
     let store = Store::open(engine, &store_path).expect("reopen after kill -9");
     let content = store.contents().expect("contents after kill -9");
@@ -872,19 +887,31 @@ fn power_loss_keeps_everything_before_sync(engine: Engine) {
     );
 }
 
+/// A fair history for an engine to keep.
+const HISTORY: i64 = 120;
+
 #[test]
 fn power_loss_keeps_everything_before_sync_fjall() {
-    power_loss_keeps_everything_before_sync(Engine::Fjall);
+    power_loss_keeps_everything_before_sync(Engine::Fjall, HISTORY);
 }
 
 #[test]
 fn power_loss_keeps_everything_before_sync_redb() {
-    power_loss_keeps_everything_before_sync(Engine::Redb);
+    power_loss_keeps_everything_before_sync(Engine::Redb, HISTORY);
 }
 
 #[test]
 fn power_loss_keeps_everything_before_sync_sqlite() {
-    power_loss_keeps_everything_before_sync(Engine::Sqlite);
+    power_loss_keeps_everything_before_sync(Engine::Sqlite, HISTORY);
+}
+
+/// SQLite moves its log into the database every 1000 pages (about 660 commits here) and then
+/// writes it from the start again: what a sync made durable stays so across that.
+#[test]
+fn power_loss_keeps_everything_before_sync_sqlite_log_begun_anew() {
+    for history in [670, 900, 1300] {
+        power_loss_keeps_everything_before_sync(Engine::Sqlite, history);
+    }
 }
 
 // -------------------------------------------------- cases d4 and d5 ----

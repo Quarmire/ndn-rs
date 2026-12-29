@@ -1569,6 +1569,7 @@ pub use sqlite_backend::SqliteBackend;
 mod sqlite_backend {
     use super::{Backend, Bytes, StorageError, StorageResult, SyncBackend, WriteOp, async_trait};
     use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+    use std::fs::{File, OpenOptions};
     use std::path::Path;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -1591,15 +1592,21 @@ mod sqlite_backend {
     ///
     /// # Durability
     ///
-    /// `journal_mode=WAL` with `synchronous=FULL`: every `put`, `delete` and
-    /// [`write_batch`](SyncBackend::write_batch) is one transaction whose WAL
-    /// frames SQLite fsyncs before the call returns, so a returned write
-    /// survives `kill -9` and a power loss, and a batch lands whole or not at
-    /// all (a torn WAL tail fails its checksums and is ignored at the next
-    /// open). [`sync`](SyncBackend::sync) has nothing left to flush. Like redb,
-    /// a hot single-write loop is fsync-bound; group writes in a batch.
+    /// `journal_mode=WAL` with `synchronous=NORMAL`: every `put`, `delete` and
+    /// [`write_batch`](SyncBackend::write_batch) is one transaction, in the log
+    /// (`-wal`) as the OS holds it when the call returns, so it survives
+    /// `kill -9`. [`sync`](SyncBackend::sync) fsyncs the log, and what returned
+    /// before it survives a power loss. Without a `sync` a power loss may take
+    /// the newest writes, never one before them, and a batch is there whole or
+    /// not at all: each frame's checksum covers all frames before it, and the
+    /// next open reads the log up to the last whole transaction. SQLite itself
+    /// fsyncs the log before it moves it into the database, and the database
+    /// before it writes the log from the start again.
     #[derive(Clone)]
     pub struct SqliteBackend {
+        /// The log, for [`sync`](SyncBackend::sync). SQLite makes it as it opens the database and
+        /// removes it only when `conn` closes.
+        log: Arc<File>,
         conn: Arc<Mutex<Connection>>,
     }
 
@@ -1624,34 +1631,44 @@ mod sqlite_backend {
                     path.display()
                 )));
             }
-            conn.pragma_update(None, "synchronous", "FULL")
+            conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|e| opening(path, e))?;
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS kv (k BLOB PRIMARY KEY NOT NULL, v BLOB NOT NULL) \
                  WITHOUT ROWID",
             )
             .map_err(|e| opening(path, e))?;
+            // SQLite names the log after the file `path` leads to.
+            let path = &std::fs::canonicalize(path)?;
+            let mut log = path.clone().into_os_string();
+            log.push("-wal");
+            let log = OpenOptions::new().write(true).open(&log).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "the log {} of a sqlite store could not be opened ({e}), so nothing \
+                         could be made durable: check the permissions of its directory",
+                        Path::new(&log).display()
+                    ),
+                )
+            })?;
             #[cfg(unix)]
             {
-                let dir = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                std::fs::File::open(dir)
-                    .and_then(|d| d.sync_all())
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            e.kind(),
-                            format!(
-                                "sqlite store {} opened, but fsync of its directory {} failed \
+                let dir = path.parent().unwrap_or(Path::new("/"));
+                File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "sqlite store {} opened, but fsync of its directory {} failed \
                                  ({e}); a new store could vanish in a power loss: check the disk",
-                                path.display(),
-                                dir.display()
-                            ),
-                        )
-                    })?;
+                            path.display(),
+                            dir.display()
+                        ),
+                    )
+                })?;
             }
             Ok(Self {
+                log: Arc::new(log),
                 conn: Arc::new(Mutex::new(conn)),
             })
         }
@@ -1778,11 +1795,15 @@ mod sqlite_backend {
         fn name(&self) -> &'static str {
             "sqlite"
         }
-        /// Nothing left to flush: with `synchronous=FULL` every write's WAL
-        /// frames were fsynced before it returned (and
-        /// [`open`](SqliteBackend::open) fsynced the file's directory).
+        /// Fsync the log, without holding up writers. A write that returned is in it, or SQLite
+        /// moved it into the database meanwhile, which it fsyncs before it writes over the log.
         fn sync(&self) -> StorageResult<()> {
-            Ok(())
+            self.log.sync_data().map_err(|e| {
+                StorageError::backend(format_args!(
+                    "sqlite log fsync failed ({e}); writes since the last sync may be lost to a \
+                     power loss: check the disk, then reopen the store"
+                ))
+            })
         }
     }
 

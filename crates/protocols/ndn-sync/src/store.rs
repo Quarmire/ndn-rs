@@ -35,7 +35,7 @@
 //! and counts it as one accepted write. On fjall (one engine batch), redb (one
 //! write transaction) and the memory and flash backends it is atomic: after a
 //! kill or a power loss all of it is there or none of it, and the next `sync`
-//! covers all of it or none. Like a single write it has returned, and
+//! covers all of it or none (SQLite: one transaction). Like a single write it has returned, and
 //! survives `kill -9`, once the backend call returned (fjall's batch is
 //! committed with `PersistMode::Buffer`, as a single insert is). A backend
 //! with the trait's sequential default `write_batch` leaves a prefix, as the
@@ -217,7 +217,7 @@ impl<S: SyncBackend> DataStore for BackendStore<S> {
 
     /// One [`SyncBackend::write_batch`], counted as one accepted write: the
     /// next [`sync`](DataStore::sync) covers all of it or none. Atomic on
-    /// the backends whose `write_batch` is (fjall: one engine batch; redb:
+    /// the backends whose `write_batch` is (fjall: one engine batch; redb, SQLite:
     /// one write transaction; the memory and flash backends), so after a
     /// kill or a power loss every change of `ops` is there or none is; on a
     /// backend with the sequential default it leaves a prefix. A failure is

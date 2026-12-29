@@ -181,7 +181,7 @@ Notes:
   a write that returned is out of the process (a `kill -9` keeps it), and every
   write before a returned `sync` survives a power loss — after which the engine
   opens at a whole earlier state, never refusing to open for a torn tail. fjall
-  fsyncs its journal in `sync`; redb commits (and fsyncs) every write, so its
+  fsyncs its journal in `sync` and SQLite its log; redb commits (and fsyncs) every write, so its
   `sync` returns `Ok`; the flash log returns `Ok` because each record is
   programmed when its write returns, the in-memory engines because they keep
   nothing across a restart. `ndn-sync`'s `tests/durability.rs` checks both
