@@ -462,6 +462,26 @@ async fn ji3_nobody_poses_as_another() {
     assert_eq!(rec.claim, None);
 }
 
+/// A newer certificate a device's key made for itself, shown beside the one its person issued:
+/// the person's is kept, and not the other, though the key's own chain verifies it.
+#[tokio::test]
+async fn a_self_made_certificate_is_not_kept_in_the_real_ones_place() {
+    let bob = Person::named("/bob", &["member/phone"]).await;
+    let phone = bob.device("phone");
+    let mut shows = bob.shows("phone");
+    let real = cert(&shows[1]).name;
+    let made = phone.certified(phone, 9).await;
+    shows.insert(2, made.clone());
+    let who = Opened::open(&shows, &[]).await.unwrap();
+    let signed = phone.data(phone.device().append("said"), b"x");
+    let by = who.signer(&Data::decode(signed).unwrap()).await.unwrap();
+    let certs = ndn_security::CertCache::new();
+    who.keep_chain(&by, &certs).await;
+    let kept = certs.all(&phone.name);
+    let kept: Vec<_> = kept.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(kept, [real]);
+}
+
 /// Certificates of one's own making, among the real ones: a newer one of the same key, issued
 /// in the name of another person's device, and one of that device.
 pub(crate) async fn forged(own: &Person, d: &str, victim: &Key) -> [Bytes; 2] {

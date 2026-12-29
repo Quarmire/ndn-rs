@@ -206,23 +206,30 @@ impl Opened {
     }
 
     /// Give `cache` the certificates from `by` up to this context's anchor, each checked by the
-    /// next, and no other that was shown. All are the person's own, and are kept as fetched
-    /// ones are: they replace none that is vouched for.
+    /// next, and no other that was shown: not one a key made for itself either, which its own
+    /// chain verifies. All are the person's own, and are kept as fetched ones are: they replace
+    /// none that is vouched for.
     pub(crate) async fn keep_chain(&self, by: &SignedBy, cache: &CertCache) {
         let mut at = by.clone();
         for _ in 0..CHAIN_MAX {
-            let cert = at.cert.as_ref().and_then(|c| self.certs.get_valid(c));
-            let Some(cert) = cert.filter(|c| c.name.has_prefix(self.person())) else {
+            let mut issuer = None;
+            for cert in self.certs.all(&at.key) {
+                let its_own = public_key_digest(&cert.public_key) == at.digest
+                    && cert.name.has_prefix(self.person())
+                    && cert.is_valid_now();
+                let by_another = (cert.issuer.as_deref()).is_some_and(|i| key_name_of(i) != at.key);
+                let wire = cert.data_wire().and_then(|w| Data::decode(w).ok());
+                if let Some(wire) = wire.filter(|_| its_own && by_another)
+                    && let Some(by) = self.signer(&wire).await
+                {
+                    cache.insert_unverified(cert);
+                    issuer = Some(by);
+                    break;
+                }
+            }
+            let Some(issuer) = issuer else {
                 return;
             };
-            let wire = cert.data_wire().and_then(|w| Data::decode(w).ok());
-            let Some(wire) = wire else {
-                return;
-            };
-            let Some(issuer) = self.signer(&wire).await else {
-                return;
-            };
-            cache.insert_unverified(cert);
             at = issuer;
         }
     }
