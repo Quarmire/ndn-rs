@@ -8,23 +8,19 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures::Stream;
-use ndn_channel::{
-    Channels, Core, CoreFuture, Epoch, Found, Got, Items, Message, Mode, Notice, Parties, Select,
-    Standing,
-};
+use ndn_channel::{Channels, Got, Items, Message, Mode, Notice, Select};
 use ndn_data_client::wire::{Item, KEPT_MAX};
-use ndn_notice::Changed;
+use ndn_data_client::{LeavesOut, is_left_out};
 use ndn_object::{Objects, VersionName};
 use ndn_packet::Name;
-use ndn_policy::{PolicyId, Signer};
+use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, OnceCell, watch};
+use tokio::sync::{Notify, OnceCell};
 
 use crate::agent::Right;
 use crate::apps::Caller;
 use crate::budget::Program;
-use crate::feed::FeedCore;
 use crate::out::Out;
 use crate::refusal;
 use crate::service::Parts;
@@ -85,77 +81,10 @@ pub(crate) fn size_of(objects: &Objects, v: &VersionName) -> Result<Option<(u64,
     Ok(Some((size, held.acl.is_some())))
 }
 
-/// Whether the value of `v` is given by its version alone in a stream.
-fn is_long(objects: &Objects, v: &VersionName) -> Result<bool, Refused> {
-    Ok(size_of(objects, v)?.is_none_or(|(size, _)| size > KEPT_MAX))
-}
-
-/// The core of the service's own channels. A long value is not read for a stream: the app asks
-/// for it when it comes to it, and there is room for it then.
-struct LiveCore {
-    core: Arc<FeedCore>,
-    objects: Arc<Objects>,
-}
-
-impl Core for LiveCore {
-    fn epoch_of(&self, p: &PolicyId) -> Epoch {
-        self.core.epoch_of(p)
-    }
-    fn moved(&self) -> watch::Receiver<u64> {
-        self.core.moved()
-    }
-    fn parties<'a>(&'a self, p: &'a PolicyId) -> CoreFuture<'a, Result<(Parties, u64), Refused>> {
-        self.core.parties(p)
-    }
-    fn me(&self) -> Result<Signer, Refused> {
-        self.core.me()
-    }
-    fn stands(&self, s: &Signer) -> Result<u64, Refused> {
-        self.core.stands(s)
-    }
-    fn authenticate<'a>(
-        &'a self,
-        wire: &'a Bytes,
-        carried: &'a [Bytes],
-    ) -> CoreFuture<'a, Result<Signer, Refused>> {
-        self.core.authenticate(wire, carried)
-    }
-    fn chain(&self) -> Vec<Bytes> {
-        self.core.chain()
-    }
-    fn may_read<'a>(&'a self, p: &'a PolicyId) -> CoreFuture<'a, Result<(), Refused>> {
-        self.core.may_read(p)
-    }
-    fn take_changed(&self) -> Changed {
-        self.core.take_changed()
-    }
-    fn objects<'a>(
-        &'a self,
-        p: &'a PolicyId,
-        of: Option<&'a [Name]>,
-    ) -> CoreFuture<'a, Result<Option<Found>, Refused>> {
-        self.core.objects(p, of)
-    }
-    fn together<'a>(
-        &'a self,
-        p: &'a PolicyId,
-        oids: &'a [Name],
-    ) -> CoreFuture<'a, Result<Option<Standing>, Refused>> {
-        self.core.together(p, oids)
-    }
-    fn value<'a>(
-        &'a self,
-        p: &'a PolicyId,
-        v: &'a VersionName,
-        fetch: bool,
-    ) -> CoreFuture<'a, Result<Bytes, Refused>> {
-        Box::pin(async move {
-            match is_long(&self.objects, v)? {
-                true => Ok(Bytes::new()),
-                false => self.core.value(p, v, fetch).await,
-            }
-        })
-    }
+/// Whether the value of `v` is given by its version alone in a stream: the app asks for it when
+/// it comes to it, and there is room for it then.
+fn is_long(objects: &Objects, v: &VersionName) -> bool {
+    size_of(objects, v).map_or(true, |size| size.is_none_or(|(size, _)| size > KEPT_MAX))
 }
 
 /// What a stream gave.
@@ -169,9 +98,10 @@ enum Step {
 impl Parts {
     async fn channels(&self) -> Result<&Arc<Channels>, Refused> {
         let opens = async || {
-            let core = LiveCore {
+            let objects = Arc::clone(&self.objects);
+            let core = LeavesOut {
                 core: self.feed.core(),
-                objects: Arc::clone(&self.objects),
+                long: Box::new(move |v| is_long(&objects, v)),
             };
             let over = self.agent.connection().await?;
             let (signer, device) = (self.agent.signer(), self.me.device.clone());
@@ -250,12 +180,10 @@ impl Parts {
                 Step::Next(Some(Ok(got))) => {
                     let mut item = Item::from(got);
                     let mut room = None;
-                    if let Item::Kept(k) = &mut item
-                        && let Some(value) = &k.value
-                        && let Some(v) = &k.version
-                    {
-                        room = program.spare(value.len() as u64);
-                        if room.is_none() || is_long(&self.objects, v).unwrap_or(true) {
+                    if let Item::Kept(k) = &mut item {
+                        k.value = k.value.take().filter(|v| !is_left_out(v));
+                        room = (k.value.as_ref()).and_then(|v| program.spare(v.len() as u64));
+                        if room.is_none() {
                             k.value = None;
                         }
                     }

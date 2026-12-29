@@ -117,7 +117,8 @@ pub(crate) struct Surroundings {
     /// app in a sandbox.
     pub(crate) room: u64,
     pub(crate) app_room: u64,
-    pub(crate) on_battery: bool,
+    /// How long after the last program left it ends; `None`: it stays.
+    pub(crate) leaves_after: Option<Duration>,
     /// How many persons the agent carries at most.
     pub(crate) crowd: usize,
 }
@@ -264,7 +265,7 @@ impl Service {
             },
             room: ROOM,
             app_room: APP_ROOM,
-            on_battery: cfg.on_battery,
+            leaves_after: cfg.on_battery.then_some(cfg.grace),
             crowd: CROWD,
         };
         Self::over(ds, agent, of).await
@@ -404,7 +405,7 @@ impl Service {
             crowd: of.crowd,
             budgets: Budgets::new(of.room, of.app_room),
             lives: Lives::default(),
-            keeps_syncing: KeepsSyncing::open(&ds, of.on_battery),
+            keeps_syncing: KeepsSyncing::open(&ds, of.leaves_after),
             apps: Apps::new(serving.allowed),
             renewals: AtomicU64::new(0),
             me,

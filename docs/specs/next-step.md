@@ -242,6 +242,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-data-client` | `FixRequest` 204 | a value of no octets saved: remove it instead |
 | `ndn-data-service` | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
 | `ndn-data-service` | `FixRequest` 206 | no such code for this collection |
+| `ndn-data-client` | `FixRequest` 207 | the program closed its session |
 | `ndn-data-service` | `FixLocal` 193 | 256 collections are followed, or their names are too long together: leave one |
 | `ndn-data-service` | `FixLocal` 194 | the store can't be opened, read or synced |
 | `ndn-data-service` | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store |

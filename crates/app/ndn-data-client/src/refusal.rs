@@ -45,6 +45,12 @@ pub(crate) fn nothing_to_save() -> Refused {
     of(NextStep::FixRequest, 204, why.into())
 }
 
+/// `FixRequest` 207: a stream of a session this program closed.
+pub(crate) fn closed() -> Refused {
+    let why = "this program closed its session with the collections; open another one to go on";
+    of(NextStep::FixRequest, 207, why.into())
+}
+
 /// `FixLocal` 197: nobody said how to have live data.
 pub(crate) fn no_live() -> Refused {
     let why = "this program was given no connection for live data, so it can only save and read; \

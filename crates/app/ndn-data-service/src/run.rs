@@ -2,6 +2,7 @@
 //! uses it (`docs/specs/data-service.md`, §8).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_data_client::KeepSyncing;
@@ -14,17 +15,18 @@ use crate::store::{self, record};
 
 /// Whether the service stays while no program uses it.
 pub(crate) struct KeepsSyncing {
-    on_battery: bool,
+    /// How long after the last program left it ends, unless they chose otherwise.
+    leaves_after: Option<Duration>,
     /// What the person chose, if they did.
     chosen: watch::Sender<Option<bool>>,
 }
 
 impl KeepsSyncing {
-    pub(crate) fn open(ds: &Arc<dyn DataStore>, on_battery: bool) -> KeepsSyncing {
+    pub(crate) fn open(ds: &Arc<dyn DataStore>, leaves_after: Option<Duration>) -> KeepsSyncing {
         let kept = ds.get(&record("syncing"));
         let chosen = kept.map(|on| on[..] == [1]);
         KeepsSyncing {
-            on_battery,
+            leaves_after,
             chosen: watch::Sender::new(chosen),
         }
     }
@@ -35,7 +37,7 @@ impl Parts {
         match *self.keeps_syncing.chosen.borrow() {
             Some(true) => KeepSyncing::On,
             Some(false) => KeepSyncing::Off,
-            None if self.keeps_syncing.on_battery => KeepSyncing::Ask,
+            None if self.keeps_syncing.leaves_after.is_some() => KeepSyncing::Ask,
             None => KeepSyncing::On,
         }
     }
@@ -51,37 +53,24 @@ impl Parts {
 
 #[cfg(unix)]
 mod unix {
-    use std::time::Duration;
-
     use tokio::net::UnixListener;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::{Agent, Config, Ended, Service};
+    use crate::{Ended, Service};
 
     /// How long after nobody could be taken in it is tried again.
     const PAUSE: Duration = Duration::from_millis(100);
 
     impl Service {
-        /// Keep the collections until `stop`, the agent's end, or, on a computer with a battery,
-        /// some time after the last program left ([`Config::grace`]), and take in who connects
-        /// to `apps`, a socket only this user reaches. Who connects while the store is opened
-        /// waits.
+        /// Take in who connects to `apps`, a socket only this user reaches, until `stop`, the
+        /// agent's end, or, on a computer with a battery, some time after the last program left
+        /// ([`Config::grace`](crate::Config::grace)); then the service has ended. Bind the socket
+        /// once the service is open: a pass is good for a short while only, and would run out
+        /// while its program waits.
         pub async fn run(
-            cfg: Config,
-            agent: Arc<dyn Agent>,
-            apps: UnixListener,
-            stop: CancellationToken,
-        ) -> Result<Ended, Refused> {
-            let grace = cfg.grace;
-            let service = Service::open(cfg, agent).await?;
-            service.serve_apps(apps, grace, stop).await
-        }
-
-        pub(crate) async fn serve_apps(
             &self,
             apps: UnixListener,
-            grace: Duration,
             stop: CancellationToken,
         ) -> Result<Ended, Refused> {
             let takes = async {
@@ -99,7 +88,7 @@ mod unix {
                 () = takes => Ended::Closed,
                 why = self.ended() => return Ok(why),
                 () = stop.cancelled() => Ended::Closed,
-                () = self.parts().unused(grace) => Ended::NoApps,
+                () = self.parts().unused() => Ended::NoApps,
             };
             // Nobody comes in between who hears nothing.
             drop(apps);
@@ -115,18 +104,17 @@ mod unix {
     }
 
     impl Parts {
-        /// Returns once no program used the service for `grace`, and it is not to stay.
-        async fn unused(&self, grace: Duration) {
+        /// Returns once no program used the service for a while, and it is not to stay.
+        async fn unused(&self) {
             let mut open = self.budgets.open();
             let mut chosen = self.keeps_syncing.chosen.subscribe();
             loop {
-                let stays = !self.keeps_syncing.on_battery
-                    || *chosen.borrow_and_update() == Some(true)
-                    || *open.borrow_and_update() > 0;
+                let stays = *chosen.borrow_and_update() == Some(true);
+                let stays = *open.borrow_and_update() > 0 || stays;
                 let over = async {
-                    match stays {
-                        true => std::future::pending().await,
-                        false => tokio::time::sleep(grace).await,
+                    match self.keeps_syncing.leaves_after.filter(|_| !stays) {
+                        None => std::future::pending().await,
+                        Some(after) => tokio::time::sleep(after).await,
                     }
                 };
                 tokio::select! {

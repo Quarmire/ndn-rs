@@ -24,8 +24,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::OnceCell;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-use crate::items::Items;
+use crate::items::{Items, Source};
 use crate::link::{Board, Fail};
 use crate::refusal;
 use crate::remote::RemoteCore;
@@ -115,19 +116,21 @@ struct Held {
     failed: Option<Refused>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     session: Arc<dyn Session>,
     app: String,
     held: tokio::sync::Mutex<Held>,
     /// How often it was tried to connect.
     tries: AtomicU64,
     news: Arc<Board>,
+    /// The program closed it.
+    pub(crate) closed: CancellationToken,
 }
 
 /// The person's collections on this device, for one program.
 ///
 /// The program that keeps them may end and be started again: then this connects again by itself,
-/// and what was asked is asked again. Streams end ([`Items`]).
+/// and what was asked is asked again. Streams go on ([`Items`]).
 pub struct Data {
     shared: Arc<Shared>,
     me: Name,
@@ -226,6 +229,47 @@ impl Shared {
         conn.channels.get_or_try_init(opens).await
     }
 
+    /// A stream of `what` in `of`, and the connection it comes over.
+    pub(crate) async fn stream(
+        &self,
+        of: &PolicyId,
+        what: &Select,
+    ) -> Result<(Source, Arc<Conn>), Refused> {
+        let ask = Ask::Get {
+            of: of.clone(),
+            what: what.clone(),
+        };
+        for _ in 0..2 {
+            let conn = self.conn().await?;
+            let link = &conn.core.link;
+            if link.sandboxed {
+                match link.stream(&ask).await {
+                    Ok(far) => return Ok((Source::Far(far), conn)),
+                    Err(Fail::Ended { .. }) => continue,
+                    Err(Fail::Refused(e)) => return Err(e),
+                }
+            }
+            // The channels don't say whether it is kept here.
+            let opens = Ask::Open(of.clone());
+            match link.ask(&opens, None, wire::decode_sharing).await {
+                Ok(_) => {}
+                Err(Fail::Ended { .. }) => continue,
+                Err(Fail::Refused(e)) => return Err(e),
+            }
+            let items = match self.channels(&conn).await {
+                Ok(channels) => channels.at(of).get(what.clone()).await,
+                Err(e) => Err(e),
+            };
+            match items {
+                Ok(items) => return Ok((Source::own(items), conn)),
+                // A new start for both, if the channels alone ended: the forwarder is gone.
+                Err(e) if has_ended(&e) => link.end.cancel(),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(refusal::ended())
+    }
+
     /// Ask, and once more on a new connection if this one ends before there is an answer.
     async fn call<T>(
         &self,
@@ -290,6 +334,7 @@ impl Data {
             held: tokio::sync::Mutex::default(),
             tries: AtomicU64::new(0),
             news: Board::new(),
+            closed: CancellationToken::new(),
         });
         let conn = shared.conn().await?;
         let me = conn.core.link.st.lock().mine.signer.person.clone();
@@ -377,12 +422,13 @@ impl Data {
         NewsStream(Box::pin(futures::StreamExt::chain(so_far, comes)))
     }
 
-    /// End the connection; whoever listens hears that the channels ended. While a [`Collection`]
-    /// is in use it is refused (`FixRequest` 194), and ends once the last of them is dropped.
+    /// End the connection, and with it every stream there is still. While a [`Collection`] is in
+    /// use it is refused (`FixRequest` 194), and ends once the last of them is dropped.
     pub async fn close(self) -> Result<(), Refused> {
         if Arc::strong_count(&self.used) > 1 {
             return Err(refusal::in_use());
         }
+        self.shared.closed.cancel();
         let conn = self.shared.held.lock().await.conn.take();
         if let Some(conn) = conn {
             if let Some(channels) = conn.channels.get() {
@@ -471,32 +517,7 @@ impl Collection {
     /// What stands under `what`, then every change of it and every message sent there from now
     /// on; who wrote what is kept says [`Kept::by`], as [`read`](Self::read) explains.
     pub async fn get(&self, what: Select) -> Result<Items, Refused> {
-        let ask = Ask::Get {
-            of: self.id.clone(),
-            what: what.clone(),
-        };
-        for _ in 0..2 {
-            let conn = self.shared.conn().await?;
-            if conn.core.link.sandboxed {
-                match conn.core.link.stream(&ask).await {
-                    Ok(far) => return Ok(Items::far(far, conn, self.id.clone())),
-                    Err(Fail::Ended { .. }) => continue,
-                    Err(Fail::Refused(e)) => return Err(e),
-                }
-            }
-            let live = self.live(&conn).await;
-            let items = match live {
-                Ok(live) => live.get(what.clone()).await,
-                Err(e) => Err(e),
-            };
-            match items {
-                Ok(items) => return Ok(Items::own(items, conn)),
-                // A new start for both, if the channels alone ended: the forwarder is gone.
-                Err(e) if has_ended(&e) => conn.core.link.end.cancel(),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(refusal::ended())
+        Items::open(Arc::clone(&self.shared), self.id.clone(), what).await
     }
 
     /// Send `bytes` to everyone who listens at `path` now; nothing is kept. Returns once it is

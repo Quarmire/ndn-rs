@@ -25,6 +25,7 @@ bytes        = { workspace = true, features = ["std"] }
 futures      = { workspace = true }
 getrandom    = { workspace = true }
 parking_lot  = { workspace = true }
+sha2         = { workspace = true }
 tokio        = { workspace = true, features = ["sync", "macros", "time", "rt", "io-util"] }
 tokio-util   = { workspace = true }
 tracing      = { workspace = true }

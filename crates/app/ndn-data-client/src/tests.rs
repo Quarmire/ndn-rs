@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
-use ndn_channel::{Core as _, Found, Message, Object, Parties, Standing};
+use ndn_channel::{Core as _, Found, Message, Notice as Told, Object, Parties, Standing};
 use ndn_object::VersionName;
 use ndn_packet::fields::FieldError;
 use ndn_packet::{Name, NameComponent};
@@ -17,8 +17,8 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::wire::{self, Ask, Hello, Item, Load, Mine, Push, Secret, Welcome};
 use crate::{
-    Alert, Board, Code, CodeEntry, CodeState, Connecting, Data, Got, KeepSyncing, Kept, LetGo,
-    Lost, Members, Mode, Notice, Offer, Options, RemoteCore, Role, Select, Session, Sharing,
+    Alert, Board, Cause, Code, CodeEntry, CodeState, Connecting, Data, Got, KeepSyncing, Kept,
+    LetGo, Lost, Members, Mode, Notice, Offer, Options, RemoteCore, Role, Select, Session, Sharing,
     Socket, Split, What,
 };
 
@@ -362,15 +362,16 @@ fn every_answer_to_an_app_reads_as_it_was_written() {
             message,
             load: Load::InParts(1 << 20),
         },
-        Item::Notice(Notice::Lagged { missed: 5 }),
-        Item::Notice(Notice::Retracted {
+        Item::Begun,
+        Item::Notice(Told::Lagged { missed: 5 }),
+        Item::Notice(Told::Retracted {
             device: device.clone(),
             channel: 1,
             from: 2,
             to: 3,
         }),
-        Item::Notice(Notice::SenderEnded { device, why: no(2) }),
-        Item::Notice(Notice::KeptEnded { why: no(3) }),
+        Item::Notice(Told::SenderEnded { device, why: no(2) }),
+        Item::Notice(Told::KeptEnded { why: no(3) }),
     ];
     for item in items {
         holds(&item, &item.encode(), Item::decode);
@@ -763,11 +764,227 @@ async fn a_stream_gives_a_long_value_in_its_place() {
         }
         let expected = [("/a", 3), ("/c", 3), ("/d", 1), ("/b", 3), ("/m", 200_000)];
         assert_eq!(got, expected.map(|(p, n)| (p.to_owned(), n)));
-        match items.next().await {
-            Some(Err(Notice::KeptEnded { why })) => ended::<()>(Err(why)),
+    };
+    tokio::join!(service, program);
+}
+
+fn stands_at(path: &str, i: u8, value: Option<&'static [u8]>) -> Item {
+    Item::Kept(Kept {
+        path: n(path),
+        value: value.map(Bytes::from_static),
+        version: Some(version(i)),
+        by: n("/bob"),
+        device: n("/bob/d"),
+        said_again_by: None,
+        heads: vec![version(i)],
+        omitted: 0,
+    })
+}
+
+/// A connection taken in, and the stream asked for over it.
+async fn streams(
+    connects: &mut tokio::sync::mpsc::UnboundedReceiver<DuplexStream>,
+    creates: bool,
+) -> (DuplexStream, u32) {
+    let mut c = connects.recv().await.unwrap();
+    greets(&mut c).await;
+    if creates {
+        let ask = next_of(&mut c).await.request;
+        answers(&mut c, ask, wire::encode_collections(&[policy()])).await;
+    }
+    let get = next_of(&mut c).await;
+    assert!(matches!(
+        Ask::decode(get.typ, &get.body),
+        Ok(Ask::Get { .. })
+    ));
+    answers(&mut c, get.request, Bytes::new()).await;
+    (c, get.request)
+}
+
+async fn answers(c: &mut DuplexStream, request: u32, octets: Bytes) {
+    let done = wire::record(wire::DONE, request, &Load::Whole(octets).encode());
+    c.write_all(&done).await.unwrap();
+}
+
+async fn refuses(c: &mut DuplexStream, request: u32, class: NextStep) {
+    let why = Refused {
+        reason: Reason::new(class, 9),
+        why: "so".into(),
+        retry_after_ms: None,
+    };
+    let no = wire::record(wire::REFUSED, request, &wire::encode_refused(&why));
+    c.write_all(&no).await.unwrap();
+}
+
+async fn gives(c: &mut DuplexStream, get: u32, item: &Item) {
+    let item = wire::record(wire::ITEM, get, &item.encode());
+    c.write_all(&item).await.unwrap();
+}
+
+/// The next request but for what says how much of a stream was taken.
+async fn asked(c: &mut DuplexStream) -> (u32, Ask) {
+    loop {
+        let r = next_of(c).await;
+        if r.typ != wire::MORE {
+            return (r.request, Ask::decode(r.typ, &r.body).unwrap());
+        }
+    }
+}
+
+/// cl18: of 10,000 paths one changed while the connection was away and one is gone: just these
+/// are given, and that something is gone only once that is known.
+#[tokio::test(start_paused = true)]
+async fn cl18_of_many_paths_only_what_changed_is_given_again() {
+    const MANY: usize = 10_000;
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let path = |i: usize| format!("/{i:05}");
+    let service = async move {
+        let (mut c, get) = streams(&mut connects, true).await;
+        for i in 0..MANY {
+            gives(&mut c, get, &stands_at(&path(i), 1, Some(b"v"))).await;
+        }
+        gives(&mut c, get, &Item::Begun).await;
+        drop(c);
+        let (mut c, get) = streams(&mut connects, false).await;
+        for i in (0..MANY).filter(|i| *i != 7) {
+            let v = if i == 5 { 2 } else { 1 };
+            gives(&mut c, get, &stands_at(&path(i), v, Some(b"v"))).await;
+        }
+        gives(&mut c, get, &Item::Begun).await;
+        for known in [false, true] {
+            let (request, ask) = asked(&mut c).await;
+            let Ask::Read { path: of, .. } = ask else {
+                panic!("{ask:?}")
+            };
+            assert_eq!(of, n(&path(7)));
+            match known {
+                false => refuses(&mut c, request, NextStep::RetryLater).await,
+                true => answers(&mut c, request, Bytes::new()).await,
+            }
+        }
+        c
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Prefix(Name::root())).await.unwrap();
+        for i in 0..MANY {
+            match items.next().await.unwrap() {
+                Ok(Got::Kept(k)) => assert_eq!(k.path, n(&path(i))),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(items.next().await, Some(Err(Notice::Gap)));
+        for (i, v) in [(5, Some(version(2))), (7, None)] {
+            match items.next().await.unwrap() {
+                Ok(Got::Kept(k)) => assert_eq!((k.path, k.version), (n(&path(i)), v)),
+                other => panic!("{other:?}"),
+            }
+        }
+        items
+    };
+    let (_c, mut items) = tokio::join!(service, program);
+    let more = tokio::time::timeout(Duration::from_secs(300), items.next()).await;
+    assert!(more.is_err(), "{more:?}");
+}
+
+/// Somebody may be in again whom the rules of one device call removed: who lets them go says by
+/// which rules they saw them in, whether the app asked before or not.
+#[tokio::test(start_paused = true)]
+async fn letting_go_looks_who_is_in_first() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let mut c: DuplexStream = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let own = PolicyId {
+            owner: n("/bob"),
+            ..policy()
+        };
+        let ask = next_of(&mut c).await.request;
+        answers(&mut c, ask, wire::encode_collections(&[own])).await;
+        for i in [1, 2] {
+            let (request, ask) = asked(&mut c).await;
+            assert!(matches!(ask, Ask::Members(_)), "{ask:?}");
+            let version = version(i).name().clone();
+            let members = Members {
+                owner: n("/bob"),
+                writers: vec![n("/bob"), n("/carol")],
+                readers: Vec::new(),
+                settled: true,
+                version: version.clone(),
+            };
+            answers(&mut c, request, wire::encode_members(&members)).await;
+            let (request, ask) = asked(&mut c).await;
+            assert!(matches!(ask, Ask::LetGo { seen, .. } if seen == Some(version)));
+            answers(&mut c, request, wire::encode_let_go(&LetGo::Done)).await;
+        }
+        c
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        for _ in 0..2 {
+            let gone = c.let_go(&n("/carol"), None).await;
+            assert_eq!(gone.unwrap(), LetGo::Done);
+        }
+    };
+    tokio::join!(service, program);
+}
+
+/// A value that can't be read is told once, holds nothing up, and is given when it can be.
+#[tokio::test(start_paused = true)]
+async fn a_value_that_cannot_be_read_is_told() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let (mut c, get) = streams(&mut connects, true).await;
+        gives(&mut c, get, &stands_at("/a", 1, None)).await;
+        gives(&mut c, get, &stands_at("/b", 2, Some(b"b"))).await;
+        gives(&mut c, get, &Item::Begun).await;
+        for others in [false, true] {
+            let (request, ask) = asked(&mut c).await;
+            assert!(matches!(ask, Ask::Value { fetch, .. } if fetch == others));
+            refuses(&mut c, request, NextStep::FixRequest).await;
+        }
+        let (_, get_again) = {
+            drop(c);
+            let (mut c, get) = streams(&mut connects, false).await;
+            gives(&mut c, get, &stands_at("/a", 1, None)).await;
+            gives(&mut c, get, &stands_at("/b", 2, Some(b"b"))).await;
+            gives(&mut c, get, &Item::Begun).await;
+            let (request, ask) = asked(&mut c).await;
+            assert!(matches!(ask, Ask::Value { fetch: true, .. }));
+            answers(&mut c, request, Bytes::from_static(b"a")).await;
+            (get, c)
+        };
+        get_again
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Prefix(Name::root())).await.unwrap();
+        match items.next().await.unwrap() {
+            Err(Notice::Unreadable {
+                path,
+                version: v,
+                why,
+            }) => {
+                assert_eq!((path, v), (n("/a"), version(1)));
+                assert_eq!(why.reason.next(), NextStep::FixRequest);
+            }
             other => panic!("{other:?}"),
         }
-        assert!(items.next().await.is_none());
+        let kept = |got| match got {
+            Some(Ok(Got::Kept(k))) => (k.path.to_string(), k.value.unwrap()),
+            other => panic!("{other:?}"),
+        };
+        let b = kept(items.next().await);
+        assert_eq!((&*b.0, &b.1[..]), ("/b", &b"b"[..]));
+        assert_eq!(items.next().await, Some(Err(Notice::Gap)));
+        let a = kept(items.next().await);
+        assert_eq!((&*a.0, &a.1[..]), ("/a", &b"a"[..]));
     };
     tokio::join!(service, program);
 }
@@ -795,7 +1012,7 @@ async fn a_message_may_break_off() {
         };
         let load = Load::InParts(300_000);
         let begins = Item::Live { message, load }.encode();
-        let ends = Item::Notice(Notice::KeptEnded { why: no(1) }).encode();
+        let ends = Item::Notice(Told::KeptEnded { why: no(1) }).encode();
         for (typ, body) in [
             (wire::ITEM, begins),
             (wire::PART, Bytes::from(vec![1; 1_000])),
@@ -810,7 +1027,10 @@ async fn a_message_may_break_off() {
         let data = Data::open(session, Options::default()).await.unwrap();
         let c = data.create(Sharing::Shared).await.unwrap();
         let mut items = c.get(Select::Path(n("/m"))).await.unwrap();
-        let last = Notice::KeptEnded { why: no(1) };
+        let last = Notice::KeptEnded {
+            cause: Cause::NotAllowed,
+            why: no(1),
+        };
         assert_eq!(items.next().await, Some(Err(last)));
         assert!(items.next().await.is_none());
     };
@@ -844,7 +1064,10 @@ async fn why_it_is_closed_is_said() {
         let data = Data::open(session, Options::default()).await.unwrap();
         let c = data.create(Sharing::Shared).await.unwrap();
         let mut items = c.get(Select::Path(n("/m"))).await.unwrap();
-        let last = Notice::KeptEnded { why: no(7) };
+        let last = Notice::KeptEnded {
+            cause: Cause::NotAllowed,
+            why: no(7),
+        };
         assert_eq!(items.next().await, Some(Err(last)));
         assert!(data.collections().await.unwrap().is_empty());
     };

@@ -1,5 +1,6 @@
 //! What a program and the one that keeps the collections say to each other of them.
 
+use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 
@@ -126,6 +127,71 @@ impl Alert {
     #[doc(hidden)]
     pub fn new(what: What, why: String) -> Alert {
         Alert { what, why }
+    }
+}
+
+/// What a stream says about what it gives: see [`Items`](crate::Items).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Notice {
+    /// This many messages were not given.
+    Lagged { missed: u64 },
+    /// The connection was made anew: messages sent meanwhile were not given, and nobody can say
+    /// whether there were any. What is kept and changed meanwhile comes next.
+    Gap,
+    /// The value that stands at `path` can't be read, and why. It is tried again now and then,
+    /// and given if it can be.
+    Unreadable {
+        path: Name,
+        version: VersionName,
+        why: Refused,
+    },
+    /// The messages `from` to `to` of this channel were given and are **not proven** to be the
+    /// device's: they are not to be shown as its.
+    Retracted {
+        device: Name,
+        channel: u64,
+        from: u64,
+        to: u64,
+    },
+    /// Nothing more comes of a channel of this device, until it sends again.
+    SenderEnded { device: Name, why: Refused },
+    /// Nothing more comes, for good.
+    KeptEnded { cause: Cause, why: Refused },
+}
+
+/// Why a stream ended for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Cause {
+    /// This person may read here no longer, or this app.
+    NotAllowed,
+    /// The collection isn't kept on this device any more.
+    Gone,
+    /// This program closed its [`Data`](crate::Data).
+    Closed,
+}
+
+impl From<ndn_channel::Notice> for Notice {
+    fn from(notice: ndn_channel::Notice) -> Notice {
+        use ndn_channel::Notice as Of;
+        match notice {
+            Of::Lagged { missed } => Notice::Lagged { missed },
+            Of::Retracted {
+                device,
+                channel,
+                from,
+                to,
+            } => Notice::Retracted {
+                device,
+                channel,
+                from,
+                to,
+            },
+            Of::SenderEnded { device, why } => Notice::SenderEnded { device, why },
+            // The end is told by the stream itself, and no other kind is known.
+            _ => Notice::Gap,
+        }
     }
 }
 

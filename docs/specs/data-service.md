@@ -414,7 +414,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 | 34 | keep syncing | what is chosen: what holds |
 | 48 | emit | path, mode, message; only of an app in a sandbox |
 | 49 | get | a path, or everything below it: a stream of 68; only of an app in a sandbox |
-| 68 | item | what stands at a path, a message, or a notice of ndn-channel.md |
+| 68 | item | what stands at a path, a message, a notice of ndn-channel.md, or that all that was kept at the beginning was given |
 | 69 | ended | the app may use the collection no more, and why |
 | 70 | needs | a person has to settle who is in it (H9); to who may do that |
 | 72 | alert | §5 |
@@ -431,14 +431,14 @@ opened when the first asks, one sender for all of them.
   of them at most and within the app's room, half of which stays for what it asks for; then the
   oldest go, and `Lagged` says how many, in every mode. What is kept waits as the set of paths
   that changed. The app says how much it took (7), and 256 KiB go ahead of that.
-- A kept value over 64 KiB, or one there is no room for, comes as its version alone, and the
-  library asks for it (26) when its turn comes.
+- A kept value over 64 KiB, one there is no room for, and one that isn't here or can't be read
+  comes as its version alone, and the library asks for it (26) when its turn comes: first whether
+  it is here, then of the others, again after 2 s and up to 60 s.
 - *Sending.* One message at a time for each collection and mode, the apps in turn, and 1 MiB of one
   app waits at most: its next one is not answered before there is room.
 - 64 streams in a session (`RetryLater` 194).
-- When the service ends the messages sent until the app calls `get` again are lost, and nobody can
-  tell how many. A session closed for what the app did or didn't do ends its streams with
-  `RetryLater` 134 and why; the next call opens another one.
+- A session closed for what the app did or didn't do ends its streams with `RetryLater` 134 and
+  why; the library opens another one.
 
 **When a side ends.** The library connects again by itself, once for all who wait.
 
@@ -447,15 +447,31 @@ opened when the first asks, one sender for all of them.
 | put, remove | once more with the same 16 octets (P6), within 60 s, if all of it may have been heard; else as if for the first time. Not known then: `RetryLater` 196 |
 | invite | `RetryLater` 195 if it may have been heard: the code can't be shown, and stands in codes |
 | emit | `RetryLater` 134 if it may have been heard |
-| streams | give what they had, then `KeptEnded` 134: the app calls `get` again |
+| streams | give what they had, and go on over the next connection, as below |
 | everything else | once more |
+
+**A stream goes on** (`Items`, for every kind of program) over as many connections as it takes. It
+is asked for again at once, then after 2 s, up to 60 s, for ever.
+
+- With each new connection comes `Notice::Gap`: messages sent meanwhile are lost, and nobody can
+  tell whether there were any.
+- For each path something was given at the library keeps the path and 16 octets of the SHA-256 of
+  what stood there: version, whose, by which device, who said it again, the heads. What stands as
+  it did isn't given again. A path the new beginning doesn't name is asked for (25), and told as
+  gone only when nothing stands there: it may not be known for the moment.
+- A value refused with anything but `RetryLater` is told once, `Notice::Unreadable`, with path,
+  version and why; it is asked for every 60 s and given if it comes.
+- It ends with `Notice::KeptEnded` and its `cause`: `NotAllowed` for `FixLocal` 199 and any
+  `AskOwner`, `Gone` for `FixRequest` 200, `Closed` once the program closed its `Data`
+  (`FixRequest` 207).
 
 **Whose a value is** (`Kept::by`): [policy.md](policy.md) §7b. The library's documentation says
 to apps what they can and can't build on it.
 
 ## 8. Ending
 
-- **T3** `Service::run` takes in who connects to a socket. On a computer with a battery it ends 60 s
+- **T3** `Service::run` takes in who connects to a socket, which is bound once the service is open:
+  the agent's pass is good for a short while only. On a computer with a battery it ends 60 s
   after the last program left (`Ended::NoApps`), unless the person chose that it stays; without
   one it stays. What they chose is kept (`syncing`).
 - **T4** When the agent ends (its events end), the service ends in order: `Ended::AgentGone`.
@@ -495,6 +511,7 @@ to apps what they can and can't build on it.
 | `FixRequest` 204 | a value of no octets saved; remove it instead |
 | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
 | `FixRequest` 206 | no such code for this collection |
+| `FixRequest` 207 | the program closed its session, and its streams end |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store; make room |
@@ -553,9 +570,10 @@ to apps what they can and can't build on it.
 | `rc6` | what nobody uses is closed |
 | `cl9`, `cl10`, `cl11` | octets that mean nothing; passes; long values beside small ones and beside a stream |
 | `cl12` | the service killed at each record of each request |
+| `cl18` | a stream goes on after the end of the service, in each part of it |
 | `the_library_does_all_of_it…`, `two_people_share…` | the library, for each kind of program |
 | `on_a_battery…` | T3 |
 
 In `ndn-data-client/src/tests.rs`: every record, cut and changed; `cl17` for each call against a
 silent service; a request given up; a write asked for again; a stream's long values, and a message
-that breaks off.
+that breaks off; `cl18` for 10,000 paths; a value that can't be read; letting go.

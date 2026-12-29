@@ -17,6 +17,7 @@ use ndn_signer::PacketSigner;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
+use crate::leaves::LeavesOut;
 use crate::link::{Board, Link};
 use crate::refusal;
 use crate::tied::Tied;
@@ -68,7 +69,8 @@ impl RemoteCore {
     }
 
     /// Channels over `conn`, a connection of their own to this device's forwarder, that sign with
-    /// `signer`, this device's key. They end when this does.
+    /// `signer`, this device's key. They end when this does. What of the kept half can't be read
+    /// at once is left out ([`is_left_out`](crate::is_left_out)).
     pub async fn channels(
         self: &Arc<Self>,
         signer: Arc<dyn PacketSigner>,
@@ -80,8 +82,11 @@ impl RemoteCore {
             conn,
             end: self.link.end.clone(),
         };
-        let core = Arc::clone(self) as Arc<dyn Core>;
-        Channels::open(core, signer, Arc::new(conn), device, clock).await
+        let core = LeavesOut {
+            core: Arc::clone(self) as Arc<dyn Core>,
+            long: Box::new(|_| false),
+        };
+        Channels::open(Arc::new(core), signer, Arc::new(conn), device, clock).await
     }
 
     /// Returns once this has ended.

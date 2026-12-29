@@ -1,6 +1,7 @@
 //! The client library over a real service, for programs with the person's login and for apps in
 //! sandboxes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,8 +10,8 @@ use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use ndn_data_client::wire::{self, Ask, Load, Secret};
 use ndn_data_client::{
-    Collection, Connecting, Data, Got, Items, LetGo, LiveParts, Mode, News, Notice, Offer, Options,
-    Role, Select, Session, Sharing, Socket,
+    Cause, Collection, Connecting, Data, Got, Items, LetGo, LiveParts, Mode, News, Notice, Offer,
+    Options, Role, Select, Session, Sharing, Socket,
 };
 use ndn_object::VersionName;
 use ndn_packet::Name;
@@ -367,7 +368,10 @@ async fn two_people_share_a_collection_and_one_is_let_go() {
     let ends = async {
         loop {
             match b.next().await {
-                Some(Err(Notice::KeptEnded { why })) => return why,
+                Some(Err(Notice::KeptEnded {
+                    cause: Cause::NotAllowed,
+                    why,
+                })) => return why,
                 Some(_) => {}
                 None => panic!("it doesn't say why"),
             }
@@ -789,7 +793,7 @@ async fn cl6_a_right_that_ends_ends_what_runs() {
         last = next(&mut items).await;
     }
     assert!(
-        matches!(&last, Err(Notice::KeptEnded { why }) if mine(why)),
+        matches!(&last, Err(Notice::KeptEnded { cause: Cause::NotAllowed, why }) if mine(why)),
         "{last:?}"
     );
     assert!(items.next().await.is_none());
@@ -1295,6 +1299,175 @@ async fn cl8_a_session_has_so_many_streams() {
     }
 }
 
+/// What a stream said, as an app that keeps a copy takes it in.
+struct Follows {
+    items: Items,
+    /// What stands at each path, by what the stream said.
+    kept: BTreeMap<String, Bytes>,
+    /// Everything of what is kept that it gave.
+    given: Vec<(String, Option<VersionName>)>,
+    messages: Vec<Bytes>,
+    gaps: usize,
+}
+
+impl Follows {
+    async fn new(c: &Collection) -> Follows {
+        Follows {
+            items: c.get(Select::Prefix(Name::root())).await.unwrap(),
+            kept: BTreeMap::new(),
+            given: Vec::new(),
+            messages: Vec::new(),
+            gaps: 0,
+        }
+    }
+
+    async fn takes_one(&mut self) {
+        match next(&mut self.items).await {
+            Ok(Got::Kept(k)) => {
+                let path = k.path.to_string();
+                self.given.push((path.clone(), k.version));
+                match k.value.filter(|v| !v.is_empty()) {
+                    Some(value) => self.kept.insert(path, value),
+                    None => self.kept.remove(&path),
+                };
+            }
+            Ok(Got::Live(m)) => self.messages.push(m.bytes),
+            Err(Notice::Gap) => self.gaps += 1,
+            // What the service sent last isn't proven when it is killed.
+            Err(Notice::SenderEnded { .. } | Notice::Retracted { .. } | Notice::Lagged { .. }) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// It said that there were so many gaps, and what stands, each version once.
+    async fn agrees(&mut self, gaps: usize, stands: &BTreeMap<String, Bytes>) {
+        let comes = async {
+            while self.gaps < gaps || self.kept != *stands {
+                self.takes_one().await;
+            }
+        };
+        let comes = tokio::time::timeout(Duration::from_secs(120), comes).await;
+        assert!(comes.is_ok(), "{gaps} gaps: {:?}", self.kept.keys());
+        // And nothing more.
+        let more = async {
+            loop {
+                self.takes_one().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), more).await;
+        assert_eq!((self.gaps, &self.kept), (gaps, stands));
+        let once: BTreeSet<_> = self.given.iter().map(|g| format!("{g:?}")).collect();
+        assert_eq!(once.len(), self.given.len(), "{:?}", self.given);
+    }
+}
+
+/// A stream goes on over the end of the service, wherever it is by then: what is kept is given
+/// once, also what changed meanwhile, and that messages may be lost is said. It ends when the
+/// program closes its session.
+#[tokio::test(start_paused = true)]
+async fn cl18_a_stream_goes_on_when_the_service_is_started_again() {
+    for sandbox in [false, true] {
+        let w = World::new().await;
+        let mut kept = w.kept("alice", "admin/laptop", EVERYBODY).await;
+        kept.after_kill = true;
+        let host = Host::new(kept.open().await.unwrap());
+        let own = program(&host).await;
+        let c = own.create(Sharing::Public).await.unwrap();
+        let mut stands = BTreeMap::new();
+        let put = async |stands: &mut BTreeMap<String, Bytes>, path: &str, value: Bytes| {
+            match value.is_empty() {
+                true => c.remove(&n(path)).await.unwrap(),
+                false => drop(c.put(&n(path), value.clone()).await.unwrap()),
+            }
+            stands.insert(path.to_owned(), value);
+            stands.retain(|_, v| !v.is_empty());
+        };
+        for path in ["/a", "/b", "/c", "/d"] {
+            put(&mut stands, path, text("one")).await;
+        }
+        let data = match sandbox {
+            true => {
+                allow(&host, "org.one", Some(Right::Write), c.name()).await;
+                sandboxed(&host, "org.one").await
+            }
+            false => program(&host).await,
+        };
+        let theirs = data.open_collection(c.name()).await.unwrap();
+
+        // While what was kept is given.
+        let mut follows = Follows::new(&theirs).await;
+        follows.takes_one().await;
+        host.dies().await;
+        put(&mut stands, "/a", text("two")).await;
+        put(&mut stands, "/b", Bytes::new()).await;
+        put(&mut stands, "/e", text("new")).await;
+        follows.agrees(1, &stands).await;
+
+        // Once all of it was given, and twice in a row.
+        host.dies().await;
+        put(&mut stands, "/c", text("two")).await;
+        while follows.gaps < 2 {
+            follows.takes_one().await;
+        }
+        host.dies().await;
+        put(&mut stands, "/d", Bytes::new()).await;
+        follows.agrees(3, &stands).await;
+
+        // While messages come.
+        let hears = async |follows: &mut Follows, what: &str| {
+            // Again and again: the two may not have found each other yet.
+            let says = async {
+                loop {
+                    c.emit(&n("/m"), text(what), Mode::Reliable).await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
+            let hears = async {
+                while !follows.messages.contains(&text(what)) {
+                    follows.takes_one().await;
+                }
+            };
+            tokio::select! {
+                () = says => {}
+                () = hears => {}
+            }
+        };
+        hears(&mut follows, "before").await;
+        host.dies().await;
+        follows.agrees(4, &stands).await;
+        hears(&mut follows, "after").await;
+
+        // While a long value comes.
+        put(&mut stands, "/long", vec![7; 3 * MIB].into()).await;
+        let some = async {
+            loop {
+                follows.takes_one().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(1), some).await;
+        host.dies().await;
+        follows.agrees(5, &stands).await;
+
+        drop(theirs);
+        data.close().await.unwrap();
+        let mut last = next(&mut follows.items).await;
+        while last.is_ok() {
+            last = next(&mut follows.items).await;
+        }
+        assert!(
+            matches!(
+                &last,
+                Err(Notice::KeptEnded {
+                    cause: Cause::Closed,
+                    ..
+                })
+            ),
+            "{last:?}"
+        );
+        assert!(follows.items.next().await.is_none());
+    }
+}
+
 /// cl10: a pass of one app gives another process, or the same a second time, nothing, and
 /// whoever it is gets its own rights.
 #[tokio::test(start_paused = true)]
@@ -1475,11 +1648,7 @@ async fn cl12_a_service_killed_at_any_record_does_each_thing_once() {
                                 assert_eq!(k.value.unwrap(), "one");
                                 break;
                             }
-                            Err(Notice::KeptEnded { why }) => {
-                                assert!(is(&why, NextStep::RetryLater, 134), "{why}");
-                                assert!(items.next().await.is_none());
-                                items = c.get(Select::Path(n("/a"))).await.unwrap();
-                            }
+                            Err(Notice::Gap) => {}
                             other => panic!("{other:?}"),
                         }
                     }
@@ -1574,7 +1743,7 @@ async fn on_a_battery_it_ends_when_nobody_uses_it() {
         let host = Host::new(kept.open().await.unwrap());
         let dev = host.dev();
         let stop = CancellationToken::new();
-        let serves = dev.service.serve_apps(listener, grace, stop.clone());
+        let serves = dev.service.run(listener, stop.clone());
         let uses = async {
             let data = program(&host).await;
             tokio::time::sleep(grace * 5).await;

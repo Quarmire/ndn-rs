@@ -345,6 +345,18 @@ pub fn decode_more(b: &Bytes) -> Result<u64, FieldError> {
     read(b, |f| f.number(NUMBER))
 }
 
+/// What stands where `k` is, but for its value.
+pub(crate) fn standing_of(k: &Kept) -> Option<Standing> {
+    Some(Standing {
+        version: k.version.clone()?,
+        by: k.by.clone(),
+        device: k.device.clone(),
+        said_again_by: k.said_again_by.clone(),
+        heads: k.heads.clone(),
+        omitted: k.omitted,
+    })
+}
+
 /// What a stream gives next: the body of an [`ITEM`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -356,6 +368,8 @@ pub enum Item {
         load: Load,
     },
     Notice(Notice),
+    /// What was kept at the beginning was all given: from now on come changes and messages.
+    Begun,
 }
 
 impl From<Got> for Item {
@@ -379,15 +393,7 @@ impl Item {
                 write_small(w, KIND, 1);
                 write_name(w, PATH, &k.path);
                 write_flag(w, FLAG, k.version.is_none());
-                let Some(version) = &k.version else { return };
-                let stands = Standing {
-                    version: version.clone(),
-                    by: k.by.clone(),
-                    device: k.device.clone(),
-                    said_again_by: k.said_again_by.clone(),
-                    heads: k.heads.clone(),
-                    omitted: k.omitted,
-                };
+                let Some(stands) = standing_of(k) else { return };
                 write_standing(w, &stands);
                 if let Some(value) = &k.value {
                     w.write_tlv(OCTETS, value);
@@ -427,6 +433,7 @@ impl Item {
                 write_small(w, KIND, 6);
                 write_refused(w, why);
             }
+            Item::Begun => write_small(w, KIND, 7),
             // Of a newer kind than this wire has.
             Item::Notice(_) => {
                 write_small(w, KIND, 3);
@@ -483,6 +490,7 @@ impl Item {
                     why: why(f)?,
                 }),
                 [6] => Item::Notice(Notice::KeptEnded { why: why(f)? }),
+                [7] => Item::Begun,
                 [n] => return Err(shape(format_args!("an item of the kind {n}"))),
             })
         })

@@ -24,6 +24,7 @@ pub const NOT_ALLOWED: Reason = Reason::new(NextStep::FixLocal, 199);
 
 mod data;
 mod items;
+mod leaves;
 mod link;
 mod queue;
 #[doc(hidden)]
@@ -39,12 +40,16 @@ pub mod wire;
 pub use data::{Collection, Connecting, Data, LiveParts, NewsStream, Options, Session, Socket};
 pub use items::Items;
 #[doc(hidden)]
+pub use leaves::{LeavesOut, is_left_out};
+#[doc(hidden)]
 pub use link::Board;
-pub use ndn_channel::{Got, Kept, Message, Mode, Notice, Select};
+pub use ndn_channel::{Got, Kept, Message, Mode, Select};
 pub use ndn_join::{Code, CodeEntry, CodeState, Offer, Role};
 pub use ndn_object::VALUE_MAX;
 #[doc(hidden)]
 pub use queue::Queue;
 #[doc(hidden)]
 pub use remote::RemoteCore;
-pub use types::{Alert, KeepSyncing, LetGo, Lost, Members, News, Sharing, Split, What};
+pub use types::{
+    Alert, Cause, KeepSyncing, LetGo, Lost, Members, News, Notice, Sharing, Split, What,
+};

@@ -873,7 +873,7 @@ impl Kept {
             },
             room: self.room,
             app_room: self.app_room,
-            on_battery: self.on_battery,
+            leaves_after: self.on_battery.then_some(Duration::from_secs(60)),
             crowd: self.crowd,
         };
         Ok(Dev {

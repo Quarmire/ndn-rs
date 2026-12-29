@@ -114,6 +114,8 @@ struct Flow {
     kept: Option<(Item, Option<Room>)>,
     /// What was kept at the beginning was given: messages come too.
     begun: bool,
+    /// The program was told so.
+    says_so: bool,
     /// It is the turn of what is live.
     turn: bool,
     /// The octets of the message being sent.
@@ -236,6 +238,11 @@ impl Flow {
             }
             self.parts = Some((left, room));
             return Some((record, None, false));
+        }
+        if self.begun && !std::mem::replace(&mut self.says_so, true) {
+            let body = Item::Begun.encode();
+            self.ahead += body.len() as u64;
+            return Some((wire::record(wire::ITEM, request, &body), None, false));
         }
         self.turn = !self.turn;
         let next = match (self.begun || self.last.is_some(), self.turn) {
@@ -439,6 +446,7 @@ impl Out {
             missed: 0,
             kept: None,
             begun: false,
+            says_so: false,
             turn: false,
             parts: None,
             ahead: 0,
@@ -672,7 +680,7 @@ mod tests {
                 (wire::ITEM, Ok(Item::Notice(Notice::Lagged { missed }))) => {
                     all.push(-(missed as i64));
                 }
-                (wire::PART, _) => {}
+                (wire::PART, _) | (wire::ITEM, Ok(Item::Begun)) => {}
                 other => panic!("{other:?}"),
             }
         }
