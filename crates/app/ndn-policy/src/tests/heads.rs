@@ -1,4 +1,4 @@
-//! ph1–ph7: the heads of an object under a policy (H1–H5).
+//! ph1–ph9: the heads of an object under a policy (H1–H5).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
@@ -447,6 +447,66 @@ async fn ph7_missing_parents_are_bounded_per_writer() {
         .count();
     assert_eq!(from_bob, 8, "at most 8 per writer");
     assert!(h.missing_parents.len() <= 64);
+}
+
+/// H1: what Bob wrote under rules that a since-revoked key signed stands, and wins over what he
+/// wrote it on: on a device that had those rules' body, on one that joins later and keeps only
+/// their tombstone, and on one that keeps no more of them than the name. What Mallory wrote
+/// under them, whom only they let in, stands nowhere.
+#[tokio::test]
+async fn ph9_what_was_written_under_a_revoked_keys_rules_stands() {
+    let w = ph().await;
+    let laptop = Pen::new(&w.pp.k1);
+    let folder = oid(&n("/o"), "photos");
+    let more = body(&[&w.pp.alice, &w.pp.bob, &w.pp.carol, &w.pp.mallory]);
+    let (theirs, rules) = laptop.pol(&folder, vec![w.pv.clone()], &more).await;
+    let (bob, mallory) = (Pen::new(&w.pp.bob), Pen::new(&w.pp.mallory));
+    let (b1, b1w) = bob.data(&w.pv, &w.o, b"b1").await;
+    let over = vec![b1.clone()];
+    let (b2, b2w) = bob
+        .put(&theirs, &w.o, KIND_DATA_MIN, over.clone(), 1, b"b2")
+        .await;
+    let (m, mw) = mallory
+        .put(&theirs, &w.o, KIND_DATA_MIN, over, 1, b"m")
+        .await;
+    let data = [b1w, b2w, mw];
+    let revoked = || revoking(&w.pp.o_root, 2, &w.pp.k1, &[]);
+
+    let held = w.device().await;
+    held.take(std::slice::from_ref(&rules)).await;
+    held.take(&data).await;
+    assert_eq!(w.heads(&held).await.all.len(), 2, "Bob's and Mallory's");
+    held.adopt(revoked());
+    held.policy.refresh().await.unwrap();
+
+    let late = w.device().await;
+    late.adopt(revoked());
+    late.take(std::slice::from_ref(&rules)).await;
+    late.take(&data).await;
+
+    let full = w.device().await;
+    full.policy.set_caps(Caps {
+        tombs_per_key: 2,
+        verified_per_key: 4,
+        ..Caps::DEFAULT
+    });
+    full.adopt(revoked());
+    for i in 0..2 {
+        let other = oid(&n("/o"), &format!("t{i}"));
+        let (_, wire) = laptop.pol(&other, vec![], &body(&[])).await;
+        full.take(&[wire]).await;
+    }
+    full.take(std::slice::from_ref(&rules)).await;
+    full.take(&data).await;
+    assert!(!full.policy.st().vers.contains_key(theirs.name()));
+
+    for d in [&held, &late, &full] {
+        assert!(matches!(d.judge(&b2).await, Verdict::Valid));
+        let h = w.heads(d).await;
+        assert_eq!(h.winner, Some(b2.clone()));
+        assert_eq!(h.all, [b2.clone()]);
+        refused(&d.judge(&m).await, ndn_refusal::NextStep::AskOwner, 37);
+    }
 }
 
 /// M2 (§4.5, H5): a shown head is withdrawn at the next `refresh` when authority moves (the
