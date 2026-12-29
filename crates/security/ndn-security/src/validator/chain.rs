@@ -970,20 +970,20 @@ impl Validator {
                     Some(c) => (c, Source::Uncached, Sig::Verified),
                     None => match self.resolve_uncached(&current_key_name, fetch).await {
                         Some((c, source)) => (c, source, Sig::Unchecked),
+                        // A cache-only walk reports it missing, for its caller to fetch.
+                        None if !fetch => fail!(WalkOutcome::Pending(current_key_name)),
                         // Only now it is known that none is to be had.
-                        None if fetch && let Some(c) = refused().await => {
-                            (c, Source::Uncached, Sig::Verified)
-                        }
-                        // Nothing can fetch the certificate that might authorize the
-                        // packet: it is refused as before, not left pending forever.
-                        // (A cache-only walk reports it missing, for its caller to fetch.)
-                        None if fetch
-                            && matches!(pending, Some(Hop::Packet(_)))
-                            && self.cert_fetcher.get().is_none() =>
-                        {
-                            fail!(WalkOutcome::Invalid(TrustError::SchemaMismatch));
-                        }
-                        None => fail!(WalkOutcome::Pending(current_key_name)),
+                        None => match refused().await {
+                            Some(c) => (c, Source::Uncached, Sig::Verified),
+                            // Nothing can fetch the certificate that might authorize the
+                            // packet: it is refused as before, not left pending forever.
+                            None if matches!(pending, Some(Hop::Packet(_)))
+                                && self.cert_fetcher.get().is_none() =>
+                            {
+                                fail!(WalkOutcome::Invalid(TrustError::SchemaMismatch));
+                            }
+                            None => fail!(WalkOutcome::Pending(current_key_name)),
+                        },
                     },
                 },
             };
