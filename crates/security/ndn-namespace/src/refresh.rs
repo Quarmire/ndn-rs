@@ -30,6 +30,7 @@
 //! namespace's sync group ([`crate::sync::ContextSync::verified`]) is
 //! reported as [`RefreshState::Behind`], not current.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ use ndn_cert::report::{
 use ndn_engine::ForwarderEngine;
 use ndn_packet::Name;
 use ndn_security::SignedTrustContext;
+use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -577,8 +579,10 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
 /// `tasks` (cancel, then close and await `tasks`: the task has ended). The
 /// first check runs as soon as the routes of the namespaces this device
 /// fetches have their faces ([`faces_up`]), so a device that starts, or comes
-/// back after being off, catches up at once rather than a period later. A
-/// check in flight at the cancel completes (each fetch is bounded by its
+/// back after being off, catches up at once rather than a period later. One
+/// namespace is checked between them once its route has a face it hadn't: whom
+/// that reaches may hold what nobody before did, as a relay the versions of a
+/// recovery. Not twice within [`ROUTE_PAUSE`]. A check in flight at the cancel completes (each fetch is bounded by its
 /// Interest lifetime) and no new one starts: an adoption is never cut short.
 pub fn spawn_periodic(
     p: Arc<Participant>,
@@ -587,6 +591,8 @@ pub fn spawn_periodic(
     tasks: &TaskTracker,
 ) {
     tasks.spawn(async move {
+        let mut changes = p.engine().fib().changes();
+        let mut routes = Routes::default();
         let fetched = fetched_namespaces(&p);
         tokio::select! {
             biased;
@@ -600,13 +606,81 @@ pub fn spawn_periodic(
             {
                 tracing::warn!(target: "security", error = %e.reason, "trust-context refresh failed");
             }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(period) => {}
+            let next = tokio::time::Instant::now() + period;
+            loop {
+                routes.look(&p);
+                let due = routes.due().filter(|at| *at < next);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep_until(due.unwrap_or(next)) => {}
+                    Ok(()) = changes.changed() => continue,
+                }
+                if due.is_none() {
+                    break;
+                }
+                for namespace in routes.take_due() {
+                    // One forgotten meanwhile isn't held any more.
+                    let _ = refresh_contexts(&p, Some(namespace)).await;
+                }
             }
         }
     });
+}
+
+/// How long after a check for a new face the next such check of the same
+/// namespace waits: whoever dials again and again brings a face each time.
+const ROUTE_PAUSE: Duration = Duration::from_secs(15);
+
+/// The faces each fetched namespace is routed over, as last seen, and which
+/// namespaces got one since.
+#[derive(Default)]
+struct Routes {
+    seen: HashMap<Name, HashSet<FaceId>>,
+    /// To check, and when.
+    waiting: HashMap<Name, tokio::time::Instant>,
+    checked: HashMap<Name, tokio::time::Instant>,
+}
+
+impl Routes {
+    /// Take what the FIB has now. A namespace seen for the first time was just
+    /// checked, or adopted.
+    fn look(&mut self, p: &Participant) {
+        let fetched = fetched_namespaces(p);
+        self.seen.retain(|ns, _| fetched.contains(ns));
+        self.checked.retain(|ns, _| fetched.contains(ns));
+        for ns in fetched {
+            let entry = p.engine().fib().lpm(&ns);
+            let faces: HashSet<FaceId> = (entry.iter())
+                .flat_map(|e| &e.nexthops)
+                .filter(|hop| hop.cost < crate::publish::HELD_ROUTE_COST)
+                .map(|hop| hop.face_id)
+                .collect();
+            let had = self.seen.insert(ns.clone(), faces.clone());
+            if had.is_some_and(|had| !faces.is_subset(&had)) && !self.waiting.contains_key(&ns) {
+                let now = tokio::time::Instant::now();
+                let at = self.checked.get(&ns).map_or(now, |at| *at + ROUTE_PAUSE);
+                self.waiting.insert(ns, at.max(now));
+            }
+        }
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.waiting.values().min().copied()
+    }
+
+    fn take_due(&mut self) -> Vec<Name> {
+        let now = tokio::time::Instant::now();
+        let due: Vec<Name> = (self.waiting.iter())
+            .filter(|(_, at)| **at <= now)
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        for ns in &due {
+            self.waiting.remove(ns);
+            self.checked.insert(ns.clone(), now);
+        }
+        due
+    }
 }
 
 #[cfg(test)]
@@ -870,7 +944,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let _serving = publisher.spawn(
+        let serving = publisher.spawn(
             &engine,
             tokio_util::sync::CancellationToken::new(),
             &tokio_util::task::TaskTracker::new(),
@@ -917,6 +991,24 @@ mod tests {
         })
         .await;
         assert!(adopted.is_ok(), "no check once the face was up");
+
+        // Another way to the namespace comes: it is asked over it now, not an hour later.
+        let revoked: [Name; 1] = ["/home/bob/member/phone/KEY/1".parse().unwrap()];
+        let v3 = ndn_cert::bump_context_revoking(root.as_ref(), &v2.data, &revoked, &[], None);
+        let v3 = v3.await.unwrap().unwrap();
+        serving.publish(&v3.context, &v3.data);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(admin.keyring().version_of(&ns), Some(2));
+        let (face, _another) = InProcFace::new(engine.faces().alloc_id(), 16);
+        let another = ndn_transport::Transport::id(&face);
+        engine.add_face(face, cancel.child_token());
+        engine.fib().add_nexthop(&ns, another, 20);
+        let adopted = tokio::time::timeout(Duration::from_secs(3), async {
+            while admin.keyring().version_of(&ns) != Some(3) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(adopted.await.is_ok(), "no check once there was another way");
         cancel.cancel();
         shutdown.shutdown().await;
     }

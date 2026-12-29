@@ -2763,6 +2763,13 @@ seconds; the default is **300**, and `0` means never. The first check runs
 as soon as every fetched namespace's FIB route has a nexthop face, or after
 `min(period, 30 s)`.
 
+**A new way (`spawn_periodic`).** Once the FIB route of a fetched namespace
+has a nexthop face it did not have, that namespace is checked at once, but not
+twice within `ROUTE_PAUSE` (15 s) for that reason: who dials again and again
+brings a new face each time. Whom the face reaches may hold what nobody
+reachable did before. So a device behind a relay that itself just learned of a
+recovery does not wait for the next period.
+
 **Background tasks (ndn-namespace).** Every task the library runs for a
 holder runs on the holder's `TaskTracker`, the last argument of each call
 that starts one: `refresh::spawn_periodic(p, period, cancel, &tasks)`,
