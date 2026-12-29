@@ -930,31 +930,21 @@ impl Pit {
         out
     }
 
-    /// Take the in-records `wanted` out of the entry at `token`, and the entry
-    /// itself if none remains, under one shard lock: an Interest that joined
-    /// between the two would be removed with the entry and never answered.
-    /// `taken_from` sees the entry if any was taken. Returns those taken and
-    /// the entry, if it went (the observer is told).
-    pub fn take_in_records(
+    /// Change the entry at `token` with `f`, and remove it if `f` says that it
+    /// is done with, under one shard lock: an Interest that joined between the
+    /// two would be removed with the entry and never answered. Returns what
+    /// `f` does beside that (`None` when no entry is there) and the entry, if
+    /// it went (the observer is told).
+    pub fn change_or_remove<R>(
         &self,
         token: &PitToken,
-        wanted: impl Fn(&InRecord) -> bool,
-        taken_from: impl FnOnce(&PitEntry),
-    ) -> (SmallVec<[InRecord; 4]>, Option<PitEntry>) {
-        let mut taken: SmallVec<[InRecord; 4]> = SmallVec::new();
+        f: impl FnOnce(&mut PitEntry) -> (R, bool),
+    ) -> (Option<R>, Option<PitEntry>) {
+        let mut result = None;
         let take = |e: &mut PitEntry| {
-            let mut i = 0;
-            while i < e.in_records.len() {
-                if wanted(&e.in_records[i]) {
-                    taken.push(e.in_records.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            if !taken.is_empty() {
-                taken_from(e);
-            }
-            e.in_records.is_empty()
+            let (r, done) = f(e);
+            result = Some(r);
+            done
         };
         #[cfg(not(target_arch = "wasm32"))]
         let out = self
@@ -970,7 +960,7 @@ impl Pit {
         if let Some(e) = out.as_ref() {
             self.notify_remove(e);
         }
-        (taken, out)
+        (result, out)
     }
 
     /// Take the in-record of the Interest from `face_id` with `nonce` out of

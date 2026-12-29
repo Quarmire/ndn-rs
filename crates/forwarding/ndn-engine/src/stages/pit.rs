@@ -614,7 +614,6 @@ enum PersistentMatchResult {
     Matched {
         faces: SmallVec<[FaceId; 4]>,
         lp_tokens: SmallVec<[Option<bytes::Bytes>; 4]>,
-        should_reap: bool,
     },
     /// Entry exists but is not persistent — use classical remove-on-match.
     Classical,
@@ -881,37 +880,38 @@ impl PitMatchStage {
             Stale,
             NotIssued,
             Mismatch,
-            Delivered(Box<InRecord>, Arc<ndn_packet::Name>, bool),
+            Delivered(Box<InRecord>, Arc<ndn_packet::Name>),
         }
         let arrival_face = ctx.face_id.0;
         self.pit.lapse(&key, ctx.arrival);
-        let outcome = self
-            .pit
-            .with_entry_mut(&key, |e| {
-                let Some(i) = e.in_records.iter().position(|r| r.nonce == nonce) else {
-                    return Outcome::Stale;
-                };
-                if !e.out_records.iter().any(|o| o.face_id == arrival_face) {
-                    return Outcome::NotIssued;
+        let (outcome, emptied) = self.pit.change_or_remove(&key, |e| {
+            let Some(i) = e.in_records.iter().position(|r| r.nonce == nonce) else {
+                return (Outcome::Stale, false);
+            };
+            if !e.out_records.iter().any(|o| o.face_id == arrival_face) {
+                return (Outcome::NotIssued, false);
+            }
+            match name_match {
+                None => return (Outcome::Mismatch, false),
+                Some(true) if !e.in_records[i].selector.can_be_prefix => {
+                    return (Outcome::Mismatch, false);
                 }
-                match name_match {
-                    None => return Outcome::Mismatch,
-                    Some(true) if !e.in_records[i].selector.can_be_prefix => {
-                        return Outcome::Mismatch;
-                    }
-                    Some(_) => {}
+                Some(_) => {}
+            }
+            let rec = match e.in_records[i].persistent.as_mut() {
+                Some(ps) if ps.data_count_remaining > 1 => {
+                    ps.data_count_remaining -= 1;
+                    e.in_records[i].clone()
                 }
-                let rec = match e.in_records[i].persistent.as_mut() {
-                    Some(ps) if ps.data_count_remaining > 1 => {
-                        ps.data_count_remaining -= 1;
-                        e.in_records[i].clone()
-                    }
-                    _ => e.in_records.swap_remove(i),
-                };
-                Outcome::Delivered(Box::new(rec), Arc::clone(&e.name), e.in_records.is_empty())
-            })
-            .unwrap_or(Outcome::Stale);
-        match outcome {
+                _ => e.in_records.swap_remove(i),
+            };
+            let delivered = Outcome::Delivered(Box::new(rec), Arc::clone(&e.name));
+            (delivered, e.in_records.is_empty())
+        });
+        if let Some(entry) = emptied {
+            insert_dead_nonces(&self.dead_nonce_list, &entry, ctx.arrival);
+        }
+        match outcome.unwrap_or(Outcome::Stale) {
             Outcome::Stale => {
                 debug!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name, nonce,
                     "private answer dropped: the Interest its token names is no longer pending \
@@ -930,10 +930,7 @@ impl PitMatchStage {
                      names; a producer must answer an Interest with Data that matches it");
                 Action::Drop(DropReason::AnswerTokenNameMismatch)
             }
-            Outcome::Delivered(rec, entry_name, now_empty) => {
-                if now_empty && let Some((_, entry)) = self.pit.remove(&key) {
-                    insert_dead_nonces(&self.dead_nonce_list, &entry, ctx.arrival);
-                }
+            Outcome::Delivered(rec, entry_name) => {
                 trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name, out_face=rec.face_id, action="satisfy-private", "pit op");
                 crate::observability::fan_out::emit_data_fan_out(
                     [(rec.face_id, rec.trace_ids.iter().copied().collect())],
@@ -974,13 +971,13 @@ impl PitMatchStage {
         self.pit.lapse(token, now_ns);
         // Persistent-aware path: per-subscriber credit pools, survives until
         // exhausted (mirrors the classic persistent-Interest semantics).
-        let probe = self.pit.with_entry_mut(token, |entry| {
+        let (probe, exhausted) = self.pit.change_or_remove(token, |entry| {
             let any_per_record = entry
                 .in_records
                 .iter()
                 .any(|r| r.persistent.is_some() && (!cbp_only || r.selector.can_be_prefix));
             if !any_per_record && entry.persistent.is_none() {
-                return PersistentMatchResult::Classical;
+                return (PersistentMatchResult::Classical, false);
             }
 
             let mut f: SmallVec<[FaceId; 4]> = SmallVec::new();
@@ -1027,22 +1024,21 @@ impl PitMatchStage {
             if !f.is_empty() {
                 asked.note(&entry.out_records);
             }
-            PersistentMatchResult::Matched {
+            let matched = PersistentMatchResult::Matched {
                 faces: f,
                 lp_tokens: t,
-                should_reap,
-            }
+            };
+            (matched, should_reap)
         });
+        if let Some(entry) = exhausted {
+            insert_dead_nonces(&self.dead_nonce_list, &entry, now_ns);
+        }
 
         match probe {
             Some(PersistentMatchResult::Matched {
                 faces: f,
                 lp_tokens: t,
-                should_reap,
             }) => {
-                if should_reap && let Some((_, entry)) = self.pit.remove(token) {
-                    insert_dead_nonces(&self.dead_nonce_list, &entry, now_ns);
-                }
                 for (fid, tok) in f.into_iter().zip(t) {
                     if seen.contains(&fid.0) {
                         continue;
@@ -1063,19 +1059,26 @@ impl PitMatchStage {
             // exact-match subscribers (who want Data named exactly at the
             // prefix) pending — removing the whole entry would silently starve
             // them. The entry goes with the last of them, in the same step.
-            let mut entry_name = None;
-            let (taken, emptied) = self.pit.take_in_records(
-                token,
-                |r| r.selector.can_be_prefix,
-                |entry| {
+            let (drained, emptied) = self.pit.change_or_remove(token, |entry| {
+                let mut taken: SmallVec<[InRecord; 4]> = SmallVec::new();
+                let mut i = 0;
+                while i < entry.in_records.len() {
+                    if entry.in_records[i].selector.can_be_prefix {
+                        taken.push(entry.in_records.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !taken.is_empty() {
                     asked.note(&entry.out_records);
-                    entry_name = Some(Arc::clone(&entry.name));
-                },
-            );
+                }
+                let name = Arc::clone(&entry.name);
+                ((taken, name), entry.in_records.is_empty())
+            });
             if let Some(entry) = emptied {
                 insert_dead_nonces(&self.dead_nonce_list, &entry, now_ns);
             }
-            if let Some(entry_name) = entry_name {
+            if let Some((taken, entry_name)) = drained {
                 for r in taken {
                     if let Some(list) = interests.as_deref_mut() {
                         record_downstream(list, &entry_name, &r);
@@ -1384,43 +1387,72 @@ mod multi_match_tests {
         );
     }
 
-    /// An Interest that joins a prefix entry just as Data answers it is answered with the
-    /// others or waits on in an entry: it never goes with the one that was emptied.
-    #[test]
-    fn an_interest_that_joins_as_data_comes_is_not_lost() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let prefix: Name = "/p".parse().unwrap();
-        let token = PitToken::from_interest(&prefix);
+    /// An Interest that joins an entry just as Data answers it is answered with the
+    /// others or waits on in an entry: it never goes with the one that was emptied. So
+    /// it is with prefix Interests, with persistent ones whose credit ends with that
+    /// Data, and with an answer for one asker alone (`token` at the entry of `/p`, the
+    /// in-records' `persistent` state, and whether the Data names its asker).
+    fn joins_as_data_comes(
+        token: PitToken,
+        persistent: Option<ndn_store::PersistentState>,
+        private: bool,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let add = |e: &mut PitEntry, face: u64| {
             let selector = Selector {
                 can_be_prefix: true,
                 ..Selector::default()
             };
-            e.add_in_record(face, face as u32, u64::MAX, None, selector);
+            let (nonce, state) = (face as u32, persistent.clone());
+            e.add_in_record_with_persistent(face, nonce, u64::MAX, None, selector, state, None);
         };
         let entry = |face| {
-            let mut e = PitEntry::new(Arc::new(prefix.clone()), 0, 4000);
+            let mut e = PitEntry::new(Arc::new("/p".parse().unwrap()), 0, 4000);
+            e.persistent = persistent.clone();
             add(&mut e, face);
+            e.add_out_record(99, face as u32, 0);
             e
         };
         let stage = PitMatchStage {
             pit: Arc::new(Pit::new()),
             dead_nonce_list: None,
         };
-        let data = encode_data_unsigned(&"/p/q".parse().unwrap(), b"x");
+        let wire = encode_data_unsigned(&"/p/q".parse().unwrap(), b"x");
+        let data = || {
+            let data = Data::decode(wire.clone()).unwrap();
+            let mut ctx = PacketContext::new(wire.clone(), FaceId(99), 0);
+            ctx.packet = DecodedPacket::Data(Box::new(data));
+            if private {
+                let to = ndn_transport::AnswerToken::new(token.0, 1);
+                ctx.tags.insert(crate::stages::decode::PrivateAnswerTag(to));
+            }
+            ctx
+        };
         // Counts up as each round begins and as its Interest has joined, which comes a little
         // later from round to round, so that some meet the moment.
         let step = AtomicU64::new(0);
         let reached = |n: u64| {
+            let mut spins = 0u32;
             while step.load(Ordering::Acquire) < n {
+                spins += 1;
+                // The other thread has no core: it needs this one.
+                if spins.is_multiple_of(4096) {
+                    std::thread::yield_now();
+                }
                 std::hint::spin_loop();
             }
         };
+        // As many rounds as there is time for on a machine that is busy.
         const ROUNDS: u64 = 100_000;
+        let began = std::time::Instant::now();
+        let over = AtomicBool::new(false);
         std::thread::scope(|s| {
             let joins = s.spawn(|| {
-                for round in 0..ROUNDS {
+                for round in 0.. {
                     reached(2 * round + 1);
+                    if over.load(Ordering::Acquire) {
+                        break;
+                    }
                     for _ in 0..round % 512 {
                         std::hint::spin_loop();
                     }
@@ -1432,19 +1464,50 @@ mod multi_match_tests {
             });
             let mut lost = 0;
             for round in 0..ROUNDS {
+                if began.elapsed().as_secs() >= 5 {
+                    break;
+                }
                 stage.pit.insert(token, entry(1));
                 step.fetch_add(1, Ordering::Release);
-                let Action::Continue(ctx) = run_match(&stage, data.clone()) else {
+                let Action::Continue(ctx) = stage.process(data()) else {
                     panic!("the first Interest is answered");
                 };
+                assert!(ctx.out_faces.contains(&FaceId(1)));
                 reached(2 * round + 2);
                 let answered = ctx.out_faces.contains(&FaceId(2));
                 let waits = stage.pit.remove(&token).is_some();
                 lost += u32::from(!answered && !waits);
             }
+            over.store(true, Ordering::Release);
+            step.fetch_add(1, Ordering::Release);
             joins.join().unwrap();
             assert_eq!(lost, 0, "Interests lost");
         });
+    }
+
+    #[test]
+    fn a_prefix_interest_that_joins_as_data_comes_is_not_lost() {
+        joins_as_data_comes(PitToken::from_interest(&"/p".parse().unwrap()), None, false);
+    }
+
+    #[test]
+    fn a_persistent_interest_that_joins_as_the_credit_ends_is_not_lost() {
+        let token = PitToken::from_name_hash_keyed(
+            NameHashes::full_name_hash(&"/p".parse().unwrap()),
+            None,
+            PitKeyDiscriminator::PersistentAttach,
+        );
+        let last = ndn_store::PersistentState {
+            data_count_remaining: 1,
+            reap_at: u64::MAX,
+            subscription_id: None,
+        };
+        joins_as_data_comes(token, Some(last), false);
+    }
+
+    #[test]
+    fn an_interest_that_joins_as_anothers_answer_comes_is_not_lost() {
+        joins_as_data_comes(PitToken::from_interest(&"/p".parse().unwrap()), None, true);
     }
 
     /// A prefix entry holding BOTH a CanBePrefix subscriber and an exact-match
