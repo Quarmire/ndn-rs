@@ -278,6 +278,11 @@ impl Hello {
     }
 }
 
+fn count(f: &mut Fields) -> Result<usize, FieldError> {
+    let n = f.number(NUMBER)?;
+    usize::try_from(n).map_err(|_| shape(format_args!("{n} are too many")))
+}
+
 fn text(typ: u64, v: &Bytes) -> Result<String, FieldError> {
     let read = std::str::from_utf8(v).map(str::to_owned);
     read.map_err(|_| shape(format_args!("field {typ:#04x} is no text")))
@@ -773,17 +778,27 @@ impl Push {
             }
             Push::Needs(p) => (NEEDS, body(|w| write_collection(w, p))),
             Push::Alert(alert) => {
-                let (kind, name) = match &alert.what {
-                    What::Restored => (0, None),
-                    What::Copied { device } => (1, Some(device)),
-                    What::Odd => (2, None),
-                    What::Lost { key } => (3, Some(key)),
-                    What::DiskLow => (4, None),
-                    What::Unrecorded => (5, None),
+                let one = std::slice::from_ref;
+                let (kind, names, count): (u8, &[Name], _) = match &alert.what {
+                    What::Restored => (0, &[], None),
+                    What::Copied { device } => (1, one(device), None),
+                    What::Odd => (2, &[], None),
+                    What::Lost { key } => (3, one(key), None),
+                    What::DiskLow => (4, &[], None),
+                    What::Unrecorded => (5, &[], None),
+                    What::SharedComing => (6, &[], None),
+                    What::SharedKept { collections } => (7, &[], Some(*collections)),
+                    What::SharedMissing {
+                        collections,
+                        things,
+                    } => (8, collections, Some(*things)),
                 };
                 let b = body(|w| {
                     write_small(w, KIND, kind);
-                    write_names(w, DEVICE, name);
+                    if let Some(count) = count {
+                        write_number(w, NUMBER, count as u64);
+                    }
+                    write_names(w, DEVICE, names);
                     w.write_tlv(WHY, alert.why.as_bytes());
                 });
                 (ALERT, b)
@@ -815,6 +830,21 @@ impl Push {
                         },
                         [4] => What::DiskLow,
                         [5] => What::Unrecorded,
+                        [6] => What::SharedComing,
+                        [7] => What::SharedKept {
+                            collections: count(f)?,
+                        },
+                        [8] => {
+                            let things = count(f)?;
+                            let mut collections = Vec::new();
+                            while let Some(name) = f.maybe(DEVICE) {
+                                collections.push(read_name(DEVICE, name)?);
+                            }
+                            What::SharedMissing {
+                                collections,
+                                things,
+                            }
+                        }
                         [n] => return Err(shape(format_args!("an alert of the kind {n}"))),
                     };
                     let why = text(WHY, &f.one(WHY)?)?;

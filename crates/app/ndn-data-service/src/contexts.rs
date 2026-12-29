@@ -14,9 +14,10 @@ use ndn_object::Net;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Interest, Name, NameComponent};
 use ndn_refusal::Refused;
+use ndn_security::cert_name::key_name_of;
 use ndn_security::self_certifying::{Genesis, self_certifying_digest};
 use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
-use ndn_security::{Keyring, SignedTrustContext};
+use ndn_security::{KeyRole, Keyring, SignedTrustContext};
 use ndn_sync::{DataStore, StoreOp};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
@@ -110,6 +111,18 @@ fn newly_revoked(
     keys.filter(of_device).cloned().collect()
 }
 
+/// Whether a recovery made `newer` of `held`: it revokes the root `held` had, and is the version
+/// the kit signed, or the same one signed by the new root. If there may be another one between
+/// them it isn't told, and isn't one.
+pub(crate) fn is_recovery(held: &SignedTrustContext, newer: &SignedTrustContext) -> bool {
+    let mut anchors = held.anchors().iter();
+    newer.version() <= held.version() + 2
+        && anchors.any(|a| {
+            let key = key_name_of(a.key());
+            newer.is_revoked(&key) && !held.has_key_role(&key, KeyRole::RECOVERY_ANCHOR)
+        })
+}
+
 /// `/localhost/ndn-data/treated/<key>`: what this key's loss tears here was mended.
 fn treated_at(key: &Name) -> Name {
     record("treated").append_component(NameComponent::generic(key.encode_to_tlv()))
@@ -126,6 +139,8 @@ pub(crate) struct Persons {
     key: Name,
     /// The own keys whose loss is mended, or about to be by whoever revokes them.
     treated: Mutex<BTreeSet<Name>>,
+    /// A version of the own context revokes this device's key: why nothing is to be saved here.
+    removed: Mutex<Option<fn() -> Refused>>,
     /// A version of the own context that revokes keys whose loss isn't mended yet.
     back: Mutex<Option<(Arc<SignedTrustContext>, Bytes)>>,
     /// There may be one.
@@ -185,6 +200,7 @@ impl Persons {
             own: me.person.clone(),
             key: me.key.clone(),
             treated: Mutex::new(treated),
+            removed: Mutex::default(),
             back: Mutex::default(),
             comes: Notify::new(),
             keyring,
@@ -249,6 +265,18 @@ impl Persons {
             return Ok(());
         };
         let (newest, wire) = (Arc::clone(newest), data.raw().clone());
+        // With it the rules this device signed would go from the disk. Opened anew with another
+        // key, it signs them anew first.
+        if newest.is_revoked(&self.key)
+            && let Some(held) = self.keyring.held(&self.own)
+        {
+            *self.removed.lock() = Some(match is_recovery(&held, &newest) {
+                true => refusal::recovered_elsewhere,
+                false => refusal::removed,
+            });
+            self.comes.notify_one();
+            return Ok(());
+        }
         if !self.untreated(&newest).is_empty() {
             self.trusts_already(&newest);
             *self.back.lock() = Some((newest, wire));
@@ -277,18 +305,23 @@ impl Persons {
     }
 
     /// The device keys of this person that `newer` revokes, whose loss is to be mended before it
-    /// is taken: none of a device that is revoked itself.
+    /// is taken.
     pub(crate) fn untreated(&self, newer: &SignedTrustContext) -> Vec<Name> {
         let Some(held) = self.keyring.held(&self.own) else {
             return Vec::new();
         };
-        if newer.version() <= held.version() || newer.is_revoked(&self.key) {
+        if newer.version() <= held.version() {
             return Vec::new();
         }
         let treated = self.treated.lock();
         let mut keys = newly_revoked(&self.own, &held, newer);
         keys.retain(|k| !treated.contains(k));
         keys
+    }
+
+    /// Why nothing is to be saved on this device, if it is one of the person's no more.
+    pub(crate) fn removed(&self) -> Option<fn() -> Refused> {
+        *self.removed.lock()
     }
 
     /// The own version that waits, if one does.

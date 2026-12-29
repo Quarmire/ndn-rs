@@ -119,6 +119,17 @@ pub enum What {
     /// The person's devices write more than this one can note: what one of them writes now would be
     /// lost if it were removed. It is told no more once there is room.
     Unrecorded,
+    /// After a recovery of the person's identity on this device what they share is being signed
+    /// anew. Told no more once that is done.
+    SharedComing,
+    /// It is done, and all that stood in so many collections before stands. Told once.
+    SharedKept { collections: usize },
+    /// It is done, and so many things that stood before don't in these collections; none named:
+    /// it can't be told. Told no more once they do.
+    SharedMissing {
+        collections: Vec<Name>,
+        things: usize,
+    },
 }
 
 /// Something a person should hear of.

@@ -21,6 +21,7 @@ mod make;
 mod out;
 mod peer;
 mod places;
+mod recovering;
 mod refresh;
 mod refusal;
 mod revoke;
@@ -36,7 +37,8 @@ mod values;
 mod write;
 
 pub use agent::{
-    Agent, Allowed, App, AppId, Event, KeptOfKey, LostKey, Me, Ready, Right, Serving, Told,
+    Agent, Allowed, App, AppId, Event, KeptOfKey, LostKey, Me, OtherDevice, Ready, Right, Serving,
+    Told,
 };
 pub use feed::{Changes, FeedCore};
 pub use ndn_data_client::{Alert, KeepSyncing, LetGo, Lost, Members, Sharing, Split, What};

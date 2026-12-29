@@ -46,6 +46,7 @@ use crate::keys::AgentKeys;
 use crate::live::Lives;
 use crate::peer::Peer;
 use crate::places::Places;
+use crate::recovering::{Pen, Signed};
 use crate::refusal;
 use crate::revoke::{self, Run};
 use crate::run::KeepsSyncing;
@@ -162,6 +163,8 @@ pub(crate) struct Parts {
     pub(crate) notices: Arc<Notices>,
     pub(crate) net: Net,
     signer: Arc<dyn PacketSigner>,
+    /// The same.
+    pub(crate) pen: Arc<Pen>,
     joins: OnceLock<Arc<Joins>>,
     pub(crate) hosted: Hosted,
     /// Ticks when everybody was looked after.
@@ -355,8 +358,9 @@ impl Service {
             None,
             CHAIN_MAX,
         ));
+        let signed = Arc::<Signed>::default();
         let marks = SuspectMarks::open(
-            Arc::new(Suspects(Arc::clone(&ds))),
+            Arc::new(Suspects(Arc::clone(&ds), Arc::clone(&signed))),
             vec![me.person.clone()],
             clock,
         )?;
@@ -371,7 +375,8 @@ impl Service {
             certs.insert(cert);
         }
 
-        let signer = agent.signer();
+        let pen = Pen::new(agent.signer(), signed);
+        let signer = Arc::clone(&pen) as Arc<dyn PacketSigner>;
         let own = me.public;
         let ledger = LocalLedger::open(Store::open(Arc::clone(&ds))?, &[own])?;
         let objects = Objects::open_unreplayed(
@@ -472,6 +477,7 @@ impl Service {
             notices,
             net,
             signer,
+            pen,
             joins: OnceLock::new(),
             hosted: Hosted::default(),
             rounds: watch::Sender::new(0),
@@ -1303,6 +1309,10 @@ impl Parts {
                     me.apps.told(app, allowed);
                     // What waits to be written looks again whether it may.
                     me.feed.turn();
+                    Ok(())
+                }
+                Some(Event::OtherDevices { lost_at, answer }) => {
+                    let _ = answer.send(me.other_devices(lost_at));
                     Ok(())
                 }
                 Some(Event::Revoking {

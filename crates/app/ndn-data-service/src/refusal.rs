@@ -76,6 +76,26 @@ pub(crate) fn not_on_disk(full: bool) -> Refused {
     of(NextStep::FixLocal, 194, why.into())
 }
 
+/// `RetryLater` 192: this device is getting another key.
+pub(crate) fn recovering() -> Refused {
+    let why = "your identity is being recovered; save again when it is done";
+    of(NextStep::RetryLater, 192, why.into())
+}
+
+/// `FixLocal` 202: this device's key is revoked.
+pub(crate) fn removed() -> Refused {
+    let why = "this device was removed from your devices, so nobody would take what is saved \
+               here; pair it again with one of them, then save again";
+    of(NextStep::FixLocal, 202, why.into())
+}
+
+/// `FixLocal` 202: the same, by a recovery on another device.
+pub(crate) fn recovered_elsewhere() -> Refused {
+    let why = "your identity was recovered on another device, so nobody would take what is saved \
+               here; pair this device with that one again, then save again";
+    of(NextStep::FixLocal, 202, why.into())
+}
+
 /// As [`not_on_disk`], for the program that runs the service itself: nothing else starts it again.
 pub(crate) fn not_on_disk_within(full: bool) -> Refused {
     let why = if full {

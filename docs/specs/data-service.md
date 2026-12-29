@@ -24,7 +24,7 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | Name | Holds |
 |---|---|
 | `marks` | the suspect marks (trust-context.md §6.7), as `ndn_security::suspect_codec` writes them |
-| `seen/<seq>` | a first-verified record: the key's Name TLV, then the record in the same octets; `seq` 8 octets |
+| `seen/<seq>` | a first-verified record: the key's Name TLV, then the record in the same octets, then one octet 1 if this device signed the version itself (§7f); `seq` 8 octets |
 | `context/<person>/<version>` | a trust context of a person the agent doesn't keep: the signed packet; the person as a Name TLV in one component, the version 8 octets |
 | `instance` | 16 random octets, drawn once and synced before they are used: `Access`'s claims (signer.md) |
 | `heeded/<collection>/<person>` | §7: when that person's revocations count again, and the next wait, 8 octets each, in ms |
@@ -32,6 +32,7 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `own` | §7c: the own person's trust context as it was held last |
 | `revoking` | §7c: the keys an operation of the agent's is about to revoke, when each was lost, and the new encryption key's certificate |
 | `treated/<key>` | §7c: what the loss of this key tore is mended |
+| `recovery` | §7f: the key this device had when a recovery began here, and by collection, 8 octets each, which things stood then |
 | `put/<id>`, `put/<id>/<app>` | §6b: what a write was about to sign, of the person's own programs, or of an app in a sandbox: the object, its parents, the value's SHA-256, when |
 | `used/<app>` | §7d: how many octets an app in a sandbox has stored, 8 octets |
 | `syncing` | §8: whether the person wants the service to stay while nobody uses it: one octet, 1 or 0 |
@@ -104,6 +105,9 @@ in words, each thing once in a run:
 | `Odd` | the same of anybody else's, a broken chain, a policy resting on a removed device | tell its owner |
 | `DiskLow` | the disk has less free than it should (§7a), or was as good as full (under 64 MiB) when the service began | make room; told no more once there is |
 | `Unrecorded` | no more of what the person's devices write can be noted (§7c) | end what writes so much; told no more once there is room |
+| `SharedComing` | §7f: after a recovery here, before all is signed anew | what was shared is coming; told no more once it is done |
+| `SharedKept` | all of it stands again | in how many collections; once |
+| `SharedMissing` | something that stood before doesn't | how many things, in which collections; told no more once they stand |
 
 **After a device was put back from a backup** it gets back what the person did since from any device
 it had heard in the collection before and that is on: one of theirs, or of anybody in it. If there
@@ -317,6 +321,16 @@ the alert `Unrecorded` says so, until something went.
   signs what is left. Nothing is fetched. Then the
   keys are noted as `treated`, synced, and the version is taken. Killed before, it does the rest
   at the next start.
+  - The new version's root counts already meanwhile, beside the held one's, so that what this
+    device signs under a certificate of the new root is taken.
+  - A key of the person's that only the revoked ones certified was perhaps made by whoever has
+    them. What it signed counts only if it was noted here before the earliest loss. That is looked
+    at before each collection, and at the versions themselves right before anything is built on them.
+  - A version that revokes this very device's key is never taken: its rules would go from the
+    disk. Nothing is saved here any more, `FixLocal` 202: the device was removed, or the identity was
+    recovered elsewhere. It goes on showing what it has.
+- A version signed anew names what it is over, and, while there is room, what lies below that and
+  doesn't count: a device that was off may have only one of those.
 - A cut without a time: nothing is signed anew, and the alert `Lost` says so. It also says how
   many things couldn't be. A try that fails is made again after 5 s, doubling to 600 s; after ten
   the version is taken as it is. A try that fails because the keyring is locked, so that the agent
@@ -324,6 +338,37 @@ the alert `Unrecorded` says so, until something went.
 - What the removed device changed in the rules before it was lost is restated by whichever
   device of the person's mends first, the root device or not: each keeps the bodies of the rules
   a marked key signed until then ([policy.md](policy.md) A4).
+
+## 7f. A recovery on a device the person already had
+
+A recovery with the kit revokes the root, and on a device that had one also that device's own key,
+and those of the person's other devices that signed something here: whoever has the lost root may
+have certified more of the same. This device gets a new key; the others are paired again, each with a
+new one. What was shared stays, by §7c B under the new key.
+
+- `OtherDevices { lost_at }`: the keys to revoke beside its own, each with its public key's digest.
+  One first noted after `lost_at` counts only until then.
+- `Revoking` with this device's own key among the keys: any number of them. The service writes
+  nothing more (`RetryLater` 192), fetches what is missing as in V, and notes in `recovery` what
+  stands. Nothing is signed, so `kept` is empty. `Told` has `waits-for-device` (a device to be
+  paired again), and the losses that nobody can sign anew. `Revoked(false)`, or a start with the
+  same key and no revocation of it: the note goes, and it writes on.
+- After `Revoked(true)` the agent opens the service anew as the new device, on the same store. B
+  runs; `SharedComing` stands. Then what stands is compared with the note: `SharedKept`, or
+  `SharedMissing`, and the note goes once nothing is missing.
+- **A device paired again** has signed things with its earlier key. Before it signs anything anew it
+  waits until it has heard the device that recovered in one of the own collections and nothing more
+  comes for 60 s, a day at most: what was written over in the meantime would else come back as a
+  second value. What it wrote after the recovery began, before it heard of it, counts too, if this
+  device noted that it signed it itself. It doesn't if the key was revoked before the recovery, or if
+  somebody else changed rules with that key. With just one version between the held one and the
+  new one the moment tells: a recovery gives all the keys it knows of the same, its own.
+
+**What isn't covered.** Whoever had a copy of this device's own key before the recovery signs things
+that count until the moment the recovery began: an earlier loss can be given for the root only. Such a
+person removes what isn't theirs by hand. Two devices removed at one moment, then a recovery on an
+empty computer, all while a third one of them is off and paired again later, look like one
+recovery: what was written on it after it was lost counts.
 
 ## 7b. Another program's data core
 
@@ -625,7 +670,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 
 | Reason | When, and what to do |
 |---|---|
-| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, or the forwarder takes no name; ask again |
+| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, the forwarder takes no name, or the person's identity is being recovered here (§7f); ask again |
 | `RetryLater` 195 | the service ended before a code could be shown; close it in the list, make a new one |
 | `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
 | `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams; read or close some, then ask again |
@@ -660,6 +705,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `FixLocal` 199 | the person hasn't allowed this app that, or there is no such collection; allow it in Identity |
 | `FixLocal` 200 | this app has stored as much as it may; the person can allow more |
 | `FixLocal` 201 | only a program with the person's login may ask this; do it in Identity |
+| `FixLocal` 202 | this device was removed, or the person's identity was recovered on another one; pair it again, then save again |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
 
 ## 10. Tests
@@ -700,6 +746,8 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sx1`–`sx14`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection, what a stolen device listed or left, a device paired after the key changed, values nobody asked for, a collection left |
 | `nobody_else_reads_the_list` | §7e: a reader and a writer let into the list |
 | `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
+| `sr24` | §7f: all of it stands on the phone, at others' and on a new device, public and shared; the tablet paired again; a thief with the old computer, a copy of the phone, or a device certified by it, also at the last moment; killed on the way; given up; something missing; a device removed before |
+| `sr25` | §7c: a removed device refuses to save |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
 | `cl3b` | K2: a revocation in a new trust context |

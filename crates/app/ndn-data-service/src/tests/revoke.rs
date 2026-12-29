@@ -104,7 +104,7 @@ impl Four {
     }
 
     /// The next version of alice's trust context revokes `of`, lost at `lost_at`.
-    fn revokes(&mut self, of: &[&LostKey], kept: &[KeptOfKey]) {
+    pub(super) fn revokes(&mut self, of: &[&LostKey], kept: &[KeptOfKey]) {
         let person = self.w.people.get_mut("alice").unwrap();
         for l in of {
             let mut cut = RevocationCut::new(l.key.clone());
@@ -565,6 +565,29 @@ async fn sr20_a_device_that_wrote_nothing_is_removed() {
         assert!(alerts(d).is_empty());
         let stands = Some(("stays".to_owned(), f.w.ns("alice"), 1));
         until(60, async || at(d, &p, "/a").await == stands).await;
+    }
+}
+
+/// sr25: a removed device that is still on says so when something is to be saved, and goes on
+/// showing what it has.
+#[tokio::test(start_paused = true)]
+async fn sr25_a_removed_device_says_that_it_is() {
+    let mut f = four(Sharing::Shared).await;
+    let p = f.p.clone();
+    f.writes(&f.phone, "/a", "phone's", &[&f.phone]).await;
+    let gone = lost(&f.phone, clock());
+    f.revokes(&[&gone], &[]);
+    f.told(&[&f.phone]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for _ in 0..2 {
+        let e = put(&f.phone, &p, "/b", "more").await.unwrap_err();
+        assert!(is(&e, NextStep::FixLocal, 202), "{e}");
+        let stands = Some(("phone's".to_owned(), f.w.ns("alice"), 1));
+        assert_eq!(at(&f.phone, &p, "/a").await, stands);
+        let kept = f.phone.kept.clone();
+        f.phone.service.close().await.unwrap();
+        f.phone = kept.open().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 

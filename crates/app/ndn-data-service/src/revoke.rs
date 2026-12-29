@@ -139,7 +139,7 @@ impl Suspected {
 }
 
 /// What a revocation is made ready with.
-struct Losses {
+pub(crate) struct Losses {
     lost: Vec<LostKey>,
     /// Of each public key, by its digest: its name, and what of it counts.
     by: BTreeMap<[u8; 32], (Name, RecordBound)>,
@@ -189,7 +189,7 @@ impl Parts {
 
     /// Nothing the keys of `lost` sign from now on counts, nor what this device first saw after
     /// they were lost.
-    async fn mark_lost(&self, lost: Vec<LostKey>) -> Result<Losses, Refused> {
+    pub(crate) async fn mark_lost(&self, lost: Vec<LostKey>) -> Result<Losses, Refused> {
         let now = (self.clock)();
         let mut losses = Losses {
             lost,
@@ -268,7 +268,7 @@ impl Parts {
     }
 
     /// Every public key known by the names of `lost`, by its digest.
-    fn keys_of<'a>(&self, lost: &'a [LostKey]) -> BTreeMap<[u8; 32], &'a LostKey> {
+    pub(crate) fn keys_of<'a>(&self, lost: &'a [LostKey]) -> BTreeMap<[u8; 32], &'a LostKey> {
         let policies = self.policy.policies();
         let signers = policies.iter().flat_map(|p| self.policy.signers(p));
         let known = signers.filter_map(|s| {
@@ -279,7 +279,7 @@ impl Parts {
         known.chain(said).collect()
     }
 
-    fn unmark(&self, keys: &[Name]) -> Result<(), Refused> {
+    pub(crate) fn unmark(&self, keys: &[Name]) -> Result<(), Refused> {
         self.suspected.lock().here.retain(|k, _| !keys.contains(k));
         self.mark_all()
     }
@@ -290,9 +290,31 @@ impl Parts {
         all
     }
 
+    /// Whether a key that `ctx` leaves without an issuer signed `t`'s head, or what is to be said
+    /// again in its place ([`doubt`](Self::doubt)).
+    fn is_doubtful(&self, p: &PolicyId, t: &Torn, ctx: &SignedTrustContext) -> bool {
+        let of = t.anew().map(|a| a.of);
+        let theirs = |v: &VersionName| *v == t.head || of.as_ref() == Some(v);
+        let signed = self.policy.versions(p, Some(&t.head.pid())).into_iter();
+        signed.filter(|(v, _)| theirs(v)).any(|(_, s)| {
+            s.person == self.me.person
+                && s.key != self.me.key
+                && !ctx.is_revoked(&s.key)
+                && !self.suspected.lock().doubted.contains_key(&s.key)
+                && self.loses_issuer(ctx, &s.key)
+        })
+    }
+
     /// Sign anew what stands in `p` by the keys `lost`, or on them. How many things can't be:
     /// they aren't here whole, or this person may not write there any more. Nothing is fetched.
-    async fn write_anew(&self, p: &PolicyId, lost: &BTreeSet<[u8; 32]>) -> Result<usize, Refused> {
+    /// `waits`: the version that waits for this, and since when what it doesn't certify is in
+    /// doubt.
+    async fn write_anew(
+        &self,
+        p: &PolicyId,
+        lost: &BTreeSet<[u8; 32]>,
+        waits: Option<(&SignedTrustContext, u64)>,
+    ) -> Result<usize, Refused> {
         let place = self.places.of(p);
         let _turn = place.turn.lock().await;
         // Its rules may become other ones while it is sealed; then what is left to do is looked
@@ -301,6 +323,14 @@ impl Parts {
             let mut gone = 0;
             let mut torn = self.policy.torn(p, lost).await?;
             torn.retain(|t| t.anew().is_some());
+            // It may have come since it was looked for last.
+            if let Some((ctx, since)) = waits
+                && torn.iter().any(|t| self.is_doubtful(p, t, ctx))
+            {
+                self.doubt(ctx, since)?;
+                self.policy.refresh().await?;
+                continue;
+            }
             if torn.is_empty() {
                 return Ok(0);
             }
@@ -378,7 +408,7 @@ impl Parts {
 
     /// Where the object of `t` lies, and the value to write there, if both can be told. An error
     /// when they may be later: the agent doesn't open anything now.
-    async fn still_here(
+    pub(crate) async fn still_here(
         &self,
         p: &PolicyId,
         t: &Torn,
@@ -471,11 +501,14 @@ impl Parts {
         lost: Vec<LostKey>,
         new_enc: Option<Bytes>,
     ) -> Result<Ready, Refused> {
+        let mut said = self.revokes.lock().await;
+        *said = None;
+        if lost.iter().any(|l| l.key == self.me.key) {
+            return self.before_recovery(&lost).await;
+        }
         if lost.len() > KEYS_MAX {
             return Err(refusal::too_many_keys(lost.len(), KEYS_MAX));
         }
-        let mut said = self.revokes.lock().await;
-        *said = None;
         let run = Run { lost, new_enc };
         self.ds.insert(record("revoking"), run.encode());
         store::sync(&self.ds).await?;
@@ -496,16 +529,21 @@ impl Parts {
         ready
     }
 
-    async fn make_ready(&self, run: &Run) -> Result<Ready, Refused> {
+    /// Fetch what is missing of what the devices with the keys `lost` wrote, and the readers'
+    /// keys, for a while.
+    pub(crate) async fn fetch_for(&self, lost: &[LostKey]) -> Result<(), Refused> {
         // The lost device may hold back what it announced: one wait for all of it.
-        let lost = async {
-            tokio::time::timeout(FETCH_WITHIN, self.fetch_lost(&run.lost))
+        let theirs = async {
+            tokio::time::timeout(FETCH_WITHIN, self.fetch_lost(lost))
                 .await
                 .unwrap_or(Ok(()))
         };
         let keys = tokio::time::timeout(FETCH_WITHIN, self.fetch_readers_keys());
-        let (fetched, _) = tokio::join!(lost, keys);
-        fetched?;
+        tokio::join!(theirs, keys).0
+    }
+
+    async fn make_ready(&self, run: &Run) -> Result<Ready, Refused> {
+        self.fetch_for(&run.lost).await?;
         let before = self.others_listed().await;
         let losses = self.mark_lost(run.lost.clone()).await?;
         let (bounds, digests) = (losses.bounds(), losses.digests());
@@ -551,7 +589,7 @@ impl Parts {
         }
         let mut gone = 0;
         for p in self.policy.policies() {
-            gone += self.write_anew(&p, &digests).await?;
+            gone += self.write_anew(&p, &digests, None).await?;
         }
         if gone > 0 {
             ready.told.push(Told::ThingsLost(gone));
@@ -609,6 +647,9 @@ impl Parts {
 
     /// The revocation was `signed`, or won't be.
     pub(crate) async fn revoked(&self, signed: bool) {
+        if !signed && self.pen.is_down().await {
+            return self.writes_again().await;
+        }
         self.ends_after(Some(signed)).await;
     }
 
@@ -616,6 +657,7 @@ impl Parts {
     /// signed and doesn't come is undone: if it comes later it is one made elsewhere.
     pub(crate) async fn end_what_waits(&self) {
         self.ends_after(None).await;
+        self.look_back().await;
     }
 
     async fn ends_after(&self, signed: Option<bool>) {
@@ -742,7 +784,15 @@ impl Parts {
         loop {
             let persons: Arc<Persons> = {
                 let Some(me) = me.upgrade() else { return };
+                // A recovery under way here has put it down already, and says so.
+                if let Some(why) = me.persons.removed()
+                    && !me.pen.is_down().await
+                {
+                    me.pen.put_down(Some(why)).await;
+                }
+                me.look_back().await;
                 me.mend().await;
+                me.look_back().await;
                 Arc::clone(&me.persons)
             };
             persons.comes.notified().await;
@@ -752,6 +802,9 @@ impl Parts {
     async fn mend(&self) {
         let (mut pause, mut tries, mut first) = (PAUSE, 0, true);
         while let Some(ctx) = self.persons.held_back() {
+            if first {
+                self.hears_the_recovery(&ctx).await;
+            }
             let mut done = self.mend_one(&ctx, first).await;
             first = false;
             // The marks hold meanwhile, however long the person is away from a locked keyring.
@@ -804,12 +857,13 @@ impl Parts {
         }
         if let Some(since) = lost.iter().map(|l| l.lost_at).min() {
             let since = since.min((self.clock)());
+            self.count_own(ctx, &mut lost)?;
             let before = self.others_listed().await;
             self.doubt(ctx, since)?;
             let mut gone = 0;
             for round in 0..ROUNDS {
-                let waits = (first && round == 0).then_some(since);
-                gone = self.mend_lost(ctx, lost.clone(), waits).await?;
+                let turn = first && round == 0;
+                gone = self.mend_lost(ctx, lost.clone(), since, turn).await?;
                 if !self.doubt(ctx, since)? {
                     break;
                 }
@@ -824,28 +878,29 @@ impl Parts {
         self.settled(&keys).await
     }
 
-    /// Mend what the loss of `lost` tears; `waits`: once the others had their turn, and since when
-    /// the keys that `ctx` leaves without an issuer are in doubt. How many things are gone.
+    /// Mend what the loss of `lost` tears; `turn`: once the others had theirs. `since` when the
+    /// keys that `ctx` leaves without an issuer are in doubt. How many things are gone.
     async fn mend_lost(
         &self,
         ctx: &SignedTrustContext,
         lost: Vec<LostKey>,
-        waits: Option<u64>,
+        since: u64,
+        turn: bool,
     ) -> Result<usize, Refused> {
         let losses = self.mark_lost(lost).await?;
-        self.ratify_anew(ctx, &losses).await?;
-        if let Some(since) = waits {
+        self.ratify_anew(ctx, &losses, since).await?;
+        if turn {
             self.wait_for_the_others(ctx, &losses).await;
             if self.doubt(ctx, since)? {
                 self.policy.refresh().await?;
-                self.ratify_anew(ctx, &losses).await?;
+                self.ratify_anew(ctx, &losses, since).await?;
             }
         }
         self.lists_of_the_lost().await?;
         let digests = losses.digests();
         let (mut gone, mut failed) = (0, None);
         for p in self.policy.policies() {
-            match self.write_anew(&p, &digests).await {
+            match self.write_anew(&p, &digests, Some((ctx, since))).await {
                 Ok(n) => gone += n + self.policy.left_out(&p, &digests),
                 Err(e) => failed = failed.filter(is_locked).or(Some(e)),
             }
@@ -859,7 +914,12 @@ impl Parts {
 
     /// Sign anew the own rules, and the lists, that rest on a lost key, but those whose rules
     /// `ctx` itself lists.
-    async fn ratify_anew(&self, ctx: &SignedTrustContext, losses: &Losses) -> Result<(), Refused> {
+    async fn ratify_anew(
+        &self,
+        ctx: &SignedTrustContext,
+        losses: &Losses,
+        since: u64,
+    ) -> Result<(), Refused> {
         let listed = |p: &PolicyId| {
             let pol = NameComponent::keyword(Bytes::from_static(b"pol"));
             let at = p.owner.clone().append_component(pol);
@@ -875,7 +935,12 @@ impl Parts {
             let theirs = (signers.iter()).any(|s| losses.by.contains_key(&s.key_digest));
             if theirs && !listed(&p) {
                 let claim = self.claim(&p).await?;
-                self.policy.ratify(&claim, &p, &bounds).await?;
+                if self.doubt(ctx, since)? {
+                    self.policy.refresh().await?;
+                }
+                for some in bounds.chunks(KEYS_MAX) {
+                    self.policy.ratify(&claim, &p, some).await?;
+                }
                 any = true;
             }
         }

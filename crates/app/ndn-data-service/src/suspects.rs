@@ -1,6 +1,6 @@
 //! The suspect marks and the first-verified records in the service's store:
 //! `/localhost/ndn-data/marks`, and `/localhost/ndn-data/seen/<number>` with the key's Name TLV
-//! before the record.
+//! before the record, and an octet 1 behind it if this device signed the version itself.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use ndn_security::suspect_codec::{
 use ndn_security::{FirstVerified, MarkEntry, Stored, SuspectMarks, SuspectStore};
 use ndn_sync::{DataStore, StoreOp};
 
+use crate::recovering::Signed;
 use crate::refusal;
 use crate::service::Parts;
 use crate::store::record;
@@ -23,7 +24,7 @@ const DAY_MS: u64 = 24 * 3_600_000;
 /// be for that.
 const AFTER_DAYS: [(u64, usize); 4] = [(90, 0), (30, 50), (7, 60), (1, 75)];
 
-pub(crate) struct Suspects(pub(crate) Arc<dyn DataStore>);
+pub(crate) struct Suspects(pub(crate) Arc<dyn DataStore>, pub(crate) Arc<Signed>);
 
 fn sync(store: &dyn DataStore) -> Result<(), Refused> {
     store
@@ -67,6 +68,9 @@ impl SuspectStore for Suspects {
     fn put_record(&self, key: &Name, rec: &FirstVerified) -> Result<(), Refused> {
         let mut kept = key.encode_to_tlv().to_vec();
         kept.extend_from_slice(&encode_record(rec));
+        if self.1.take(&rec.implicit_digest) {
+            kept.push(1);
+        }
         let at = record("seen").append(rec.seq.to_be_bytes());
         self.0.insert(at, Bytes::from(kept));
         Ok(())
@@ -85,6 +89,19 @@ impl SuspectStore for Suspects {
 }
 
 impl Parts {
+    /// The full names of the versions this device signed itself, with whatever key, of which the
+    /// record is kept.
+    pub(crate) fn signed_here(&self) -> HashSet<Name> {
+        let seen = (self.ds).scan_under(&record("seen"), SuspectMarks::RECORDS_MAX);
+        let own = seen.into_iter().filter_map(|(_, kept)| {
+            let (_, n) = take_name(&kept)?;
+            let (rec, m) = take_record(&kept[n..])?;
+            let own = kept[n + m..] == [1];
+            own.then(|| rec.name.append_implicit_digest(rec.implicit_digest))
+        });
+        own.collect()
+    }
+
     /// Drop the records that no removal asks for any more: of versions replaced so long ago, by
     /// one noted then, that nobody will say a device was lost before that. The fuller it is, the
     /// less long ago; if it is full all the same, a person is told.

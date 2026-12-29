@@ -56,8 +56,17 @@ pub enum Event {
         version: Name,
         answer: oneshot::Sender<Result<(), Refused>>,
     },
+    /// Which other devices of the person's signed anything here: a recovery revokes their keys
+    /// too, with the root that was lost at `lost_at` (ms). Asked before [`Revoking`](Self::Revoking).
+    OtherDevices {
+        lost_at: u64,
+        answer: oneshot::Sender<Result<Vec<OtherDevice>, Refused>>,
+    },
     /// The person is about to revoke `lost`; nothing is signed before the answer, nor after a
     /// refusal. `new_enc`: the certificate of the encryption key that is listed instead then.
+    /// With this device's own key among them it is a recovery: nothing is written here from the
+    /// answer on, the agent takes the time of the answer for when that key was lost, and opens
+    /// the service anew as the new device once it is signed.
     Revoking {
         lost: Vec<LostKey>,
         new_enc: Option<Bytes>,
@@ -88,6 +97,17 @@ pub struct LostKey {
     pub digest: Option<[u8; 32]>,
     /// Since when nothing it signed is trusted (ms), as the revocation will say.
     pub lost_at: u64,
+}
+
+/// The key of another device of the person's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherDevice {
+    pub key: Name,
+    /// SHA-256 of its public key.
+    pub digest: [u8; 32],
+    /// Since when nothing it signed is trusted (ms), when that is sooner than the answer to
+    /// [`Event::Revoking`]: it was first seen after the root was lost.
+    pub lost_at: Option<u64>,
 }
 
 /// What of a [`LostKey`]'s the revocation lists by name.
@@ -124,6 +144,8 @@ pub enum Told {
     /// So many collections of others are left: only the removed device named them, and this one
     /// had not seen that before it was lost.
     CollectionsLeft(usize),
+    /// This device of the person's is to be paired again; what only it has comes then.
+    WaitsForDevice(Name),
 }
 
 impl Told {
@@ -135,12 +157,15 @@ impl Told {
             Told::OthersLost(_) => "others-lost",
             Told::ThingsLost(_) => "things-lost",
             Told::CollectionsLeft(_) => "collections-left",
+            Told::WaitsForDevice(_) => "waits-for-device",
         }
     }
 
     pub fn args(&self) -> Vec<String> {
         match self {
-            Told::ReadsLater(person) | Told::LeftOut(person) => vec![person.to_string()],
+            Told::ReadsLater(name) | Told::LeftOut(name) | Told::WaitsForDevice(name) => {
+                vec![name.to_string()]
+            }
             Told::OthersLost(n) | Told::ThingsLost(n) | Told::CollectionsLeft(n) => {
                 vec![n.to_string()]
             }
@@ -171,6 +196,11 @@ impl std::fmt::Display for Told {
                 "your devices leave the collections of others that only the removed device had \
                  joined, as far as this one knows after it was lost ({n} in all): if one of them \
                  is yours to keep, ask who shared it for a new invitation"
+            ),
+            Told::WaitsForDevice(device) => write!(
+                f,
+                "what your device {device} has and this one doesn't comes once it is paired with \
+                 this one"
             ),
             Told::ThingsLost(1) => f.write_str(
                 "1 thing the removed device wrote is not on this one, or can't be written anew by \

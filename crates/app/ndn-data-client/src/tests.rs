@@ -306,6 +306,12 @@ fn every_request_of_an_app_reads_as_it_was_written() {
         alert(What::Odd),
         alert(What::DiskLow),
         alert(What::Unrecorded),
+        alert(What::SharedComing),
+        alert(What::SharedKept { collections: 3 }),
+        alert(What::SharedMissing {
+            collections: vec![n("/bob/a"), n("/bob/b")],
+            things: 7,
+        }),
     ] {
         let record = push.encode();
         holds(&push, &record.slice(9..), |b| Push::decode(record[4], b));

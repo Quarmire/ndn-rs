@@ -1,12 +1,13 @@
 //! What a person should hear of: what the objects, the policies and the notices found that no
 //! honest device does, in words, each once.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use ndn_data_client::{Alert, What};
 use ndn_notice::NoticeAlert;
 use ndn_packet::Name;
 use ndn_policy::{PolicyAlert, Signer};
+use ndn_refusal::Refused;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
@@ -181,6 +182,67 @@ impl Alerts {
         };
         let what = What::Lost { key: key.clone() };
         self.told(Alert::new(what, why));
+    }
+
+    /// After a recovery what this device shares is still being signed anew.
+    pub(crate) fn shared_coming(&self) {
+        let why = "after the recovery of your identity this device signs anew what you share; \
+                   until that is done it is not all shown, here and to the people you share with"
+            .to_owned();
+        self.told(Alert::new(What::SharedComing, why));
+    }
+
+    /// All of what stood in `collections` before a recovery stands.
+    pub(crate) fn shared_kept(&self, collections: usize) {
+        self.shared_over();
+        let why = format!("what you share is here after the recovery: {collections} collections");
+        self.told(Alert::new(What::SharedKept { collections }, why));
+    }
+
+    /// So many things that stood before a recovery don't, by the prefix of their collection.
+    pub(crate) fn shared_missing(&self, missing: &BTreeMap<Name, usize>) {
+        let things = missing.values().sum();
+        let what = What::SharedMissing {
+            collections: missing.keys().cloned().collect(),
+            things,
+        };
+        if self.st.lock().known.contains(&what) {
+            return;
+        }
+        self.shared_over();
+        let why = format!(
+            "in {} of your collections, {things} things do not show since the recovery of your \
+             identity; pair your other devices with this one, for they may have them",
+            missing.len()
+        );
+        self.told(Alert::new(what, why));
+    }
+
+    /// It can't be told what stands after a recovery.
+    pub(crate) fn shared_unknown(&self, e: &Refused) {
+        self.shared_over();
+        let why = format!(
+            "it can't be told whether all that you share is here after the recovery of your \
+             identity ({}); look through your collections",
+            e.why
+        );
+        let what = What::SharedMissing {
+            collections: Vec::new(),
+            things: 0,
+        };
+        self.told(Alert::new(what, why));
+    }
+
+    fn shared_over(&self) {
+        let mut st = self.st.lock();
+        let of = |what: &What| {
+            matches!(
+                what,
+                What::SharedComing | What::SharedKept { .. } | What::SharedMissing { .. }
+            )
+        };
+        st.known.retain(|what| !of(what));
+        st.told.retain(|a| !of(&a.what));
     }
 
     fn odd(&self, found: impl std::fmt::Display) {
