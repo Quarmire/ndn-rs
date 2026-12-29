@@ -88,8 +88,11 @@ pub async fn refresh_context_via_engine(
     ndn_cert::refresh_context(keyring, validator.as_deref(), &mut exchange, namespace).await
 }
 
-/// How long one link of several is waited on for the newest version's name.
+/// How long one link of several is waited on for the newest version's name, and
+/// how long then for a version that follows: some 10 s in all, longer only while
+/// it brings such versions.
 const LINK_WAITS: std::time::Duration = std::time::Duration::from_secs(4);
+const LINK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// [`refresh_context_via_engine`], asking whoever is behind the face `link` and
 /// nobody else, whatever the routes say: nobody signs which version is the
@@ -104,7 +107,9 @@ pub async fn refresh_context_over_link(
     let validator = engine.validator();
     let mut exchange = EngineExchange::fetching_over(engine, own, link);
     let (validator, exchange) = (validator.as_deref(), &mut exchange);
-    ndn_cert::refresh_context_within(keyring, validator, exchange, namespace, LINK_WAITS).await
+    let (newest, patience) = (LINK_WAITS, LINK_PATIENCE);
+    ndn_cert::refresh_context_within(keyring, validator, exchange, namespace, newest, patience)
+        .await
 }
 
 /// Confirm by name, through `engine`, every version a node took offline

@@ -1949,7 +1949,8 @@ pub mod detail_code {
     /// `from`, `walked` (`,`-separated versions walked through, absent if
     /// none), `refused_version` and `refused_reason` (the first version refused
     /// on that way, absent if none: somebody signs with a key that is not the
-    /// namespace's root, or not any more), `published` (`true`/`false`),
+    /// namespace's root, or not any more), `other_failed` (what another link
+    /// that was asked too failed by, absent if none did), `published` (`true`/`false`),
     /// `stored` (where) or else
     /// `cause` (why it is not kept: a refusal code) with its params,
     /// `ca_revoked` (`, `-separated), `ca_not_persisted` (error).

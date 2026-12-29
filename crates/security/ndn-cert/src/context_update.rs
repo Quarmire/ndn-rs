@@ -1834,8 +1834,44 @@ struct ByName<'a, E: ?Sized> {
     /// The newest version, already fetched once (and not following from the
     /// held version directly), so the walk does not fetch it again.
     newest: Option<(u64, Data)>,
-    /// No fetch starts after this ([`MAX_CATCH_UP_TIME`]).
-    deadline: web_time::Instant,
+    /// The version the walk went on from last.
+    reached: u64,
+    /// How long nothing that follows may be brought.
+    patience: std::time::Duration,
+    /// Nothing is fetched after this: `patience` since the last version that
+    /// followed, and never after `end` ([`MAX_CATCH_UP_TIME`]).
+    deadline: tokio::time::Instant,
+    end: tokio::time::Instant,
+}
+
+impl<'a, E: ?Sized> ByName<'a, E> {
+    fn new(
+        exchange: &'a mut E,
+        forwarder: Option<&'a Validator>,
+        from: &'a SignedTrustContext,
+        patience: std::time::Duration,
+    ) -> Self {
+        let now = tokio::time::Instant::now();
+        let end = now + MAX_CATCH_UP_TIME;
+        Self {
+            exchange,
+            forwarder,
+            namespace: from.namespace(),
+            newest: None,
+            reached: from.version(),
+            patience,
+            deadline: end.min(now + patience),
+            end,
+        }
+    }
+
+    fn over(&self) -> String {
+        format!(
+            "the walk fetches for {} s at most, and for {} s that bring no version that follows",
+            MAX_CATCH_UP_TIME.as_secs(),
+            self.patience.as_secs()
+        )
+    }
 }
 
 impl<E> VersionSource for ByName<'_, E>
@@ -1846,17 +1882,19 @@ where
         if let Some((_, data)) = self.newest.take_if(|(version, _)| *version == position) {
             return Ok(data);
         }
-        if web_time::Instant::now() >= self.deadline {
-            return Err(Unfetched::MissingUntil {
-                next: u64::MAX,
-                reason: format!(
-                    "the walk fetches for {}s at most",
-                    MAX_CATCH_UP_TIME.as_secs()
-                ),
-            });
+        if from.version() > self.reached {
+            self.reached = from.version();
+            self.deadline = self.end.min(tokio::time::Instant::now() + self.patience);
         }
         let versioned = rdr_prefix(self.namespace).append_version(position);
-        Ok(fetch_update(&mut *self.exchange, self.forwarder, from, &versioned).await?)
+        let fetched = fetch_update(&mut *self.exchange, self.forwarder, from, &versioned);
+        match tokio::time::timeout_at(self.deadline, fetched).await {
+            Ok(fetched) => Ok(fetched?),
+            Err(_) => Err(Unfetched::MissingUntil {
+                next: u64::MAX,
+                reason: self.over(),
+            }),
+        }
     }
 }
 
@@ -2137,17 +2175,20 @@ pub async fn refresh_context<E>(
 where
     E: CaExchange + Send + ?Sized,
 {
-    refresh_context_within(keyring, forwarder, exchange, namespace, NEWEST_WAITS).await
+    let (newest, patience) = (NEWEST_WAITS, MAX_CATCH_UP_TIME);
+    refresh_context_within(keyring, forwarder, exchange, namespace, newest, patience).await
 }
 
-/// [`refresh_context`], waiting for the newest version's name for `newest` at
-/// most: where the one asked is one of several.
+/// [`refresh_context`] where the one asked is one of several: the newest
+/// version's name is waited for `newest` at most, and what comes after it for
+/// `patience` at most since the last version that followed.
 pub async fn refresh_context_within<E>(
     keyring: &Keyring,
     forwarder: Option<&Validator>,
     exchange: &mut E,
     namespace: &Name,
     newest: std::time::Duration,
+    patience: std::time::Duration,
 ) -> Result<ContextRefresh, RefreshError>
 where
     E: CaExchange + Send + ?Sized,
@@ -2182,13 +2223,7 @@ where
     let pointer = match pointer {
         Ok(pointer) => pointer,
         Err(source @ FetchContextError::Transport { .. }) => {
-            let mut versions = ByName {
-                exchange,
-                forwarder,
-                namespace,
-                newest: None,
-                deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
-            };
+            let mut versions = ByName::new(exchange, forwarder, &held, patience);
             let (mut found, first_refused) = seek_upward(&held, &mut versions).await?;
             let Some(newest) = found.pop() else {
                 if let Some((version, refusal)) = first_refused {
@@ -2234,13 +2269,7 @@ where
         });
     }
 
-    let mut versions = ByName {
-        exchange,
-        forwarder,
-        namespace,
-        newest: None,
-        deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
-    };
+    let mut versions = ByName::new(exchange, forwarder, &held, patience);
     let (newest, walk) = reach_newest(&mut versions, &held, offered, &pointer)
         .await
         .map_err(|unreached| match unreached {
@@ -2373,9 +2402,14 @@ async fn reach_newest<E>(
 where
     E: CaExchange + Send + ?Sized,
 {
-    let direct = match fetch_update(&mut *versions.exchange, versions.forwarder, from, pointer)
-        .await
-    {
+    let fetched = fetch_update(&mut *versions.exchange, versions.forwarder, from, pointer);
+    let fetched = tokio::time::timeout_at(versions.deadline, fetched).await;
+    let direct = match fetched.unwrap_or_else(|_| {
+        Err(UpdateFetchError::Fetch(FetchContextError::Transport {
+            name: pointer.to_string(),
+            source: CertError::Transport(versions.over()),
+        }))
+    }) {
         Ok(data) => match open_context_update(from, &data).await {
             Ok((context, signer)) => Ok(ContextStep {
                 context: Arc::new(context),
@@ -2483,13 +2517,7 @@ where
             offline_genesis: false,
         });
     }
-    let mut versions = ByName {
-        exchange,
-        forwarder,
-        namespace,
-        newest: None,
-        deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
-    };
+    let mut versions = ByName::new(exchange, forwarder, &held, MAX_CATCH_UP_TIME);
     let (newest, walk) = reach_newest(&mut versions, &held, offered, &pointer)
         .await
         .map_err(|unreached| match unreached {
@@ -2723,13 +2751,8 @@ where
     let (newest, earlier) = if offered <= 1 {
         (first, Vec::new())
     } else {
-        let mut versions = ByName {
-            exchange,
-            forwarder,
-            namespace,
-            newest: None,
-            deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
-        };
+        let from = genesis.context();
+        let mut versions = ByName::new(exchange, forwarder, from, MAX_CATCH_UP_TIME);
         let (newest, walk) = reach_newest(&mut versions, genesis.context(), offered, &pointer)
             .await
             .map_err(|unreached| match unreached {

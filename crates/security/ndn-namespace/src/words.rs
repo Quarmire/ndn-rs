@@ -340,6 +340,9 @@ impl HostWords {
                         get("refused_reason")
                     ));
                 }
+                if let Some(why) = p.get("other_failed") {
+                    ca.push_str(&format!("; asked over another link: {why}"));
+                }
                 match p.get("stored") {
                     Some(stored) => format!(
                         "adopted v{} (signed by {}, an anchor of v{}){through}; stored \

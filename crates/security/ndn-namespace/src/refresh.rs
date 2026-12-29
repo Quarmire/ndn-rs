@@ -142,9 +142,9 @@ async fn look(
 const LINKS_ASKED: usize = 8;
 
 /// The faces that lead to others who may have the trust context of
-/// `namespace`, the cheapest first: by its own route, or by one for the names
-/// of trust contexts alone.
-fn ways(p: &Participant, namespace: &Name) -> Vec<FaceId> {
+/// `namespace`, and what each costs, the cheapest first: by its own route, or by
+/// one for the names of trust contexts alone.
+fn ways(p: &Participant, namespace: &Name) -> Vec<(FaceId, u32)> {
     let own = p.publisher().map(|publisher| publisher.face());
     let mut hops: Vec<(u32, FaceId)> = [namespace.clone(), ndn_cert::rdr_prefix(namespace)]
         .iter()
@@ -161,8 +161,8 @@ fn ways(p: &Participant, namespace: &Name) -> Vec<FaceId> {
     hops.sort_unstable_by_key(|(cost, face)| (*cost, face.0));
     let mut seen = HashSet::new();
     (hops.into_iter())
-        .map(|(_, face)| face)
-        .filter(|face| seen.insert(*face))
+        .map(|(cost, face)| (face, cost))
+        .filter(|(face, _)| seen.insert(*face))
         .collect()
 }
 
@@ -233,12 +233,13 @@ async fn refresh_one(
     let (engine, keyring) = (p.engine(), p.keyring());
     let mut links = ways(p, &namespace);
     if let Some(over) = over {
-        links.retain(|link| over.contains(link));
+        links.retain(|(link, _)| over.contains(link));
     } else if links.len() < 2 {
         links.clear();
     }
     let mut told: Option<ContextRefreshInfo> = None;
-    for link in links.into_iter().take(LINKS_ASKED) {
+    let mut failed: Option<String> = None;
+    for (link, _) in links.into_iter().take(LINKS_ASKED) {
         let asked =
             ndn_identity::refresh_context_over_link(engine, keyring, &namespace, own, link).await;
         let one = outcome(p, &namespace, held_version, asked);
@@ -246,13 +247,25 @@ async fn refresh_one(
             target: "security", %namespace, %link, state = ?one.state, version = one.version,
             "a link was asked for a newer trust context"
         );
+        if one.state == RefreshState::Failed {
+            failed.get_or_insert_with(|| one.detail.text.clone());
+        }
         told = Some(match told {
             Some(before) => better(before, one),
             None => one,
         });
     }
     let told = match told {
-        Some(told) => told,
+        Some(told) => match failed {
+            Some(why) if told.state == RefreshState::Updated => {
+                let params = told.detail.params.iter();
+                let params = params.map(|(k, v)| (k.as_str(), v.clone()));
+                let params = params.chain([("other_failed", why)]);
+                let detail = detail(detail_code::CONTEXT_UPDATED, params);
+                ContextRefreshInfo { detail, ..told }
+            }
+            _ => told,
+        },
         None => {
             let asked =
                 ndn_identity::refresh_context_via_engine(engine, keyring, &namespace, own).await;
@@ -752,9 +765,8 @@ pub fn spawn_periodic(
                 if due.is_none() {
                     break;
                 }
-                for (namespace, links) in routes.take_due() {
-                    let there = ways(&p, &namespace);
-                    if !links.iter().any(|link| there.contains(link)) {
+                for (namespace, links) in routes.take_due(&p) {
+                    if !(ways(&p, &namespace).iter()).any(|(link, _)| links.contains(link)) {
                         continue;
                     }
                     // One forgotten meanwhile isn't held any more.
@@ -796,7 +808,7 @@ impl Routes {
         self.seen.retain(|ns, _| fetched.contains(ns));
         self.checked.retain(|_, at| *at + ROUTE_PAUSE > now);
         for ns in fetched {
-            let faces: HashSet<FaceId> = ways(p, &ns).into_iter().collect();
+            let faces: HashSet<FaceId> = ways(p, &ns).into_iter().map(|(f, _)| f).collect();
             let Some(had) = self.seen.insert(ns.clone(), faces.clone()) else {
                 continue;
             };
@@ -813,15 +825,21 @@ impl Routes {
         self.waiting.values().map(|(at, _)| *at).min()
     }
 
-    /// What is due now, with the faces to ask over.
-    fn take_due(&mut self) -> Vec<(Name, HashSet<FaceId>)> {
+    /// What is due now, with the faces to ask over, by what the cheapest of them
+    /// costs: strangers who came in crowds don't hold up a better way.
+    fn take_due(&mut self, p: &Participant) -> Vec<(Name, HashSet<FaceId>)> {
         let now = tokio::time::Instant::now();
         let due = self.waiting.extract_if(|_, (at, _)| *at <= now);
-        due.map(|((ns, of), (_, faces))| {
-            self.checked.insert((ns.clone(), of), now);
-            (ns, faces)
-        })
-        .collect()
+        let mut due: Vec<(u32, Name, HashSet<FaceId>)> = due
+            .map(|((ns, of), (_, faces))| {
+                self.checked.insert((ns.clone(), of), now);
+                let ways = ways(p, &ns);
+                let cheapest = ways.iter().find(|(face, _)| faces.contains(face));
+                (cheapest.map_or(u32::MAX, |(_, cost)| *cost), ns, faces)
+            })
+            .collect();
+        due.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        due.into_iter().map(|(_, ns, faces)| (ns, faces)).collect()
     }
 }
 
@@ -1178,6 +1196,8 @@ mod tests {
         Nothing,
         /// And answers no name of a version it hasn't.
         Silent,
+        /// Names a version nobody has, and answers for none.
+        Lies,
     }
 
     /// One more way to `ns`, to somebody who has `versions`, oldest first.
@@ -1193,12 +1213,13 @@ mod tests {
         engine.add_face(face, CancellationToken::new());
         engine.fib().add_nexthop(ns, id, cost);
         let newest = ndn_cert::rdr_metadata_name(ns);
-        let pointer = versions.last().map(|v| {
-            DataBuilder::new(
-                newest.clone().append_version(1).append_segment(0),
-                &v.name.encode_to_tlv(),
-            )
-            .sign_digest_sha256()
+        let named = match says {
+            Says::Lies => Some(ndn_cert::rdr_prefix(ns).append_version(99)),
+            _ => versions.last().map(|v| (*v.name).clone()),
+        };
+        let pointer = named.map(|name| {
+            let of = newest.clone().append_version(1).append_segment(0);
+            DataBuilder::new(of, &name.encode_to_tlv()).sign_digest_sha256()
         });
         let versions = Arc::new(versions);
         let producer = ndn_app::Producer::from_handle(handle, ns.clone());
@@ -1207,12 +1228,16 @@ mod tests {
             let _ = producer
                 .serve(move |interest, responder| {
                     let answer = match *interest.name == newest {
-                        true => pointer.clone().filter(|_| says == Says::Newest),
+                        true => {
+                            let names = matches!(says, Says::Newest | Says::Lies);
+                            pointer.clone().filter(|_| names)
+                        }
                         false => (versions.iter())
                             .find(|v| *v.name == *interest.name)
                             .map(|v| v.raw().clone()),
                     };
-                    let silent = says == Says::Silent && *interest.name != newest;
+                    let silent =
+                        matches!(says, Says::Silent | Says::Lies) && *interest.name != newest;
                     let kept = Arc::clone(&kept);
                     async move {
                         match answer {
@@ -1237,7 +1262,11 @@ mod tests {
         use ndn_engine::{EngineBuilder, EngineConfig};
         use ndn_security::{Keyring, SecurityManager};
 
-        for (stranger, honest) in [(Says::Newest, Says::Newest), (Says::Silent, Says::Nothing)] {
+        for (stranger, honest) in [
+            (Says::Newest, Says::Newest),
+            (Says::Silent, Says::Nothing),
+            (Says::Lies, Says::Newest),
+        ] {
             let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let ns: Name = "/home/bob".parse().unwrap();
             let file = ndn_security::keeper::KeyStore::File;
@@ -1274,12 +1303,68 @@ mod tests {
                 cas: Vec::new(),
                 words: Default::default(),
             });
+            let began = std::time::Instant::now();
             let told = refresh_contexts(&p, None).await.unwrap().remove(0);
+            assert!(began.elapsed() < Duration::from_secs(12), "too long");
             assert_eq!(told.state, RefreshState::Updated, "{:?}", told.detail);
+            // That a link failed is told beside it, and only then.
+            let failed = told.detail.param("other_failed");
+            assert_eq!(failed.is_some(), stranger == Says::Lies, "{failed:?}");
+            let said = failed.is_none_or(|why| told.detail.text.contains(why));
+            assert!(said && told.detail.text.contains("adopted v2"));
             assert_eq!((told.held_version, told.version), (1, 2));
             assert_eq!(p.keyring().version_of(&ns), Some(2));
             shutdown.shutdown().await;
         }
+    }
+
+    /// Several new ways at once are asked by what they cost.
+    #[tokio::test]
+    async fn the_cheapest_new_way_is_asked_first() {
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_security::{Keyring, SecurityManager};
+
+        let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ns: Name = "/home/bob".parse().unwrap();
+        let file = ndn_security::keeper::KeyStore::File;
+        let pib = FilePib::create(root_dev.path(), None, file).unwrap();
+        let kind = ndn_cert::NewRootStore::File;
+        let init = ndn_cert::init_namespace_in_pib(&pib, &ns, "desk", false, &kind).await;
+        let v1 = init.unwrap().init.context_data;
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .security_profile(ndn_security::SecurityProfile::Default)
+            .security(Arc::new(SecurityManager::new()))
+            .build()
+            .await
+            .unwrap();
+        let keyring = Arc::new(Keyring::new());
+        let held = ndn_cert::open_signed_context(&v1).unwrap().0;
+        keyring.adopt(Arc::new(held)).unwrap();
+        let p = Participant::new(ParticipantParts {
+            engine: engine.clone(),
+            keyring,
+            store: Arc::new(crate::PibContextStore::new(device.path())),
+            publisher: None,
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: Default::default(),
+        });
+        let mut routes = Routes::default();
+        routes.look(&p);
+        let mut by_cost = Vec::new();
+        for cost in [70, 20, 50, 10, 60, 30, 80, 40] {
+            let id = engine.faces().alloc_id();
+            one_more_way(&engine, &ns, (id, cost), Says::Nothing, Vec::new());
+            by_cost.push((cost, id));
+        }
+        by_cost.sort_by_key(|(cost, _)| *cost);
+        routes.look(&p);
+        let due = routes.take_due(&p);
+        let asked: Vec<FaceId> = due.into_iter().flat_map(|(_, faces)| faces).collect();
+        let want: Vec<FaceId> = by_cost.into_iter().map(|(_, id)| id).collect();
+        assert_eq!(asked, want);
+        shutdown.shutdown().await;
     }
 
     /// A look nobody asked for holds nobody up: nobody answers it for a version, which is when it

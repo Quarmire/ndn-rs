@@ -542,6 +542,57 @@ impl CaExchange for Silent {
     }
 }
 
+/// Whoever is one of several has a time of its own, longer only while it brings versions that
+/// follow: slowly, but one after the other, it brings them all; what follows from nothing ends it.
+#[tokio::test(start_paused = true)]
+async fn a_link_has_its_time_while_it_brings_what_follows() {
+    use std::time::Duration;
+
+    struct Slow(Upstream);
+    impl CaExchange for Slow {
+        async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+            let metadata = rdr_metadata_name(&n("/home/bob"));
+            if *Interest::decode(interest.clone()).unwrap().name != metadata {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            self.0.express(interest).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pib, root) = root_device(dir.path());
+    let ns = n("/home/bob");
+    let mut honest = Vec::new();
+    let mut held = Data::decode(root.init.context_data.raw().clone()).unwrap();
+    for i in 0..7 {
+        let key = n(&format!("/home/bob/member/d{i}/KEY/1"));
+        let next = bump(&pib, &held, &[key]).await.unwrap().unwrap().data;
+        honest.push(((*next.name).clone(), next.raw().clone()));
+        held = next;
+    }
+    let junk = (2..200).map(|v| {
+        let name = ndn_cert::rdr_prefix(&ns).append_version(v);
+        (name.clone(), DataBuilder::new(name, b"junk").build())
+    });
+    for (replies, takes) in [(honest, Some(8)), (junk.collect(), None)] {
+        let (relay, _) = node_holding(&root);
+        let mut slow = Slow(Upstream {
+            replies,
+            sent: Vec::new(),
+        });
+        let (newest, patience) = (Duration::from_secs(4), Duration::from_secs(6));
+        let began = tokio::time::Instant::now();
+        let found =
+            ndn_cert::refresh_context_within(&relay, None, &mut slow, &ns, newest, patience);
+        let found = found.await;
+        assert_eq!(found.is_ok(), takes.is_some(), "{found:?}");
+        assert_eq!(relay.version_of(&ns), Some(takes.unwrap_or(1)));
+        if takes.is_none() {
+            assert!(began.elapsed() <= patience, "{:?}", began.elapsed());
+        }
+    }
+}
+
 /// Where nobody answers at all, one version is asked for beside the metadata, since who leaves the
 /// one unanswered may have the other, and then it is over: not later than three asks for the
 /// metadata took, and its namespace is locked for the last of it only.

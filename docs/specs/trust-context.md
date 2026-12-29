@@ -2820,13 +2820,17 @@ the routes), the cheapest first and at most 8, and the highest version counts.
 Which one is the newest is signed by nobody: one link whose other end has a
 removed device's key would else say for all of them that there is nothing newer,
 and a silent one would end the search by exact name (§5.4). One link's word for
-the newest is waited for 4 s then. The outcome told is the best of them.
+the newest is waited for 4 s then, and what comes after it for 6 s: some 10 s for
+each link in all, longer only while it brings versions that follow, and never
+over the deadline of a walk (§5.4). The outcome told is the best of them; beside an
+update, what another link failed by is told as well (`other_failed`).
 
 **A new way (`spawn_periodic`).** Once the FIB route of a fetched namespace
 has a nexthop face it did not have, that namespace is checked at once over that
 face alone, but not twice within `ROUTE_PAUSE` (15 s) over faces of one address:
 who dials again and again brings a new face each time, and must hold up nobody
-else. Whom the face reaches may hold what nobody
+else. Several new ones are asked one after the other, the cheapest first. Whom the
+face reaches may hold what nobody
 reachable did before. So a device behind a relay that itself just learned of a
 recovery does not wait for the next period.
 

@@ -476,7 +476,7 @@ served it from this node.
 | `refresh-behind` | 〃 | `answered`, `verified`, `by`, `freshness_secs` | what answered is older than a version known to exist |
 | `refresh-unreachable` | 〃 | `error` | nothing answered for the newest version |
 | `refresh-failed` | 〃 | `error` | the check failed or the update was refused |
-| `context-updated` | 〃 | `version`, `signer`, `from`, `walked`?, `refused_version`? and `refused_reason`? (the first version refused on the way there), `published`, `stored` or `cause` and its params, `ca_revoked`?, `ca_not_persisted`? | a newer version was adopted |
+| `context-updated` | 〃 | `version`, `signer`, `from`, `walked`?, `refused_version`? and `refused_reason`? (the first version refused on the way there), `other_failed`? (what another link that was asked too failed by), `published`, `stored` or `cause` and its params, `ca_revoked`?, `ca_not_persisted`? | a newer version was adopted |
 | `update-adopted` | 〃 (context-update) | `version`, `signer`, `held`, then as `context-updated` | a version made on this device was adopted |
 | `update-already-taken` | 〃 (context-update) | `version`, `held`, `stored` | the version was taken before |
 | `context-check-timed-out` | 〃 (`EnrolledInfo.context_check`) | `budget_secs`, `namespace` | enrollment's check of the context ran out of time |
