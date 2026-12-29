@@ -273,7 +273,10 @@ impl Resumes {
         self.from = None;
         let closed = self.shared.closed.is_cancelled();
         if let Some(why) = self.shared.over().filter(|_| !closed) {
-            let cause = Cause::Closed;
+            let cause = match why.reason.next() {
+                NextStep::FixRequest => Cause::Closed,
+                _ => Cause::Failed,
+            };
             self.told.clear();
             self.out.push_back(Err(Notice::KeptEnded { cause, why }));
             return;

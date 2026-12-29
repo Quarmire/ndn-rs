@@ -605,10 +605,10 @@ TLV ‖ `ndn-data/index/1`)[..16].
   again, with a pause that grows, and the new one reads what is on the disk. The library connects
   to it by itself.
 - **T7** In the service's own program (`Service::data`) nothing starts it again. Once it ends, what
-  is asked there is refused, and every stream ends (`KeptEnded`, `Closed`), with the reason:
-  `FixLocal` 194 when the store failed, `FixRequest` 207 when it was closed or its agent ended. The
-  program opens the collections again. What was asked when the connection ended, and may have
-  been done, is still told as not known (`RetryLater` 134, 196).
+  is asked there is refused, and every stream ends (`KeptEnded`), with the reason: `FixLocal` 194
+  when the store failed (`Failed`), `FixRequest` 207 when it was closed or its agent ended
+  (`Closed`). The program opens the collections again. What was asked when the connection ended,
+  and may have been done, is still told as not known (`RetryLater` 134, 196).
 
 ## 9. Reasons
 

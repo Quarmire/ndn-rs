@@ -60,8 +60,9 @@ pub trait Session: Send + Sync {
     }
 
     /// Why the collections are kept here no more, once nothing will keep them again by itself:
-    /// what is asked then is refused with this, and streams end. Never for a program that runs
-    /// apart, which may be started again.
+    /// what is asked then is refused with this, and streams end. `FixRequest` if this program
+    /// closed them, any other step if they failed. Never for a program that runs apart, which may
+    /// be started again.
     fn over(&self) -> Option<Refused> {
         None
     }

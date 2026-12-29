@@ -1828,13 +1828,11 @@ async fn within_one_program_the_end_is_the_end() {
             false => dev.service.close().await.unwrap(),
         }
         let last = next(&mut items).await;
-        let Err(Notice::KeptEnded {
-            cause: Cause::Closed,
-            why: last,
-        }) = last
-        else {
+        let Err(Notice::KeptEnded { cause, why: last }) = last else {
             panic!("{last:?}");
         };
+        let expected = if fails { Cause::Failed } else { Cause::Closed };
+        assert_eq!(cause, expected);
         why(&last);
         assert!(items.next().await.is_none());
         why(&c.read(&n("/a")).await.unwrap_err());
