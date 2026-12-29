@@ -208,6 +208,7 @@ impl Parts {
                 who,
                 core,
                 comes: behind,
+                late: Arc::default(),
             },
             out: Arc::default(),
             open: BTreeMap::new(),
@@ -277,6 +278,7 @@ impl Session {
         let (so_far, mut alerts) = self.parts.alerts.listen();
         so_far.into_iter().try_for_each(|a| self.alert(a))?;
         let mut running = Running::new();
+        let too_late = Arc::clone(&self.asker.late);
         loop {
             let late = self.arrived + SENDS_WITHIN;
             tokio::select! {
@@ -298,6 +300,10 @@ impl Session {
                         self.arriving.insert(request, arriving);
                         self.arrived = Instant::now();
                     }
+                }
+                () = too_late.notified() => {
+                    return Err(broken("a value as large as this one may take 10 s, and 1 s for \
+                                       each MiB, and it took longer"));
                 }
                 () = tokio::time::sleep_until(late), if !self.arriving.is_empty() => {
                     return Err(broken("it takes up room and sends nothing"));

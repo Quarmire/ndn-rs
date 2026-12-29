@@ -266,12 +266,14 @@ the alert `Unrecorded` says so, until something went.
   are marked from the time their cuts say; the rules of each own collection the cuts list no
   checkpoint of are ratified; the n-th own device by name waits n × 30 s, and until what the
   others wrote anew in the own collections has come if the cuts list anything, 10 minutes at most,
-  all that before the first try only; then it signs what is left. Nothing is fetched. Then the
+  all that before the first try only; then it makes anew the lists that such a key signed, and
+  signs what is left. Nothing is fetched. Then the
   keys are noted as `treated`, synced, and the version is taken. Killed before, it does the rest
   at the next start.
 - A cut without a time: nothing is signed anew, and the alert `Lost` says so. It also says how
-  many things couldn't be. A try that fails, also because the agent opens nothing now, is made
-  again after 5 s, doubling to 600 s; after ten the version is taken as it is.
+  many things couldn't be. A try that fails is made again after 5 s, doubling to 600 s; after ten
+  the version is taken as it is. A try that fails because the keyring is locked, so that the agent
+  opens or signs nothing, isn't counted: the marks hold until it is unlocked.
 - What the removed device changed in the rules before it was lost is restated by whichever
   device of the person's mends first, the root device or not: each keeps the bodies of the rules
   a marked key signed until then ([policy.md](policy.md) A4).
@@ -339,6 +341,8 @@ and let every other record pass.
   room a request waits, and the 33rd that would is `RetryLater` 194. A value larger than all of it
   goes alone, one such at a time in the service: it takes its program's room first, and gives way
   (`RetryLater` 194) when it isn't read within 10 s or, to be saved, its turn hasn't come by then.
+  From the moment it has the place the program has 10 s, and 1 s for each MiB, to send or to take
+  all of it; then its session is closed.
   What isn't on this device is fetched to the disk before any room is taken for it. A session that
   takes up room has 10 s for each record of the service's, and is closed otherwise; if it isn't in
   the middle of one, it is told why. Room belongs to the program until what it was taken for is

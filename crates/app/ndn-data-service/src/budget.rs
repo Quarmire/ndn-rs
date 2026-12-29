@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use ndn_refusal::Refused;
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::apps::Caller;
 use crate::peer::Whose;
@@ -22,6 +24,9 @@ const GREETING_OF_ONE: usize = 2;
 const WAITING_MAX: usize = 32;
 /// The octets a permit stands for.
 const UNIT: u64 = 1024;
+/// How long something has the place for large ones: this, and a second for so many octets.
+pub(crate) const LARGE_WITHIN: Duration = Duration::from_secs(10);
+const LARGE_RATE: u64 = 1 << 20;
 /// The octets of messages of one app that wait to be sent.
 const EMITS_MAX: u64 = 1 << 20;
 
@@ -76,7 +81,14 @@ pub(crate) struct Program {
 pub(crate) struct Room {
     of: Arc<Program>,
     units: OwnedSemaphorePermit,
-    large: Option<OwnedSemaphorePermit>,
+    large: Option<Large>,
+}
+
+/// The one place for what is larger than a program's room.
+struct Large {
+    _place: OwnedSemaphorePermit,
+    /// Waits for its time to be over, until this is dropped.
+    hurries: Option<DropGuard>,
 }
 
 /// A session's place, until this is dropped.
@@ -182,7 +194,10 @@ impl Budgets {
         let large = match units > of.asks {
             true => {
                 let one = Arc::clone(&self.large).acquire_owned().await;
-                Some(one.map_err(ended)?)
+                Some(Large {
+                    _place: one.map_err(ended)?,
+                    hurries: None,
+                })
             }
             false => None,
         };
@@ -227,6 +242,26 @@ impl Room {
     /// on, or gives it back.
     pub(crate) fn is_large(&self) -> bool {
         self.large.is_some()
+    }
+
+    /// If it is the place for large ones: tell `late` when `octets` could have come or gone long
+    /// ago and this is still there.
+    pub(crate) fn hurry(&mut self, octets: u64, late: &Arc<Notify>) {
+        let Some(large) = &mut self.large else { return };
+        let (stop, late) = (CancellationToken::new(), Arc::clone(late));
+        let within = LARGE_WITHIN + Duration::from_secs(octets.div_ceil(LARGE_RATE));
+        large.hurries = Some(stop.clone().drop_guard());
+        tokio::spawn(stop.run_until_cancelled_owned(async move {
+            tokio::time::sleep(within).await;
+            late.notify_one();
+        }));
+    }
+
+    /// What was to come came; the rest is this program's to do.
+    pub(crate) fn has_come(&mut self) {
+        if let Some(large) = &mut self.large {
+            large.hurries = None;
+        }
     }
 
     /// It is `octets` after all.

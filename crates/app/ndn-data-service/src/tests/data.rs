@@ -10,7 +10,7 @@ use futures::{FutureExt, StreamExt};
 use ndn_data_client::wire::{self, Ask, Load, Secret};
 use ndn_data_client::{
     Collection, Connecting, Data, Got, Items, LetGo, LiveParts, Mode, News, Notice, Offer, Options,
-    Select, Session, Sharing, Socket,
+    Role, Select, Session, Sharing, Socket,
 };
 use ndn_object::VersionName;
 use ndn_packet::Name;
@@ -379,12 +379,14 @@ async fn two_people_share_a_collection_and_one_is_let_go() {
     assert!(is(&e, NextStep::AskOwner, 194), "{e}");
 
     // Let in again, he is let go once more, by who never asked who is in and by who did before.
-    for fresh in [true, false] {
+    let all = [Role::Read, Role::Write].map(|role| [(role, true), (role, false)]);
+    for (role, fresh) in all.concat() {
         let c = match fresh {
             true => hers.open_collection(c.name()).await.unwrap(),
             false => c.clone(),
         };
         let offer = Offer {
+            role,
             readmit: Some(w.ns("bob")),
             ..Offer::default()
         };
@@ -402,7 +404,7 @@ async fn two_people_share_a_collection_and_one_is_let_go() {
             let done = c.let_go(&w.ns("bob"), Some(lost)).await;
             assert_eq!(done.unwrap(), LetGo::Done);
         }
-        assert!(!is_in().await, "{fresh}");
+        assert!(!is_in().await, "{role:?} {fresh}");
     }
 }
 
@@ -1201,6 +1203,50 @@ async fn cl11_a_long_value_comes_beside_a_stream() {
     let begun = tokio::time::Instant::now();
     assert_eq!(read(&two, "/a").await.unwrap().len(), 5 * MIB);
     assert!(begun.elapsed() < Duration::from_secs(12));
+
+    // Nor does one that takes a little of it now and then, or sends so.
+    let begun = tokio::time::Instant::now();
+    let mut bad = Raw::new(&host, AppId::Restricted("org.bad".into())).await;
+    bad.asks(&ask).await.unwrap();
+    let takes = async {
+        while bad.next().await.is_some() {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        }
+    };
+    let reads = async {
+        assert_eq!(read(&two, "/a").await.unwrap().len(), 5 * MIB);
+        // Twice 5 MiB while it is opened.
+        let after = begun.elapsed().as_secs();
+        assert!((15..=22).contains(&after), "{after} s");
+    };
+    tokio::join!(takes, reads);
+
+    let mut bad = Raw::new(&host, AppId::Restricted("org.bad".into())).await;
+    let puts = Ask::Put {
+        of: p.clone(),
+        path: n("/slow"),
+        id: [1; 16],
+        again: false,
+        value: Load::InParts(5 * MIB as u64),
+    };
+    let request = bad.sends(&puts).await;
+    assert_eq!(bad.next().await.unwrap().typ, wire::MORE);
+    let begun = tokio::time::Instant::now();
+    let part = wire::record(wire::PART, request, &vec![1; wire::PART_MAX]);
+    let sends = async {
+        while bad.socket.write_all(&part).await.is_ok() {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        }
+        let last = bad.next().await.unwrap();
+        let why = wire::decode_refused(&last.body).unwrap();
+        assert!(is(&why, NextStep::RetryLater, 134), "{why}");
+    };
+    let reads = async {
+        assert_eq!(read(&two, "/a").await.unwrap().len(), 5 * MIB);
+        let after = begun.elapsed().as_secs();
+        assert!((14..=17).contains(&after), "{after} s");
+    };
+    tokio::join!(sends, reads);
 
     // Nor does a long one that is to be saved wait for ever in the place of the others.
     let dev = host.dev();
