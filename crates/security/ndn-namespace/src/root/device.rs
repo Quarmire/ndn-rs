@@ -21,7 +21,7 @@ use ndn_security::Certificate;
 use ndn_trust_envelope::TrustEnvelope;
 
 use super::RootError;
-use super::collections::{KeptOfKey, LostKey};
+use super::collections::{KeptOfKey, LostKey, OtherDevice};
 use crate::admin::{ContextUpdateSink, HandedOver, NotTaken, SinkError};
 use crate::host::PibContextStore;
 
@@ -56,6 +56,20 @@ pub trait RunningDevice: Send + Sync {
     /// Called before `version` is handed over again after it got no answer
     /// in time (to tell a person waiting).
     fn no_answer_yet(&self, _version: u64) {}
+
+    /// The keys of the person's other devices in `namespace` that signed
+    /// anything in their shared collections: a recovery whose old root is
+    /// compromised, lost at `lost_at` (ms since the Unix epoch), revokes
+    /// them with its own old keys. Their certificates end with the old root,
+    /// and what they signed is signed anew here. Those devices are paired
+    /// again, with new keys. None for a device without such a program.
+    async fn other_devices(
+        &self,
+        _namespace: &Name,
+        _lost_at: u64,
+    ) -> Result<Vec<OtherDevice>, RootError> {
+        Ok(Vec::new())
+    }
 
     /// A version is about to be signed that revokes `lost`, device keys of
     /// the person, and lists the encryption key of `new_enc` (its

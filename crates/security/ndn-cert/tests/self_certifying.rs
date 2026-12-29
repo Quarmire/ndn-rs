@@ -600,7 +600,7 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         new_root_device_keys: &[],
         old_root: OldRoot::Destroyed,
         kept_kits: &[],
-        own_keys: &[],
+        device_keys: &[],
         cuts: &[],
         lost_at: 1,
         at: None,

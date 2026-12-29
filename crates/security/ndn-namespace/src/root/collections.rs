@@ -21,6 +21,19 @@ pub struct LostKey {
     pub lost_at: u64,
 }
 
+/// The key of another device of the person's, known to the program that keeps their shared
+/// collections ([`RunningDevice::other_devices`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherDevice {
+    pub key: Name,
+    /// SHA-256 of its public key.
+    pub digest: [u8; 32],
+    /// Since when nothing it signed is trusted (ms since the Unix epoch), when that is sooner
+    /// than the moment [`RunningDevice::collections`] returned: it was first seen after the old
+    /// root was lost, so whoever has that may have certified it.
+    pub lost_at: Option<u64>,
+}
+
 /// What stays readable of a [`LostKey`]'s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeptOfKey {

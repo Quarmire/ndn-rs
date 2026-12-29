@@ -341,7 +341,7 @@ async fn a_recovery_signs_at_the_version_asked() {
         new_root_device_keys: &[],
         old_root: OldRoot::Compromised,
         kept_kits: &[],
-        own_keys: &[],
+        device_keys: &[],
         cuts: &[],
         lost_at: 1,
         at,

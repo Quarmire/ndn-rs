@@ -264,6 +264,8 @@ pub enum RecoveryError {
         /// The keys the recovery newly revokes.
         revoking: Vec<String>,
     },
+    #[error("{key} is not the key of a device of {namespace}; nothing was signed")]
+    NotADeviceKey { key: String, namespace: String },
     /// What was asked before signing ([`LostKeys::asked`]) refused.
     #[error("{0}; nothing was signed")]
     Asked(Box<dyn std::error::Error + Send + Sync>),
@@ -1308,11 +1310,12 @@ pub struct RecoveryPlan<'a> {
     /// every other one is removed and revoked. Must be empty for
     /// [`OldRoot::Destroyed`], which keeps every recovery anchor.
     pub kept_kits: &'a [Name],
-    /// [`OldRoot::Compromised`] only: the keys the recovering device had
-    /// until now ([`own_device_keys`]), revoked with the old root device's:
-    /// their certificates end with the old root, and once they are revoked
-    /// the data layer signs anew what they signed.
-    pub own_keys: &'a [Name],
+    /// [`OldRoot::Compromised`] only: device keys of the namespace revoked
+    /// with the old root device's: those the recovering device had until now
+    /// ([`own_device_keys`]), and the others' it knows of. Their
+    /// certificates end with the old root, and once they are revoked the
+    /// data layer signs anew what they signed.
+    pub device_keys: &'a [Name],
     /// [`OldRoot::Compromised`] only: a revocation cut for some of the keys
     /// `N+1` newly revokes (at most one per key, each listing only its
     /// key's device log, [`crate::check_cut`]), so what they published
@@ -1337,6 +1340,9 @@ pub struct LostKeys<'a> {
     pub cuts: &'a [RevocationCut],
     /// As [`RecoveryPlan::lost_at`].
     pub lost_at: u64,
+    /// The device keys of the namespace known here beside this device's own
+    /// ([`RecoveryPlan::device_keys`]).
+    pub others: &'a [Name],
     /// Asked before anything is signed for the cuts.
     pub asked: Option<&'a dyn BeforeRecovery>,
 }
@@ -1347,6 +1353,7 @@ impl LostKeys<'_> {
         Self {
             cuts: &[],
             lost_at,
+            others: &[],
             asked: None,
         }
     }
@@ -1477,16 +1484,16 @@ pub fn own_device_keys(pib: &FilePib, namespace: &Name) -> Result<Vec<Name>, Rec
 
 /// The keys version `N+1` of a recovery revokes that `ctx` (version `N`)
 /// does not: with the old root compromised, the old root's anchor keys,
-/// the old root device's keys, those the recovering device had (`own`) and
-/// the recovery anchors removed ([`AnchorSplit`]), in that order, each
-/// once; none with it destroyed.
+/// the old root device's keys, the other devices' (`others`) and the
+/// recovery anchors removed ([`AnchorSplit`]), in that order, each once;
+/// none with it destroyed.
 /// Also the old root device's keys, and whether `ctx` recorded none (then
 /// the CA key `ndn-fwd init` names stands for them).
 fn compromised_revocations(
     ctx: &SignedTrustContext,
     old_root: OldRoot,
     split: &AnchorSplit,
-    own: &[Name],
+    others: &[Name],
 ) -> (Vec<Name>, Vec<Name>, bool) {
     if old_root == OldRoot::Destroyed {
         return (Vec::new(), Vec::new(), false);
@@ -1501,7 +1508,7 @@ fn compromised_revocations(
         .old_root_keys
         .iter()
         .chain(&device_keys)
-        .chain(own)
+        .chain(others)
         .chain(&split.removed_kits)
     {
         if !ctx.is_revoked(key) && !newly.contains(key) {
@@ -1546,7 +1553,7 @@ fn check_recovery_cuts(
 /// when [`OldRoot::Destroyed`]); the new root device's keys replace the
 /// old ones' [`KeyRole::ROOT_DEVICE`] entries. When
 /// [`OldRoot::Compromised`], the old root, the old root device's keys,
-/// [`RecoveryPlan::own_keys`] and
+/// [`RecoveryPlan::device_keys`] and
 /// every recovery anchor other than the signing kit and
 /// [`RecoveryPlan::kept_kits`] are removed and revoked — nothing the old
 /// root could have installed keeps the power to sign the next version —
@@ -1573,7 +1580,7 @@ pub async fn recovery_version(
 
     let split = split_anchors(&ctx, &recovery_key, plan.old_root, plan.kept_kits)?;
     let (newly, old_root_device_keys, root_device_keys_unrecorded) =
-        compromised_revocations(&ctx, plan.old_root, &split, plan.own_keys);
+        compromised_revocations(&ctx, plan.old_root, &split, plan.device_keys);
     check_recovery_cuts(&ctx, plan.old_root, &newly, plan.cuts)?;
     let cuts = crate::with_loss_times(&ctx, &newly, plan.cuts.to_vec(), plan.lost_at, |_| None);
     let AnchorSplit {
@@ -1603,7 +1610,7 @@ pub async fn recovery_version(
         for key in old_root_keys
             .iter()
             .chain(&old_root_device_keys)
-            .chain(plan.own_keys)
+            .chain(plan.device_keys)
             .chain(&removed_kits)
         {
             if let Some(anchor) = next.anchors().iter().find(|a| a.key().has_prefix(key)) {
@@ -1994,7 +2001,8 @@ fn remove_recovered(
 ///    — fresh key ids, so nothing collides with (or is revoked with) the
 ///    old keys;
 ///    With the old root compromised, `N+1` also revokes the device keys of
-///    the namespace the PIB held before ([`own_device_keys`]);
+///    the namespace the PIB held before ([`own_device_keys`]) and
+///    [`LostKeys::others`];
 /// 3. version `N+1` — or `at`, a later one, when the recovery jumps
 ///    ([`RecoveryPlan::at`]) — signed by the recovery key
 ///    ([`recovery_version`]), and the version after it — the same content —
@@ -2044,8 +2052,19 @@ pub async fn recover_namespace_in_pib(
     }
     let recovery_key = kit_anchor(&ctx, &recovery.public_key().unwrap_or_default())?;
     let split = split_anchors(&ctx, &recovery_key, old_root, kept_kits)?;
-    let own_keys = own_device_keys(pib, &namespace)?;
-    let (newly, _, _) = compromised_revocations(&ctx, old_root, &split, &own_keys);
+    let mut others = own_device_keys(pib, &namespace)?;
+    for key in lost.others {
+        if crate::roles::parse_device_key(&namespace, key).is_none() {
+            return Err(RecoveryError::NotADeviceKey {
+                key: key.to_string(),
+                namespace: namespace.to_string(),
+            });
+        }
+        if !others.contains(key) {
+            others.push(key.clone());
+        }
+    }
+    let (newly, _, _) = compromised_revocations(&ctx, old_root, &split, &others);
     check_recovery_cuts(&ctx, old_root, &newly, lost.cuts)?;
     let mut digests = Vec::new();
     for key in &newly {
@@ -2121,7 +2140,7 @@ pub async fn recover_namespace_in_pib(
                 new_root_device_keys: &[ca_key.clone(), device_key.clone()],
                 old_root,
                 kept_kits,
-                own_keys: &own_keys,
+                device_keys: &others,
                 cuts: &cuts,
                 lost_at: lost.lost_at,
                 at,

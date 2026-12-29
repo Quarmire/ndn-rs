@@ -253,6 +253,8 @@ pub enum RevokedKind {
     OldRootDeviceKey,
     /// A key this device had until now.
     OwnOldKey,
+    /// The key of another device of the person's, to be paired again.
+    OtherDevice,
 }
 
 /// A namespace recovered onto this device.
@@ -541,7 +543,7 @@ pub async fn recover(
         without_escrow,
     )
     .await;
-    let (recovered, enc, told) = match prepared {
+    let (recovered, enc, told, own_keys) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return Err(forget(e).await),
     };
@@ -653,8 +655,10 @@ pub async fn recover(
                 RevokedKind::OldRoot
             } else if v.old_root_device_keys.contains(key) {
                 RevokedKind::OldRootDeviceKey
-            } else {
+            } else if own_keys.contains(key) {
                 RevokedKind::OwnOldKey
+            } else {
+                RevokedKind::OtherDevice
             };
             (key.clone(), kind)
         })
@@ -992,8 +996,8 @@ async fn forget_if(
 struct Asking<'a, 'd> {
     device: &'d dyn RunningDevice,
     held: &'a ndn_security::SignedTrustContext,
-    /// The keys this device had until now.
-    own_keys: &'a [Name],
+    /// The keys lost from the moment the collections answered.
+    until_answered: &'a [Name],
     /// The new encryption key and its public key.
     new_enc: Option<(&'a Name, &'a [u8; 32])>,
     /// What came of it: the certificate, and who hears whether the version was signed.
@@ -1014,10 +1018,10 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
             };
             let told =
                 Told::tell(self.device, self.held, revoking, &mut cuts, cert.as_ref()).await?;
-            // The program that keeps the collections wrote with them until it answered.
+            // This device's own wrote until the collections answered, and the others' too.
             let now = super::enc::now_ms();
             let own = |c: &&mut RevocationCut| {
-                self.own_keys.contains(c.key())
+                self.until_answered.contains(c.key())
                     && !self.held.has_key_role(c.key(), KeyRole::ROOT_DEVICE)
             };
             for cut in cuts.iter_mut().filter(own) {
@@ -1028,6 +1032,15 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
         })
     }
 }
+
+/// What [`prepare`] made: the recovered namespace, the encryption key's rotation, who hears
+/// whether the version was signed, and the keys this device had until now.
+type Prepared<'a> = (
+    RecoveredNamespace,
+    Option<super::enc::EncRotated>,
+    Told<'a>,
+    Vec<Name>,
+);
 
 /// Steps 2 and 3, from the stored version `version` the device holds.
 #[allow(
@@ -1053,7 +1066,7 @@ async fn prepare<'a>(
     at: Option<u64>,
     cut_files: &[CutFile],
     without_escrow: bool,
-) -> Result<(RecoveredNamespace, Option<super::enc::EncRotated>, Told<'a>), RootError> {
+) -> Result<Prepared<'a>, RootError> {
     let mismatch = || {
         RootError::new(
             code::DEVICE_STORE_MISMATCH,
@@ -1132,16 +1145,38 @@ async fn prepare<'a>(
         guard.not_on = Some((serial, "the recovery kit used here".to_string()));
     }
     let own_keys = ndn_cert::own_device_keys(pib, namespace)?;
+    let known = match old_root {
+        OldRoot::Compromised => device.other_devices(namespace, lost_at).await?,
+        OldRoot::Destroyed => Vec::new(),
+    };
+    let given = |key: &Name| cuts.iter().any(|c| c.key() == key);
+    let known: Vec<_> = (known.into_iter())
+        .filter(|o| !held.is_revoked(&o.key) && !own_keys.contains(&o.key) && !given(&o.key))
+        .filter(|o| !held.has_key_role(&o.key, KeyRole::ROOT_DEVICE))
+        .collect();
+    let mut cuts = cuts.to_vec();
+    let mut until_answered = own_keys.clone();
+    for other in &known {
+        let mut cut = RevocationCut::new(other.key.clone());
+        cut.set_key_digest(other.digest);
+        match other.lost_at {
+            Some(at) => cut.set_lost_at(at.min(lost_at)),
+            None => until_answered.push(other.key.clone()),
+        }
+        cuts.push(cut);
+    }
+    let others: Vec<Name> = known.into_iter().map(|o| o.key).collect();
     let asking = Asking {
         device,
         held: &held,
-        own_keys: &own_keys,
+        until_answered: &until_answered,
         new_enc: rotation.as_ref().map(|(r, public)| (&r.new_key, public)),
         done: parking_lot::Mutex::default(),
     };
     let lost = LostKeys {
-        cuts,
+        cuts: &cuts,
         lost_at,
+        others: &others,
         asked: Some(&asking),
     };
     let recovered = recover_namespace_in_pib(
@@ -1199,7 +1234,7 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    Ok((recovered, enc, told))
+    Ok((recovered, enc, told, own_keys))
 }
 
 /// The person dismissed the kit-alone mark of `namespace` (the line the

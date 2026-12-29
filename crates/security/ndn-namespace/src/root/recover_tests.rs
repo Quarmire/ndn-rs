@@ -15,7 +15,7 @@ use ndn_security::{Ed25519Signer, Keyring, SecurityManager, SignedTrustContext, 
 use parking_lot::Mutex;
 use tempfile::TempDir;
 
-use super::collections::{KeptOfKey, LostKey};
+use super::collections::{KeptOfKey, LostKey, OtherDevice};
 use super::device::{Adoption, DeviceSession, Reach, RecoveryLink, RunningDevice};
 use super::init::RootStoreChoice;
 use super::kit::KitSpec;
@@ -353,6 +353,7 @@ struct Device {
     /// What the program that keeps the collections heard, and answers.
     told: Mutex<Vec<String>>,
     keeps: Option<Keeps>,
+    others: Vec<OtherDevice>,
 }
 
 type Keeps = Box<dyn Fn(&[LostKey]) -> Result<Vec<KeptOfKey>, RootError> + Send + Sync>;
@@ -392,6 +393,7 @@ impl Device {
             adopt_answer_lost: false,
             told: Mutex::default(),
             keeps: None,
+            others: Vec::new(),
         }
     }
 
@@ -423,6 +425,10 @@ fn serve(engine: &ForwarderEngine, dir: &Path) {
 impl RunningDevice for Device {
     fn address(&self) -> String {
         "in-process".into()
+    }
+
+    async fn other_devices(&self, _: &Name, _: u64) -> Result<Vec<OtherDevice>, RootError> {
+        Ok(self.others.clone())
     }
 
     async fn collections(
@@ -715,6 +721,71 @@ async fn a_recovery_revokes_the_key_this_device_had() {
         } else {
             assert!(told.is_empty(), "{told:?}");
         }
+        device.stop().await;
+    }
+}
+
+/// The person's other devices the collections know of are revoked too: one that wrote before the
+/// old computer was lost counts until they answered, one first seen after it since then. A key
+/// that is revoked already, or isn't a device's of the namespace's, changes nothing or is refused.
+#[tokio::test]
+async fn a_recovery_revokes_the_other_devices_known() {
+    for odd in [false, true] {
+        let mut line = Line::new(4).await;
+        let desk = line.record_root_device().await;
+        let b = TempDir::new().unwrap();
+        let mut device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        let key = |at: &str| {
+            let device = line.ns.clone().append("member").append(at);
+            device.append("KEY").append("k")
+        };
+        let (tablet, late) = (key("tablet"), key("late"));
+        let other = |key: &Name, lost_at| OtherDevice {
+            key: key.clone(),
+            digest: [7; 32],
+            lost_at,
+        };
+        device.others = vec![
+            other(&tablet, None),
+            other(&late, Some(1_234)),
+            other(&desk, None),
+        ];
+        if odd {
+            let elsewhere = "/user/x/member/y/KEY/k".parse().unwrap();
+            device.others.push(other(&elsewhere, None));
+        }
+        let from = RecoverFrom::Held;
+        let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), from);
+        asked.from_held = true;
+        asked.lost = Some(1_234);
+        let before = super::enc::now_ms();
+        let done = recover(asked, &device, &secrets(&line)).await;
+        if odd {
+            assert_code(&done.err().expect("refused"), code::ROOT_BAD_REQUEST);
+            device.stop().await;
+            continue;
+        }
+        let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+        let n2 = &done.recovered.root_version.context;
+        let cut = |key: &Name| n2.revocation_cut(key).unwrap().clone();
+        assert!(cut(&tablet).lost_at().unwrap() >= before);
+        assert_eq!(cut(&tablet).key_digest(), Some(&[7; 32]));
+        assert_eq!(cut(&late).lost_at(), Some(1_234));
+        assert_eq!(cut(&desk).lost_at(), Some(1_234));
+        for key in [&tablet, &late] {
+            assert!(n2.is_revoked(key));
+            let revoked = (key.clone(), RevokedKind::OtherDevice);
+            assert!(done.revoked.contains(&revoked));
+        }
+        assert_eq!(*device.told.lock(), ["3 lost", "done true"]);
         device.stop().await;
     }
 }

@@ -393,6 +393,14 @@ impl From<RecoveryError> for RootError {
             .with("key", key)
             .with("revoking", revoking.join(", "))
             .with("error", &e),
+            E::NotADeviceKey { key, namespace } => RootError::new(
+                code::ROOT_BAD_REQUEST,
+                "one of the other devices' keys to revoke is no device key of the namespace; \
+                 nothing was signed",
+            )
+            .with("key", key)
+            .with("namespace", namespace)
+            .with("error", &e),
             E::DuplicateCut(key) => RootError::new(
                 code::CUT_REFUSED,
                 "two cuts are given for one key; nothing was signed",

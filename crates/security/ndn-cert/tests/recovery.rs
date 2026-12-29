@@ -264,7 +264,7 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
             new_root_device_keys: &[],
             old_root: OldRoot::Destroyed,
             kept_kits: &[],
-            own_keys: &[],
+            device_keys: &[],
             cuts: &[],
             lost_at: 1,
             at: None,
