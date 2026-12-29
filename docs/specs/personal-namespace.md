@@ -565,7 +565,7 @@ On the root device: `ndn-fwd revoke /<ns>/<role>/<dev> [--cut <file>]
    `--lost` takes RFC 3339, the same to the minute (`2026-12-02 14:00`,
    UTC), `<n> <unit> ago` or `now`, with or without `--cut`.
    `recover --lost` signs it into the cut of each device key it revokes the
-   same way.
+   same way, but for the keys the recovering device itself had until then.
    **Tips cut** (`ndn-heap cut <key> <file> --held-before <ms> --tips`,
    then `ndn-fwd revoke <key> --cut <file> --lost <ms>`; `CutBound.tips`,
    `Node::revocation_cut`): per log of the key the cut names one tip, the

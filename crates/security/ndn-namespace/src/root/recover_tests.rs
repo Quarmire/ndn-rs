@@ -19,7 +19,7 @@ use super::collections::{KeptOfKey, LostKey};
 use super::device::{Adoption, DeviceSession, Reach, RecoveryLink, RunningDevice};
 use super::init::RootStoreChoice;
 use super::kit::KitSpec;
-use super::recover::{NewestSource, Recertify, RecoverFrom, RecoverRequest, recover};
+use super::recover::{NewestSource, Recertify, RecoverFrom, RecoverRequest, RevokedKind, recover};
 use super::{RootError, SecretKind, SecretRequest, SecretSource};
 use crate::admin::SinkError;
 use crate::{Participant, ParticipantParts, PibContextStore};
@@ -658,6 +658,65 @@ async fn recover_into_empty_pib_from_hub() {
             .is_some()
     );
     device.stop().await;
+}
+
+/// A device that had the namespace: a compromised recovery on it also revokes the key it had
+/// until now, and says so to the collections; it counts as lost from the moment they answered,
+/// whatever the person said of the old computer. A destroyed one leaves it, as its certificate
+/// goes on.
+#[tokio::test]
+async fn a_recovery_revokes_the_key_this_device_had() {
+    for old_root in [OldRoot::Compromised, OldRoot::Destroyed] {
+        let mut line = Line::new(4).await;
+        let desk = line.record_root_device().await;
+        let b = TempDir::new().unwrap();
+        let mut device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        let old = line.ns.clone().append("member").append("phone");
+        let old = old.append("KEY").append("p");
+        let elsewhere = "/user/other/member/phone/KEY/p".parse::<Name>().unwrap();
+        let files = ndn_security::KeyStore::File;
+        let pib = ndn_security::FilePib::create(b.path(), None, files).unwrap();
+        for key in [&old, &elsewhere] {
+            pib.generate_ed25519(key).unwrap();
+        }
+        let answered = Arc::new(Mutex::new(0));
+        let when = Arc::clone(&answered);
+        device.keeps = Some(Box::new(move |_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            *when.lock() = super::enc::now_ms();
+            Ok(Vec::new())
+        }));
+        let from = RecoverFrom::Held;
+        let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), from);
+        asked.from_held = true;
+        asked.old_root = old_root;
+        asked.lost = Some(1_234);
+        let done = recover(asked, &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+        let n2 = &done.recovered.root_version.context;
+        assert!(!n2.is_revoked(&elsewhere));
+        assert!(!n2.is_revoked(&done.recovered.device_key));
+        assert_eq!(n2.is_revoked(&old), old_root == OldRoot::Compromised);
+        let told = device.told.lock().clone();
+        if old_root == OldRoot::Compromised {
+            assert_eq!(told, ["2 lost", "done true"]);
+            let at = |key: &Name| n2.revocation_cut(key).unwrap().lost_at().unwrap();
+            assert_eq!(at(&desk), 1_234);
+            assert!(at(&old) >= *answered.lock() && *answered.lock() > 0);
+            assert!(done.revoked.contains(&(old, RevokedKind::OwnOldKey)));
+        } else {
+            assert!(told.is_empty(), "{told:?}");
+        }
+        device.stop().await;
+    }
 }
 
 /// lt1, lt3: a recovery says when the old root device's key was lost, though this computer

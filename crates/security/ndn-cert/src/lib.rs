@@ -134,9 +134,10 @@ pub use recovery::{
     BeforeRecovery, CutKeyCertificates, CutsAsked, DroppedCut, EscrowListing, FileKit, KitFormat,
     KitPublic, KitRefreshed, LostKeys, OldRoot, RecoveredNamespace, RecoveryError, RecoveryPlan,
     RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor, kit_anchor, kit_lineage,
-    kit_public, kit_written_date, one_key_digest, recertify_cut_keys, recertify_cut_keys_in_pib,
-    recover_namespace_in_pib, recovery_anchor, recovery_key_name, recovery_version,
-    refresh_file_kit, reissue_version, remove_recovery_anchor, revoked_cuts, seal_file_kit,
+    kit_public, kit_written_date, one_key_digest, own_device_keys, recertify_cut_keys,
+    recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_key_name,
+    recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor, revoked_cuts,
+    seal_file_kit,
 };
 pub use renewal::{
     RENEWAL_CHALLENGE, RenewalError, issuing_ca_prefix, renew_certificate, renewal_proof_message,

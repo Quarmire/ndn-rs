@@ -193,6 +193,7 @@ fn recovery_plan<'a>(
         new_root_device_keys: &[],
         old_root,
         kept_kits: &[],
+        own_keys: &[],
         cuts,
         lost_at: LOST_AT,
         at: None,

@@ -684,8 +684,13 @@ refused, and so MUST a revocation cut: this recovery revokes no key.
 7. The *old root-device keys* are the keys marked `root-device` in `N`. If
    there are none (a namespace made before roles were recorded), use
    `<ns>/CA/KEY/ca`.
-8. For each old root key, old root-device key and removed kit, add a
-   `Revocation` for the key name, unless it is already revoked. Refuse the
+8. For each old root key, old root-device key, device key of the namespace
+   the recovering device itself held until now, and removed kit, add a
+   `Revocation` for the key name, unless it is already revoked. (The device's
+   own keys lose their certificates with the old root; revoked, what they
+   signed in shared collections is signed anew under the new key. The time in
+   their cut is when the device stopped writing with them, not when the root
+   was lost.) Refuse the
    whole recovery if such a name is a prefix of a remaining anchor's
    certificate name. Revocation entries are encoded in canonical name
    order ([trust-context.md](trust-context.md) §3.2), so the order in which

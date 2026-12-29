@@ -50,7 +50,8 @@
 //!    new root in the store chosen (never on the kit's token), a new CA key
 //!    and admin identity, version `N+1` (or the jump's) signed by the
 //!    recovery key — the old root kept as an anchor (destroyed) or removed
-//!    and revoked with the old root device's keys and every kit but the one
+//!    and revoked with the old root device's keys, those this device had
+//!    until now, and every kit but the one
 //!    used and those kept (compromised) — and the version after it, the
 //!    same content signed by the new root.
 //! 4. **Hand-over**: the kit's version, then the root's. Only the running
@@ -87,7 +88,7 @@ use ndn_cert::{
     recertify_cut_keys_in_pib, recover_namespace_in_pib,
 };
 use ndn_packet::{Data, Name};
-use ndn_security::{Certificate, FilePib, RevocationCut};
+use ndn_security::{Certificate, FilePib, KeyRole, RevocationCut};
 use ndn_trust_envelope::TrustEnvelope;
 
 use super::collections::Told;
@@ -189,7 +190,9 @@ pub struct RecoverRequest {
     pub cuts: Vec<GivenCut>,
     /// When the person says the old root device was lost (ms since the Unix epoch), signed for
     /// each device key `N+1` newly revokes whose cut says no time
-    /// ([`ndn_cert::with_loss_times`]). `None`: the moment the recovery began.
+    /// ([`ndn_cert::with_loss_times`]). `None`: the moment the recovery began. Not for the keys
+    /// this device had until now: theirs is the moment [`RunningDevice::collections`] returned,
+    /// for what was saved until then is the person's.
     pub lost: Option<u64>,
     /// Where the newest version comes from.
     pub from: RecoverFrom,
@@ -248,6 +251,8 @@ pub enum RevokedKind {
     OldRoot,
     /// A key of the old root device.
     OldRootDeviceKey,
+    /// A key this device had until now.
+    OwnOldKey,
 }
 
 /// A namespace recovered onto this device.
@@ -646,8 +651,10 @@ pub async fn recover(
                 RevokedKind::UnkeptKit
             } else if v.old_root_keys.contains(key) {
                 RevokedKind::OldRoot
-            } else {
+            } else if v.old_root_device_keys.contains(key) {
                 RevokedKind::OldRootDeviceKey
+            } else {
+                RevokedKind::OwnOldKey
             };
             (key.clone(), kind)
         })
@@ -985,6 +992,8 @@ async fn forget_if(
 struct Asking<'a, 'd> {
     device: &'d dyn RunningDevice,
     held: &'a ndn_security::SignedTrustContext,
+    /// The keys this device had until now.
+    own_keys: &'a [Name],
     /// The new encryption key and its public key.
     new_enc: Option<(&'a Name, &'a [u8; 32])>,
     /// What came of it: the certificate, and who hears whether the version was signed.
@@ -1005,6 +1014,15 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
             };
             let told =
                 Told::tell(self.device, self.held, revoking, &mut cuts, cert.as_ref()).await?;
+            // The program that keeps the collections wrote with them until it answered.
+            let now = super::enc::now_ms();
+            let own = |c: &&mut RevocationCut| {
+                self.own_keys.contains(c.key())
+                    && !self.held.has_key_role(c.key(), KeyRole::ROOT_DEVICE)
+            };
+            for cut in cuts.iter_mut().filter(own) {
+                cut.set_lost_at(now);
+            }
             *self.done.lock() = Some((cert, told));
             Ok(cuts)
         })
@@ -1113,9 +1131,11 @@ async fn prepare<'a>(
     if let (NewRootStore::YubikeyPiv { guard, .. }, Some(serial)) = (&mut root, opened.token) {
         guard.not_on = Some((serial, "the recovery kit used here".to_string()));
     }
+    let own_keys = ndn_cert::own_device_keys(pib, namespace)?;
     let asking = Asking {
         device,
         held: &held,
+        own_keys: &own_keys,
         new_enc: rotation.as_ref().map(|(r, public)| (&r.new_key, public)),
         done: parking_lot::Mutex::default(),
     };

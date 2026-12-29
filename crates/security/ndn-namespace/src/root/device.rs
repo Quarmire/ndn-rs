@@ -65,7 +65,9 @@ pub trait RunningDevice: Send + Sync {
     /// readable is named here, for the keys' cuts. The host shows the person
     /// what they would lose; a refusal signs nothing. Called after the new
     /// key is certified and before the root's secret is asked for. Nothing
-    /// for a device without such a program.
+    /// for a device without such a program. In a recovery `lost` also has
+    /// the keys this device had until now: that program can sign nothing
+    /// anew then, stops writing, and does the rest under the new key.
     async fn collections(
         &self,
         lost: &[LostKey],
