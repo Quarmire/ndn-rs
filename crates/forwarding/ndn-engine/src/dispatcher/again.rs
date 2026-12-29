@@ -23,7 +23,7 @@ use ndn_transport::FaceId;
 use super::PacketDispatcher;
 use crate::observability::targets as t;
 use crate::pipeline::{Action, DecodedPacket, PacketContext};
-use crate::stages::pit::OwnAskTag;
+use crate::stages::pit::{AsksPastTag, OwnAskTag};
 use crate::stages::strategy::LostUpstreamTag;
 
 impl PacketDispatcher {
@@ -77,13 +77,14 @@ impl PacketDispatcher {
             if matches!(&ctx.packet, DecodedPacket::Interest(i) if i.sig_info().is_some()) {
                 return;
             }
+            let past = self.face_states.get(&from).and_then(|s| s.asks_past());
             let to = self.strategy.fib_lookup_name(&mut ctx, &name);
-            let Some(fib) = self.strategy.fib.lpm(&to) else {
+            let Some((_, fib)) = self.strategy.fib.lpm_past(&to, past.flatten()) else {
                 continue;
             };
             let mut others: SmallVec<[FaceId; 4]> =
                 fib.nexthops.iter().map(|n| n.face_id).collect();
-            others.retain(|f| *f != lost);
+            others.retain(|f| *f != lost && Some(*f) != past.flatten());
             if others.is_empty() {
                 continue;
             }
@@ -100,6 +101,9 @@ impl PacketDispatcher {
             }
             ctx.pit_token = Some(token);
             ctx.tags.insert(LostUpstreamTag(lost));
+            if let Some(past) = past {
+                ctx.tags.insert(AsksPastTag(past));
+            }
             if let Some(answerers) = answerers {
                 ctx.tags.insert(OwnAskTag {
                     answerers,

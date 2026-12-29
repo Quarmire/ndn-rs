@@ -99,6 +99,12 @@ pub trait EngineAppExt {
     /// answer them).
     fn app_consumer(&self, cancel: CancellationToken) -> Consumer;
 
+    /// As [`app_consumer`](Self::app_consumer), for what others have rather
+    /// than what this node holds: neither the Content Store nor the producer
+    /// on the face `own` answers it, while both go on answering everybody
+    /// else ([`ForwarderEngine::set_asks_past`]).
+    fn consumer_past(&self, own: Option<FaceId>, cancel: CancellationToken) -> Consumer;
+
     /// Allocate an in-process app face and return its id and a raw [`Connection`]
     /// over it, whose `register_prefix` installs a FIB route to this face. This is
     /// the building block *below* [`app_node`](Self::app_node): an embedder that
@@ -409,6 +415,12 @@ impl EngineAppExt for ForwarderEngine {
 
     fn app_consumer(&self, cancel: CancellationToken) -> Consumer {
         Consumer::new(self.app_face(cancel).connection)
+    }
+
+    fn consumer_past(&self, own: Option<FaceId>, cancel: CancellationToken) -> Consumer {
+        let face = self.app_face(cancel);
+        self.set_asks_past(face.id, own);
+        Consumer::new(face.connection)
     }
 
     fn app_face(&self, cancel: CancellationToken) -> AppFace {

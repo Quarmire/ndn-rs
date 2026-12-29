@@ -312,7 +312,8 @@ impl StrategyStage {
         // ForwardingHint: FIB lookup may target the hint's delegation rather
         // than the Interest name (the PIT still keys on the Interest name).
         let fib_name = self.fib_lookup_name(&mut ctx, &name);
-        let fib_lookup = self.fib.lpm_with_depth(&fib_name);
+        let past = crate::stages::pit::asked_past(&ctx.tags);
+        let fib_lookup = self.fib.lpm_past(&fib_name, past);
         let fib_entry_arc = fib_lookup.as_ref().map(|(_, e)| Arc::clone(e));
         let fib_entry_ref = fib_entry_arc.as_deref();
 
@@ -337,12 +338,13 @@ impl StrategyStage {
         }
 
         let lost = ctx.tags.get::<LostUpstreamTag>().map(|l| l.0);
+        let left_out = |f: ndn_transport::FaceId| Some(f) == lost || Some(f) == past;
         let strategy_fib: Option<ndn_strategy::FibEntry> =
             fib_entry_ref.map(|e| ndn_strategy::FibEntry {
                 nexthops: e
                     .nexthops
                     .iter()
-                    .filter(|nh| Some(nh.face_id) != lost)
+                    .filter(|nh| !left_out(nh.face_id))
                     .map(|nh| ndn_strategy::FibNexthop {
                         face_id: nh.face_id,
                         cost: nh.cost,
@@ -488,7 +490,7 @@ impl StrategyStage {
                     .face_table
                     .face_ids()
                     .into_iter()
-                    .filter(|f| *f != ctx.face_id && Some(*f) != lost)
+                    .filter(|f| *f != ctx.face_id && !left_out(*f))
                     .collect();
                 Some(ForwardingAction::Forward(faces))
             }

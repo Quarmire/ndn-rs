@@ -1453,8 +1453,7 @@ the mark kept is exactly the one given), under the same lock, so a
 confirmation of one adoption never clears the mark of a later one. The mark
 is kept across restarts until a refresh (§8.2) confirms **every version it
 names** by exact name (ndn-cert `confirm_lineage`), each fetched past this
-node's own publisher (bypassed) and Content Store (everything under
-`<h>/32=trust-context` is evicted first: a copy this node published or
+node's own publisher and Content Store (a copy this node published or
 cached is no evidence), version 1 checked as the genesis and each later one
 as an update of the version taken before it; only the taken versions are
 fetched, not the versions between them. Versions taken out of order or
@@ -3759,7 +3758,7 @@ may move.
 - `ndn-rs/crates/security/ndn-security/src/keyring.rs`: `Keyring::adopt` (`AdoptRefusal::{GenesisRequired, Name}`), `Keyring::adopt_genesis` (`AdoptRefusal::NotFromGenesis`), `Keyring::of_claim`, `Keyring::context_for` (the `/user/<h>` floor).
 - `ndn-rs/crates/security/ndn-cert/src/context_update.rs`: `adopt_by_name`, `adopt_by_name_checking` (an inline version 1 compared with the fetched one), `reach_newest`, `follow_versions`.
 - `ndn-rs/crates/security/ndn-cert/src/onboarding.rs`: `AnchorLink::{by_name, from_envelope, is_self_certifying, fetches}`, `adopt_anchor_link`, `adopt_anchor_envelope` (offline), `adopt_introduced` (its required mark sink), `lineage_reaches`, `shortest_lineage`, `adopt_checked`, `LinkAdoption::{earlier, offline_genesis, OFFLINE_GENESIS_NOTE}`, `AdoptError::{GenesisRequired, GenesisFork, LineageFork, Unconfirmed, MarkNotStored, GenesisUnreachable, NotReached, LineageTooLong, LineageGap}`; `offline_mark.rs`: `OfflineMark`; `context_update.rs`: `confirm_lineage`.
-- `ndn-rs/crates/security/ndn-namespace/src/keep.rs`: `adopt_link` (the publisher bypass and cached-metadata eviction for every link that fetches); `ndn-rs/crates/security/ndn-identity/src/adopt.rs` `adopt_anchor_link_via_engine`.
+- `ndn-rs/crates/security/ndn-namespace/src/keep.rs`: `adopt_link` (asks past the own publisher and Content Store, `ForwarderEngine::set_asks_past`); `ndn-rs/crates/security/ndn-identity/src/adopt.rs` `adopt_anchor_link_via_engine`.
 - `ndn-rs/crates/security/ndn-cert/src/context_store.rs`: `adopt_stored_context`, `adopt_stored_genesis` (`ContextStoreError::GenesisMissing`), `persist_adoption`, `remove_stored_context` (`RemoveError::{NotCommitted, Leftover}`), `persist_offline_mark`, `read_offline_marks`, `remove_offline_mark` (compare-then-delete); ndn-namespace `refresh.rs` `confirm_offline`, `keep.rs` `adopt_introduced`, `drop_namespace` (`Dropped::{Forgotten, Fork}`), `settle_marks`.
 - `ndn-rs/crates/security/ndn-cert/src/namespace.rs`: `GenesisKey::{generate, from_seed, check}`, `ExistingGenesisKey::{probe, offline}`, `GenesisCheck::{NewKey, NoneReachable, Unchecked}`, `sign_genesis` (`GENESIS_ROOT_CERT_VERSION`, `GENESIS_ROOT_VALID_FROM_NS`, `GENESIS_ROOT_VALID_UNTIL_NS`), `init_self_certifying`, `init_self_certifying_in_pib`, `init_self_certifying_in_pib_with`, `NamespaceInit::{genesis, genesis_check}`, `NamespaceInitError::{SelfCertifying, GenesisOnToken, GenesisExists, GenesisReachable, GenesisKeyNotEd25519}`; `invite.rs` `ensure_invite_context`.
 - `ndn-rs/crates/security/ndn-namespace/src/root/init.rs`: `InitNamespace::{Named, SelfCertifying}` (refusals before anything is asked); `ndn-fwd/binaries/ndn-fwd/src/onboard.rs` `run_init` (`--self-certifying`, `genesis`, `anchor_uri_name`).

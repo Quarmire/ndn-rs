@@ -230,6 +230,9 @@ pub struct FaceState {
     /// The consumer on this face judges what it asked for itself: see
     /// [`ForwarderEngine::set_consumer_validates`].
     consumer_validates: AtomicBool,
+    /// The consumer on this face asks everybody but this node, and but this
+    /// face: see [`ForwarderEngine::set_asks_past`].
+    asks_past: std::sync::OnceLock<Option<FaceId>>,
     /// NFD `FaceFlags` bitmap (`FaceStatus.Flags`, TLV 0x6C), mutable via
     /// `faces/update` with `Flags`+`Mask`. External callers go through the
     /// named accessors on this struct.
@@ -260,6 +263,7 @@ impl FaceState {
             uses_lp: AtomicBool::new(false),
             require_data_validation: AtomicBool::new(false),
             consumer_validates: AtomicBool::new(false),
+            asks_past: std::sync::OnceLock::new(),
             flags: AtomicU64::new(0),
         }
     }
@@ -278,6 +282,11 @@ impl FaceState {
     /// Whether the consumer on this face judges its Data itself.
     pub fn consumer_validates(&self) -> bool {
         self.consumer_validates.load(Ordering::Relaxed)
+    }
+
+    /// Whom the Interests of this face ask past, if they are asked past this node.
+    pub(crate) fn asks_past(&self) -> Option<Option<FaceId>> {
+        self.asks_past.get().copied()
     }
 
     /// Raw NFD face-flags bitmap. Prefer the named accessors below.
@@ -1260,6 +1269,18 @@ impl ForwarderEngine {
     pub fn set_consumer_validates(&self, face_id: FaceId, enabled: bool) {
         if let Some(state) = self.inner.face_states.get(&face_id) {
             state.consumer_validates.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    /// The Interests of the consumer on `face_id` ask what others have, not
+    /// what this node holds already: no answer comes from the Content Store
+    /// or from the face `own` (a producer that serves this node's copies).
+    /// Nobody else's Interest is touched by it: at the same name and time
+    /// `own` and the Content Store answer it as ever. For as long as the
+    /// face lives.
+    pub fn set_asks_past(&self, face_id: FaceId, own: Option<FaceId>) {
+        if let Some(state) = self.inner.face_states.get(&face_id) {
+            let _ = state.asks_past.set(own);
         }
     }
 }

@@ -13,6 +13,7 @@ use crate::observability::targets as t;
 use crate::pipeline::{
     Action, DecodedPacket, DropReason, ForwardingAction, NackReason, PacketContext,
 };
+use crate::stages::pit::AsksPastTag;
 use ndn_discovery_core::InboundMeta;
 use ndn_packet::Name;
 use ndn_store::PitToken;
@@ -175,7 +176,7 @@ impl PacketDispatcher {
     /// Forward an already-decoded packet: discovery hook, ingress counters,
     /// inbound rate limit, then the Interest/Data/Nack pipeline. See
     /// `docs/wiki/src/inside/architecture/forwarding-pipeline.md`.
-    async fn forward_decoded(&self, ctx: PacketContext, meta: InboundMeta) {
+    async fn forward_decoded(&self, mut ctx: PacketContext, meta: InboundMeta) {
         if let Some(ref name) = ctx.name {
             tracing::Span::current().record("name", name.to_string());
         }
@@ -198,6 +199,9 @@ impl PacketDispatcher {
             if let Some(state) = self.face_states.get(&ctx.face_id) {
                 if is_interest {
                     state.counters.in_interests.fetch_add(1, Ordering::Relaxed);
+                    if let Some(own) = state.asks_past() {
+                        ctx.tags.insert(AsksPastTag(own));
+                    }
                 } else {
                     state.counters.in_data.fetch_add(1, Ordering::Relaxed);
                 }
@@ -288,7 +292,11 @@ impl PacketDispatcher {
         // ndn-fwd perform 55217 CS lookups against NFD's 14670 for the same
         // workload -- and `LruCs::lookup` takes a global mutex, so 75% of those
         // were pure serialisation on a cache that could not have helped.
-        let ctx = match self.cs_lookup.process(ctx).await {
+        let looked_up = match ctx.tags.get::<AsksPastTag>() {
+            Some(_) => Action::Continue(ctx),
+            None => self.cs_lookup.process(ctx).await,
+        };
+        let ctx = match looked_up {
             Action::Continue(ctx) => ctx,
             Action::Satisfy(mut ctx) if self.consumer_validates(ctx.face_id) => {
                 trace!(target: t::FWD_CS, face=%ctx.face_id, "cs hit not served: the consumer judges Data itself");
@@ -418,9 +426,30 @@ impl PacketDispatcher {
             None => return,
         };
 
-        // PIT key is the bare Interest name; selectors live on each in-record.
-        let token = PitToken::from_interest(&nack.interest.name);
+        // PIT key is the bare Interest name; selectors live on each in-record. Of an Interest
+        // asked past a face of this node, which has an entry of its own, it is the one that
+        // went to this upstream with this nonce.
         let nack_nonce = nack.interest.nonce();
+        let past = self.strategy.pit.past(ctx.arrival).into_iter().find(|own| {
+            let disc = ndn_store::PitKeyDiscriminator::Past(*own);
+            let asked = self.strategy.pit.with_named_entry(&name, disc, |e| {
+                e.out_records.iter().any(|o| {
+                    o.face_id == ctx.face_id.0
+                        && (Some(o.last_nonce) == nack_nonce
+                            || o.asks.iter().any(|(_, n)| Some(*n) == nack_nonce))
+                })
+            });
+            asked == Some(true)
+        });
+        let token = match past {
+            Some(own) => PitToken::from_name_hash_keyed(
+                ndn_store::NameHashes::full_name_hash(&name),
+                None,
+                ndn_store::PitKeyDiscriminator::Past(own),
+            ),
+            None => PitToken::from_interest(&nack.interest.name),
+        };
+        let past = past.map(FaceId);
 
         // Only a program face (a forwarder on this host reached over its Unix socket, an
         // in-process peer) may say it refused the Data; from anyone else, a loopback TCP face
@@ -502,13 +531,14 @@ impl PacketDispatcher {
             }
         };
 
-        let fib_entry_arc = self.strategy.fib.lpm(&name);
+        let fib_entry_arc = self.strategy.fib.lpm_past(&name, past).map(|(_, e)| e);
         let fib_entry_ref = fib_entry_arc.as_deref();
         let strategy_fib: Option<ndn_strategy::FibEntry> =
             fib_entry_ref.map(|e| ndn_strategy::FibEntry {
                 nexthops: e
                     .nexthops
                     .iter()
+                    .filter(|nh| Some(nh.face_id) != past)
                     .map(|nh| ndn_strategy::FibNexthop {
                         face_id: nh.face_id,
                         cost: nh.cost,

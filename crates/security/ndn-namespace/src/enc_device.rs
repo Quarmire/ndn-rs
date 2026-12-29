@@ -33,7 +33,9 @@ use ndn_security::{EncKeys, KeyRole, Keyring, SignedTrustContext, Signer};
 
 use crate::publish::PublishedContexts;
 use crate::publish::enc::{admits, keyword, root_device_signed};
-use crate::root::enc::{fetch, is_grant_of, is_target_role, listed, set_prefix, set_version};
+use crate::root::enc::{
+    fetch, fetch_past, is_grant_of, is_target_role, listed, set_prefix, set_version,
+};
 use crate::{ContextStore, KeyVault, Participant, TrustRefusal};
 
 /// The [`EncKeys`] a host handed its participant, once it did.
@@ -746,9 +748,11 @@ impl Follower {
         let current = listed(&ctx);
         let mut current_grants: Vec<Data> = Vec::new();
         {
-            let _bypass = self.publisher.as_ref().map(|p| p.bypass_enc(ns));
+            // What others have, not the copies this node keeps.
+            let own = self.publisher.as_ref().map(|p| p.face());
+            let fetch = |name, prefix| fetch_past(&self.engine, own, name, prefix);
             for key in &keys {
-                if let Some(cert) = fetch(&self.engine, key.clone(), true).await {
+                if let Some(cert) = fetch(key.clone(), true).await {
                     self.keep(ns, &cert, &validator).await;
                 }
                 if ndn_security::is_escrow_key_name(ns, key) {
@@ -761,7 +765,7 @@ impl Follower {
                 // grants to keep (and the check stays incomplete).
                 let sets = set_prefix(ns, key);
                 let mut set = None;
-                if let Some(newest) = fetch(&self.engine, sets.clone(), true).await
+                if let Some(newest) = fetch(sets.clone(), true).await
                     && self.keep(ns, &newest, &validator).await
                 {
                     set = Some(newest);
@@ -770,7 +774,7 @@ impl Follower {
                     && set
                         .as_ref()
                         .is_none_or(|s: &Data| set_version(&s.name) < Some(at))
-                    && let Some(exact) = fetch(&self.engine, named.clone(), false).await
+                    && let Some(exact) = fetch(named.clone(), false).await
                     && self.keep(ns, &exact, &validator).await
                 {
                     set = Some(exact);
@@ -784,7 +788,7 @@ impl Follower {
                     if !is_grant_of(ns, key, &name) {
                         continue;
                     }
-                    let Some(grant) = fetch(&self.engine, name, false).await else {
+                    let Some(grant) = fetch(name, false).await else {
                         continue;
                     };
                     if self.keep(ns, &grant, &validator).await && current.as_ref() == Some(key) {

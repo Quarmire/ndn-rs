@@ -1885,14 +1885,31 @@ pub(crate) fn validator(
 /// `/localhost` or `/localhop`: what a context lists is its root's word, and
 /// such an Interest would be a command to this host's management.
 pub(crate) async fn fetch(engine: &ForwarderEngine, name: Name, prefix: bool) -> Option<Data> {
+    use ndn_app::EngineAppExt as _;
+    let cancel = CancellationToken::new();
+    let _face = cancel.clone().drop_guard();
+    ask(engine.app_consumer(cancel), name, prefix).await
+}
+
+/// [`fetch`], from others only: neither this node's Content Store nor its
+/// publisher on the face `own` answers.
+pub(crate) async fn fetch_past(
+    engine: &ForwarderEngine,
+    own: Option<ndn_transport::FaceId>,
+    name: Name,
+    prefix: bool,
+) -> Option<Data> {
+    use ndn_app::EngineAppExt as _;
+    let cancel = CancellationToken::new();
+    let _face = cancel.clone().drop_guard();
+    ask(engine.consumer_past(own, cancel), name, prefix).await
+}
+
+async fn ask(mut consumer: ndn_app::Consumer, name: Name, prefix: bool) -> Option<Data> {
     if name.is_host_scoped() {
         tracing::warn!(target: "security", %name, "not fetched: a name under /localhost or /localhop is this host's own, never a packet of a namespace");
         return None;
     }
-    use ndn_app::EngineAppExt as _;
-    let cancel = CancellationToken::new();
-    let _face = cancel.clone().drop_guard();
-    let mut consumer = engine.app_consumer(cancel);
     let mut interest = InterestBuilder::new(name)
         .must_be_fresh()
         .lifetime(FETCH_LIFETIME);

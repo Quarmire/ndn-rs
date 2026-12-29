@@ -11,7 +11,7 @@
 //! when it does not hold the context itself.
 
 use bytes::Bytes;
-use ndn_app::ForwarderEngine;
+use ndn_app::{FaceId, ForwarderEngine};
 use ndn_cert::{
     AdoptError, AnchorLink, CaExchange, CertError, ContextRefresh, LinkAdoption, RefreshError,
 };
@@ -27,7 +27,9 @@ use crate::engine_exchange::EngineExchange;
 /// self-certifying namespace not held, adopted by name from its fetched
 /// genesis, a version 1 inline only compared with it (see
 /// [`ndn_cert::adopt_anchor_link`] for the checks). An engine is a network
-/// bound, so an inline version 1 is never taken alone here. The consumer
+/// bound, so an inline version 1 is never taken alone here. What is fetched
+/// is what others serve: never a copy in this node's Content Store or of its
+/// own publisher on the face `own`, which may hold older versions. The consumer
 /// face lives only for this call (each fetch waits the Interest timeout, and
 /// one unanswered or answered by a copy that does not verify is asked again,
 /// a bounded number of times). Persisting and publishing the adopted context are the
@@ -36,6 +38,7 @@ pub async fn adopt_anchor_link_via_engine(
     engine: &ForwarderEngine,
     keyring: &Keyring,
     link: &AnchorLink,
+    own: Option<FaceId>,
 ) -> Result<LinkAdoption, AdoptError> {
     if !link.fetches(keyring) {
         // Inline, and checked against the link and what is held alone
@@ -44,7 +47,7 @@ pub async fn adopt_anchor_link_via_engine(
         return ndn_cert::adopt_anchor_link(keyring, None, &mut NoNetwork, link).await;
     }
     let validator = engine.validator();
-    let mut exchange = EngineExchange::fetching(engine);
+    let mut exchange = EngineExchange::fetching_past(engine, own);
     ndn_cert::adopt_anchor_link(keyring, validator.as_deref(), &mut exchange, link).await
 }
 
@@ -69,18 +72,19 @@ pub async fn adopt_scoped_via_engine(
 /// and adopt it if it is signed by an anchor of the held version and newer
 /// — or, when it is not, if the versions in between lead to it, each signed
 /// by an anchor of the one before (see [`ndn_cert::refresh_context`]). The
-/// Interests go out through `engine`'s FIB — the caller makes sure they
-/// reach the forwarders upstream rather than a local publisher of the
-/// versions already held. Persisting and publishing an adopted update, and
+/// Interests go out through `engine`'s FIB to the forwarders upstream, past
+/// this node's Content Store and its own publisher of the versions already
+/// held, on the face `own`. Persisting and publishing an adopted update, and
 /// the versions it walked through (`ContextUpdate::walked`), are the
 /// caller's.
 pub async fn refresh_context_via_engine(
     engine: &ForwarderEngine,
     keyring: &Keyring,
     namespace: &Name,
+    own: Option<FaceId>,
 ) -> Result<ContextRefresh, RefreshError> {
     let validator = engine.validator();
-    let mut exchange = EngineExchange::fetching(engine);
+    let mut exchange = EngineExchange::fetching_past(engine, own);
     ndn_cert::refresh_context(keyring, validator.as_deref(), &mut exchange, namespace).await
 }
 
@@ -89,14 +93,15 @@ pub async fn refresh_context_via_engine(
 /// [`ndn_cert::confirm_lineage`]): `Ok` when the namespace serves the same
 /// ones, [`AdoptError::GenesisFork`] or [`AdoptError::LineageFork`] when it
 /// serves another line, and no evidence either way when something does not
-/// answer. The caller keeps this node's own publisher and Content Store out
-/// of the answer.
+/// answer. A copy this node holds proves nothing: neither its Content Store
+/// nor its own publisher, on the face `own`, is asked.
 pub async fn confirm_lineage_via_engine(
     engine: &ForwarderEngine,
     taken: &[Data],
+    own: Option<FaceId>,
 ) -> Result<(), AdoptError> {
     let validator = engine.validator();
-    let mut exchange = EngineExchange::fetching(engine);
+    let mut exchange = EngineExchange::fetching_past(engine, own);
     ndn_cert::confirm_lineage(validator.as_deref(), &mut exchange, taken).await
 }
 

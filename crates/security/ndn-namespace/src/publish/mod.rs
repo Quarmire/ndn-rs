@@ -9,6 +9,5 @@ pub(crate) mod enc;
 
 pub use certificates::OwnCertificates;
 pub use contexts::{
-    ContextPublisher, HELD_ROUTE_COST, METADATA_FRESHNESS, PublishedContexts, PublisherBypass,
-    forget_cached_contexts, forget_cached_metadata, prepare,
+    ContextPublisher, HELD_ROUTE_COST, METADATA_FRESHNESS, PublishedContexts, prepare,
 };

@@ -1328,6 +1328,114 @@ fn nacker(engine: &ForwarderEngine, prefix: &Name) -> ndn_transport::FaceId {
     id
 }
 
+/// Who asks this device sends a hop limit; its own looks don't.
+const ASKER: u8 = 9;
+
+/// A node joined to `engine` under `prefix` that never answers `engine`'s own looks, and has
+/// nothing for anybody else; the names it was looked for.
+fn aloof(engine: &ForwarderEngine, prefix: &Name) -> Arc<std::sync::Mutex<Vec<Name>>> {
+    let id = engine.faces().alloc_id();
+    let (face, handle) = InProcFace::new(id, 64);
+    engine.add_face(face, CancellationToken::new());
+    engine.fib().add_nexthop(prefix, id, 0);
+    let looks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&looks);
+    let unanswered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let producer = ndn_app::Producer::from_handle(handle, prefix.clone());
+    tokio::spawn(async move {
+        let _ = producer
+            .serve(move |interest, responder| {
+                let look = interest.hop_limit().is_none();
+                let unanswered = Arc::clone(&unanswered);
+                if look {
+                    seen.lock().unwrap().push((*interest.name).clone());
+                }
+                async move {
+                    if look {
+                        unanswered.lock().unwrap().push(responder);
+                    } else {
+                        let _ = responder.nack(ndn_packet::NackReason::NoRoute).await;
+                    }
+                }
+            })
+            .await;
+    });
+    looks
+}
+
+/// While a device looks for newer versions and encryption packets and nobody upstream answers,
+/// whoever asks it gets what it holds at once: versions, grant sets, certificates.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_looks_answers_others_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let key = current(&root.held());
+    let hub = Device::new(&root.engine, "/home/bob/member/hub", true).await;
+    hub.enroll(root.invite("member")).await;
+    ndn_namespace::enc_device::ensure_current(&hub.p).await;
+    let (asker, _shutdown, _) = engine().await;
+    join(&asker, &[ns()], hub.p.engine(), &[]);
+    let set = ndn_packet::NameComponent::keyword(Bytes::from_static(b"set"));
+    let version = hub.p.keyring().version_of(&ns()).unwrap();
+    let context = ndn_cert::rdr_prefix(&ns());
+    let held = [
+        (ndn_cert::rdr_metadata_name(&ns()), true),
+        (context.append_version(version), false),
+        (key.clone(), true),
+        (grants_of(&key).append_component(set), true),
+        (n("/home/bob/admin/desk/KEY/device"), true),
+    ];
+
+    drop_upstream(hub.p.engine());
+    let looks = aloof(hub.p.engine(), &ns());
+    // It lacks a packet, so it looks for them all.
+    let store = PibContextStore::new(&hub.vault.root);
+    let grants = grants_of(&key);
+    let kept = stored_enc_names(&hub.vault.root);
+    let grant = kept
+        .iter()
+        .find(|n| n.has_prefix(&grants) && n.len() == grants.len() + 1);
+    store.forget_enc_packet(&ns(), grant.unwrap()).unwrap();
+    let versions = {
+        let p = Arc::clone(&hub.p);
+        tokio::spawn(async move { ndn_namespace::refresh::refresh_contexts(&p, None).await })
+    };
+    let packets = {
+        let p = Arc::clone(&hub.p);
+        tokio::spawn(async move { ndn_namespace::enc_device::ensure_current(&p).await })
+    };
+    until("both looks are under way", || {
+        let seen = looks.lock().unwrap();
+        [&held[0].0, &held[2].0].iter().all(|n| seen.contains(n))
+    })
+    .await;
+
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(3) {
+        for (name, prefix) in &held {
+            let mut interest = InterestBuilder::new(name.clone())
+                .must_be_fresh()
+                .hop_limit(ASKER);
+            if *prefix {
+                interest = interest.can_be_prefix();
+            }
+            let cancel = CancellationToken::new();
+            let _face = cancel.clone().drop_guard();
+            let mut consumer = asker.app_consumer(cancel);
+            let answer = consumer.fetch_with(interest);
+            let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+            let answer = answer.unwrap_or_else(|_| panic!("{name}: no answer in a second"));
+            answer.unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!versions.is_finished() && !packets.is_finished());
+    versions.abort();
+    packets.abort();
+    root.stop().await;
+}
+
 /// Review N1: an adopter's kept issuers answer under `<ns>` only behind
 /// the upstream route: when upstream Nacks, the held copy answers; with no
 /// upstream, a name it holds no certificate for is Nacked at once.

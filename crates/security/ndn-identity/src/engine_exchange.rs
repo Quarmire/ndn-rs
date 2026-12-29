@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_app::{AppError, Consumer, EngineAppExt, ForwarderEngine};
+use ndn_app::{AppError, Consumer, EngineAppExt, FaceId, ForwarderEngine};
 use ndn_cert::{CaExchange, CertError};
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Interest, NackReason, Refusal};
@@ -74,6 +74,18 @@ impl EngineExchange {
         Self {
             tries: FETCH_TRIES,
             ..Self::new(engine)
+        }
+    }
+
+    /// [`fetching`](Self::fetching) what others serve: never from this
+    /// node's Content Store, nor from its producer on the face `own`
+    /// ([`EngineAppExt::consumer_past`]).
+    pub(crate) fn fetching_past(engine: &ForwarderEngine, own: Option<FaceId>) -> Self {
+        let cancel = CancellationToken::new();
+        Self {
+            consumer: engine.consumer_past(own, cancel.clone()),
+            _face: cancel.drop_guard(),
+            tries: FETCH_TRIES,
         }
     }
 }

@@ -406,19 +406,12 @@ async fn adopt_link_following(
     follow: Follow,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
     let _one_change = p.context_change.lock().await;
+    let by_name = link.fetches(p.keyring()) && link.is_self_certifying();
     // A fetched context must come from the forwarders serving the
     // namespace, not from this device's own publisher (which holds only the
     // versions this device already has).
-    let fetches = link.fetches(p.keyring());
-    let by_name = fetches && link.is_self_certifying();
-    let bypass = p
-        .publisher()
-        .filter(|_| fetches)
-        .map(|publisher| publisher.bypass(&link.namespace));
-    if fetches {
-        crate::publish::forget_cached_metadata(p.engine(), &link.namespace);
-    }
-    let adopted = ndn_identity::adopt_anchor_link_via_engine(p.engine(), p.keyring(), link)
+    let own = p.publisher().map(|publisher| publisher.face());
+    let adopted = ndn_identity::adopt_anchor_link_via_engine(p.engine(), p.keyring(), link, own)
         .await
         .map_err(|e| {
             tracing::warn!(
@@ -429,7 +422,6 @@ async fn adopt_link_following(
             );
             adopt_refusal(&e)
         })?;
-    drop(bypass);
     if by_name {
         // Adopted by name from its network: a mark of an earlier offline
         // adoption of it (a fork recorded included) is answered.
@@ -1328,15 +1320,16 @@ mod tests {
         assert_eq!(forgotten.version, Some(4));
         assert!(p.held_context(&ns).is_none());
         assert_eq!(group_strategy(&p, &ns), None);
-        // Only this device's publisher and Content Store left to answer
-        // (the upstream publisher's routes, `<ns>/32=trust-context` and the
-        // held-issuer route `<ns>`, are removed).
-        let fib = p.engine().fib();
-        fib.remove_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005));
-        fib.remove_nexthop(&ns, FaceId(0xFFFF_0005));
-        assert!(!answers(&p, v4.clone()).await, "v4 still answered");
-        fib.add_nexthop(&ndn_cert::rdr_prefix(&ns), FaceId(0xFFFF_0005), 10);
-        fib.add_nexthop(&ns, FaceId(0xFFFF_0005), crate::publish::HELD_ROUTE_COST);
+        // Not the Content Store, nor this device's publisher: asked past the upstream one.
+        let context = ndn_cert::rdr_prefix(&ns);
+        let cached = p.engine().cs().evict_prefix_erased(&context, None).await;
+        assert_eq!(cached, 0, "still cached");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let upstream_face = Some(FaceId(0xFFFF_0005));
+        let mut other =
+            ndn_app::EngineAppExt::consumer_past(p.engine(), upstream_face, cancel.clone());
+        assert!(other.fetch(v4.clone()).await.is_err(), "v4 still answered");
+        cancel.cancel();
 
         adopt(&p, &ns, line.last().unwrap(), 4).await;
         assert!(group_strategy(&p, &ns).is_some(), "not carried again");

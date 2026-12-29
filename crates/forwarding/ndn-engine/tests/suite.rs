@@ -7,6 +7,8 @@
 
 #[path = "answers_to_asker.rs"]
 mod answers_to_asker;
+#[path = "asks_past.rs"]
+mod asks_past;
 #[path = "broadcast_data_parity.rs"]
 mod broadcast_data_parity;
 #[path = "closed_app_face.rs"]

@@ -91,6 +91,9 @@ pub enum PitKeyDiscriminator {
     #[default]
     Classical,
     PersistentAttach,
+    /// An Interest that wants no answer of this face, asked of everybody else: kept apart from
+    /// the others at its name, which that face may answer ([`Pit::note_past`]).
+    Past(u64),
 }
 
 impl PitToken {
@@ -603,6 +606,11 @@ pub struct Pit {
     /// ([`Self::full_name_interests_may_be_pending`]). Only ever raised: it
     /// over-approximates, never under-approximates.
     full_name_until: AtomicU64,
+    /// The faces Interests are asked past ([`PitKeyDiscriminator::Past`]), each with the latest
+    /// deadline (ns, the arrival clock) of such an Interest.
+    past: std::sync::RwLock<SmallVec<[(u64, u64); 1]>>,
+    /// The latest of those deadlines: a packet looks for such an entry only until then.
+    past_until: AtomicU64,
 }
 
 impl Pit {
@@ -620,6 +628,8 @@ impl Pit {
             next_expiry: AtomicU64::new(u64::MAX),
             expiry_moved: Notify::new(),
             full_name_until: AtomicU64::new(0),
+            past: Default::default(),
+            past_until: AtomicU64::new(0),
         }
     }
 
@@ -680,6 +690,28 @@ impl Pit {
     /// computed full name only while this holds.
     pub fn full_name_interests_may_be_pending(&self, at: u64) -> bool {
         at <= self.full_name_until.load(Ordering::Relaxed)
+    }
+
+    /// An Interest asked past `face` is about to be admitted at `now` (ns), its entry expiring
+    /// at `deadline`.
+    pub fn note_past(&self, face: u64, now: u64, deadline: u64) {
+        let mut past = self.past.write().unwrap_or_else(|e| e.into_inner());
+        past.retain(|(f, until)| *f == face || *until >= now);
+        match past.iter_mut().find(|(f, _)| *f == face) {
+            Some((_, until)) => *until = deadline.max(*until),
+            None => past.push((face, deadline)),
+        }
+        self.past_until.fetch_max(deadline, Ordering::Release);
+    }
+
+    /// The faces an Interest pending at `at` (ns) may be asked past.
+    pub fn past(&self, at: u64) -> SmallVec<[u64; 1]> {
+        if at > self.past_until.load(Ordering::Acquire) {
+            return SmallVec::new();
+        }
+        let past = self.past.read().unwrap_or_else(|e| e.into_inner());
+        let live = past.iter().filter(|(_, until)| *until >= at);
+        live.map(|(face, _)| *face).collect()
     }
 
     /// Resolves once an insert has lowered [`Self::next_expiry`] since the last time it did

@@ -11,13 +11,11 @@
 //! an anchor of the held version (a recovery kit installed a new root in a
 //! version this device missed), the versions in between are fetched by
 //! exact name and followed one by one ([`ndn_cert::follow_versions`]); they
-//! are kept too, so the devices behind this one follow the same way. During
-//! the fetch the route from the namespace's trust-context prefix to this
-//! device's own publisher is withdrawn
-//! ([`crate::publish::PublishedContexts::bypass`]) and the metadata this
-//! device cached is dropped ([`crate::publish::forget_cached_metadata`]),
-//! so the Interests go upstream instead of being answered with the versions
-//! held.
+//! are kept too, so the devices behind this one follow the same way. The
+//! Interests go upstream, past this device's own publisher and Content
+//! Store, which would answer with the versions held
+//! ([`ndn_engine::ForwarderEngine::set_asks_past`]); everybody else is
+//! answered from both meanwhile.
 //!
 //! A device holding the namespace root key (the root device) is where new
 //! versions are made, so it does not fetch its own namespace
@@ -150,12 +148,9 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
         );
     }
 
-    let bypass = p.publisher().map(|publisher| publisher.bypass(&namespace));
-    // The question is "what is newest now": not a pointer this device cached.
-    crate::publish::forget_cached_metadata(p.engine(), &namespace);
+    let own = p.publisher().map(|publisher| publisher.face());
     let result =
-        ndn_identity::refresh_context_via_engine(p.engine(), p.keyring(), &namespace).await;
-    drop(bypass);
+        ndn_identity::refresh_context_via_engine(p.engine(), p.keyring(), &namespace, own).await;
 
     // A version this device knows exists (a member of its sync group served
     // its signed Data and it passed the continuity rule, see `crate::sync`)
@@ -360,10 +355,9 @@ async fn probe_kit_line(p: &Participant, namespace: &Name) -> Option<Detail> {
         tracing::warn!(target: "security", %namespace, v_kit = mark.v_kit, error = %refusal, "the kit's version could not be taken as the start of the line check");
         return None;
     }
-    let bypass = p.publisher().map(|publisher| publisher.bypass(namespace));
-    crate::publish::forget_cached_metadata(p.engine(), namespace);
-    let reached = ndn_identity::refresh_context_via_engine(p.engine(), &from_kit, namespace).await;
-    drop(bypass);
+    let own = p.publisher().map(|publisher| publisher.face());
+    let reached =
+        ndn_identity::refresh_context_via_engine(p.engine(), &from_kit, namespace, own).await;
     let Ok(ContextRefresh::Updated(update)) = reached else {
         return None;
     };
@@ -418,9 +412,8 @@ async fn probe_kit_line(p: &Participant, namespace: &Name) -> Option<Detail> {
 /// (taken from an introduction's lineage, `keep::adopt_introduced`),
 /// confirmed by name before anything else is fetched of it: every version
 /// the mark names is fetched by its exact name past this device's own
-/// publisher and Content Store (its trust-context prefix is evicted under
-/// the bypass: a copy this node holds proves nothing) and compared with the
-/// one taken. The outcome is applied under `context_change`, and only if
+/// publisher and Content Store (a copy this node holds proves nothing) and
+/// compared with the one taken. The outcome is applied under `context_change`, and only if
 /// the mark is still the one confirmed (an adoption or forget meanwhile
 /// made it another): compare, then act.
 ///
@@ -482,10 +475,8 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
             }
         }
     }
-    let bypass = p.publisher().map(|publisher| publisher.bypass(namespace));
-    crate::publish::forget_cached_contexts(p.engine(), namespace);
-    let confirmed = ndn_identity::confirm_lineage_via_engine(p.engine(), &taken).await;
-    drop(bypass);
+    let own = p.publisher().map(|publisher| publisher.face());
+    let confirmed = ndn_identity::confirm_lineage_via_engine(p.engine(), &taken, own).await;
 
     let _one_change = p.context_change.lock().await;
     if !p

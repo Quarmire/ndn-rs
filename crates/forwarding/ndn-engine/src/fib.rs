@@ -151,6 +151,23 @@ impl Fib {
         self.trie.load().lpm_with_depth(name)
     }
 
+    /// [`lpm_with_depth`](Self::lpm_with_depth) as if `past` had no route: an entry that leads
+    /// to it alone gives way to a shorter one.
+    pub(crate) fn lpm_past(
+        &self,
+        name: &Name,
+        past: Option<FaceId>,
+    ) -> Option<(usize, Arc<FibEntry>)> {
+        let trie = self.trie.load();
+        let mut found = trie.lpm_with_depth(name)?;
+        while past.is_some() && found.1.nexthops.iter().all(|n| Some(n.face_id) == past) {
+            let shorter = found.0.checked_sub(1)?;
+            let shorter = name.components()[..shorter].iter().cloned();
+            found = trie.lpm_with_depth(&Name::from_components(shorter))?;
+        }
+        Some(found)
+    }
+
     /// The entry at exactly `prefix` (no longest-prefix match), if any.
     pub fn get(&self, prefix: &Name) -> Option<Arc<FibEntry>> {
         self.trie.load().get(prefix)

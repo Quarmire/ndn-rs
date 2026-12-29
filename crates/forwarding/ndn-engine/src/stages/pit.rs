@@ -47,6 +47,17 @@ pub struct OwnAskTag {
 /// private answer, not this one's.
 pub struct NewLocalDownstreamTag;
 
+/// Tag on an Interest that asks what others have
+/// ([`ForwarderEngine::set_asks_past`](crate::ForwarderEngine::set_asks_past)): not the Content
+/// Store, nor the face named.
+#[derive(Clone, Copy)]
+pub(crate) struct AsksPastTag(pub(crate) Option<FaceId>);
+
+/// The face the Interest `tags` belong to is asked past.
+pub(crate) fn asked_past(tags: &ndn_transport::AnyMap) -> Option<FaceId> {
+    tags.get::<AsksPastTag>().and_then(|t| t.0)
+}
+
 /// Checks the PIT for a pending Interest:
 /// - duplicate nonce → `Drop(LoopDetected)`
 /// - same-name entry → aggregate as new in-record, `Drop(Suppressed)`
@@ -151,8 +162,15 @@ impl PitCheckStage {
         }
         // Persistent (SubscriptionRequest) Interests occupy a distinct PIT
         // entry from classical Interests at the same logical name.
+        let past = asked_past(&ctx.tags);
         let discriminator = if persistent.is_some() {
             PitKeyDiscriminator::PersistentAttach
+        } else if let Some(own) = past {
+            // Joined with another's Interest at the name it would get that one's answer, and
+            // the other would wait for this one's.
+            self.pit
+                .note_past(own.0, now_ns, deadline_after_ms(now_ns, lifetime_ms));
+            PitKeyDiscriminator::Past(own.0)
         } else {
             PitKeyDiscriminator::Classical
         };
@@ -182,6 +200,21 @@ impl PitCheckStage {
                 );
                 return Action::Drop(DropReason::LoopDetected);
             }
+        }
+
+        // One this node asked past a face of its own, come back by a loop: that face would
+        // answer it after all.
+        let came_back = |own: u64| {
+            let token =
+                PitToken::from_name_hash_keyed(name_hash, None, PitKeyDiscriminator::Past(own));
+            let asked = self
+                .pit
+                .with_entry(&token, |e| e.nonces_seen.contains(&nonce));
+            asked == Some(true)
+        };
+        if past.is_none() && self.pit.past(now_ns).into_iter().any(came_back) {
+            trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="loop", "pit op");
+            return Action::Drop(DropReason::LoopDetected);
         }
 
         let (is_point_to_point, ingress_local) = self
@@ -644,12 +677,21 @@ impl PitMatchStage {
             }
         };
 
+        // Interests asked past a face: any but that face's own Data answers them.
+        let mut past = self.pit.past(ctx.arrival);
+        past.retain(|own| *own != ctx.face_id.0);
+        let past_token =
+            |h, own| PitToken::from_name_hash_keyed(h, None, PitKeyDiscriminator::Past(own));
+
         // A private answer (answer token + marker from a token-receiving
         // face) goes to the one Interest its token names, never through the
         // lookups below (`docs/specs/answers-to-asker.md`).
         if let Some(&PrivateAnswerTag(answer)) = ctx.tags.get::<PrivateAnswerTag>() {
             let key = PitToken(answer.pit_key());
-            let exact = key == token || key == token_classical || stripped_token == Some(key);
+            let exact = key == token
+                || key == token_classical
+                || stripped_token == Some(key)
+                || past.iter().any(|&own| past_token(full_hash, own) == key);
             let at_prefix = !exact
                 && prefix_hashes.iter().any(|&h| {
                     [
@@ -657,6 +699,7 @@ impl PitMatchStage {
                         PitKeyDiscriminator::Classical,
                     ]
                     .into_iter()
+                    .chain(past.iter().map(|&own| PitKeyDiscriminator::Past(own)))
                     .any(|d| PitToken::from_name_hash_keyed(h, None, d) == key)
                 });
             let exact = exact
@@ -726,9 +769,10 @@ impl PitMatchStage {
             record.then_some(&mut interests),
             arrival,
         );
-        if let Some(alt) = stripped_token.as_ref() {
+        let past_tokens = past.iter().map(|&own| past_token(full_hash, own));
+        for other in stripped_token.into_iter().chain(past_tokens) {
             self.consume_entry(
-                alt,
+                &other,
                 false,
                 &mut faces,
                 &mut tokens,
@@ -749,22 +793,23 @@ impl PitMatchStage {
                 .as_ref()
                 .clone()
                 .append_implicit_digest(data.implicit_digest());
-            let full_token = PitToken::from_name_hash_keyed(
-                NameHashes::full_name_hash(&full),
-                None,
-                PitKeyDiscriminator::Classical,
-            );
-            self.consume_entry(
-                &full_token,
-                false,
-                &mut faces,
-                &mut tokens,
-                &mut seen,
-                &mut fan_out,
-                &mut asked,
-                record.then_some(&mut interests),
-                arrival,
-            );
+            let hash = NameHashes::full_name_hash(&full);
+            let past_tokens = past.iter().map(|&own| past_token(hash, own));
+            for full_token in
+                std::iter::once(PitToken::from_name_hash(hash, None)).chain(past_tokens)
+            {
+                self.consume_entry(
+                    &full_token,
+                    false,
+                    &mut faces,
+                    &mut tokens,
+                    &mut seen,
+                    &mut fan_out,
+                    &mut asked,
+                    record.then_some(&mut interests),
+                    arrival,
+                );
+            }
         }
 
         // CanBePrefix walk: at each shorter prefix only CanBePrefix in-records
@@ -773,7 +818,10 @@ impl PitMatchStage {
             for disc in [
                 PitKeyDiscriminator::PersistentAttach,
                 PitKeyDiscriminator::Classical,
-            ] {
+            ]
+            .into_iter()
+            .chain(past.iter().map(|&own| PitKeyDiscriminator::Past(own)))
+            {
                 let tok = PitToken::from_name_hash_keyed(prefix_hash, None, disc);
                 self.consume_entry(
                     &tok,

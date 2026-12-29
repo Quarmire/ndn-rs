@@ -40,7 +40,7 @@
 //! anything else at once.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -345,25 +345,22 @@ impl ContextPublisher {
         for c in &self.contexts {
             log_published(engine, c, self.face_id);
         }
-        let bypassed: Arc<Mutex<HashMap<Name, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         let published = PublishedContexts {
             engine: engine.clone(),
             face_id: self.face_id,
             list: Arc::new(RwLock::new(Arc::new(self.contexts))),
-            bypassed: Arc::clone(&bypassed),
             changed: tokio::sync::watch::Sender::new(()),
         };
         let list = Arc::clone(&published.list);
         // The held routes follow the FIB: on every change each one (the
-        // namespace's, and its encryption packets' unless bypassed) joins an
+        // namespace's, and its encryption packets') joins an
         // entry at its prefix, stands where nothing covers it, or leaves
         // when left alone under a shorter route ([`route_held`]).
-        let (watched, watcher_list, mut changes, held_face, watcher_bypassed) = (
+        let (watched, watcher_list, mut changes, held_face) = (
             engine.clone(),
             Arc::clone(&list),
             engine.fib().changes(),
             self.face_id,
-            Arc::clone(&bypassed),
         );
         let watcher_cancel = cancel.clone();
         tasks.spawn(async move {
@@ -376,13 +373,7 @@ impl ContextPublisher {
                     .collect();
                 for (ns, enc) in &held {
                     route_held(&watched, ns, held_face);
-                    let skipped = watcher_bypassed
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .contains_key(enc);
-                    if !skipped {
-                        route_held(&watched, enc, held_face);
-                    }
+                    route_held(&watched, enc, held_face);
                 }
                 tokio::select! {
                     biased;
@@ -398,7 +389,6 @@ impl ContextPublisher {
                 let snapshot: Snapshot =
                     Arc::clone(&list.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
                 let engine = engine.clone();
-                let bypassed = Arc::clone(&bypassed);
                 async move {
                     let name = &interest.name;
                     // Reached through a held route: it is checked against
@@ -411,27 +401,7 @@ impl ContextPublisher {
                     }) {
                         route_held(&engine, &c.namespace, face_id);
                     }
-                    // Versions are answered only while their own route
-                    // toward this publisher stands, and encryption packets
-                    // only while no fetch bypasses them: one withdrawn (a
-                    // bypass, a fetch that must reach the network) is never
-                    // answered through the held route.
-                    let unrouted = snapshot.iter().any(|c| {
-                        (name.has_prefix(&c.prefix)
-                            && !engine.fib().get(&c.prefix).is_some_and(|e| {
-                                e.nexthops.iter().any(|hop| hop.face_id == face_id)
-                            }))
-                            || (name.has_prefix(&c.enc_prefix)
-                                && bypassed
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .contains_key(&c.enc_prefix))
-                    });
-                    let reply = if unrouted {
-                        None
-                    } else {
-                        answer(&snapshot, name, interest.selectors().can_be_prefix)
-                    };
+                    let reply = answer(&snapshot, name, interest.selectors().can_be_prefix);
                     let sent = match reply {
                         Some(wire) => responder.respond_bytes(wire.clone()).await,
                         None => responder.nack(NackReason::NoRoute).await,
@@ -523,14 +493,17 @@ pub struct PublishedContexts {
     engine: ForwarderEngine,
     face_id: FaceId,
     list: Arc<RwLock<Snapshot>>,
-    /// `/<ns>/32=trust-context` prefixes whose FIB entry toward this
-    /// publisher is withdrawn, with how many adoption fetches need it so.
-    bypassed: Arc<Mutex<HashMap<Name, usize>>>,
     /// Told when the newest version of a namespace changes.
     changed: tokio::sync::watch::Sender<()>,
 }
 
 impl PublishedContexts {
+    /// The face it answers on: whoever looks for what others have asks past
+    /// it ([`ForwarderEngine::set_asks_past`]).
+    pub fn face(&self) -> FaceId {
+        self.face_id
+    }
+
     /// Wakes each time the newest published version of a namespace changes;
     /// a version is published once it is stored.
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -562,14 +535,6 @@ impl PublishedContexts {
     /// versioned contexts themselves are immutable and stay cached.
     pub fn publish(&self, ctx: &SignedTrustContext, data: &Data) {
         let prefix = ndn_cert::rdr_prefix(ctx.namespace());
-        let bypassed = self.lock_bypassed();
-        for prefix in [prefix.clone(), super::enc::prefix(ctx.namespace())] {
-            if !bypassed.contains_key(&prefix) {
-                // Else routed toward the publisher again when the fetch ends.
-                self.route(&prefix);
-            }
-        }
-        route_held(&self.engine, ctx.namespace(), self.face_id);
         tracing::info!(
             target: "security",
             context = %ctx.rdr_name(),
@@ -577,19 +542,23 @@ impl PublishedContexts {
             "publishing trust context (RDR)"
         );
         let newest_changed = {
-            // Swapped under `bypassed` so a bypass ending meanwhile sees the
-            // namespace and routes it back here.
+            // Routed under the lock, as `withdraw` takes the routes away.
             let mut list = self
                 .list
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Its versions answer first. A packet this node does not keep is
+            // fetched from the nodes that publish it.
+            self.engine.fib().add_nexthop(&prefix, self.face_id, 0);
+            let enc = super::enc::prefix(ctx.namespace());
+            route_held(&self.engine, &enc, self.face_id);
+            route_held(&self.engine, ctx.namespace(), self.face_id);
             let before = list.iter().find(|c| c.prefix == prefix).map(|c| c.newest);
             *list = Arc::new(with_version(&list, ctx, data));
             // A namespace new to the publisher may still have a pointer
             // cached from the fetch that brought it here.
             before.is_none_or(|newest| ctx.version() > newest)
         };
-        drop(bypassed);
         if newest_changed {
             forget_cached_metadata(&self.engine, ctx.namespace());
             self.changed.send_replace(());
@@ -690,9 +659,6 @@ impl PublishedContexts {
     pub fn withdraw(&self, namespace: &Name) -> bool {
         let prefix = ndn_cert::rdr_prefix(namespace);
         let withdrawn = {
-            // Under `bypassed`, so a bypass ending meanwhile finds the
-            // namespace gone and does not route it back here.
-            let _bypassed = self.lock_bypassed();
             let mut list = self
                 .list
                 .write()
@@ -722,69 +688,14 @@ impl PublishedContexts {
         );
         withdrawn
     }
-
-    /// While the returned guard lives, Interests under `namespace`'s
-    /// trust-context prefix are not routed to this publisher, so an adoption
-    /// or refresh fetch reaches the forwarders that serve the namespace
-    /// instead of being answered with the version this node already holds
-    /// (which would make a newer version impossible to fetch).
-    pub fn bypass(&self, namespace: &Name) -> PublisherBypass {
-        self.bypass_prefix(ndn_cert::rdr_prefix(namespace))
-    }
-
-    /// As [`bypass`](Self::bypass), for the namespace's person encryption
-    /// packets (`<ns>/32=enc`): while the guard lives, a fetch of them
-    /// reaches the nodes that serve the namespace, never the copies this
-    /// node keeps.
-    pub fn bypass_enc(&self, namespace: &Name) -> PublisherBypass {
-        self.bypass_prefix(super::enc::prefix(namespace))
-    }
-
-    fn bypass_prefix(&self, prefix: Name) -> PublisherBypass {
-        let mut bypassed = self.lock_bypassed();
-        let count = bypassed.entry(prefix.clone()).or_insert(0);
-        if *count == 0 {
-            self.engine.fib().remove_nexthop(&prefix, self.face_id);
-        }
-        *count += 1;
-        PublisherBypass {
-            published: self.clone(),
-            prefix,
-        }
-    }
-
-    fn lock_bypassed(&self) -> std::sync::MutexGuard<'_, HashMap<Name, usize>> {
-        self.bypassed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Route `prefix` toward this publisher: a trust-context prefix at cost
-    /// 0 (its versions answer first), an encryption prefix as a held route
-    /// behind every upstream path ([`route_held`]): a packet this node does
-    /// not keep is fetched from the nodes that publish it.
-    fn route(&self, prefix: &Name) {
-        let enc = prefix
-            .components()
-            .last()
-            .is_some_and(|c| *c == ndn_packet::NameComponent::keyword(Bytes::from_static(b"enc")));
-        if enc {
-            route_held(&self.engine, prefix, self.face_id);
-        } else {
-            self.engine.fib().add_nexthop(prefix, self.face_id, 0);
-        }
-    }
 }
 
 /// Evict `namespace`'s trust-context metadata
 /// (`<ns>/32=trust-context/32=metadata/...`) from this node's own Content
-/// Store, returning once it is gone. Done when this node publishes a newer
-/// version (its old pointer is superseded) and before it asks the network
-/// for the newest version (refresh, adoption by fetch): a pointer it cached
-/// from an earlier fetch satisfies MustBeFresh for up to
-/// [`METADATA_FRESHNESS`] and would otherwise answer the question locally
-/// with a version it already holds.
-pub fn forget_cached_metadata(engine: &ForwarderEngine, namespace: &Name) {
+/// Store, returning once it is gone: this node publishes a newer version, and
+/// the old pointer would satisfy MustBeFresh for up to [`METADATA_FRESHNESS`]
+/// more.
+fn forget_cached_metadata(engine: &ForwarderEngine, namespace: &Name) {
     let metadata = ndn_cert::rdr_metadata_name(namespace);
     let evicted = evict_now(engine.cs().as_ref(), &metadata);
     tracing::debug!(
@@ -792,23 +703,6 @@ pub fn forget_cached_metadata(engine: &ForwarderEngine, namespace: &Name) {
         metadata = %metadata,
         evicted,
         "trust-context metadata dropped from the content store"
-    );
-}
-
-/// Evict everything under `namespace`'s trust-context prefix
-/// (`<ns>/32=trust-context`: metadata and every version) from this node's
-/// own Content Store, returning once it is gone. Done, under the
-/// publisher's bypass, before a confirmation by name of versions taken
-/// offline: a copy this node published or cached is no evidence of what
-/// the namespace's network serves.
-pub fn forget_cached_contexts(engine: &ForwarderEngine, namespace: &Name) {
-    let prefix = ndn_cert::rdr_prefix(namespace);
-    let evicted = evict_now(engine.cs().as_ref(), &prefix);
-    tracing::debug!(
-        target: "security",
-        prefix = %prefix,
-        evicted,
-        "trust-context versions dropped from the content store"
     );
 }
 
@@ -843,38 +737,6 @@ fn evict_now(cs: &dyn ndn_store::ErasedContentStore, prefix: &Name) -> usize {
             tokio::task::block_in_place(drive)
         }
         _ => drive(),
-    }
-}
-
-/// See [`PublishedContexts::bypass`]; routes the prefix back to the
-/// publisher on drop (if it still publishes it and no other fetch runs).
-pub struct PublisherBypass {
-    published: PublishedContexts,
-    prefix: Name,
-}
-
-impl Drop for PublisherBypass {
-    fn drop(&mut self) {
-        let p = &self.published;
-        let mut bypassed = p.lock_bypassed();
-        let Some(count) = bypassed.get_mut(&self.prefix) else {
-            return;
-        };
-        *count -= 1;
-        if *count > 0 {
-            return;
-        }
-        bypassed.remove(&self.prefix);
-        let list = p
-            .list
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if list
-            .iter()
-            .any(|c| c.prefix == self.prefix || c.enc_prefix == self.prefix)
-        {
-            p.route(&self.prefix);
-        }
     }
 }
 
@@ -1038,43 +900,6 @@ mod tests {
             Some(alice.context_data.raw())
         );
         assert_eq!(newest_named(&both), v3.0.rdr_name());
-    }
-
-    /// While the node adopts a namespace by fetching, Interests for its
-    /// trust context go where the namespace is served (here: the `/home/bob`
-    /// route), not to this node's own publisher holding an older version;
-    /// afterwards the publisher serves again.
-    #[tokio::test]
-    async fn adoption_fetches_bypass_the_local_publisher() {
-        let dir = tempfile::tempdir().unwrap();
-        stored(dir.path(), "/home/bob");
-        let (face, publisher) = prepare(&PibContextStore::new(dir.path()), FACE);
-        let publisher_face = publisher.face_id;
-        let (engine, shutdown) =
-            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
-                .face(face)
-                .build()
-                .await
-                .unwrap();
-        let published = publisher.spawn(
-            &engine,
-            tokio_util::sync::CancellationToken::new(),
-            &tokio_util::task::TaskTracker::new(),
-        );
-        let upstream = FaceId(4242);
-        engine.fib().add_nexthop(&n("/home/bob"), upstream, 0);
-        let metadata = ndn_cert::rdr_metadata_name(&n("/home/bob"));
-        let next_face = |e: &ForwarderEngine| e.fib().lpm(&metadata).unwrap().nexthops[0].face_id;
-        assert_eq!(next_face(&engine), publisher_face);
-
-        let first = published.bypass(&n("/home/bob"));
-        let second = published.bypass(&n("/home/bob"));
-        assert_eq!(next_face(&engine), upstream);
-        drop(first);
-        assert_eq!(next_face(&engine), upstream, "another fetch still runs");
-        drop(second);
-        assert_eq!(next_face(&engine), publisher_face);
-        shutdown.shutdown().await;
     }
 
     /// The held route left alone at `/home/bob` (its upstream route there

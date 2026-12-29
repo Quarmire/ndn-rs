@@ -136,10 +136,10 @@ refresh. An update therefore travels hop by hop: root device → relay →
 devices behind the relay, each hop checking the continuity rule against the
 version it holds. No node needs a route to the root device.
 
-While it fetches, the daemon withdraws the route from
-`/<ns>/32=trust-context` to its own publisher
-(`PublishedContexts::bypass`), so the Interests go upstream instead of being
-answered with the version it holds.
+The daemon's own looks go past its own publisher and Content Store
+(`ForwarderEngine::set_asks_past`), so they reach the nodes upstream instead
+of being answered with the version it holds. Everybody else is answered with
+what it holds, also while it looks.
 
 The root device holds the root key; it makes new versions and does not fetch
 its own namespace (state `source`).
@@ -148,7 +148,7 @@ its own namespace (state `source`).
 
 The metadata carries a 1 s FreshnessPeriod, so a Content Store may answer a
 MustBeFresh discovery Interest with the previous pointer for up to 1 s after
-a new version. Two evictions keep a node's own store out of that:
+a new version. A node's own store is kept out of that:
 
 - **Publishing purges.** When the newest version a node publishes changes
   (handed over, refreshed, pushed over sync), `PublishedContexts::publish`
@@ -156,10 +156,9 @@ a new version. Two evictions keep a node's own store out of that:
   Store before it returns: the new set is swapped in first, then the store
   is purged, so no Interest after the publish is answered with the old
   pointer. The versioned contexts are immutable and stay cached.
-- **Asking purges.** Before a refresh (and an adoption by fetch) the node
-  drops the metadata it cached itself
-  (`context_publisher::forget_cached_metadata`): the question is "what is
-  newest now", not what it fetched a moment ago.
+- **A look is not answered from it.** The question of a refresh (and of an
+  adoption by fetch) is "what is newest now", not what the node fetched a
+  moment ago.
 
 A relay in between may still answer from its own store for up to 1 s. When
 the node knows a version newer than the answer exists — a member of its

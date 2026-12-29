@@ -172,10 +172,9 @@ pub async fn fetch_missing(
     if wanted.is_empty() {
         return kept;
     }
-    let _bypass = publisher.map(|p| p.bypass(namespace));
     let cancel = CancellationToken::new();
     let _face = cancel.clone().drop_guard();
-    let mut consumer = engine.app_consumer(cancel);
+    let mut consumer = engine.consumer_past(publisher.map(|p| p.face()), cancel);
     while let Some(full) = wanted.pop() {
         let Some((_, digest)) = ndn_cert::split_full_name(&full) else {
             kept.missing
@@ -263,6 +262,53 @@ mod tests {
         assert!(roots(&ctx).is_empty(), "a tip cut has no manifest to keep");
         let ctx = ctx.with_revocation_cut(ranged);
         assert_eq!(roots(&ctx), vec![built.root]);
+    }
+
+    /// While a missing packet is looked for upstream, the packets held are served to others.
+    #[tokio::test]
+    async fn packets_held_are_served_while_another_is_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root =
+            ndn_cert::init_namespace(&ndn_security::SecurityManager::new(), &n("/a")).unwrap();
+        ndn_cert::persist_context(dir.path(), &root.context, &root.context_data).unwrap();
+        let store = crate::host::PibContextStore::new(dir.path());
+        let own = ndn_transport::FaceId(0xFFFF_0005);
+        let (face, publisher) = crate::publish::prepare(&store, own);
+        let (engine, down) = ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+            .face(face)
+            .build()
+            .await
+            .unwrap();
+        let tasks = tokio_util::task::TaskTracker::new();
+        let publisher = publisher.spawn(&engine, CancellationToken::new(), &tasks);
+        let up = engine.faces().alloc_id();
+        let (silent, looked_for) = ndn_face::local::InProcFace::new(up, 8);
+        engine.add_face(silent, CancellationToken::new());
+        engine.fib().add_nexthop(&n("/a"), up, 0);
+
+        let build = |key: &str| {
+            let entry = [(n(key).append("notes"), 1, [1; 32])];
+            ndn_security::cut_manifest::build(&n("/a"), &n(key), &entry).unwrap()
+        };
+        let held = build("/a/member/tablet/KEY/t");
+        assert!(publisher.publish_cut_manifests(&n("/a"), &held.packets) > 0);
+        let missing = build("/a/member/phone/KEY/k");
+        let mut cut = RevocationCut::new(n("/a/member/phone/KEY/k"));
+        cut.add_run(&n("/a/member/phone/KEY/k/notes"), 1, 1);
+        cut.set_manifest(missing.root.clone()).unwrap();
+        let ctx = SignedTrustContext::hierarchical(n("/a")).with_revocation_cut(cut);
+
+        let looking = fetch_missing(&engine, &store, Some(&publisher), &ctx);
+        let mut other = engine.app_consumer(CancellationToken::new());
+        let answered = async {
+            looked_for.recv().await.expect("looked for upstream");
+            other.fetch(held.root.clone()).await
+        };
+        tokio::select! {
+            _ = looking => panic!("nobody has it, and nobody said so"),
+            answer = answered => assert!(answer.is_ok(), "{answer:?}"),
+        }
+        down.shutdown().await;
     }
 
     /// Who signs a trust context names its cut manifests: one named under
