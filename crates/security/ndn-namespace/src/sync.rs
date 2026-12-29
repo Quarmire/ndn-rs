@@ -29,7 +29,8 @@
 //! a route both ways. Up: the group is routed over the links the
 //! namespace itself is routed over (the route a device has toward the root
 //! device or a relay), taken when the group is joined and at every change of
-//! the routes. A link that is new gets a Sync Interest at once: whoever is
+//! the routes. A link that is new gets a Sync Interest at once, or within a few
+//! seconds of the one for the link before (`ANNOUNCE_EVERY`): whoever is
 //! there may hold a version this node lacks, or lack one it holds.
 //! Down: each face a Sync Interest of the group arrives on is added to the
 //! group's route, so the root device reaches the devices that joined
@@ -56,6 +57,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_app::{AppError, Consumer, EngineAppExt, Producer};
@@ -77,6 +79,11 @@ use crate::refresh::faces_up;
 use crate::{ContextStore, Participant};
 
 const FACE_BUFFER: usize = 256;
+
+/// New links are announced to at most once in this time, all that came in it
+/// together at its end: an announcement goes to every face of the group, and a
+/// peer that keeps redialling must not have one sent each time.
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
 
 /// The cost of a group route toward a member or upstream (multicast sends
 /// on every one of them, so it orders nothing).
@@ -698,7 +705,7 @@ impl Routes {
 /// and its members' must still reach the root device through it); and
 /// in, after routing the group toward the face each arrived on. Nothing
 /// else is routed to the face (see the module docs). Over a link that is new,
-/// `announce` has a Sync Interest sent.
+/// `announce` has a Sync Interest sent ([`ANNOUNCE_EVERY`]).
 fn pump(
     routes: Routes,
     announce: Arc<tokio::sync::Notify>,
@@ -714,9 +721,22 @@ fn pump(
     let routes = Arc::new(routes);
     let (up, ended) = (Arc::clone(&routes), cancel.clone());
     tasks.spawn(async move {
-        while let Some(Ok(())) = ended.run_until_cancelled(changes.changed()).await {
-            if up.upstream() {
-                announce.notify_one();
+        let (mut next, mut owed) = (tokio::time::Instant::now(), false);
+        loop {
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => break,
+                () = tokio::time::sleep_until(next), if owed => {
+                    announce.notify_one();
+                    next = tokio::time::Instant::now() + ANNOUNCE_EVERY;
+                    owed = false;
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    owed |= up.upstream();
+                }
             }
         }
     });
@@ -792,6 +812,23 @@ mod tests {
 
     use super::*;
     use crate::{ParticipantParts, PibContextStore};
+
+    /// Whether a Sync Interest under `sync` arrives over `link` within `within`.
+    async fn hears(link: &InProcHandle, sync: &Name, within: Duration) -> bool {
+        let heard = async {
+            while let Some(wire) = link.recv().await {
+                let wire = ndn_packet::lp::LpPacket::decode(wire.clone())
+                    .ok()
+                    .and_then(|lp| lp.fragment)
+                    .unwrap_or(wire);
+                if Interest::decode(wire).is_ok_and(|i| i.name.has_prefix(sync)) {
+                    return true;
+                }
+            }
+            false
+        };
+        tokio::time::timeout(within, heard).await.unwrap_or(false)
+    }
 
     /// A link to an address.
     struct At(InProcFace, &'static str);
@@ -1248,7 +1285,7 @@ mod tests {
             (id, handle)
         };
         // The relay's route toward the root device.
-        let (up, _up) = non_local_face(&engine);
+        let (up, watched) = non_local_face(&engine);
         engine.fib().add_nexthop(&ns, up, 10);
 
         let keyring = Keyring::new();
@@ -1306,19 +1343,28 @@ mod tests {
             engine.add_face(At(face, remote), cancel.child_token());
             engine.fib().add_nexthop(&ns, id, 10);
             assert!(routed_over(id).await, "loopback {loopback}");
-            let heard = tokio::time::timeout(Duration::from_secs(3), async {
-                while let Some(wire) = link.recv().await {
-                    let wire = ndn_packet::lp::LpPacket::decode(wire.clone())
-                        .ok()
-                        .and_then(|lp| lp.fragment)
-                        .unwrap_or(wire);
-                    if Interest::decode(wire).is_ok_and(|i| i.name.has_prefix(&sync)) {
-                        return;
-                    }
-                }
-            });
-            assert!(heard.await.is_ok(), "no Sync Interest, loopback {loopback}");
+            assert!(
+                hears(&link, &sync, ANNOUNCE_EVERY * 2).await,
+                "no Sync Interest, loopback {loopback}"
+            );
         }
+
+        // A peer that redials again and again has few sent, to it and to the
+        // others, and the last link is not forgotten.
+        while hears(&watched, &sync, ANNOUNCE_EVERY).await {}
+        let mut redialled = Vec::new();
+        for _ in 0..10 {
+            let (id, link) = non_local_face(&engine);
+            engine.fib().add_nexthop(&ns, id, 10);
+            assert!(routed_over(id).await);
+            redialled.push(link);
+        }
+        let mut sent = 0;
+        while hears(&watched, &sync, ANNOUNCE_EVERY + Duration::from_secs(1)).await {
+            sent += 1;
+        }
+        assert!((1..=2).contains(&sent), "{sent} sent for ten links");
+        assert!(hears(&redialled[9], &sync, Duration::from_secs(1)).await);
         let app = engine.faces().alloc_id();
         let (face, _app) = InProcFace::new(app, FACE_BUFFER);
         engine.add_face(face, cancel.child_token());
