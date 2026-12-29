@@ -206,7 +206,7 @@ async fn sw3_nine_versions_that_stand_become_one_in_two_steps() {
     assert_eq!(read(&alice, &p, "/a").await, Some(("y".into(), 1)));
 }
 
-/// sw4: what was answered outlives the power; and writes that wait together share their syncs.
+/// sw4: what was answered outlives the power; and writes that wait together share one sync.
 #[tokio::test(start_paused = true)]
 async fn sw4_an_answer_is_on_the_disk() {
     let w = World::new().await;
@@ -222,16 +222,27 @@ async fn sw4_an_answer_is_on_the_disk() {
     kept.slow = true;
     let alice = kept.open().await.unwrap();
     put(&alice, &p, "/0", "0").await.unwrap();
-    let before = alice.life.syncs();
     let all = (1..=100).map(|i| {
         let (d, p) = (&alice, &p);
         async move { put(d, p, &format!("/{i}"), &i.to_string()).await }
     });
-    for done in futures::future::join_all(all).await {
+    let syncs = &alice.service.parts().syncs;
+    let held = syncs.durable.lock().await;
+    let asked = syncs.asked.load(Ordering::SeqCst) + 100;
+    let goes_on = async {
+        until(60, async || syncs.asked.load(Ordering::SeqCst) == asked).await;
+        // What tells the others syncs for itself.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = alice.life.syncs_asked();
+        drop(held);
+        before
+    };
+    let (all, before) = futures::future::join(futures::future::join_all(all), goes_on).await;
+    let syncs = alice.life.syncs_asked() - before;
+    for done in all {
         done.unwrap();
     }
-    let syncs = alice.life.syncs() - before;
-    assert!(syncs <= 40, "{syncs} syncs for 100 writes");
+    assert_eq!(syncs, 1, "for 100 writes that waited together");
     // The power goes.
     let again = alice.killed().await.open().await.unwrap();
     for i in 0..=100 {

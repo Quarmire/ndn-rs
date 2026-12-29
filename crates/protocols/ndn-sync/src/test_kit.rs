@@ -36,6 +36,7 @@ pub struct Life {
     left: Mutex<Option<u64>>,
     writes: AtomicU64,
     syncs: AtomicU64,
+    asked: AtomicU64,
     fail_sync: Mutex<bool>,
 }
 
@@ -56,6 +57,11 @@ impl Life {
     /// The syncs that had something to make durable, as only those cost anything.
     pub fn syncs(&self) -> u64 {
         self.syncs.load(Ordering::SeqCst)
+    }
+
+    /// How often a sync was asked for, whether it had something to make durable or not.
+    pub fn syncs_asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
     }
 
     /// While `on`, every sync fails.
@@ -159,6 +165,7 @@ impl DataStore for Mounted {
         self.write(vec![StoreOp::Remove(name.clone())]);
     }
     fn sync(&self) -> std::io::Result<()> {
+        self.life.asked.fetch_add(1, Ordering::SeqCst);
         if *lock(&self.life.fail_sync) {
             return Err(std::io::Error::other("the disk is gone"));
         }

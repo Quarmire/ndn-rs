@@ -146,9 +146,9 @@ impl Intents {
 #[derive(Default)]
 pub(crate) struct Syncs {
     /// How many asked for it, each after its write.
-    asked: AtomicU64,
+    pub(crate) asked: AtomicU64,
     /// Up to which they have it, held while that goes on.
-    durable: tokio::sync::Mutex<u64>,
+    pub(crate) durable: tokio::sync::Mutex<u64>,
 }
 
 /// A version to be signed.
