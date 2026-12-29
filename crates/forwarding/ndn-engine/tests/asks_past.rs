@@ -151,10 +151,21 @@ async fn others_are_answered_while_it_looks() {
         for other in [&rig.local, &rig.remote] {
             other.send(ask.wire()).await.unwrap();
         }
-        asked(&rig.own).await;
-        rig.own.send(ask.answer(b"held")).await.unwrap();
-        for other in [&rig.local, &rig.remote] {
-            assert_eq!(answered(other).await, "held");
+        // The own producer answers each time it is asked: the second of the two may come when the
+        // first is answered and the Data is not in the Content Store yet.
+        let producer = async {
+            while rig.own.recv().await.is_some() {
+                rig.own.send(ask.answer(b"held")).await.unwrap();
+            }
+        };
+        let others = async {
+            for other in [&rig.local, &rig.remote] {
+                assert_eq!(answered(other).await, "held");
+            }
+        };
+        tokio::select! {
+            () = producer => panic!("the own producer's face closed"),
+            () = others => {}
         }
         rig.local.send(ask.wire()).await.unwrap();
         assert_eq!(answered(&rig.local).await, "held", "cached");
