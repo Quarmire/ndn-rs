@@ -85,3 +85,5 @@ mod side_table;
 mod simultaneous_interests;
 #[path = "traceroute_responder.rs"]
 mod traceroute_responder;
+#[path = "worker_panic.rs"]
+mod worker_panic;

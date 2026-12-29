@@ -35,9 +35,9 @@ async fn recv_timeout(h: &InProcHandle) -> Option<bytes::Bytes> {
 }
 
 #[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
 impl Capture {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
@@ -57,7 +57,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-/// Installs a fresh [`Capture`] as this thread's subscriber for `fwd.fib` TRACE events.
+/// Installs a fresh [`Capture`] as this thread's subscriber for what `filter` lets through.
 ///
 /// `set_default` alone is not enough inside the shared `suite` binary: tracing-core
 /// caches every callsite's `Interest` process-wide, and while exactly ONE dispatcher
@@ -74,13 +74,13 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 /// `sometimes`, i.e. each event asks the current thread's subscriber). Its `OFF` level
 /// hint keeps the global max level `OFF` until a capture exists, so no callsite can be
 /// registered through the per-thread path in between.
-fn capture_fib_trace() -> (Capture, DefaultGuard) {
+pub(crate) fn capture_trace(filter: &str) -> (Capture, DefaultGuard) {
     static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(Inert));
     LazyLock::force(&ANCHOR);
 
     let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("fwd.fib=trace"))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .with_ansi(false)
         .with_writer(capture.clone())
         .finish();
@@ -88,7 +88,7 @@ fn capture_fib_trace() -> (Capture, DefaultGuard) {
     (capture, guard)
 }
 
-/// A registered subscriber that is interested in nothing — see [`capture_fib_trace`].
+/// A registered subscriber that is interested in nothing — see [`capture_trace`].
 struct Inert;
 impl Subscriber for Inert {
     fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
@@ -117,7 +117,7 @@ impl Subscriber for Inert {
 /// diagnostic names exactly which entry won and which faces it carries.
 #[tokio::test]
 async fn a_shadowed_route_is_named_by_the_diagnostic() {
-    let (capture, _guard) = capture_fib_trace();
+    let (capture, _guard) = capture_trace("fwd.fib=trace");
 
     let (fc, hc) = InProcFace::new(FaceId(CONSUMER), 128);
     let (fa, ha) = InProcFace::new(FaceId(APP), 128);
@@ -184,7 +184,7 @@ async fn a_shadowed_route_is_named_by_the_diagnostic() {
 /// length = shadowed" is directly observable from the two events.
 #[tokio::test]
 async fn same_prefix_routes_merge_and_the_diagnostic_shows_both_faces() {
-    let (capture, _guard) = capture_fib_trace();
+    let (capture, _guard) = capture_trace("fwd.fib=trace");
 
     let (fc, hc) = InProcFace::new(FaceId(CONSUMER), 128);
     let (fa, ha) = InProcFace::new(FaceId(APP), 128);

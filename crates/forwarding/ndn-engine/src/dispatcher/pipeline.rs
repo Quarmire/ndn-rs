@@ -1,15 +1,20 @@
-use std::sync::Arc;
+use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, trace};
+use tracing::{Instrument, debug, error, trace};
 
 use crate::observability::targets as t;
 use crate::pipeline::{
     Action, DecodedPacket, DropReason, ForwardingAction, NackReason, PacketContext,
 };
 use ndn_discovery_core::InboundMeta;
+use ndn_packet::Name;
 use ndn_store::PitToken;
 use ndn_transport::{FaceId, FaceScope, FaceTrust};
 
@@ -54,30 +59,7 @@ impl PacketDispatcher {
                 },
             };
             for packet in batch.drain(..) {
-                let InboundPacket {
-                    raw,
-                    face_id,
-                    arrival,
-                    meta,
-                } = packet;
-                let raw = match self
-                    .decode
-                    .try_collect_fragment(face_id, meta.endpoint_id(), raw)
-                {
-                    Ok(None) => {
-                        trace!(target: t::FACE_LP, face=%face_id, "fragment collected, awaiting reassembly");
-                        continue;
-                    }
-                    Ok(Some(whole)) => whole,
-                    Err(raw) => raw,
-                };
-                self.process_packet(InboundPacket {
-                    raw,
-                    face_id,
-                    arrival,
-                    meta,
-                })
-                .await;
+                self.process_or_lose(packet).await;
             }
             if more {
                 // The faces' senders have their turn while packets wait here, or a burst would fill
@@ -88,8 +70,39 @@ impl PacketDispatcher {
         inbox.close();
     }
 
-    async fn process_packet(&self, pkt: InboundPacket) {
+    /// Process `packet`. If that panics it is lost, and the worker goes on.
+    async fn process_or_lose(&self, packet: InboundPacket) {
+        let face_id = packet.face_id;
+        let name = OnceLock::new();
+        let mut work = pin!(self.process_packet(packet, &name));
+        let panicked =
+            poll_fn(
+                |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+                    Ok(done) => done.map(|()| false),
+                    Err(_) => Poll::Ready(true),
+                },
+            )
+            .await;
+        if panicked {
+            let name = name.get().map(tracing::field::display);
+            error!(target: t::FWD_PIPELINE, face=%face_id, name, "a packet made the forwarder panic and is lost; forwarding goes on");
+        }
+    }
+
+    /// `name` is told as soon as it is known.
+    async fn process_packet(&self, mut pkt: InboundPacket, name: &OnceLock<Arc<Name>>) {
         let face_id = pkt.face_id;
+        pkt.raw = match self
+            .decode
+            .try_collect_fragment(face_id, pkt.meta.endpoint_id(), pkt.raw)
+        {
+            Ok(None) => {
+                trace!(target: t::FACE_LP, face=%face_id, "fragment collected, awaiting reassembly");
+                return;
+            }
+            Ok(Some(whole)) => whole,
+            Err(raw) => raw,
+        };
         let span = tracing::info_span!(
             target: t::FWD_PIPELINE,
             "interest",
@@ -97,10 +110,10 @@ impl PacketDispatcher {
             name = tracing::field::Empty,
             nonce = tracing::field::Empty,
         );
-        self.process_packet_inner(pkt).instrument(span).await
+        self.process_packet_inner(pkt, name).instrument(span).await
     }
 
-    async fn process_packet_inner(&self, pkt: InboundPacket) {
+    async fn process_packet_inner(&self, pkt: InboundPacket, name: &OnceLock<Arc<Name>>) {
         trace!(target: t::FWD_PIPELINE, face=%pkt.face_id, len=pkt.raw.len(), "pipeline: packet arrived");
         let meta = pkt.meta;
         let face_id = pkt.face_id;
@@ -143,6 +156,9 @@ impl PacketDispatcher {
             }
         };
 
+        if let Some(known) = &ctx.name {
+            let _ = name.set(Arc::clone(known));
+        }
         self.forward_decoded(ctx, meta).await;
     }
 
