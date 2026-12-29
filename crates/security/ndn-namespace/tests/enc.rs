@@ -3007,7 +3007,65 @@ fn hearing_nacker(
     (id, heard)
 }
 
+fn sorted(names: impl IntoIterator<Item = Name>) -> Vec<Name> {
+    let mut names: Vec<Name> = names.into_iter().collect();
+    names.sort();
+    names
+}
+
 impl KitThenLoss {
+    /// The grant set the version the Hub holds names.
+    fn named_set(&self) -> Name {
+        let ctx = self.hub.keyring().held(&ns()).unwrap();
+        ctx.keys_with_role(KeyRole::GRANT_SET)
+            .next()
+            .expect("the kit's version names a grant set")
+            .clone()
+    }
+
+    /// What the Hub says it lacks.
+    fn hub_lacks(&self) -> Vec<Name> {
+        sorted(ndn_namespace::enc_device::missing_packets(&self.hub))
+    }
+
+    /// Of a Hub that keeps everything: each packet its store loses is named,
+    /// and nothing else is; the root device, which makes them, lacks none.
+    /// The store is as before afterwards.
+    fn each_lost_packet_is_named(&self, kind: Kind) {
+        let root = &self.root.as_ref().unwrap().p;
+        assert!(ndn_namespace::enc_device::missing_packets(root).is_empty());
+        let store = PibContextStore::new(self.hub_dir.path());
+        let grants = grants_of(&self.key);
+        let mut lost = 0;
+        for name in kept_enc_names(self.hub_dir.path()) {
+            let named = if name == self.named_set() {
+                name.clone()
+            } else if name.has_prefix(&grants) {
+                assert_eq!(name.len(), grants.len() + 1, "a grant: {name}");
+                name.clone()
+            } else if name.has_prefix(&self.key) {
+                self.key.clone()
+            } else if name.has_prefix(&self.escrow) {
+                self.escrow.clone()
+            } else {
+                // An issuer's certificate, kept beside them.
+                continue;
+            };
+            let wire = store
+                .stored_enc_packets(&ns())
+                .unwrap()
+                .into_iter()
+                .find(|wire| *Data::decode(wire.clone()).unwrap().name == name)
+                .unwrap();
+            store.forget_enc_packet(&ns(), &name).unwrap();
+            assert_eq!(self.hub_lacks(), [named], "{kind:?}: {name}");
+            store.persist_enc_packet(&ns(), &wire).unwrap();
+            assert_eq!(self.hub_lacks(), [], "{kind:?}: {name}");
+            lost += 1;
+        }
+        assert!(lost >= 5, "two certificates, a set and two grants: {lost}");
+    }
+
     /// Every device of Bob is lost: the root stops, and the Hub's link to
     /// it goes down with it.
     async fn lose_every_device(&mut self) {
@@ -3094,14 +3152,18 @@ async fn r52_the_hub_keeps_the_escrow_packets_with_no_rotation() {
             !kept_enc_names(&hub).iter().any(|n| n.has_prefix(&s.escrow)),
             "{kind:?}: the hub's follow reached nothing as it took the version"
         );
+        let named = s.named_set();
+        assert_eq!(s.hub_lacks(), sorted([named, s.escrow.clone()]), "{kind:?}");
         let missing = ndn_namespace::enc_device::ensure_current(&s.hub).await;
         assert!(missing.is_empty(), "{kind:?}: {missing:?}");
+        assert_eq!(s.hub_lacks(), [], "{kind:?}");
         assert!(
             keeps_all(&root, &hub) && kept_enc_names(&hub).iter().any(|n| n.has_prefix(&s.escrow)),
             "{kind:?}: the periodic check kept every packet the root serves: {:?} of {:?}",
             kept_enc_names(&hub),
             kept_enc_names(&root)
         );
+        s.each_lost_packet_is_named(kind);
         // Holding them all, the next check fetches nothing again.
         drop_upstream(&s.hub_engine);
         let heard = hearing_nacker(&s.hub_engine, &ns()).1;
@@ -3128,6 +3190,7 @@ async fn r53_a_hub_keeping_a_stale_grant_set_follows_the_version_to_the_newest()
             s.root_dir.path().to_path_buf(),
             s.hub_dir.path().to_path_buf(),
         );
+        assert_eq!(s.hub_lacks(), [s.named_set()], "{kind:?}");
         let missing = ndn_namespace::enc_device::ensure_current(&s.hub).await;
         assert!(missing.is_empty(), "{kind:?}: {missing:?}");
         assert!(
@@ -3156,18 +3219,7 @@ async fn r53_a_forged_newest_set_does_not_hide_the_named_one() {
     let sets = grants_of(&s.key).append_component(ndn_packet::NameComponent::keyword(
         Bytes::from_static(b"set"),
     ));
-    let ctx = s
-        .hub
-        .keyring()
-        .contexts()
-        .into_iter()
-        .find(|c| *c.namespace() == ns())
-        .unwrap();
-    let named = ctx
-        .keys_with_role(KeyRole::GRANT_SET)
-        .next()
-        .expect("the kit's version names a grant set")
-        .clone();
+    let named = s.named_set();
     assert!(named.has_prefix(&sets), "{named} names a set of {}", s.key);
     mallory(
         &s.hub_engine,

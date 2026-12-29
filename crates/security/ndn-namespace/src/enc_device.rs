@@ -278,6 +278,27 @@ fn route_to(engine: &ForwarderEngine, ns: &Name) -> Vec<u64> {
     faces
 }
 
+/// The encryption packets this node still lacks of the namespaces it keeps
+/// (the root device's aside), as [`ensure_current`] judges them: a key's own
+/// name for its certificate (any version), the grant set the held version
+/// names or, when it names none, the set's name without its version, and
+/// each grant the newest set kept names. Empty, a check asks nobody, unless
+/// this device lacks the person key itself, which the check answers.
+///
+/// Read from the store alone, nothing is fetched. To get what is named,
+/// call [`ensure_current`], which keeps only what validates. The names say
+/// which namespaces this node keeps: they are for its owner, never for an
+/// app or another node.
+pub fn missing_packets(p: &Participant) -> Vec<Name> {
+    let follower = Follower::of(p);
+    p.keyring()
+        .contexts()
+        .iter()
+        .filter(|ctx| p.ca_for(ctx.namespace()).is_none())
+        .flat_map(|ctx| follower.missing(ctx.namespace(), ctx))
+        .collect()
+}
+
 /// Check every namespace this node keeps (the root device's aside): it
 /// keeps the certificate of every person and escrow key the held version
 /// lists and the grants the newest set it keeps of each names, and, holding
@@ -300,7 +321,7 @@ pub async fn ensure_current(p: &Participant) -> Vec<(Name, Refused)> {
         }
         let lacks_key = held.iter().any(|(k, _)| is_delivery_of(ns, k))
             && listed(&ctx).is_some_and(|current| !held.iter().any(|(k, _)| *k == current));
-        if !lacks_key && follower.keeps_all_listed(ns, &ctx) {
+        if !lacks_key && follower.missing(ns, &ctx).is_empty() {
             continue;
         }
         if let Err(e) = follower.follow(ns).await {
@@ -645,11 +666,12 @@ impl Follower {
             .find(|c| c.namespace() == ns)
     }
 
-    /// Whether this node keeps the certificate of every person and escrow
-    /// key `ctx` lists, and of each person key the grants the newest set it
-    /// keeps names (the escrow grants among them), that set being the one
-    /// `ctx` names ([`KeyRole::GRANT_SET`]) or a newer one.
-    fn keeps_all_listed(&self, ns: &Name, ctx: &SignedTrustContext) -> bool {
+    /// What this node lacks of `ns` ([`missing_packets`]): the certificate
+    /// of each person and escrow key `ctx` lists, and of each person key the
+    /// grants the newest set it keeps names (the escrow grants among them),
+    /// that set being the one `ctx` names ([`KeyRole::GRANT_SET`]) or a
+    /// newer one.
+    fn missing(&self, ns: &Name, ctx: &SignedTrustContext) -> Vec<Name> {
         let kept: Vec<Data> = self
             .store
             .stored_enc_packets(ns)
@@ -657,31 +679,35 @@ impl Follower {
             .into_iter()
             .filter_map(|wire| Data::decode(wire).ok())
             .collect();
-        let keeps = |name: &Name| kept.iter().any(|d| *d.name == *name);
-        enc_keys(ns, ctx).all(|key| {
+        let mut missing = Vec::new();
+        for key in enc_keys(ns, ctx) {
             if !kept.iter().any(|d| d.name.has_prefix(key)) {
-                return false;
+                missing.push(key.clone());
             }
             if ndn_security::is_escrow_key_name(ns, key) {
-                return true;
+                continue;
             }
             let sets = set_prefix(ns, key);
-            let Some(set) = kept
+            let named = named_set(ctx, &sets);
+            let set = kept
                 .iter()
                 .filter(|d| d.name.has_prefix(&sets))
                 .max_by(|a, b| a.name.cmp(&b.name))
-            else {
-                return false;
+                .filter(|set| named.is_none_or(|(_, at)| set_version(&set.name) >= Some(at)));
+            let Some(set) = set else {
+                missing.push(named.map_or(sets, |(name, _)| name.clone()));
+                continue;
             };
-            if named_set(ctx, &sets).is_some_and(|named| set_version(&set.name) < Some(named.1)) {
-                return false;
-            }
-            set.content()
-                .cloned()
-                .unwrap_or_default()
-                .chunks(16)
-                .all(|r| keeps(&crate::root::enc::grant_name_of(ns, key, r)))
-        })
+            missing.extend(
+                set.content()
+                    .cloned()
+                    .unwrap_or_default()
+                    .chunks(16)
+                    .map(|r| crate::root::enc::grant_name_of(ns, key, r))
+                    .filter(|name| !kept.iter().any(|d| *d.name == *name)),
+            );
+        }
+        missing
     }
 
     /// Keep the certificates, grant sets and grants of every person and

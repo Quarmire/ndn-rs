@@ -1141,7 +1141,8 @@ version can fetch all it lists. A node keeping a namespace (the root device
 aside) follows it again at each periodic check (`ensure_current`) while it
 lacks the certificate of a key the held version lists (code 3 or 4) or a
 grant the newest set it keeps names, or, holding a delivery key, the current
-key; one follow per check, each fetch bounded by its Interest lifetime. A
+key; one follow per check, each fetch bounded by its Interest lifetime
+(`missing_packets` names, to the node's owner alone, what is lacking). A
 device adopting a namespace by link keeps its encryption packets, fetched
 and validated, before the adoption answers (an enrolment's adoption follows
 on a task instead: its grant rides in SUCCESS).
