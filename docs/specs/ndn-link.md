@@ -871,11 +871,20 @@ A device whose collections are policies ([join.md](join.md)) gives its links wha
 
 1. **The surface.** It is the device's introduction surface and its departure sink. The surface is asked at every packet for what holds then, also over links made before it was set.
 2. **Four questions in the place of one.** What a grant's link carries is `grant_carries(folder, name)`, the key and trust-context names of the granted person, and the names under the peer's device, with no sync group of the person's. Of that, the peer may **ask** only for what `peer_may_ask(folder, name)` allows, and for names under its own devices. Data and announces are **taken** from it only under its own devices and where `peer_may_answer(folder, person, name)` allows. A departure's names cross as in §8.8. What is not allowed is answered at the link, by the same Nack whatever the reason.
-   This holds at both ends. The joiner's link is one it dialled by the code (§13.3) or dials again from its memory (§17C), which no grant admitted. A link to another person's device that this one dialled is judged by the entries of that key in the same way **from its first packet**: with none it carries only the names of that device itself, under which the ask goes, and no channel frames. So an inviter who keeps saying "later", a join that fails, and a device that let this person go read nothing. A configured peer's link is never narrowed, and a device that serves invitations (`Introductions::narrows_dialled` is false) narrows none.
+   This holds at both ends. The joiner's link is one it dialled by the code (§13.3) or dials again from its memory (§17C), which no grant admitted. A link to another person's device that this one dialled is judged by the entries of that key **from its first packet**, and again at each:
+
+   | The key has here | The link carries |
+   |---|---|
+   | no entry | only the names of that device itself, under which the ask goes, and no channel frames |
+   | an entry for a collection | as above |
+   | entries for `/<O>/32=data/…` folders alone | everything, also while collections are served |
+   | both | as for the collection, and the folders' names (§8.7 rule 5, by the last surface of invitations that was served), and this device's own live channels, `<device>/32=chan/…` |
+
+   So an inviter who keeps saying "later", a join that fails, and a device that let this person go read nothing, and an entry that ends takes what it gave from the next packet on. The first row holds where a surface of collections is served or expected (`Introductions::narrows_dialled`, `LinkHints::expect_joins`); a device that serves invitations alone carries everything there too. A configured peer's link is never narrowed.
 
    A host that serves its collections after its links are up calls `LinkHints::expect_joins` before `Links::remember`, which dials at once.
 
-   When the key's last entry ends, or the join that dialled it fails, the dialled link ends and its record is forgotten (§17C); a remembered device of another person whose key has no entry is not dialled.
+   When a collection's entry was the key's last, or the join that dialled it fails, the dialled link ends and its record is forgotten (§17C). When a folder's was, the link stays and carries what the first row says, and once down it is not dialled again: a remembered device of another person whose key has no entry is not dialled. An entry of either kind has it dialled at once.
 
    While a key has an entry for a collection beside one for a `/<O>/32=data/…` folder, the folder's entry carries no sync group of the person's, and of the pointers to a context's newest version only the person's own is taken.
 3. **Routes of a grant link**, beside its own (§8.7 rules 19 and 20): `/<P>/32=enc/KEY` of each granted person, and of a writer `/<P>/32=obj`, at `JOINED_ROUTE_COST`. They follow the entry: a reader made a writer gets the second on the link that is up.
