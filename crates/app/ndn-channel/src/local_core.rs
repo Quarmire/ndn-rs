@@ -354,7 +354,12 @@ impl LocalCore {
                     self.notices.want(p, &want);
                     found.later.push(oid);
                 }
-                Err(why) if why.reason.next() == NextStep::RetryLater => found.later.push(oid),
+                // An owner may still give this person the list, or say that it stands.
+                Err(why)
+                    if matches!(why.reason.next(), NextStep::RetryLater | NextStep::AskOwner) =>
+                {
+                    found.later.push(oid);
+                }
                 Err(why) => {
                     tracing::debug!(%oid, "an object's path cannot be read: {}", why.why);
                 }

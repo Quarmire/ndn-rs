@@ -35,6 +35,9 @@ impl Due {
 struct Index {
     at: BTreeMap<Name, BTreeSet<Name>>,
     of: HashMap<Name, Name>,
+    /// Those of which it couldn't be read yet: they are read again when the epoch moved.
+    later: BTreeSet<Name>,
+    epoch: Option<u64>,
 }
 
 impl Index {
@@ -158,8 +161,15 @@ impl Places {
         self.hear();
         let place = self.of(p);
         let mut index = place.index.lock().await;
+        let epoch = Some(self.core.epoch_of(p)());
+        if index.epoch != epoch {
+            let later = std::mem::take(&mut index.later);
+            let mut due = place.due.lock();
+            later.into_iter().for_each(|oid| due.add(oid));
+        }
+        index.epoch = epoch;
         let due = std::mem::replace(&mut *place.due.lock(), Due::These(BTreeSet::new()));
-        if let Err(e) = self.catch_up(p, &place, &mut index, &due).await {
+        if let Err(e) = self.catch_up(p, &mut index, &due).await {
             // It is due still.
             let mut again = place.due.lock();
             match due {
@@ -189,17 +199,14 @@ impl Places {
         found.ok_or_else(refusal::on_hold)
     }
 
-    async fn catch_up(
-        &self,
-        p: &PolicyId,
-        place: &Place,
-        index: &mut Index,
-        due: &Due,
-    ) -> Result<(), Refused> {
+    async fn catch_up(&self, p: &PolicyId, index: &mut Index, due: &Due) -> Result<(), Refused> {
         let found = match due {
             Due::Everything => {
                 let found = self.objects(p, None).await?;
-                *index = Index::default();
+                *index = Index {
+                    epoch: index.epoch,
+                    ..Index::default()
+                };
                 found
             }
             Due::These(these) if these.is_empty() => return Ok(()),
@@ -213,9 +220,7 @@ impl Places {
         for o in found.objects {
             index.set(o.oid, o.path);
         }
-        // Where these lie isn't known yet.
-        let mut again = place.due.lock();
-        found.later.into_iter().for_each(|oid| again.add(oid));
+        index.later.extend(found.later);
         Ok(())
     }
 }
