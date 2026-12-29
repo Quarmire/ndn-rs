@@ -161,6 +161,10 @@ impl Parts {
         }
         let heads = self.policy.policy_heads(p).await?;
         if !heads.iter().any(|v| self.policy.acl_of(v).is_some()) {
+            // Of a new store it isn't here yet.
+            if self.access.own_current().await.is_err() {
+                self.fetch_key(&self.me.person).await;
+            }
             self.access.create_list(p, Vec::new()).await?;
         }
         self.ds.remove(&at);

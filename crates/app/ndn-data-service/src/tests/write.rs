@@ -646,6 +646,17 @@ async fn sw8_a_collection_is_made_whole_or_not_at_all() {
     assert!(done);
 }
 
+/// M2: in a store that is new the certificate of the own encryption key is fetched first.
+#[tokio::test(start_paused = true)]
+async fn sw8_the_first_collection_of_a_new_store() {
+    let w = World::new().await;
+    let _online = w.publishes("alice").await;
+    let kept = w.kept("alice", "admin/laptop", EVERYBODY).await;
+    let dev = kept.open().await.unwrap();
+    let p = dev.service.create([1; 16], Sharing::Shared).await.unwrap();
+    put(&dev, &p, "/a", "x").await.unwrap();
+}
+
 /// sw8: while a collection can't get its list, for the agent is locked, it is nobody's to see and
 /// nothing is written in it; the next round makes it whole.
 #[tokio::test(start_paused = true)]
