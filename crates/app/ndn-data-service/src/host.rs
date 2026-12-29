@@ -17,7 +17,6 @@ use ndn_surface::{Departure, Entry, Grant, LinkChange, Surfaced, encode};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::agent::Agent;
 use crate::feed::Changes;
 use crate::refusal;
 use crate::service::Parts;
@@ -42,6 +41,9 @@ pub(crate) struct Hosted {
     /// For the links, not told yet.
     entries: Mutex<Vec<Entry>>,
     entered: Notify,
+    /// The inviters whose way is to be ended, and held while the agent does so.
+    released: Mutex<Vec<Name>>,
+    releasing: tokio::sync::Mutex<()>,
 }
 
 impl Hosted {
@@ -117,6 +119,20 @@ impl Parts {
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(PAUSE_MAX);
+        }
+    }
+
+    /// End the ways that no join needs any more. Returns once none of them can end one opened
+    /// after this.
+    async fn end_ways(&self) {
+        let _one = self.hosted.releasing.lock().await;
+        loop {
+            let Some(inviter) = self.hosted.released.lock().pop() else {
+                return;
+            };
+            if let Err(e) = self.agent.release(&inviter).await {
+                tracing::warn!(%inviter, why = %e.why, "the way to them is not closed");
+            }
         }
     }
 
@@ -255,8 +271,10 @@ impl Host for Hosting {
         within: Duration,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let agent: Arc<dyn Agent> = self.parts().map_err(|e| e.why)?.agent.clone();
-            agent.reach(inviter, at, within).await.map_err(|e| e.why)
+            let parts = self.parts().map_err(|e| e.why)?;
+            parts.end_ways().await;
+            let reached = parts.agent.reach(inviter, at, within).await;
+            reached.map_err(|e| e.why)
         })
     }
 
@@ -264,12 +282,9 @@ impl Host for Hosting {
         let Some(parts) = self.0.upgrade() else {
             return;
         };
-        let (agent, inviter) = (Arc::clone(&parts.agent), inviter.clone());
-        parts.run(async move {
-            if let Err(e) = agent.release(&inviter).await {
-                tracing::warn!(%inviter, why = %e.why, "the way to them is not closed");
-            }
-        });
+        parts.hosted.released.lock().push(inviter.clone());
+        let me = Arc::clone(&parts);
+        parts.run(async move { me.end_ways().await });
     }
 
     fn grant(&self, g: &Grant) {

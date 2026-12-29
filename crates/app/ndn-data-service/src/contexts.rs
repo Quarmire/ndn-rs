@@ -11,7 +11,7 @@ use bytes::Bytes;
 use ndn_cert::{CaExchange, CertError, ContextRefresh};
 use ndn_notice::Contexts;
 use ndn_object::Net;
-use ndn_packet::encode::DataBuilder;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Interest, Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::self_certifying::{Genesis, self_certifying_digest};
@@ -23,6 +23,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::refusal;
+use crate::service::ASK_FOR;
 use crate::store::record;
 
 /// How long after a round in which nobody had a context the next one begins: at first, and at
@@ -376,6 +377,7 @@ impl Persons {
             net: &self.net,
             holder: None,
             person,
+            gave: false,
         };
         if self.keyring.held(person).is_none() {
             let got = ndn_cert::adopt_by_name(&self.keyring, None, &mut from, person, None).await;
@@ -408,6 +410,7 @@ impl Persons {
                 net: &self.net,
                 holder,
                 person,
+                gave: false,
             };
             match ndn_cert::adopt_by_name(&self.keyring, None, &mut from, person, None).await {
                 Ok(a) => {
@@ -493,21 +496,55 @@ impl Contexts for Persons {
     }
 }
 
+/// How often who gave something already is asked for one packet, and how long after a refusal
+/// again: a forwarder holds back what is repeated at once.
+const ASKS: usize = 4;
+const AGAIN: Duration = Duration::from_millis(250);
+
 /// `person`'s trust context as `holder` has it, or as the network gives it.
 struct From<'a> {
     net: &'a Net,
     holder: Option<Name>,
     person: &'a Name,
+    /// Whether it gave anything yet. It takes several packets: one that is lost on the way from
+    /// somebody who is there is asked for again, or it all begins anew at the next round.
+    gave: bool,
 }
 
 impl CaExchange for From<'_> {
     async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+        let mut left = if self.gave { ASKS } else { 1 };
+        loop {
+            left -= 1;
+            match self.ask(interest.clone()).await {
+                Ok(data) => {
+                    self.gave = true;
+                    return Ok(data);
+                }
+                Err(e) if left == 0 => return Err(e),
+                Err(_) => tokio::time::sleep(AGAIN).await,
+            }
+        }
+    }
+}
+
+impl From<'_> {
+    async fn ask(&self, interest: Bytes) -> Result<Data, CertError> {
         let failed = |e: &dyn std::fmt::Display| CertError::Transport(e.to_string());
+        let ask = Interest::decode(interest).map_err(|e| failed(&e))?;
         let Some(holder) = &self.holder else {
-            let got = self.net.express(interest).await;
+            // The same octets sent again are a loop to a forwarder, by their nonce.
+            let (s, mut again) = (ask.selectors(), InterestBuilder::new((*ask.name).clone()));
+            again = again.lifetime(ask.lifetime().unwrap_or(ASK_FOR));
+            if s.can_be_prefix {
+                again = again.can_be_prefix();
+            }
+            if s.must_be_fresh {
+                again = again.must_be_fresh();
+            }
+            let got = self.net.express(again.build()).await;
             return Data::decode(got.map_err(|e| failed(&e.why))?).map_err(|e| failed(&e));
         };
-        let ask = Interest::decode(interest).map_err(|e| failed(&e))?;
         let newest = self.person.clone().append_component(keyword());
         let by_name = (ask.name.components().last()).is_some_and(|c| c.as_version().is_some());
         let of = if by_name { &*ask.name } else { &newest };
