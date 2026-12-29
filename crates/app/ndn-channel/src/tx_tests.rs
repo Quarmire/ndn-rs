@@ -297,9 +297,10 @@ fn error_of(r: Result<(), Refused>) -> ndn_refusal::Refused {
 
 /// `refused` is "too large", and says what was how large and what the limit is.
 fn assert_too_large(refused: &ndn_refusal::Refused, what: &str, size: usize, limit: usize) {
+    let n = if what == "path" { 128 } else { 130 };
     assert_eq!(
         (refused.next(), refused.reason.n()),
-        (NextStep::FixRequest, 128)
+        (NextStep::FixRequest, n)
     );
     assert!(refused.why.starts_with("too large"), "{}", refused.why);
     for word in [what, &size.to_string(), &limit.to_string()] {

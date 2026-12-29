@@ -258,10 +258,10 @@ impl Parts {
     pub(crate) async fn split(&self, p: &PolicyId) -> Result<Option<Split>, Refused> {
         let lists = self.lists(p).await?;
         let names = |of: Vec<Reader>| of.into_iter().map(|r| r.person).collect();
-        Ok((!lists.apart.is_empty()).then(|| Split {
-            everywhere: names(lists.everywhere),
-            apart: names(lists.apart),
-        }))
+        Ok(match lists.apart.is_empty() {
+            true => None,
+            false => Some(Split::new(names(lists.everywhere), names(lists.apart))),
+        })
     }
 
     /// `people`, and nobody else, are in `p` beside its writers: one list for all its lists.

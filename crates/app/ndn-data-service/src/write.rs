@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_access::Sealed;
 use ndn_channel::{Core as _, Kept, Object, Standing};
+use ndn_data_client::PATH_MAX;
 use ndn_object::{Draft, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_names, write_number};
 use ndn_packet::{Name, NameComponent};
@@ -28,8 +29,6 @@ use crate::refusal;
 use crate::service::Parts;
 use crate::store::record;
 
-/// The most octets of a path.
-const PATH_MAX: usize = 255;
 /// How long what a sealed value needs may take to come.
 const NEEDS_WITHIN: Duration = Duration::from_secs(10);
 /// How long it is remembered what a `put` was about to write, of how many, and of how many of

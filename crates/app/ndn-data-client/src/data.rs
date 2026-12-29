@@ -1,11 +1,15 @@
 //! What an app calls: [`Data`] and its [`Collection`]s.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::Stream;
+use futures::stream::BoxStream;
 use ndn_app::Connection;
 use ndn_channel::{Channels, Kept, Live, Mode, Select};
 use ndn_join::{Code, CodeEntry, Offer};
@@ -17,7 +21,8 @@ use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::{BoxFuture, PacketSigner};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{OnceCell, broadcast};
+use tokio::sync::OnceCell;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 
 use crate::items::Items;
@@ -37,18 +42,21 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Socket for T {}
 /// A connection to the program that keeps the collections, and the pass to show there.
 pub type Connecting<'a> = BoxFuture<'a, Result<(Box<dyn Socket>, [u8; 16]), Refused>>;
 
+/// A new connection to the forwarder, for live channels, and what signs as this device.
+pub type LiveParts = (Arc<dyn Connection>, Arc<dyn PacketSigner>);
+
 /// How a program reaches the one that keeps the collections, and its person's agent.
 pub trait Session: Send + Sync {
     /// A new connection to the program that keeps the collections, started if need be, once it is
     /// sure who serves there; and the pass this program's agent gave it for that.
     fn connect(&self) -> Connecting<'_>;
 
-    /// A new connection to the forwarder, for live channels. Not asked for by an app in a
-    /// sandbox.
-    fn connection(&self) -> BoxFuture<'_, Result<Arc<dyn Connection>, Refused>>;
-
-    /// Signs as this device. Not asked for by an app in a sandbox.
-    fn signer(&self) -> Arc<dyn PacketSigner>;
+    /// What a program that runs with the person's login needs for channels of its own. An app in
+    /// a sandbox is never asked: it has neither, and the program that keeps the collections sends
+    /// and hears for it. Without it such a program saves and reads, and has no live data.
+    fn live(&self) -> BoxFuture<'_, Result<LiveParts, Refused>> {
+        Box::pin(async { Err(refusal::no_live()) })
+    }
 
     /// The time in ms since 1970, where the system has another clock than its own.
     fn clock(&self) -> fn() -> u64 {
@@ -63,9 +71,35 @@ fn now_ms() -> u64 {
 
 /// What an app says of itself.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     /// What it is called in logs and on screens. It proves nothing.
     pub app: String,
+}
+
+impl Options {
+    pub fn new(app: impl Into<String>) -> Options {
+        Options { app: app.into() }
+    }
+}
+
+/// What a program is told without asking: see [`Data::news`]. It never ends by itself; of one
+/// that reads nothing for long the oldest are left out.
+#[must_use = "it gives nothing unless it is read"]
+pub struct NewsStream(BoxStream<'static, News>);
+
+impl fmt::Debug for NewsStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewsStream").finish_non_exhaustive()
+    }
+}
+
+impl Stream for NewsStream {
+    type Item = News;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<News>> {
+        self.get_mut().0.as_mut().poll_next(cx)
+    }
 }
 
 /// One connection to the service, and the channels over it.
@@ -162,7 +196,7 @@ impl Shared {
             let (socket, pass) = self.session.connect().await?;
             self.news.clear();
             let news = Arc::clone(&self.news);
-            RemoteCore::with_news(socket, pass, &self.app, before, news).await
+            RemoteCore::connect(socket, pass, &self.app, before, news).await
         };
         let done = connects.await;
         self.tries.fetch_add(1, Ordering::SeqCst);
@@ -185,8 +219,8 @@ impl Shared {
 
     async fn channels<'a>(&self, conn: &'a Conn) -> Result<&'a Arc<Channels>, Refused> {
         let opens = async || {
-            let over = self.session.connection().await?;
-            let (signer, clock) = (self.session.signer(), self.session.clock());
+            let (over, signer) = self.session.live().await?;
+            let clock = self.session.clock();
             conn.core.channels(signer, over, clock).await
         };
         conn.channels.get_or_try_init(opens).await
@@ -294,7 +328,8 @@ impl Data {
     }
 
     /// Join the collection somebody gave `code` for. An app in a sandbox may use it from then on,
-    /// unless this person was in it before: then they are asked whether it may (`AskOwner` 192).
+    /// unless this person was in it before: then they are asked whether it may
+    /// ([`NOT_ALLOWED`](crate::NOT_ALLOWED)).
     pub async fn join(&self, code: &str) -> Result<Collection, Refused> {
         let ask = Ask::Join(Secret(code.into()));
         let (id, _, sharing) = self.shared.call(&ask, wire::decode_joined).await?;
@@ -318,16 +353,28 @@ impl Data {
 
     /// Whether the collections are kept up to date while no program uses them; with `set`, from
     /// now on so. [`KeepSyncing::Ask`]: ask the person once, then say what they chose. Refused to
-    /// an app in a sandbox (`AskOwner` 195).
+    /// an app in a sandbox (`FixLocal` 201).
     pub async fn keep_syncing(&self, set: Option<bool>) -> Result<KeepSyncing, Refused> {
         let ask = Ask::KeepSyncing(set);
         self.shared.call(&ask, wire::decode_syncing).await
     }
 
     /// What this program is told without asking, so far and from now on: what a person should
-    /// hear of, a collection whose lists don't agree, a right that ended.
-    pub fn news(&self) -> (Vec<News>, broadcast::Receiver<News>) {
-        self.shared.news.listen()
+    /// hear of, a collection whose lists don't agree, a right that ended. All but the last are
+    /// told again whenever the program that keeps the collections was started again.
+    pub fn news(&self) -> NewsStream {
+        let (so_far, comes) = self.shared.news.listen();
+        let comes = futures::stream::unfold(comes, |mut comes| async {
+            loop {
+                match comes.recv().await {
+                    Ok(news) => return Some((news, comes)),
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        });
+        let so_far = futures::stream::iter(so_far);
+        NewsStream(Box::pin(futures::StreamExt::chain(so_far, comes)))
     }
 
     /// End the connection; whoever listens hears that the channels ended. While a [`Collection`]
@@ -361,13 +408,19 @@ impl Collection {
     /// was saved once, also when the program that keeps the collections ended meanwhile. If that
     /// can't be told, it is refused `RetryLater` 196: read what stands, then decide.
     ///
+    /// It needs nobody else, but for this: what goes into a shared collection is sealed for its
+    /// readers, and while the key of one of them isn't known here yet, as right after somebody
+    /// joined, it waits for that up to 10 s and is then refused, `RetryLater`. In a public
+    /// collection, and in a private one, it never does.
+    ///
     /// # Errors
     ///
-    /// `AskOwner` 128 for a person who may not write, 192 for an app that may not, 193 for one
-    /// that stored as much as it may; `RetryLater` 128 while nobody's right is known, 65 to 67
-    /// while nothing can be sealed for the readers; `FixRequest` 128 for a path of no or more
-    /// than 255 octets and a value over 64 MiB, 192 for a path with a part named `KEY`, 204 for no
-    /// octets.
+    /// `AskOwner` 128 for a person who may not write; [`NOT_ALLOWED`](crate::NOT_ALLOWED) for an
+    /// app that may not, `FixLocal` 200 for one that stored as much as it may; `RetryLater` 128
+    /// while nobody's right is known, 65 to 67 while nothing can be sealed for the readers;
+    /// `FixRequest` 128 for a path of no or more than [`PATH_MAX`](crate::PATH_MAX) octets, 130 for
+    /// a value over [`VALUE_MAX`](crate::VALUE_MAX), 192 for a path with a part named `KEY`, 204
+    /// for no octets.
     pub async fn put(&self, path: &Name, bytes: Bytes) -> Result<VersionName, Refused> {
         if bytes.is_empty() {
             return Err(refusal::nothing_to_save());
@@ -504,6 +557,13 @@ impl Collection {
     /// nothing is done and the answer says how much: ask, then call again with that as `agreed`.
     /// Only its owner may. From the moment this returns nothing is sealed for them here.
     pub async fn let_go(&self, person: &Name, agreed: Option<Lost>) -> Result<LetGo, Refused> {
+        // Who is in it now: somebody let go before and let in again since is let go once more.
+        // Who isn't its owner, and may not be told, is refused below.
+        let conn = self.shared.conn().await?;
+        let owns = conn.core.link.st.lock().mine.signer.person == self.id.owner;
+        if owns && (agreed.is_none() || self.seen.lock().is_none()) {
+            self.members().await?;
+        }
         let ask = Ask::LetGo {
             of: self.id.clone(),
             person: person.clone(),

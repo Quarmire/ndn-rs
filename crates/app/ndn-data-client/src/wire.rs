@@ -61,6 +61,10 @@ pub const STOP: u8 = 6;
 /// So many octets more may be sent: of a request in parts, when there is room for them; of a
 /// stream, when that many were taken.
 pub const MORE: u8 = 7;
+/// The program uses these collections no more, and is told of them no more; no answer.
+pub const CLOSE: u8 = 20;
+/// The collections one session hears of at once.
+pub const OPEN_MAX: usize = 256;
 const CREATE: u8 = 16;
 const JOIN: u8 = 17;
 const COLLECTIONS: u8 = 18;
@@ -678,7 +682,6 @@ pub struct Welcome {
     pub mine: Mine,
     /// It is an app in a sandbox.
     pub sandboxed: bool,
-    pub syncing: KeepSyncing,
 }
 
 impl Welcome {
@@ -686,7 +689,6 @@ impl Welcome {
         body(|w| {
             self.mine.write(w);
             write_flag(w, FLAG, self.sandboxed);
-            write_syncing(w, self.syncing);
         })
     }
 
@@ -695,7 +697,6 @@ impl Welcome {
             Ok(Welcome {
                 mine: Mine::read(f)?,
                 sandboxed: f.flag(FLAG)?,
-                syncing: syncing(f)?,
             })
         })
     }

@@ -33,8 +33,6 @@ use crate::service::Parts;
 
 /// How long a program may take to say who it is.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
-/// The collections one session hears of.
-const OPEN_MAX: usize = 256;
 /// The signers one session hears of; past them, the one named longest ago is forgotten.
 const SIGNERS_MAX: usize = 4_096;
 /// The streams of one session.
@@ -138,7 +136,6 @@ impl Parts {
         let welcome = Welcome {
             mine: session.mine.clone(),
             sandboxed: session.is_restricted(),
-            syncing: self.syncing(),
         };
         let welcome = wire::record(wire::WELCOME, 0, &welcome.encode());
         let out = Arc::clone(&session.out);
@@ -162,6 +159,10 @@ impl Parts {
         };
         if let Err(e) = done {
             tracing::info!(?pid, label, %e, "a program's session is closed");
+            // In the middle of a record nothing else can be said.
+            if e.kind() == io::ErrorKind::InvalidData && !out.is_amid() {
+                refuse(&mut to, pid, &refusal::closed(e)).await;
+            }
         }
     }
 
@@ -172,11 +173,11 @@ impl Parts {
         behind: mpsc::UnboundedSender<(u32, Arriving)>,
     ) -> Result<(Session, String), Refused> {
         if hello.typ != wire::HELLO {
-            return Err(refusal::other_version("it does not greet"));
+            return Err(refusal::upgrade("it does not greet"));
         }
-        let hello = Hello::decode(&hello.body).map_err(refusal::other_version)?;
+        let hello = Hello::decode(&hello.body).map_err(refusal::upgrade)?;
         if hello.version != wire::VERSION {
-            return Err(refusal::other_version(format_args!(
+            return Err(refusal::upgrade(format_args!(
                 "it speaks {}, this one {}",
                 hello.version,
                 wire::VERSION
@@ -226,7 +227,7 @@ impl Parts {
 
 /// Say why nobody is taken in.
 async fn refuse(to: &mut (impl AsyncWrite + Unpin), pid: Option<u32>, e: &Refused) {
-    tracing::info!(?pid, why = %e.why, "a program is not taken in");
+    tracing::info!(?pid, why = %e.why, "a program is told why it is not spoken with");
     let no = wire::record(wire::REFUSED, 0, &wire::encode_refused(e));
     let _ = tokio::time::timeout(HELLO_WITHIN, async {
         to.write_all(&no).await?;
@@ -364,6 +365,12 @@ impl Session {
                 return Ok(());
             }
             wire::PART => return self.arrives(request, &record.body),
+            wire::CLOSE => {
+                for p in wire::decode_collections(&record.body).map_err(broken)? {
+                    self.open.remove(&p);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         let ask = Ask::decode(record.typ, &record.body).map_err(broken)?;
@@ -432,7 +439,7 @@ impl Session {
         if self.open.contains_key(p) {
             return Ok(Ok(()));
         }
-        if self.open.len() >= OPEN_MAX {
+        if self.open.len() >= wire::OPEN_MAX {
             return Ok(Err(refusal::too_many_open()));
         }
         let epoch = self.asker.core.epoch_of(p);

@@ -193,13 +193,13 @@ impl Parts {
         let mut heads = self.policy.policy_heads(p).await?;
         heads.sort();
         let version = heads.first().ok_or_else(refusal::on_hold)?;
-        Ok(Members {
-            owner: p.owner.clone(),
-            writers: parties.writers.into_iter().collect(),
-            readers: parties.readers.into_iter().collect(),
-            settled: self.split(p).await?.is_none(),
-            version: version.name().clone(),
-        })
+        Ok(Members::new(
+            p.owner.clone(),
+            parties.writers.into_iter().collect(),
+            parties.readers.into_iter().collect(),
+            self.split(p).await?.is_none(),
+            version.name().clone(),
+        ))
     }
 
     /// Whether the version `seen` of `p`'s rules is in force and has `person` in it.

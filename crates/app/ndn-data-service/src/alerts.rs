@@ -68,7 +68,7 @@ impl Alerts {
              it back: then remove this device from your others"
         );
         let what = What::Restored;
-        self.told(Alert { what, why });
+        self.told(Alert::new(what, why));
     }
 
     /// Two things signed as `signer` can't both be from one honest device.
@@ -84,7 +84,7 @@ impl Alerts {
             let what = What::Copied {
                 device: signer.clone(),
             };
-            return self.told(Alert { what, why });
+            return self.told(Alert::new(what, why));
         }
         self.odd(format_args!(
             "the device {signer} signed two things that exclude each other ({found})"
@@ -110,7 +110,7 @@ impl Alerts {
              you open them, and can't be opened here offline; make room on the disk{most}"
         );
         let what = What::DiskLow;
-        self.told(Alert { what, why });
+        self.told(Alert::new(what, why));
     }
 
     /// [`disk_low`](Self::disk_low) is over.
@@ -132,7 +132,7 @@ impl Alerts {
                    writes so much"
             .to_owned();
         let what = What::Unrecorded;
-        self.told(Alert { what, why });
+        self.told(Alert::new(what, why));
     }
 
     /// [`unrecorded`](Self::unrecorded) is over.
@@ -156,13 +156,13 @@ impl Alerts {
             ),
         };
         let what = What::Lost { key: key.clone() };
-        self.told(Alert { what, why });
+        self.told(Alert::new(what, why));
     }
 
     fn odd(&self, found: impl std::fmt::Display) {
         let why = format!("{found}; tell its owner, whose device may be stolen or put back");
         let what = What::Odd;
-        self.told(Alert { what, why });
+        self.told(Alert::new(what, why));
     }
 
     pub(crate) fn of_objects(&self, alert: ndn_object::Alert) {

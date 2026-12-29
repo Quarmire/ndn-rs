@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt;
 use ndn_channel::{Core, Got, Notice, Select};
-use ndn_data_client::RemoteCore;
 use ndn_data_client::wire::{self, Ask, Hello};
+use ndn_data_client::{Board, RemoteCore};
 use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
@@ -49,7 +49,7 @@ async fn next_of(of: &mut UnixStream) -> wire::Record {
 
 async fn remote(d: &Dev, before: Option<&RemoteCore>) -> Arc<RemoteCore> {
     let pass = pass(d, std::process::id());
-    let core = RemoteCore::connect(socket(d), pass, "case", before).await;
+    let core = RemoteCore::connect(socket(d), pass, "case", before, Board::new()).await;
     core.unwrap()
 }
 
@@ -135,12 +135,48 @@ async fn rc1_the_answers_are_the_cores_own() {
     assert!(is(&e, NextStep::FixRequest, 196), "{e}");
 }
 
+/// One session is told of 256 collections at a time, and of as many as it likes one after the
+/// other: what nobody uses is closed. A closed one's epoch lies above where it was, so nothing
+/// is held for true by what was.
+#[tokio::test(start_paused = true)]
+async fn rc6_what_nobody_uses_makes_place() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let far = remote(&alice, None).await;
+    let of = |i: u16| PolicyId {
+        owner: w.ns("alice"),
+        pid: Name::root().append(i.to_be_bytes()).append("notes"),
+    };
+    let full = |e: &Refused| is(e, NextStep::FixRequest, 199);
+    let mut was = Vec::new();
+    for i in 0..300 {
+        let e = far.may_read(&of(i)).await.unwrap_err();
+        assert!(!full(&e), "{i}: {e}");
+        was.push(far.epoch_of(&of(i))());
+    }
+    let now: Vec<u64> = (0..300).map(|i| far.epoch_of(&of(i))()).collect();
+    assert!(now.iter().zip(&was).all(|(now, was)| now >= was));
+    let moved = now.iter().zip(&was).filter(|(now, was)| now > was);
+    assert!(moved.count() >= 300 - 256);
+
+    let used: Vec<_> = (1_000..1_256).map(|i| far.epoch_of(&of(i))).collect();
+    for i in 1_000..1_256 {
+        assert!(!full(&far.may_read(&of(i)).await.unwrap_err()));
+    }
+    assert!(full(&far.may_read(&of(2_000)).await.unwrap_err()));
+    drop(used);
+    assert!(!full(&far.may_read(&of(2_001)).await.unwrap_err()));
+}
+
 /// Only who was given a pass is taken in, once, and only the program it was given to.
 #[tokio::test(start_paused = true)]
 async fn rc2_a_pass_is_for_one_program_and_once() {
     let w = World::new().await;
     let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
-    let connects = async |pass| RemoteCore::connect(socket(&alice), pass, "case", None).await;
+    let connects = async |pass| {
+        let news = Board::new();
+        RemoteCore::connect(socket(&alice), pass, "case", None, news).await
+    };
     assert!(connects([255; 16]).await.is_err());
     let other = pass(&alice, std::process::id() + 1);
     let e = connects(other).await.unwrap_err();

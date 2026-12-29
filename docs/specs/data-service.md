@@ -149,7 +149,7 @@ The service is the host of `Joins` (join.md §4):
   them; the certificate of the own encryption key is fetched for it if it isn't here. `making` is
   on the disk before the first version of the rules is; a start and each round
   give the list to those that lack it, and until then nothing is followed, listed or written.
-- **P1** A path has 1 to 255 octets, a value at most 64 MiB (`FixRequest` 128). No part of a path
+- **P1** A path has 1 to 255 octets (`FixRequest` 128), a value at most 64 MiB (130). No part of a path
   is `KEY`, in a sealed collection either (`FixRequest` 192): the agent signs no such name.
 - **P2** Who may write is decided by the rules alone: somebody let go, who can't open the list any
   more, hears that they may not write (`AskOwner` 128) and not to wait.
@@ -298,13 +298,14 @@ refused, an even one passed over. The records are versioned as a whole, now 1; a
 | Type | Record | Body |
 |---|---|---|
 | 1 | hello, the program's first | version, pass (16 octets), what the program calls itself |
-| 2 | welcome | as 67; whether it is an app in a sandbox; whether the service stays (0 ask, 1 yes, 2 no) |
+| 2 | welcome | as 67; whether it is an app in a sandbox |
 | 3 | done | the answer, or how long the parts behind it are |
-| 4 | refused | reason (u16), why, when to ask again |
+| 4 | refused | reason (u16), why, when to ask again. For request 0: why the session is closed |
 | 5 | part | up to 256 KiB of a request, an answer or an item longer than that; an empty one ends it |
 | 6 | stop | the request or stream is given up |
 | 7 | more | so many octets more may be sent: of a request in parts, or of a stream |
-| 16–49, 68–72 | §7d | |
+| 16–19, 24–49, 68–72 | §7d | |
+| 20 | close | collections nobody in the program uses any more; no answer |
 | 26 | value | collection, version, whether to fetch |
 | 40–44 | parties, may read, authenticate, objects, together | the calls of `Core` |
 | 64 | epoch | collection, epoch |
@@ -316,7 +317,9 @@ A collection is named by `PolicyId::prefix`. The parts of long answers take turn
 and let every other record pass.
 
 - **Hearing.** From the first request that names a collection on, the session is told of its
-  changes and its epoch; 256 collections at most (`FixRequest` 199).
+  changes and its epoch, until it closes it; 256 collections at once (`FixRequest` 199). The client
+  closes one that nobody holds the epoch of when it needs the place. Opened again, its epoch lies
+  above where it was.
 - **K1** The service's epochs begin at 0 with each run. The client's go on: those of a core made
   `before` this one, plus 1.
 - **K2** Whether a signer stands is told with the answer that names it, and again whenever that
@@ -334,8 +337,12 @@ and let every other record pass.
 - **Room.** The answers on their way to one process, read ones no more, have 128 MiB together; a
   sealed value counts twice while it is opened. A value's room is taken before it is read; without
   room a request waits, and the 33rd that would is `RetryLater` 194. A value larger than all of it
-  goes alone, one such at a time in the service. A session that takes up room and takes no octet
-  for 10 s is closed.
+  goes alone, one such at a time in the service: it takes its program's room first, and gives way
+  (`RetryLater` 194) when it isn't read within 10 s or, to be saved, its turn hasn't come by then.
+  What isn't on this device is fetched to the disk before any room is taken for it. A session that
+  takes up room has 10 s for each record of the service's, and is closed otherwise; if it isn't in
+  the middle of one, it is told why. Room belongs to the program until what it was taken for is
+  gone, whatever sessions it closes and opens.
 - At most 32 requests of a session run, and those that run and the answers it hasn't read are fewer
   than 64 together, or it is closed.
 
@@ -359,7 +366,8 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 - A right counts for the collection of **exactly the name** it is written with. What only begins
   with it is not meant: `<root>/private` is another collection than `<root>`.
 - It is looked at before each request, once more when its answer goes out, and for a write and a
-  message right before it is signed or sent. Without it: `AskOwner` 192, **in the same words
+  message right before it is signed or sent; what was saved by then is answered as saved. Without
+  it: `FixLocal` 199, **in the same words
   whether there is such a collection or not**; the person is told once in a run and collection
   (`Agent::asked`), if there is one.
 - **Taken away while the app runs:** its requests are refused, its streams end with
@@ -367,19 +375,22 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
   told (69). With the right to read left, the streams go on. Nothing is sealed anew: no app has a
   key.
 - Only the first kind has the calls of `Core` (40–44) and chooses whether the service stays
-  (`AskOwner` 195 else), and is told epochs, changes, keys and alerts.
+  (`FixLocal` 201 else), and is told epochs, changes, keys and alerts.
+- **An app that may write speaks as the person:** all is signed by this device. Nobody, the
+  person's other programs neither, can tell which app wrote or sent something, or that one did.
 - **Making.** The root is SHA-256(the person's Name TLV ‖ `ndn-data/app/1` ‖ 0 ‖ the app's id ‖ 0
   ‖ the 16 octets it gave)[..16]: it can name nobody else's. What is there already it gets only if
   it owns it. Before anything is signed the agent is told that the app owns it (`Agent::made`), and
   has said so itself (`Event::Allowed`, 5 s, else `RetryLater` 192).
 - **Joining.** What a code brings here the app owns. What was here before, or came by another
   one's code meanwhile, it gets if the person allows it.
-- **Storing.** An app may store 2 GB in all, or what the person says (`AskOwner` 193). Each write
+- **Storing.** An app may store 2 GB in all, or what the person says (`FixLocal` 200). Each write
   counts its value and 1,000 octets, before it is signed; one that isn't signed is taken off again,
   and nothing else is, removals neither. A write that leaves less of the disk free than
   `keep_free` is `FixLocal` 196. The person's own programs are held to neither.
-- **Room.** An app has 32 MiB over all its sessions, of which it has at most 8 (`RetryLater` 194),
-  for what it sends as well; else §7b's rules.
+- **Room.** An app has 32 MiB, for what it sends too, over all its sessions, of which it has at
+  most 8 (`RetryLater` 194). One request takes half of that at most, and what is larger goes alone;
+  streams never take that half, so no request waits for a stream. Else §7b's rules.
 
 **The records.** A collection's name, then:
 
@@ -421,6 +432,9 @@ opened when the first asks, one sender for all of them.
 - *Sending.* One message at a time for each collection and mode, the apps in turn, and 1 MiB of one
   app waits at most: its next one is not answered before there is room.
 - 64 streams in a session (`RetryLater` 194).
+- When the service ends the messages sent until the app calls `get` again are lost, and nobody can
+  tell how many. A session closed for what the app did or didn't do ends its streams with
+  `RetryLater` 134 and why; the next call opens another one.
 
 **When a side ends.** The library connects again by itself, once for all who wait.
 
@@ -460,10 +474,8 @@ to apps what they can and can't build on it.
 | `FixLocal` 192 | another program of this person has the store; use it, or close it |
 | `RetryLater` 197 | nobody gives a trust context as it is now; it is asked again |
 | `RetryLater` 198 | the split was settled otherwise; look who is in |
-| `AskOwner` 192 | the person hasn't allowed this app that, or there is no such collection; allow it in Identity |
-| `AskOwner` 193 | this app has stored as much as it may; the person can allow more |
+| `RetryLater` 134 | the connection ended, as the channels' own reason; do the same again |
 | `AskOwner` 194 | only the owner lets somebody go |
-| `AskOwner` 195 | only a program with the person's login may ask this; do it in Identity |
 | `FixRequest` 192 | a path with a part named `KEY` |
 | `FixRequest` 193 | a private collection invites nobody |
 | `FixRequest` 194 | `Data::close` while a collection is in use |
@@ -480,8 +492,13 @@ to apps what they can and can't build on it.
 | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
 | `FixRequest` 206 | no such code for this collection |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
-| `FixLocal` 194 | the store can't be opened, read or synced, or the system gives no random octets: where, and what to look at |
+| `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store; make room |
+| `FixLocal` 197 | the program was given no connection for live data; it saves and reads |
+| `FixLocal` 198 | the system gives no random octets |
+| `FixLocal` 199 | the person hasn't allowed this app that, or there is no such collection; allow it in Identity |
+| `FixLocal` 200 | this app has stored as much as it may; the person can allow more |
+| `FixLocal` 201 | only a program with the person's login may ask this; do it in Identity |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
 
 ## 10. Tests
@@ -529,7 +546,8 @@ to apps what they can and can't build on it.
 | `cl6` | a right taken away during a write, a stream and a message |
 | `cl7`, `cl15` | one app reads nothing, one sends without end |
 | `cl8` | the room both ways, over all sessions; sessions, streams |
-| `cl9`, `cl10`, `cl11` | octets that mean nothing; passes; long values beside small ones |
+| `rc6` | what nobody uses is closed |
+| `cl9`, `cl10`, `cl11` | octets that mean nothing; passes; long values beside small ones and beside a stream |
 | `cl12` | the service killed at each record of each request |
 | `the_library_does_all_of_it…`, `two_people_share…` | the library, for each kind of program |
 | `on_a_battery…` | T3 |

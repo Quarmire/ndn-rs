@@ -227,8 +227,8 @@ too.
 
 - **E1** It returns when the message is queued. `Latest` never waits: a newer message of a path
   replaces one not sent yet. `Reliable` and `Window` wait for room. That nobody listens is no error.
-- **E2** A message over 64 MiB, or a path over 255 octets, is `FixRequest` 128, which names the limit,
-  the size and which of the two it was.
+- **E2** A message over 64 MiB is `FixRequest` 130, a path over 255 octets `FixRequest` 128; each
+  names the limit and the size.
 - **E3** Live data needs an ordered stream on the way. A connection without one is `FixLocal` 128 when
   the channels are opened. A listener behind a hop without one is told `FixRequest` 129.
 - **E4** A program's own streams are given its messages first, with the channel and sequence others
@@ -299,7 +299,8 @@ too.
 | `RetryLater` 132 | the sender's proofs stopped, or one was not its own |
 | `RetryLater` 133 | the sender closed, or its answer made no sense |
 | `RetryLater` 134 | the connection to the forwarder ended |
-| `FixRequest` 128 | too large, or an owner whose name means only this host |
+| `FixRequest` 128 | a path too long, or an owner whose name means only this host |
+| `FixRequest` 130 | a message, or something else than a path, too large |
 | `FixRequest` 129 | no ordered stream on the way to this sender |
 | `AskOwner` 128 | this device may not write here |
 | `AskOwner` 129 | this person may not read here |

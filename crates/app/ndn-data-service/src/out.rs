@@ -51,6 +51,8 @@ struct Queued {
     rooms: usize,
     /// The answers not written to their end.
     answers: usize,
+    /// A record is being written.
+    amid: bool,
 }
 
 /// The next record to write.
@@ -316,6 +318,11 @@ impl Out {
         self.ready.notify_one();
     }
 
+    /// Whether what was written last may be a part of a record.
+    pub(crate) fn is_amid(&self) -> bool {
+        self.st.lock().amid
+    }
+
     /// How many answers aren't read yet.
     pub(crate) fn unread(&self) -> usize {
         self.st.lock().answers
@@ -539,6 +546,7 @@ impl Out {
                 self.ready.notified().await;
                 continue;
             };
+            self.st.lock().amid = true;
             // Each record has its time from when anything takes up room: an octet now and then
             // is not reading.
             let late = async {
@@ -557,9 +565,9 @@ impl Out {
                 done = to.write_all(&line.record) => done?,
                 () = late => return Err(broken("it takes up room and reads nothing")),
             }
-            if line.ends {
-                self.st.lock().answers -= 1;
-            }
+            let mut st = self.st.lock();
+            st.amid = false;
+            st.answers -= usize::from(line.ends);
         }
     }
 }

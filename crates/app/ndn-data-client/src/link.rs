@@ -48,7 +48,8 @@ impl From<Fail> for Refused {
 }
 
 /// The news told over the connection there is, for whoever asks later, and what comes.
-pub(crate) struct Board {
+#[derive(Debug)]
+pub struct Board {
     told: Mutex<Vec<News>>,
     tell: broadcast::Sender<News>,
 }
@@ -57,7 +58,7 @@ impl Board {
     /// What is told and not read yet; past it the oldest goes.
     const KEPT: usize = 64;
 
-    pub(crate) fn new() -> Arc<Board> {
+    pub fn new() -> Arc<Board> {
         Arc::new(Board {
             told: Mutex::default(),
             tell: broadcast::Sender::new(Self::KEPT),
@@ -122,6 +123,8 @@ pub(crate) struct State {
     pub(crate) changed: Queue,
     pub(crate) moved: Option<watch::Sender<u64>>,
     streams: HashMap<u32, Flow>,
+    /// Why the service ends the connection, if it says so.
+    why: Option<Refused>,
 }
 
 impl State {
@@ -187,11 +190,16 @@ impl Outbox {
     }
 }
 
+/// The epochs of the collections the service tells of. Who holds one of them uses the collection.
+struct Epochs {
+    rows: HashMap<PolicyId, Arc<Row>>,
+    /// Where each was last, in an earlier connection or before it was closed.
+    before: HashMap<PolicyId, u64>,
+}
+
 pub(crate) struct Link {
     pub(crate) st: Mutex<State>,
-    epochs: Mutex<HashMap<PolicyId, Arc<Row>>>,
-    /// The last epoch of each collection in the connection before this one.
-    before: HashMap<PolicyId, u64>,
+    epochs: Mutex<Epochs>,
     out: Outbox,
     asks: Semaphore,
     news: Arc<Board>,
@@ -246,9 +254,12 @@ impl Link {
                 changed: Queue::default(),
                 moved: Some(watch::Sender::new(0)),
                 streams: HashMap::new(),
+                why: None,
             }),
-            epochs: Mutex::default(),
-            before,
+            epochs: Mutex::new(Epochs {
+                rows: HashMap::new(),
+                before,
+            }),
             out: Outbox::default(),
             asks: Semaphore::new(wire::ASKS_MAX),
             news,
@@ -273,18 +284,31 @@ impl Link {
 
     /// Where each collection's epoch is, also those only an earlier connection knew.
     pub(crate) fn epochs(&self) -> HashMap<PolicyId, u64> {
-        let mut all = self.before.clone();
-        let rows = self.epochs.lock();
-        all.extend((rows.iter()).map(|(p, row)| (p.clone(), row.now.load(Ordering::SeqCst))));
+        let epochs = self.epochs.lock();
+        let mut all = epochs.before.clone();
+        let now = |row: &Row| row.now.load(Ordering::SeqCst);
+        all.extend((epochs.rows.iter()).map(|(p, row)| (p.clone(), now(row))));
         all
     }
 
+    /// The epoch of `p`. While it is held the service tells of `p`; when there is no place for one
+    /// more, one that nobody holds is closed.
     pub(crate) fn row(&self, p: &PolicyId) -> Arc<Row> {
-        let mut rows = self.epochs.lock();
+        let Epochs { rows, before } = &mut *self.epochs.lock();
         if let Some(row) = rows.get(p) {
             return Arc::clone(row);
         }
-        let base = self.before.get(p).map_or(0, |last| last + 1);
+        let idle = |(_, row): &(&PolicyId, &Arc<Row>)| Arc::strong_count(row) == 1;
+        if rows.len() >= wire::OPEN_MAX
+            && !self.sandboxed
+            && let Some(idle) = rows.iter().find(idle).map(|(p, _)| p.clone())
+            && let Some(row) = rows.remove(&idle)
+        {
+            let close = wire::encode_collections(std::slice::from_ref(&idle));
+            self.out.send(wire::record(wire::CLOSE, 0, &close), None);
+            before.insert(idle, row.now.load(Ordering::SeqCst));
+        }
+        let base = before.get(p).map_or(0, |last| last + 1);
         let row = Arc::new(Row {
             base,
             now: AtomicU64::new(base),
@@ -326,9 +350,7 @@ impl Link {
         streams: bool,
     ) -> Result<(u32, Bytes), Fail> {
         // What the service tells of its epoch from now on has a place.
-        if let Some(p) = ask.of() {
-            self.row(p);
-        }
+        let _used = ask.of().map(|p| self.row(p));
         let (typ, body) = ask.encode();
         if body.len() > wire::RECORD_MAX - 5 {
             return Err(Fail::Refused(refusal::too_long()));
@@ -390,6 +412,10 @@ impl Link {
 
     fn take(&self, record: Record) -> Result<(), FieldError> {
         match record.typ {
+            wire::REFUSED if record.request == 0 => {
+                self.st.lock().why = Some(wire::decode_refused(&record.body)?);
+                Ok(())
+            }
             wire::DONE | wire::REFUSED => self.answered(record),
             wire::PART => {
                 let of_stream = self.st.lock().streams.contains_key(&record.request);
@@ -529,7 +555,7 @@ impl Link {
     fn told(&self, push: Push) -> Result<(), FieldError> {
         // An epoch moves before anything else is done with what comes behind it.
         if let Push::Epoch(p, n) = &push
-            && let Some(row) = self.epochs.lock().get(p)
+            && let Some(row) = self.epochs.lock().rows.get(p)
         {
             let now = row.base.saturating_add(*n);
             row.now.fetch_max(now, Ordering::SeqCst);
@@ -579,15 +605,16 @@ impl Link {
         let (waiting, moved, wakers) = {
             let mut st = self.st.lock();
             let mut wakers = Vec::new();
+            let why = st.why.take().unwrap_or_else(refusal::ended);
             for flow in st.streams.values_mut() {
-                let why = refusal::ended();
+                let why = why.clone();
                 let last = Item::Notice(Notice::KeptEnded { why });
                 flow.items.push_back((last, 0));
                 wakers.extend(flow.waker.take());
             }
             (st.waiting.take(), st.moved.take(), wakers)
         };
-        for row in self.epochs.lock().values() {
+        for row in self.epochs.lock().rows.values() {
             row.now.fetch_add(1, Ordering::SeqCst);
         }
         // Only now does anybody hear of it.

@@ -14,8 +14,8 @@ fn of(class: NextStep, n: u8, why: String) -> Refused {
 
 /// `RetryLater` 134, as the channels' own: what ends one ends the other.
 pub(crate) fn ended() -> Refused {
-    let why = "the program that keeps your collections ended or was started again: open the \
-               collection again, then read again";
+    let why = "the connection to the program that keeps your collections ended: that program was \
+               started again, or this one read nothing for a while; do the same again";
     of(NextStep::RetryLater, 134, why.into())
 }
 
@@ -33,7 +33,7 @@ pub(crate) fn in_use() -> Refused {
 }
 
 /// `FixRequest` 200: a name that is no collection's.
-pub(crate) fn not_a_collection() -> Refused {
+pub fn not_a_collection() -> Refused {
     let why = "this is no collection's name; take one from the collections kept here";
     of(NextStep::FixRequest, 200, why.into())
 }
@@ -45,13 +45,20 @@ pub(crate) fn nothing_to_save() -> Refused {
     of(NextStep::FixRequest, 204, why.into())
 }
 
-/// `FixLocal` 194: the system gives no random octets.
+/// `FixLocal` 197: nobody said how to have live data.
+pub(crate) fn no_live() -> Refused {
+    let why = "this program was given no connection for live data, so it can only save and read; \
+               update it, or start it as an app of your agent's";
+    of(NextStep::FixLocal, 197, why.into())
+}
+
+/// `FixLocal` 198: the system gives no random octets.
 pub(crate) fn no_random(e: impl Display) -> Refused {
     let why = format!(
         "the system's random source failed ({e}), and nothing can be saved or made without it; \
          repair this system, then try again"
     );
-    of(NextStep::FixLocal, 194, why)
+    of(NextStep::FixLocal, 198, why)
 }
 
 /// `RetryLater` 195: a code nobody can show any more.
@@ -61,10 +68,10 @@ pub(crate) fn code_not_shown() -> Refused {
     of(NextStep::RetryLater, 195, why.into())
 }
 
-/// `RetryLater` 196: a write of which nobody heard.
-pub(crate) fn not_known_if_saved() -> Refused {
-    let why = "it is not known whether this was saved: the program that keeps your collections \
-               ended meanwhile; read what stands there, then decide whether to save it again";
+/// `RetryLater` 196: a write of which nobody heard, or that nobody remembers.
+pub fn not_known_if_saved() -> Refused {
+    let why = "it is not known whether this was saved; read what stands there, then decide \
+               whether to save it again";
     of(NextStep::RetryLater, 196, why.into())
 }
 
@@ -77,7 +84,7 @@ pub(crate) fn no_service(e: impl Display) -> Refused {
 }
 
 /// `Upgrade` 192: the two programs are of different versions.
-pub(crate) fn upgrade(e: impl Display) -> Refused {
+pub fn upgrade(e: impl Display) -> Refused {
     let why = format!(
         "this program and the one that keeps your collections are of different versions ({e}); \
          restart ndn-data, then this program"

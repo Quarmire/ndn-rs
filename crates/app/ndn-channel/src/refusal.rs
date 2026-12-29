@@ -138,11 +138,20 @@ pub(crate) fn no_stream(device: &Name) -> Refused {
     )
 }
 
-/// `FixRequest` 128: `what` is `size`, over its limit.
-pub(crate) fn too_large(what: &str, size: usize, limit: usize) -> Refused {
+/// `FixRequest` 128: a path of `size` octets.
+pub(crate) fn path_too_long(size: usize, limit: usize) -> Refused {
     refused(
         NextStep::FixRequest,
         128,
+        format!("too large: the path is {size} and the limit is {limit}; use a shorter one"),
+    )
+}
+
+/// `FixRequest` 130: `what` is `size`, over its limit.
+pub(crate) fn too_large(what: &str, size: usize, limit: usize) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        130,
         format!("too large: the {what} is {size} and the limit is {limit}; send less"),
     )
 }

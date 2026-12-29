@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::{Access, LocalOpener, PersonKeys, ValidatorPersonKeys};
-use ndn_app::{Connection, Node, ServeGuard};
+use ndn_app::{Node, ServeGuard};
 use ndn_channel::{Kept, LocalCore};
 use ndn_data_client::{
-    Alert, Connecting, LetGo, Lost, Members, Options, Session, Sharing, Socket, Split,
+    Alert, Connecting, LetGo, LiveParts, Lost, Members, Options, Session, Sharing, Socket, Split,
 };
 use ndn_join::{Code, CodeEntry, Joined, JoinedEntry, Joins, Offer};
 use ndn_notice::{Contexts, Notices, group_of};
@@ -89,6 +89,7 @@ impl Config {
 
 /// Why a service no longer runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ended {
     /// The agent is gone, and with it the forwarder, the links and the signatures.
     AgentGone,
@@ -689,12 +690,8 @@ impl Session for Within {
         })
     }
 
-    fn connection(&self) -> BoxFuture<'_, Result<Arc<dyn Connection>, Refused>> {
-        self.1.connection()
-    }
-
-    fn signer(&self) -> Arc<dyn PacketSigner> {
-        self.1.signer()
+    fn live(&self) -> BoxFuture<'_, Result<LiveParts, Refused>> {
+        Box::pin(async { Ok((self.1.connection().await?, self.1.signer())) })
     }
 
     fn clock(&self) -> fn() -> u64 {

@@ -6,18 +6,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
-use ndn_app::Connection;
+use futures::{FutureExt, StreamExt};
 use ndn_data_client::wire::{self, Ask, Load, Secret};
 use ndn_data_client::{
-    Collection, Connecting, Data, Got, Items, LetGo, Mode, News, Notice, Offer, Options, Select,
-    Session, Sharing, Socket,
+    Collection, Connecting, Data, Got, Items, LetGo, LiveParts, Mode, News, Notice, Offer, Options,
+    Select, Session, Sharing, Socket,
 };
 use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
-use ndn_signer::{BoxFuture, PacketSigner};
+use ndn_signer::BoxFuture;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -122,17 +121,15 @@ impl Session for Here {
             Ok((socket, pass))
         })
     }
-    fn connection(&self) -> BoxFuture<'_, Result<Arc<dyn Connection>, Refused>> {
+    fn live(&self) -> BoxFuture<'_, Result<LiveParts, Refused>> {
+        assert_eq!(self.id, AppId::Regular, "an app in a sandbox signs nothing");
         Box::pin(async move {
+            let agent = self.host.kept.agent();
             match &self.refuses {
                 Some(e) => Err(e.clone()),
-                None => self.host.kept.agent().connection().await,
+                None => Ok((agent.connection().await?, agent.signer())),
             }
         })
-    }
-    fn signer(&self) -> Arc<dyn PacketSigner> {
-        assert_eq!(self.id, AppId::Regular, "an app in a sandbox signs nothing");
-        self.host.kept.agent().signer()
     }
     fn clock(&self) -> fn() -> u64 {
         clock
@@ -171,7 +168,7 @@ fn killed_after(host: Arc<Host>, real: UnixStream, after: u64) -> tokio::io::Dup
 
 async fn opened(host: &Arc<Host>, id: AppId) -> Data {
     let here = Here::new(host, id);
-    let of = Options { app: "case".into() };
+    let of = Options::new("case");
     Data::open(Arc::new(here), of).await.unwrap()
 }
 
@@ -380,6 +377,33 @@ async fn two_people_share_a_collection_and_one_is_let_go() {
     assert!(is(&why.unwrap(), NextStep::AskOwner, 129));
     let e = joined.let_go(&w.ns("alice"), None).await.unwrap_err();
     assert!(is(&e, NextStep::AskOwner, 194), "{e}");
+
+    // Let in again, he is let go once more, by who never asked who is in and by who did before.
+    for fresh in [true, false] {
+        let c = match fresh {
+            true => hers.open_collection(c.name()).await.unwrap(),
+            false => c.clone(),
+        };
+        let offer = Offer {
+            readmit: Some(w.ns("bob")),
+            ..Offer::default()
+        };
+        let code = c.invite(offer).await.unwrap();
+        his.join(&code.text).await.unwrap();
+        let other = hers.open_collection(c.name()).await.unwrap();
+        let is_in = async || {
+            let members = other.members().await.unwrap();
+            [members.writers, members.readers]
+                .concat()
+                .contains(&w.ns("bob"))
+        };
+        assert!(is_in().await);
+        if let LetGo::WouldLose { lost, .. } = c.let_go(&w.ns("bob"), None).await.unwrap() {
+            let done = c.let_go(&w.ns("bob"), Some(lost)).await;
+            assert_eq!(done.unwrap(), LetGo::Done);
+        }
+        assert!(!is_in().await, "{fresh}");
+    }
 }
 
 /// Speaks for a program that does with the records what the case makes it do.
@@ -530,7 +554,7 @@ async fn cl4_an_app_does_what_it_may_and_hears_of_nothing_else() {
         owner: w.ns("alice"),
         pid: Name::root().append([200; 16]),
     };
-    let not_allowed = |e: &Refused| is(e, NextStep::AskOwner, 192);
+    let not_allowed = |e: &Refused| is(e, NextStep::FixLocal, 199);
     let app = AppId::Restricted("org.one".into());
     let rights = [
         None,
@@ -595,7 +619,7 @@ async fn cl4_an_app_does_what_it_may_and_hears_of_nothing_else() {
             },
         ] {
             let e = raw.asks(&ask).await.unwrap_err();
-            assert!(is(&e, NextStep::AskOwner, 195), "{e}");
+            assert!(is(&e, NextStep::FixLocal, 201), "{e}");
         }
         assert!(
             raw.asks(&Ask::Join(Secret("no code".into())))
@@ -704,11 +728,11 @@ async fn cl6_a_right_that_ends_ends_what_runs() {
     let own = program(&host).await;
     let c = own.create(Sharing::Shared).await.unwrap();
     put(&c, "/a", "one").await;
-    let mine = |e: &Refused| is(e, NextStep::AskOwner, 192);
+    let mine = |e: &Refused| is(e, NextStep::FixLocal, 199);
     let app = "org.one";
     allow(&host, app, Some(Right::Write), c.name()).await;
     let data = sandboxed(&host, app).await;
-    let (_, mut news) = data.news();
+    let mut news = data.news();
     let theirs = data.open_collection(c.name()).await.unwrap();
     let mut items = theirs.get(Select::Prefix(Name::root())).await.unwrap();
     assert_eq!(next_kept(&mut items).await.0, "/a");
@@ -767,7 +791,7 @@ async fn cl6_a_right_that_ends_ends_what_runs() {
         "{last:?}"
     );
     assert!(items.next().await.is_none());
-    let told = tokio::time::timeout(Duration::from_secs(5), news.recv()).await;
+    let told = tokio::time::timeout(Duration::from_secs(5), news.next()).await;
     let ended = News::Ended {
         collection: c.name().clone(),
         why: refused,
@@ -1003,10 +1027,17 @@ async fn cl8_an_app_takes_its_room_and_no_more() {
     }
     let begun = tokio::time::Instant::now();
     let mut granted = 0;
-    while let Some(r) = raw.next().await {
-        assert_eq!(r.typ, wire::MORE);
+    let last = loop {
+        let r = raw.next().await.unwrap();
+        if r.typ != wire::MORE {
+            break r;
+        }
         granted += 1;
-    }
+    };
+    assert_eq!((last.typ, last.request), (wire::REFUSED, 0));
+    let why = wire::decode_refused(&last.body).unwrap();
+    assert!(is(&why, NextStep::RetryLater, 134), "{why}");
+    assert!(raw.next().await.is_none());
     assert_eq!(granted, 2, "as many as there is room for");
     let after = begun.elapsed().as_secs();
     assert!((9..=11).contains(&after), "{after} s");
@@ -1055,7 +1086,10 @@ async fn cl9_no_octets_hurt_the_service() {
     let request = raw.sends(&ask).await;
     assert_eq!(raw.next().await.unwrap().typ, wire::MORE);
     let part = wire::record(wire::PART, request, b"x");
+    let begun = tokio::time::Instant::now();
     raw.socket.write_all(&part).await.unwrap();
+    assert_eq!(raw.next().await.unwrap().typ, wire::REFUSED);
+    assert!(begun.elapsed() < Duration::from_secs(5), "at once");
     assert!(raw.next().await.is_none());
 
     for (typ, body) in [
@@ -1258,7 +1292,7 @@ async fn cl10_a_pass_makes_nobody_somebody_else() {
     }
     let theirs = sandboxed(&host, "org.one").await;
     let e = theirs.open_collection(c.name()).await.unwrap_err();
-    assert!(is(&e, NextStep::AskOwner, 192), "{e}");
+    assert!(is(&e, NextStep::FixLocal, 199), "{e}");
 
     // An app this program knows by itself is that app, whatever pass it shows.
     let (ours, theirs) = tokio::io::duplex(1 << 16);
@@ -1310,6 +1344,8 @@ async fn cl11_long_values_let_small_ones_pass() {
         let ((), done) = tokio::join!(long, small);
         assert!(done >= 20, "{done} small ones beside it");
         let e = c.put(&n("/x"), Bytes::from(vec![7; 64 * MIB + 1])).await;
+        assert!(is(&e.unwrap_err(), NextStep::FixRequest, 130));
+        let e = c.put(&n(&format!("/{}", "x".repeat(255))), text("x")).await;
         assert!(is(&e.unwrap_err(), NextStep::FixRequest, 128));
     }
 }
@@ -1427,21 +1463,25 @@ async fn a_program_hears_what_a_person_should_know() {
     let alerts = |i: u64| {
         let what = What::Odd;
         let why = format!("the {i}th");
-        host.dev().service.parts().alerts.told(Alert { what, why })
+        host.dev()
+            .service
+            .parts()
+            .alerts
+            .told(Alert::new(what, why))
     };
     alerts(1);
     let (own, theirs) = (program(&host).await, sandboxed(&host, "org.one").await);
     own.collections().await.unwrap();
-    let (told, mut news) = own.news();
-    let why = |n: &News| match n {
-        News::Alert(a) => a.why.clone(),
+    let mut news = own.news();
+    let why = |n: Option<News>| match n.unwrap() {
+        News::Alert(a) => a.why,
         other => panic!("{other:?}"),
     };
-    assert_eq!(told.iter().map(why).collect::<Vec<_>>(), ["the 1th"]);
+    assert_eq!(why(news.next().await), "the 1th");
     alerts(2);
-    assert_eq!(why(&news.recv().await.unwrap()), "the 2th");
+    assert_eq!(why(news.next().await), "the 2th");
     theirs.collections().await.unwrap();
-    assert!(theirs.news().0.is_empty());
+    assert!(theirs.news().next().now_or_never().is_none());
 }
 
 /// A connection for live data that the agent doesn't give says why; what is kept goes on.

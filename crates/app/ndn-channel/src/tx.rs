@@ -564,7 +564,7 @@ impl State {
             self.control(&Control::Unbind { id });
         }
         match self.table.bind(path, octets, now) {
-            Err(NameTooLong { len }) => Err(refusal::too_large("path", len, NAME_MAX)),
+            Err(NameTooLong { len }) => Err(refusal::path_too_long(len, NAME_MAX)),
             Ok(Err(Full { would_be })) => Err(refusal::too_large(
                 "number of paths in one channel",
                 would_be,
@@ -1458,7 +1458,7 @@ impl TxChannel {
         // emission nobody receives is refused as one somebody does.
         let name_len = table::name_octets_len(path);
         if name_len > NAME_MAX {
-            return Err(refusal::too_large("path", name_len, NAME_MAX).into());
+            return Err(refusal::path_too_long(name_len, NAME_MAX).into());
         }
         // The process's own readers (the local feed): a message that goes to them waits for their
         // room before anything changes, as it waits for the queue's.

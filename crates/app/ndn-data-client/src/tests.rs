@@ -13,14 +13,13 @@ use ndn_packet::fields::FieldError;
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{Changed, PolicyId, Signer};
 use ndn_refusal::{NextStep, Reason, Refused};
-use ndn_signer::BoxFuture;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::wire::{self, Ask, Hello, Item, Load, Mine, Push, Secret, Welcome};
 use crate::{
-    Alert, Code, CodeEntry, CodeState, Connecting, Data, Got, KeepSyncing, Kept, LetGo, Lost,
-    Members, Mode, Notice, Offer, Options, RemoteCore, Role, Select, Session, Sharing, Socket,
-    Split, What,
+    Alert, Board, Code, CodeEntry, CodeState, Connecting, Data, Got, KeepSyncing, Kept, LetGo,
+    Lost, Members, Mode, Notice, Offer, Options, RemoteCore, Role, Select, Session, Sharing,
+    Socket, Split, What,
 };
 
 fn n(s: &str) -> Name {
@@ -418,6 +417,10 @@ fn every_answer_to_an_app_reads_as_it_was_written() {
         let codes = vec![entry(state, waiting)];
         holds(&codes, &wire::encode_codes(&codes), wire::decode_codes);
     }
+    for syncing in [KeepSyncing::Ask, KeepSyncing::On, KeepSyncing::Off] {
+        let whole = wire::encode_syncing(syncing);
+        holds(&syncing, &whole, wire::decode_syncing);
+    }
     let split = Some(Split {
         everywhere: vec![n("/alice")],
         apart: vec![n("/bob")],
@@ -438,7 +441,6 @@ fn every_answer_to_an_app_reads_as_it_was_written() {
     let welcome = Welcome {
         mine: mine(),
         sandboxed: true,
-        syncing: KeepSyncing::Off,
     };
     holds(&welcome, &welcome.encode(), Welcome::decode);
 }
@@ -491,13 +493,13 @@ async fn scripted(before: Option<&RemoteCore>) -> (Arc<RemoteCore>, DuplexStream
         let welcome = Welcome {
             mine: mine(),
             sandboxed: false,
-            syncing: KeepSyncing::On,
         };
         let welcome = wire::record(wire::WELCOME, 0, &welcome.encode());
         theirs.write_all(&welcome).await.unwrap();
         theirs
     };
-    let (core, theirs) = tokio::join!(RemoteCore::connect(ours, [1; 16], "case", before), greets);
+    let connects = RemoteCore::connect(ours, [1; 16], "case", before, Board::new());
+    let (core, theirs) = tokio::join!(connects, greets);
     (core.unwrap(), theirs)
 }
 
@@ -563,12 +565,6 @@ impl Session for Scripted {
             Ok((Box::new(ours) as Box<dyn Socket>, [1; 16]))
         })
     }
-    fn connection(&self) -> BoxFuture<'_, Result<Arc<dyn ndn_app::Connection>, Refused>> {
-        Box::pin(async { Err(no(51)) })
-    }
-    fn signer(&self) -> Arc<dyn ndn_signer::PacketSigner> {
-        unreachable!("nothing is signed")
-    }
 }
 
 /// What comes over a connection is taken in as the service does.
@@ -577,7 +573,6 @@ async fn greets(theirs: &mut DuplexStream) {
     let welcome = Welcome {
         mine: mine(),
         sandboxed: true,
-        syncing: KeepSyncing::On,
     };
     let welcome = wire::record(wire::WELCOME, 0, &welcome.encode());
     theirs.write_all(&welcome).await.unwrap();
@@ -818,6 +813,40 @@ async fn a_message_may_break_off() {
         let last = Notice::KeptEnded { why: no(1) };
         assert_eq!(items.next().await, Some(Err(last)));
         assert!(items.next().await.is_none());
+    };
+    tokio::join!(service, program);
+}
+
+/// Whoever is told why the connection is closed says so, and what is asked next goes over a new
+/// one.
+#[tokio::test(start_paused = true)]
+async fn why_it_is_closed_is_said() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let mut c: DuplexStream = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let done = |ask, octets| wire::record(wire::DONE, ask, &Load::Whole(octets).encode());
+        for octets in [wire::encode_collections(&[policy()]), Bytes::new()] {
+            let ask = next_of(&mut c).await.request;
+            c.write_all(&done(ask, octets)).await.unwrap();
+        }
+        let why = wire::record(wire::REFUSED, 0, &wire::encode_refused(&no(7)));
+        c.write_all(&why).await.unwrap();
+        drop(c);
+        let mut c: DuplexStream = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let ask = next_of(&mut c).await.request;
+        c.write_all(&done(ask, Bytes::new())).await.unwrap();
+        c
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Path(n("/m"))).await.unwrap();
+        let last = Notice::KeptEnded { why: no(7) };
+        assert_eq!(items.next().await, Some(Err(last)));
+        assert!(data.collections().await.unwrap().is_empty());
     };
     tokio::join!(service, program);
 }

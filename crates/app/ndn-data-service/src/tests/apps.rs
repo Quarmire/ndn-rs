@@ -93,7 +93,7 @@ async fn sw10_an_app_makes_only_what_is_its_own() {
         .await;
     until(5, async || parts.collections_of(&one).is_empty()).await;
     let e = parts.create_for(&one, [1; 16], Sharing::Private).await;
-    assert!(is(&e.unwrap_err(), NextStep::AskOwner, 192));
+    assert!(is(&e.unwrap_err(), NextStep::FixLocal, 199));
 
     // As many as the agent lets it, and nothing is signed for one more.
     alice.kept.agent().owns_most.store(0, Ordering::SeqCst);
@@ -175,7 +175,7 @@ async fn cl14_an_app_stores_as_much_as_it_may() {
     assert_eq!(kept(&alice, &one).1, 10_000);
     let empty = Bytes::new();
     let e = put(&alice, &empty).await.unwrap_err();
-    assert!(is(&e, NextStep::AskOwner, 193), "{e}");
+    assert!(is(&e, NextStep::FixLocal, 200), "{e}");
     // The person's own programs aren't held to it.
     let own = alice.service.put(&p, &path, &empty, &random(), false).await;
     assert!(own.unwrap().is_some());
@@ -185,7 +185,7 @@ async fn cl14_an_app_stores_as_much_as_it_may() {
     let alice = dev.open().await.unwrap();
     let small = Bytes::from_static(b"x");
     let e = put(&alice, &small).await.unwrap_err();
-    assert!(is(&e, NextStep::AskOwner, 193), "after a restart: {e}");
+    assert!(is(&e, NextStep::FixLocal, 200), "after a restart: {e}");
     may(1_000_000).await;
     put(&alice, &small).await.unwrap();
     put(&alice, &empty).await.unwrap();
@@ -251,7 +251,7 @@ async fn cl5_a_used_code_gives_another_app_nothing() {
         both => panic!("{both:?}"),
     };
     assert_eq!(mine.0.collection, p);
-    assert!(is(&others.0, NextStep::AskOwner, 192), "{}", others.0);
+    assert!(is(&others.0, NextStep::FixLocal, 199), "{}", others.0);
     assert!(!others.0.why.contains(&p.pid.to_string()));
     assert_eq!(parts.collections_of(mine.1), std::slice::from_ref(&p));
     assert!(parts.collections_of(others.1).is_empty());
@@ -259,7 +259,7 @@ async fn cl5_a_used_code_gives_another_app_nothing() {
     assert_eq!(again.collection, p);
     for _ in 0..3 {
         let e = parts.join_for(others.1, &text).await.unwrap_err();
-        assert!(is(&e, NextStep::AskOwner, 192), "{e}");
+        assert!(is(&e, NextStep::FixLocal, 199), "{e}");
     }
     assert_eq!(alice.kept.agent().wishes.lock().len(), 1);
 
@@ -267,6 +267,6 @@ async fn cl5_a_used_code_gives_another_app_nothing() {
     let (p, text) = code(2).await;
     alice.service.join(&text).await.unwrap();
     let e = parts.join_for(&one, &text).await.unwrap_err();
-    assert!(is(&e, NextStep::AskOwner, 192), "{e}");
+    assert!(is(&e, NextStep::FixLocal, 199), "{e}");
     assert!(!parts.collections_of(&one).contains(&p));
 }

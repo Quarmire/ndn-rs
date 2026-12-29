@@ -187,7 +187,8 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-channel` | `RetryLater` 131 | nothing came over the path to the sender within 2 s |
 | `ndn-channel` | `RetryLater` 132 | what proves the sender's messages stopped, or was not its own |
 | `ndn-channel` | `RetryLater` 133 | the sender closed, or its answer made no sense |
-| `ndn-channel` | `FixRequest` 128 | a message or path too large, or an owner under `/localhost` or `/localhop` |
+| `ndn-channel`, `ndn-data-service` | `FixRequest` 128 | a path too long or of nothing, or an owner under `/localhost` or `/localhop` |
+| `ndn-channel`, `ndn-data-service` | `FixRequest` 130 | a message or a value too large |
 | `ndn-channel` | `FixRequest` 129 | no ordered stream on the way to the sender |
 | `ndn-channel` | `AskOwner` 128 | this device may not write here |
 | `ndn-channel` | `AskOwner` 129 | this person may not read here |
@@ -221,14 +222,11 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-data-service`, `ndn-data-client` | `RetryLater` 196 | whether a write was saved isn't known: read what stands, then decide |
 | `ndn-data-service` | `RetryLater` 197 | nobody gives a trust context as it is now |
 | `ndn-data-service` | `RetryLater` 198 | a split was settled otherwise: look who is in |
-| `ndn-data-client` | `RetryLater` 134 | the program that keeps the collections ended: open them again, then read again |
+| `ndn-data-client`, `ndn-data-service` | `RetryLater` 134 | the connection to the program that keeps the collections ended: do the same again |
 | `ndn-data-client` | `RetryLater` 192 | the program that keeps the collections doesn't answer |
 | `ndn-data-client` | `RetryLater` 199 | whether a key stands isn't known here |
 | `ndn-data-service`, `ndn-data-client` | `Upgrade` 192 | the program and the one that keeps the collections are of different versions |
-| `ndn-data-service` | `AskOwner` 192 | the person hasn't allowed this app that, or there is no such collection |
-| `ndn-data-service` | `AskOwner` 193 | this app has stored as much as it may |
 | `ndn-data-service` | `AskOwner` 194 | only the owner lets somebody go |
-| `ndn-data-service` | `AskOwner` 195 | only a program with the person's login may ask this |
 | `ndn-data-service` | `FixRequest` 192 | a path with a part named `KEY` |
 | `ndn-data-service` | `FixRequest` 193 | a private collection invites nobody |
 | `ndn-data-client` | `FixRequest` 194 | closed while a collection is in use |
@@ -245,9 +243,14 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-data-service` | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
 | `ndn-data-service` | `FixRequest` 206 | no such code for this collection |
 | `ndn-data-service` | `FixLocal` 193 | 256 collections are followed, or their names are too long together: leave one |
-| `ndn-data-service`, `ndn-data-client` | `FixLocal` 194 | the store can't be opened, read or synced, or the system gives no random octets |
+| `ndn-data-service` | `FixLocal` 194 | the store can't be opened, read or synced |
 | `ndn-data-service` | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store |
 | `ndn-data-service` | `FixLocal` 195 | the agent lacks its person's trust context or this device's certificate: restart it, else pair again |
+| `ndn-data-client` | `FixLocal` 197 | the program was given no connection for live data |
+| `ndn-data-client` | `FixLocal` 198 | the system gives no random octets |
+| `ndn-data-service` | `FixLocal` 199 | the person hasn't allowed this app that, or there is no such collection: allow it in Identity |
+| `ndn-data-service` | `FixLocal` 200 | this app has stored as much as it may: allow it more |
+| `ndn-data-service` | `FixLocal` 201 | only a program with the person's login may ask this |
 | `ndn-surface` | `FixRequest` 224 | the links' table lacks a command before this one: tell it everything anew |
 | `ndn-surface` | `FixRequest` 225 | a command to the links' table is malformed |
 | `ndn-surface` | `RetryLater` 224 | no program on this device keeps that collection just now |

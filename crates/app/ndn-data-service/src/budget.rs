@@ -62,6 +62,7 @@ pub(crate) struct Budgets {
 /// The room of one program, over all its sessions, and while anything of it is still there.
 pub(crate) struct Program {
     room: Arc<Semaphore>,
+    #[cfg(test)]
     units: u32,
     /// How much of it one request waits for at most. Streams take none of that, so what is
     /// asked for never waits for them.
@@ -149,6 +150,7 @@ impl Budgets {
         };
         let new = Arc::new(Program {
             room: Arc::new(Semaphore::new(units as usize)),
+            #[cfg(test)]
             units,
             asks,
             waiting: AtomicUsize::new(0),

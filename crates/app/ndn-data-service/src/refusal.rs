@@ -4,6 +4,7 @@
 use std::fmt::Display;
 use std::path::Path;
 
+pub(crate) use ndn_data_client::refusal::{not_a_collection, not_known_if_saved, upgrade};
 use ndn_packet::Name;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::FOLLOWED_GROUPS_MAX;
@@ -93,20 +94,14 @@ pub(crate) fn key_in_path() -> Refused {
     of(NextStep::FixRequest, 192, why.into())
 }
 
-/// `FixRequest` 128: a value too large.
+/// `FixRequest` 130, as the channels' own: a value too large.
 pub(crate) fn too_large(octets: usize) -> Refused {
     let why = format!(
         "a value has at most 64 MiB, and this one has {} MiB; save it in parts, each at a path of \
          its own",
         octets >> 20
     );
-    of(NextStep::FixRequest, 128, why)
-}
-
-/// `FixRequest` 200: a name that is no collection's.
-pub(crate) fn not_a_collection() -> Refused {
-    let why = "this is no collection's name; take one from the collections kept here";
-    of(NextStep::FixRequest, 200, why.into())
+    of(NextStep::FixRequest, 130, why)
 }
 
 /// `FixRequest` 201: the same write asked for again with something else.
@@ -139,27 +134,24 @@ pub(crate) fn key_not_here() -> Refused {
     of(NextStep::RetryLater, 67, why.into())
 }
 
-/// `RetryLater` 196: a write nobody remembers.
-pub(crate) fn not_known_if_saved() -> Refused {
-    let why = "it is not known any more whether this was saved; read what stands there, then \
-               decide whether to save it again";
-    of(NextStep::RetryLater, 196, why.into())
-}
-
 /// `AskOwner` 194: only the owner says who is in.
 pub(crate) fn owner_only() -> Refused {
     let why = "only the owner of a collection lets somebody go from it; ask them";
     of(NextStep::AskOwner, 194, why.into())
 }
 
-/// `AskOwner` 192: the person didn't allow it. The same words for a collection that isn't there.
+/// `FixLocal` 199: the person didn't allow it. The same words for a collection that isn't there.
 pub(crate) fn not_allowed() -> Refused {
     let why = "you have not allowed this app to do that in this collection, or there is no such \
                collection; allow it in Identity under Apps, then try again";
-    of(NextStep::AskOwner, 192, why.into())
+    Refused {
+        reason: ndn_data_client::NOT_ALLOWED,
+        why: why.into(),
+        retry_after_ms: None,
+    }
 }
 
-/// `AskOwner` 193: an app stored as much as it may.
+/// `FixLocal` 200: an app stored as much as it may.
 pub(crate) fn stored_enough(app: &str, most: u64) -> Refused {
     let may = match most / 1_000_000_000 {
         0 => format!("{} MB", most / 1_000_000),
@@ -169,14 +161,14 @@ pub(crate) fn stored_enough(app: &str, most: u64) -> Refused {
         "this app has stored the {may} it may; to allow more: ndn-agent allow {app} storage {}GB",
         (most / 1_000_000_000 * 2).max(5)
     );
-    of(NextStep::AskOwner, 193, why)
+    of(NextStep::FixLocal, 200, why)
 }
 
-/// `AskOwner` 195: what only a program with the person's login may ask.
+/// `FixLocal` 201: what only a program with the person's login may ask.
 pub(crate) fn not_from_a_sandbox() -> Refused {
     let why = "only a program that runs with your login may ask for this, and this app runs in a \
                sandbox; do it in Identity";
-    of(NextStep::AskOwner, 195, why.into())
+    of(NextStep::FixLocal, 201, why.into())
 }
 
 /// `FixLocal` 196: the disk is too full for what an app would store.
@@ -242,13 +234,13 @@ pub(crate) fn no_such_code() -> Refused {
     of(NextStep::FixRequest, 206, why.into())
 }
 
-/// `Upgrade` 192: a program of another version.
-pub(crate) fn other_version(e: impl Display) -> Refused {
+/// `RetryLater` 134, as the client's own: a session is closed.
+pub(crate) fn closed(e: impl Display) -> Refused {
     let why = format!(
-        "this program and the one that keeps your collections are of different versions ({e}); \
-         restart ndn-data, then this program"
+        "the program that keeps your collections closed the connection to this one: {e}; do the \
+         same again"
     );
-    of(NextStep::Upgrade, 192, why)
+    of(NextStep::RetryLater, 134, why)
 }
 
 /// `FixRequest` 196: a version of another collection, or none.
@@ -269,7 +261,8 @@ pub(crate) fn not_its_pass() -> Refused {
 
 /// `FixRequest` 199: too many collections in one session.
 pub(crate) fn too_many_open() -> Refused {
-    let why = "one session is told of 256 collections at most; use a second session for more";
+    let why = "one session is told of 256 collections at most, and so many are in use; let go of \
+               one, then ask again";
     of(NextStep::FixRequest, 199, why.into())
 }
 

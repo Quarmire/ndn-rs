@@ -32,9 +32,20 @@ const AGAIN_MAX: Duration = Duration::from_secs(60);
 ///   person's login misses none by being slow, and holds up what its own connection carries; for
 ///   an app in a sandbox up to 1 MiB of messages wait, and then the oldest go.
 /// * After [`Notice::KeptEnded`] nothing comes: the person may no longer read, the app was taken
-///   the right, or the connection ended (`RetryLater` 134: call `get` again).
+///   the right, or the connection ended (`RetryLater` 134).
+///
+/// **When the program that keeps the collections is started again the stream ends**, and nothing
+/// starts it anew: call `get` again after `RetryLater` 134. What is kept comes again from the
+/// beginning, each path as it stands then, so nothing kept is missed and much is given twice.
+/// Messages sent in between are lost, and nobody can say how many: this stream may end without a
+/// [`Notice::Lagged`] though there were some. What must arrive is to be saved, not sent.
 #[must_use = "a stream gives nothing unless it is read"]
 pub struct Items(Inner);
+
+const _: () = {
+    const fn sends<T: Send>() {}
+    sends::<Items>();
+};
 
 enum Inner {
     Own {

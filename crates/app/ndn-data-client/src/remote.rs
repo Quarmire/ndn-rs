@@ -46,26 +46,13 @@ impl std::fmt::Debug for RemoteCore {
 impl RemoteCore {
     /// Speak with the service over `socket`: `pass` is what this program's agent gave it for
     /// that, `label` how the program calls itself. `before`: the core this one follows, whose
-    /// epochs it goes on from.
+    /// epochs it goes on from. What isn't the core's goes to `news`.
     ///
     /// # Errors
     ///
     /// `RetryLater` 192 when nobody answers there, `Upgrade` 192 for another version, and what
     /// the service refuses with.
     pub async fn connect<S>(
-        socket: S,
-        pass: [u8; 16],
-        label: &str,
-        before: Option<&RemoteCore>,
-    ) -> Result<Arc<RemoteCore>, Refused>
-    where
-        S: AsyncRead + AsyncWrite + Send + 'static,
-    {
-        Self::with_news(socket, pass, label, before, Board::new()).await
-    }
-
-    /// [`connect`](Self::connect), where what isn't the core's goes to `news`.
-    pub(crate) async fn with_news<S>(
         socket: S,
         pass: [u8; 16],
         label: &str,
@@ -134,9 +121,9 @@ impl Core for RemoteCore {
 
     fn parties<'a>(&'a self, p: &'a PolicyId) -> CoreFuture<'a, Result<(Parties, u64), Refused>> {
         Box::pin(async move {
-            let ask = Ask::Parties(p.clone());
+            let (ask, row) = (Ask::Parties(p.clone()), self.link.row(p));
             let (parties, epoch) = self.ask(ask, wire::decode_parties).await?;
-            Ok((parties, self.link.row(p).base.saturating_add(epoch)))
+            Ok((parties, row.base.saturating_add(epoch)))
         })
     }
 
