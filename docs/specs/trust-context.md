@@ -2503,7 +2503,10 @@ bound (else before its mark), by full name: what the owner may re-admit in a
 later version (p8). Until a data layer exists a revocation's cut keeps
 nothing. Refusals: next-step.md §6.
 
-Residuals: records are never pruned, so the per-key slots stay taken by
+Data records are dropped only when the host says which no longer matter
+(`SuspectMarks::forget_data`), and none of a marked key.
+
+Residuals: without that the per-key slots stay taken by
 keys since rotated or revoked. A CS recheck through the gate validates the
 entry again and so moves the validator's verified/rejected counters. A
 vouched certificate named under the marked key but certifying another key

@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
+use ndn_access::Opened;
 use ndn_channel::Core as _;
 use ndn_object::{Draft, VersionName};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_number};
@@ -19,6 +20,7 @@ use ndn_security::person_enc::{KeyId, PersonEncKey};
 use ndn_security::{Certificate, RecordBound, SignedTrustContext};
 use ndn_tlv::TlvWriter;
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::agent::{KeptOfKey, LostKey, Ready};
 use crate::contexts::Persons;
@@ -35,6 +37,8 @@ const FETCH_WITHIN: Duration = Duration::from_secs(10);
 const TURN: Duration = Duration::from_secs(30);
 /// How long is waited for what the device that made the revocation wrote anew.
 const COMES_WITHIN: Duration = Duration::from_secs(600);
+/// How long a revocation that is signed may take to come here.
+const SIGNED_WITHIN: Duration = Duration::from_secs(600);
 /// How long after a try that failed the next is made: at first, and at most; and after how many
 /// what can't be mended is given up.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -243,7 +247,7 @@ impl Parts {
             let mut octets = 0;
             for t in &torn {
                 let Some(anew) = t.anew() else { continue };
-                let Some((path, value)) = self.still_here(p, t, &anew).await else {
+                let Some((path, value)) = self.still_here(p, t, &anew).await? else {
                     gone += 1;
                     continue;
                 };
@@ -305,17 +309,27 @@ impl Parts {
         }
     }
 
-    /// Where the object of `t` lies, and the value to write there, if both can be told.
-    async fn still_here(&self, p: &PolicyId, t: &Torn, anew: &Anew) -> Option<(Name, Bytes)> {
-        let core = self.feed.local();
+    /// Where the object of `t` lies, and the value to write there, if both can be told. An error
+    /// when they may be later: the agent doesn't open anything now.
+    async fn still_here(
+        &self,
+        p: &PolicyId,
+        t: &Torn,
+        anew: &Anew,
+    ) -> Result<Option<(Name, Bytes)>, Refused> {
+        let value = match self.access.open_value(&anew.of).await {
+            Ok(Opened::Value(value)) => value,
+            Err(e) if e.reason.next() == NextStep::RetryLater => return Err(e),
+            Ok(Opened::Unproven { .. }) | Err(_) => return Ok(None),
+        };
         let oid = t.head.pid();
-        let found = core.objects(p, Some(std::slice::from_ref(&oid))).await;
-        let object = found.ok()??.objects.into_iter().find(|o| o.oid == oid)?;
-        if names_keys(&object.path) {
-            return None;
-        }
-        let value = core.value(p, &anew.of, false).await.ok()?;
-        Some((object.path, value))
+        let found = (self.feed.local())
+            .objects(p, Some(std::slice::from_ref(&oid)))
+            .await?;
+        let mut objects = found.into_iter().flat_map(|f| f.objects);
+        let object = objects.find(|o| o.oid == oid);
+        let path = object.map(|o| o.path).filter(|path| !names_keys(path));
+        Ok(path.map(|path| (path, value)))
     }
 
     /// Fetch what is missing of what the devices with the keys `lost` wrote: once those are
@@ -366,7 +380,8 @@ impl Parts {
         if lost.len() > KEYS_MAX {
             return Err(refusal::too_many_keys(lost.len(), KEYS_MAX));
         }
-        let _run = self.revokes.lock().await;
+        let mut said = self.revokes.lock().await;
+        *said = None;
         let run = Run { lost, new_enc };
         self.ds.insert(record("revoking"), run.encode());
         store::sync(&self.ds).await?;
@@ -470,19 +485,32 @@ impl Parts {
 
     /// The revocation was `signed`, or won't be.
     pub(crate) async fn revoked(&self, signed: bool) {
+        self.ends_after(Some(signed)).await;
+    }
+
+    /// The revocation whose end is known is in order once it is held here. One that was said to be
+    /// signed and doesn't come is undone: if it comes later it is one made elsewhere.
+    pub(crate) async fn end_what_waits(&self) {
+        self.ends_after(None).await;
+    }
+
+    async fn ends_after(&self, signed: Option<bool>) {
         if Run::left(&self.ds).is_none() {
             return;
         }
-        let _run = self.revokes.lock().await;
+        let mut said = self.revokes.lock().await;
         let Some(run) = Run::left(&self.ds) else {
             return;
         };
-        // Once it is held here everything is in order, and until then it may still come.
-        if signed && !self.is_revoked(&run) {
+        if signed.is_some() {
+            *said = Some(Instant::now());
+        }
+        let Some(at) = *said else { return };
+        if signed != Some(false) && !self.is_revoked(&run) && at.elapsed() < SIGNED_WITHIN {
             return;
         }
         if let Err(e) = self.ends(&run).await {
-            tracing::warn!(why = %e.why, "a revocation's end is not in order; it is tried again at the next start");
+            tracing::warn!(why = %e.why, "a revocation's end is not in order; it is tried again");
         }
     }
 
@@ -495,7 +523,8 @@ impl Parts {
     /// it are made anew for the key that is listed.
     async fn ends(&self, run: &Run) -> Result<(), Refused> {
         let keys = run.keys();
-        if self.is_revoked(run) {
+        let revoked = self.is_revoked(run);
+        if revoked {
             self.persons.treated(&keys).await?;
         } else {
             let cert = run.new_enc.clone().and_then(|w| Data::decode(w).ok());
@@ -508,7 +537,19 @@ impl Parts {
         }
         self.ds.remove(&record("revoking"));
         store::sync(&self.ds).await?;
-        self.unmark(&keys)
+        self.unmark(&keys)?;
+        if revoked {
+            self.drop_records_of(&keys);
+        }
+        Ok(())
+    }
+
+    /// `keys` are revoked, and nothing more is to be done about it.
+    async fn settled(&self, keys: &[Name]) -> Result<(), Refused> {
+        self.persons.treated(keys).await?;
+        self.unmark(keys)?;
+        self.drop_records_of(keys);
+        Ok(())
     }
 
     async fn list_back(&self, p: &PolicyId, key: &PersonEncKey) -> Result<(), Refused> {
@@ -560,7 +601,7 @@ impl Parts {
         let (mut pause, mut tries) = (PAUSE, 0);
         while let Some(ctx) = self.persons.held_back() {
             tries += 1;
-            let mut done = self.mend_one(&ctx).await;
+            let mut done = self.mend_one(&ctx, tries == 1).await;
             if done.is_err() && tries >= TRIES {
                 done = self.give_up(&ctx).await;
             }
@@ -583,11 +624,11 @@ impl Parts {
         for key in keys.iter().filter(|k| self.wrote(k)) {
             self.alerts.lost(key, None);
         }
-        self.persons.treated(&keys).await?;
-        self.unmark(&keys)
+        self.settled(&keys).await
     }
 
-    async fn mend_one(&self, ctx: &SignedTrustContext) -> Result<(), Refused> {
+    /// `first`: it wasn't tried before, and the others get their turn.
+    async fn mend_one(&self, ctx: &SignedTrustContext, first: bool) -> Result<(), Refused> {
         let _run = self.revokes.lock().await;
         let keys = self.persons.untreated(ctx);
         let mut lost = Vec::new();
@@ -631,7 +672,9 @@ impl Parts {
                 self.access.reissue(&bounds).await?;
             }
             let digests = losses.digests();
-            self.wait_for_the_others(ctx, &losses).await;
+            if first {
+                self.wait_for_the_others(ctx, &losses).await;
+            }
             let (mut gone, mut failed) = (0, None);
             for p in self.policy.policies() {
                 match self.write_anew(&p, &digests).await {
@@ -649,12 +692,12 @@ impl Parts {
                 self.alerts.lost(&l.key, Some(gone));
             }
         }
-        self.persons.treated(&keys).await?;
-        self.unmark(&keys)
+        self.settled(&keys).await
     }
 
     /// One device after the other, so that each thing is written anew once. Nothing goes wrong
-    /// if two do it at once.
+    /// if two do it at once. Only the own collections are waited for: members of other people's
+    /// could announce without end what never comes.
     async fn wait_for_the_others(&self, ctx: &SignedTrustContext, losses: &Losses) {
         let mut devices = BTreeSet::from([self.me.device.clone()]);
         for p in self.policy.policies() {
@@ -674,7 +717,7 @@ impl Parts {
                 let mut ticks = self.ticks();
                 let comes = async {
                     let owes = |p: &PolicyId| self.notices.status(p).owed > 0;
-                    while self.policy.policies().iter().any(owes) {
+                    while self.own_policies().iter().any(owes) {
                         if ticks.changed().await.is_err() {
                             return;
                         }
@@ -690,7 +733,8 @@ impl Parts {
     }
 }
 
-/// Held while a revocation is made ready or mended.
-pub(crate) type Revokes = tokio::sync::Mutex<()>;
+/// Held while a revocation is made ready or mended. When the agent said that the one it was
+/// making is signed, or won't be.
+pub(crate) type Revokes = tokio::sync::Mutex<Option<Instant>>;
 /// For [`Parts`].
 pub(crate) type Marks = Mutex<Suspected>;

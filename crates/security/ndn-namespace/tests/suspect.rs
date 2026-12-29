@@ -170,6 +170,25 @@ fn record(i: u8, seq: u64) -> FirstVerified {
     }
 }
 
+#[test]
+fn n3_removed_records_are_gone_and_new_ones_follow_the_rest() {
+    let pib = tempfile::tempdir().unwrap();
+    let (key, other) = (device().name, root().name);
+    let store = PibSuspectStore::new(pib.path());
+    for seq in 1..=4 {
+        store.put_record(&key, &record(seq, seq.into())).unwrap();
+    }
+    store.put_record(&other, &record(5, 5)).unwrap();
+    let gone = [(key.clone(), record(1, 1)), (key.clone(), record(3, 3))];
+    store.remove_records(&gone).unwrap();
+    store.put_record(&key, &record(6, 6)).unwrap();
+    store.sync_records().unwrap();
+    let loaded = PibSuspectStore::new(pib.path()).load().unwrap().records;
+    let seqs: Vec<(Name, u64)> = loaded.into_iter().map(|(k, r)| (k, r.seq)).collect();
+    let left = [(&key, 2), (&key, 4), (&other, 5), (&key, 6)];
+    assert_eq!(seqs, left.map(|(k, seq)| (k.clone(), seq)));
+}
+
 fn records_file(pib: &Path, key: &Name) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
     let hex: String = Sha256::digest(key.encode_to_tlv())

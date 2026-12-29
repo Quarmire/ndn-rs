@@ -76,6 +76,9 @@ pub enum What {
     /// The disk has little room, and nothing long is fetched before somebody reads it. It is
     /// told no more once there is room.
     DiskLow,
+    /// The person's devices write more than this one can note: what one of them writes now would be
+    /// lost if it were removed. It is told no more once there is room.
+    Unrecorded,
 }
 
 /// Something a person should hear of.

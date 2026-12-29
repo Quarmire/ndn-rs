@@ -773,6 +773,7 @@ impl Push {
                     What::Odd => (2, None),
                     What::Lost { key } => (3, Some(key)),
                     What::DiskLow => (4, None),
+                    What::Unrecorded => (5, None),
                 };
                 let b = body(|w| {
                     write_small(w, KIND, kind);
@@ -807,6 +808,7 @@ impl Push {
                             key: f.name(DEVICE)?,
                         },
                         [4] => What::DiskLow,
+                        [5] => What::Unrecorded,
                         [n] => return Err(shape(format_args!("an alert of the kind {n}"))),
                     };
                     let why = text(WHY, &f.one(WHY)?)?;

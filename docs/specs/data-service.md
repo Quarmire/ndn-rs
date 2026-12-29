@@ -101,6 +101,7 @@ in words, each thing once in a run:
 | `Copied` | two of one number of another device of the person's | somebody signs as that device, or it was put back; remove it |
 | `Odd` | the same of anybody else's, a broken chain, a policy resting on a removed device | tell its owner |
 | `DiskLow` | the disk has less free than it should (§7a) | make room; told no more once there is |
+| `Unrecorded` | no more of what the person's devices write can be noted (§7c) | end what writes so much; told no more once there is room |
 
 ## 6. Following
 
@@ -235,6 +236,13 @@ or on it, is signed anew first by a device that stays ([policy.md](policy.md) §
 thing as it stood when the device was lost. What this device first saw after that, or has no
 record of, is never signed anew.
 
+**The record** (`seen/<seq>`) is kept of every version the person's devices sign. Those of a device
+go once its removal is over. The one of a replaced version goes once a version over it was noted
+90 days ago: nobody says later that a device was lost before that. When more than half of the
+room is used (65,536 of a key and 16 MiB, 256 MiB in all; looked at once a day, then every 10
+minutes), 30 days are enough, over 60 % 7, over 75 % one. If no more can be noted all the same,
+the alert `Unrecorded` says so, until something went.
+
 - **V Before the revocation is made here.** The agent's event `Revoking` names the keys, since
   when each is lost, and the certificate of the encryption key that is listed instead. At most 16
   keys (`FixRequest` 203). The service keeps that in `revoking`, synced, and holds its notices
@@ -246,8 +254,9 @@ record of, is never signed anew.
   that signed it, and with what the person should know. A refusal: nothing is to be signed.
 - `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
   marks go. `Revoked(true)`: everything waits for the new trust context, which is then taken at
-  once. A service that finds `revoking` at its start settles it there and then: the keys are
-  revoked in the context held, or it is undone.
+  once. If it isn't here after 10 minutes that is undone too, and it is one made elsewhere (B)
+  when it comes. A service that finds `revoking` at its start settles it there and then: the keys
+  are revoked in the context held, or it is undone.
 - `Wrote`: whether anything kept here was signed with a key. It isn't to be ended then.
 - `Lists`: the collections kept here, also those that wait, that a person owns, writes in or
   reads. Their trust context isn't to be forgotten while there are any.
@@ -255,12 +264,13 @@ record of, is never signed anew.
   device key not treated yet is held back from the service's keyring, also at a start. The keys
   are marked from the time their cuts say; the rules of each own collection the cuts list no
   checkpoint of are ratified; the n-th own device by name waits n × 30 s, and until what the
-  others wrote anew has come if the cuts list anything, 10 minutes at most; then it signs what is
-  left. Nothing is fetched. Then the keys are noted as `treated`, synced, and the version is
-  taken. Killed before, it does the rest at the next start.
+  others wrote anew in the own collections has come if the cuts list anything, 10 minutes at most,
+  all that before the first try only; then it signs what is left. Nothing is fetched. Then the
+  keys are noted as `treated`, synced, and the version is taken. Killed before, it does the rest
+  at the next start.
 - A cut without a time: nothing is signed anew, and the alert `Lost` says so. It also says how
-  many things couldn't be. A try that fails is made again after 5 s, doubling to 600 s; after ten
-  the version is taken as it is.
+  many things couldn't be. A try that fails, also because the agent opens nothing now, is made
+  again after 5 s, doubling to 600 s; after ten the version is taken as it is.
 - What the removed device changed in the rules before it was lost is restated by whichever
   device of the person's mends first, the root device or not: each keeps the bodies of the rules
   a marked key signed until then ([policy.md](policy.md) A4).

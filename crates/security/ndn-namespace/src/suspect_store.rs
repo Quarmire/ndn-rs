@@ -4,7 +4,7 @@
 //!
 //! - `marks`: rewritten whole (temp file, fsync, rename, directory fsync);
 //! - `verified/<hex sha256(key Name TLV)>`: the key's `Name TLV`, then
-//!   appended records.
+//!   appended records; rewritten whole when some are removed.
 //!
 //! Records are appended without fsync
 //! ([`SuspectStore::sync_records`] makes them durable); a records file is
@@ -12,7 +12,7 @@
 //! never makes [`SuspectStore::load`] refuse. An unreadable marks file does
 //! (`FixLocal` 3): the host must then not run Data validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -298,6 +298,32 @@ impl SuspectStore for PibSuspectStore {
             secure_fs::sync_dir(&dir)
                 .map_err(|e| io_failed("sync the first-verified records directory", &dir, &e))?;
             appending.new_files = false;
+        }
+        Ok(())
+    }
+
+    /// Each key's file is written anew without them.
+    fn remove_records(&self, gone: &[(Name, FirstVerified)]) -> Result<(), Refused> {
+        let mut by: HashMap<&Name, HashSet<u64>> = HashMap::new();
+        for (key, rec) in gone {
+            by.entry(key).or_default().insert(rec.seq);
+        }
+        let mut appending = self
+            .appending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, seqs) in by {
+            let path = self.records_path(key);
+            let mut records = Vec::new();
+            let mut budget = (SuspectMarks::RECORDS_MAX, SuspectMarks::RECORD_BYTES_MAX);
+            Self::load_records(&path, &mut records, &mut budget);
+            let mut kept = key.encode_to_tlv().to_vec();
+            for (_, rec) in records.iter().filter(|(_, r)| !seqs.contains(&r.seq)) {
+                kept.extend_from_slice(&encode_record(rec));
+            }
+            appending.files.remove(&path);
+            secure_fs::write_private(&path, kept)
+                .map_err(|e| io_failed("write the first-verified records file", &path, &e))?;
         }
         Ok(())
     }

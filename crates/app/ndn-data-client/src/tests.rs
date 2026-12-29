@@ -305,6 +305,7 @@ fn every_request_of_an_app_reads_as_it_was_written() {
         alert(What::Restored),
         alert(What::Odd),
         alert(What::DiskLow),
+        alert(What::Unrecorded),
     ] {
         let record = push.encode();
         holds(&push, &record.slice(9..), |b| Push::decode(record[4], b));
@@ -771,6 +772,51 @@ async fn a_stream_gives_a_long_value_in_its_place() {
             Some(Err(Notice::KeptEnded { why })) => ended::<()>(Err(why)),
             other => panic!("{other:?}"),
         }
+        assert!(items.next().await.is_none());
+    };
+    tokio::join!(service, program);
+}
+
+/// A message that breaks off, as when the app lost the right to it, is nobody's; what comes
+/// instead of its rest is given.
+#[tokio::test(start_paused = true)]
+async fn a_message_may_break_off() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let mut c: DuplexStream = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        for octets in [wire::encode_collections(&[policy()]), Bytes::new()] {
+            let ask = next_of(&mut c).await.request;
+            let done = wire::record(wire::DONE, ask, &Load::Whole(octets).encode());
+            c.write_all(&done).await.unwrap();
+        }
+        let message = Message {
+            path: n("/m"),
+            bytes: Bytes::new(),
+            by: n("/bob"),
+            device: n("/bob/d"),
+            channel: 1,
+            seq: 1,
+        };
+        let load = Load::InParts(300_000);
+        let begins = Item::Live { message, load }.encode();
+        let ends = Item::Notice(Notice::KeptEnded { why: no(1) }).encode();
+        for (typ, body) in [
+            (wire::ITEM, begins),
+            (wire::PART, Bytes::from(vec![1; 1_000])),
+            (wire::ITEM, ends),
+        ] {
+            c.write_all(&wire::record(typ, 2, &body)).await.unwrap();
+        }
+        c
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Path(n("/m"))).await.unwrap();
+        let last = Notice::KeptEnded { why: no(1) };
+        assert_eq!(items.next().await, Some(Err(last)));
         assert!(items.next().await.is_none());
     };
     tokio::join!(service, program);

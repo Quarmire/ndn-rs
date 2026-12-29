@@ -792,6 +792,11 @@ impl Kept {
         self.space.store(space, Ordering::SeqCst);
     }
 
+    /// The disk, to write on while no service is open.
+    pub(crate) fn disk(&self) -> Arc<dyn DataStore> {
+        self.disk.mount(&Arc::default(), false)
+    }
+
     pub(crate) fn agent(&self) -> &Arc<TestAgent> {
         &self.agent
     }

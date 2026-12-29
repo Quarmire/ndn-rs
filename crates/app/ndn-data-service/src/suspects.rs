@@ -2,6 +2,7 @@
 //! `/localhost/ndn-data/marks`, and `/localhost/ndn-data/seen/<number>` with the key's Name TLV
 //! before the record.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,10 +12,16 @@ use ndn_security::suspect_codec::{
     decode_marks, encode_marks, encode_record, take_name, take_record,
 };
 use ndn_security::{FirstVerified, MarkEntry, Stored, SuspectMarks, SuspectStore};
-use ndn_sync::DataStore;
+use ndn_sync::{DataStore, StoreOp};
 
 use crate::refusal;
+use crate::service::Parts;
 use crate::store::record;
+
+const DAY_MS: u64 = 24 * 3_600_000;
+/// After how many days the record of a replaced version may go, and how full (percent) it has to
+/// be for that.
+const AFTER_DAYS: [(u64, usize); 4] = [(90, 0), (30, 50), (7, 60), (1, 75)];
 
 pub(crate) struct Suspects(pub(crate) Arc<dyn DataStore>);
 
@@ -67,5 +74,62 @@ impl SuspectStore for Suspects {
 
     fn sync_records(&self) -> Result<(), Refused> {
         sync(&*self.0)
+    }
+
+    fn remove_records(&self, gone: &[(Name, FirstVerified)]) -> Result<(), Refused> {
+        let at = |r: &FirstVerified| record("seen").append(r.seq.to_be_bytes());
+        let ops = gone.iter().map(|(_, r)| StoreOp::Remove(at(r))).collect();
+        self.0.apply(ops);
+        Ok(())
+    }
+}
+
+impl Parts {
+    /// Drop the records that no removal asks for any more: of versions replaced so long ago, by
+    /// one noted then, that nobody will say a device was lost before that. The fuller it is, the
+    /// less long ago; if it is full all the same, a person is told.
+    pub(crate) fn drop_old_records(&self) {
+        let Some(marks) = self.validator.suspect_marks() else {
+            return;
+        };
+        let now = (self.clock)();
+        for (days, fill) in AFTER_DAYS {
+            if marks.data_fill() < fill {
+                break;
+            }
+            let old = marks.data_before(now.saturating_sub(days * DAY_MS));
+            if old.is_empty() {
+                continue;
+            }
+            let (mut held, mut gone) = (HashSet::new(), HashSet::new());
+            for p in self.policy.policies() {
+                gone.extend(self.policy.replaced(&p, &old));
+                let all = self.policy.versions(&p, None).into_iter();
+                held.extend(all.map(|(v, _)| v.name().clone()));
+            }
+            let nowhere = |n: &Name| gone.contains(n) || old.contains(n) && !held.contains(n);
+            if let Err(e) = marks.forget_data(|_, r| nowhere(&r.name)) {
+                tracing::warn!(why = %e.why, "old first-verified records are not removed yet");
+            }
+        }
+        match marks.record_full() {
+            true => self.alerts.unrecorded(),
+            false => self.alerts.recorded_again(),
+        }
+    }
+
+    /// Whether there are so many records that they are looked at in each round.
+    pub(crate) fn records_fill(&self) -> bool {
+        let marks = self.validator.suspect_marks();
+        marks.is_some_and(|m| m.data_fill() >= AFTER_DAYS[1].1)
+    }
+
+    /// Nothing asks for the records of `keys` any more: what their loss tore is mended.
+    pub(crate) fn drop_records_of(&self, keys: &[Name]) {
+        if let Some(marks) = self.validator.suspect_marks()
+            && let Err(e) = marks.forget_data(|key, _| keys.contains(key))
+        {
+            tracing::warn!(why = %e.why, "a removed device's first-verified records stay");
+        }
     }
 }

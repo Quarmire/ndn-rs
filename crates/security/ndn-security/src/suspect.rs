@@ -73,6 +73,9 @@ pub trait SuspectStore: Send + Sync {
     fn put_record(&self, key: &Name, rec: &FirstVerified) -> Result<(), Refused>;
     /// Make every record put so far durable.
     fn sync_records(&self) -> Result<(), Refused>;
+    /// Remove these records, each with its signer's key name; may be buffered. One that comes
+    /// back after a crash does no harm.
+    fn remove_records(&self, gone: &[(Name, FirstVerified)]) -> Result<(), Refused>;
 }
 
 /// The bound of [`SuspectMarks::cut_candidates`].
@@ -235,6 +238,28 @@ impl Pool {
         self.bytes += size;
         Ok(())
     }
+
+    /// Take out the records of `key` that `gone` picks.
+    fn take(
+        &mut self,
+        key: &Name,
+        gone: impl Fn(&FirstVerified) -> bool,
+        out: &mut Vec<(Name, FirstVerified)>,
+    ) {
+        let Some(of) = self.records.get_mut(key) else {
+            return;
+        };
+        for (_, rec) in of.recs.extract_if(|_, rec| gone(rec)) {
+            let size = record_size(rec.name.encode_to_tlv().len());
+            of.bytes -= size;
+            self.bytes -= size;
+            self.total -= 1;
+            out.push((key.clone(), rec));
+        }
+        if of.recs.is_empty() {
+            self.records.remove(key);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -312,8 +337,8 @@ const INTEREST_WHY: &str = "signed this Interest";
 
 /// The suspect marks and the first-verified record beside a validator.
 ///
-/// Residual: records are never pruned, so the [`Self::RECORD_KEYS_MAX`]
-/// slots stay taken by keys since rotated or revoked.
+/// Nothing is dropped by itself: who knows which data still matters says so
+/// ([`Self::forget_data`]).
 pub struct SuspectMarks {
     store: Arc<dyn SuspectStore>,
     watched: Vec<Name>,
@@ -607,9 +632,64 @@ impl SuspectMarks {
             .collect()
     }
 
-    /// Whether a cap stopped a data record (logged once).
+    /// Whether a cap stopped a data record (logged once), and nothing was dropped since.
     pub fn record_full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
+    }
+
+    /// How much of the room for data records is used, in percent: of all of it, or of the key's
+    /// that has the most.
+    pub fn data_fill(&self) -> usize {
+        let state = self.lock();
+        let part = |used: usize, of: usize| used.saturating_mul(100) / of.max(1);
+        let pool = &state.data;
+        let keys = pool.records.values().flat_map(|r| {
+            [
+                part(r.recs.len(), self.caps.per_key),
+                part(r.bytes, self.caps.per_key_bytes),
+            ]
+        });
+        keys.chain([
+            part(pool.total, self.caps.total),
+            part(pool.bytes, self.caps.total_bytes),
+            part(pool.records.len(), self.caps.keys),
+        ])
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// The names of the data packets first verified here before `at_ms`.
+    pub fn data_before(&self, at_ms: u64) -> HashSet<Name> {
+        let state = self.lock();
+        let all = state.data.records.values().flat_map(|r| r.recs.values());
+        all.filter(|r| r.at_ms < at_ms)
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
+    /// Drop the data records that `gone` picks by the signer's key name and the record, but none
+    /// of a marked key. How many. A store failure drops them for this run only (`FixLocal` 3).
+    pub fn forget_data(
+        &self,
+        gone: impl Fn(&Name, &FirstVerified) -> bool,
+    ) -> Result<usize, Refused> {
+        // No record is between its insert and its append.
+        let _appends = self.appends.write().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::new();
+        {
+            let mut state = self.lock();
+            let keys: Vec<Name> = state.data.records.keys().cloned().collect();
+            for key in keys {
+                if state.mark_of(&key, None).is_none() {
+                    state.data.take(&key, |rec| gone(&key, rec), &mut out);
+                }
+            }
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.full.store(false, Ordering::Relaxed);
+        self.store.remove_records(&out).map(|()| out.len())
     }
 
     /// Whether a cap stopped an authority record of `key` (a key or
@@ -750,8 +830,9 @@ impl SuspectMarks {
                 record,
             } => (data, revoked, record),
         };
+        // No cut asks for what a key signed that is revoked already.
         let recordable = match signer.digest {
-            Some(d) if record && self.watches(signer.key) => Some(*d),
+            Some(d) if record && !revoked && self.watches(signer.key) => Some(*d),
             _ => None,
         };
         if !marked_any && recordable.is_none() {
@@ -1000,5 +1081,12 @@ impl SuspectStore for MemorySuspectStore {
 
     fn sync_records(&self) -> Result<(), Refused> {
         self.check(Some(&self.sync_failing))
+    }
+
+    fn remove_records(&self, gone: &[(Name, FirstVerified)]) -> Result<(), Refused> {
+        self.check(None)?;
+        let gone: HashSet<u64> = gone.iter().map(|(_, r)| r.seq).collect();
+        self.guard().records.retain(|(_, r)| !gone.contains(&r.seq));
+        Ok(())
     }
 }

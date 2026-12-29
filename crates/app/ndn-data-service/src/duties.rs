@@ -22,6 +22,8 @@ use crate::store::{self, record};
 
 /// How often everyone's trust context is fetched anew.
 const ROUND: Duration = Duration::from_millis(REFRESH);
+/// How often old records are looked for, unless there are many.
+const DAY: Duration = Duration::from_secs(24 * 3_600);
 /// How long the device that signed a list has to make it anew, before another one does.
 const OTHERS_AFTER: Duration = Duration::from_secs(600);
 /// How long one person's revocations wait for each other in one collection: after the first, and
@@ -126,10 +128,16 @@ impl Parts {
     /// Fetch everyone's context anew who is listed in some collection, and give a key to who
     /// lacks one; for ever.
     pub(crate) async fn rounds(me: Weak<Parts>) {
+        let mut looked: Option<Instant> = None;
         loop {
             {
                 let Some(me) = me.upgrade() else { return };
+                me.end_what_waits().await;
                 me.round().await;
+                if me.records_fill() || looked.is_none_or(|at| at.elapsed() >= DAY) {
+                    me.drop_old_records();
+                    looked = Some(Instant::now());
+                }
             }
             tokio::time::sleep(ROUND).await;
         }

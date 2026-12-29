@@ -777,6 +777,46 @@ async fn r2_the_authority_cap_is_separate_and_tells_when_full() {
     assert!(!again.record_full(), "nothing past a cap at load");
 }
 
+/// Data records go when the host says so, on the disk too, and then there is room again; the
+/// authority records stay, and a marked key's all do.
+#[tokio::test]
+async fn r4_data_records_go_when_told() {
+    let caps = Caps {
+        per_key: 2,
+        ..Caps::DEFAULT
+    };
+    let w = World::with(vec![n("/home/bob")], caps);
+    let a = w.dev.data(A, b"a");
+    let seen = async |d: &Data| {
+        assert!(matches!(
+            w.v.validate_durable(d).await,
+            ValidationResult::Valid(_)
+        ))
+    };
+    for d in [&a, &w.dev.data(B, b"b"), &w.dev.data(C, b"c")] {
+        seen(d).await;
+    }
+    let safe = w.safe(&w.dev.data(D, b"d")).await;
+    assert_eq!(w.v.record_verified(&safe), Ok(Recorded::New));
+    assert!(w.marks.record_full());
+    assert_eq!(w.marks.data_fill(), 100);
+    let gone = |key: &Name, r: &crate::FirstVerified| *key == w.dev.name && r.name == *a.name;
+    assert_eq!(w.marks.forget_data(gone), Ok(1));
+    assert!(!w.marks.record_full());
+    assert_eq!(w.marks.data_fill(), 50);
+    seen(&w.dev.data(C, b"c")).await;
+    let held = |marks: &SuspectMarks| marks.data_before(u64::MAX);
+    assert_eq!(held(&w.marks), [n(B), n(C)].into());
+    let again = MemorySuspectStore::with(w.store.stored());
+    let again = SuspectMarks::open(Arc::new(again), vec![n("/home/bob")], clock).unwrap();
+    assert_eq!(held(&again), [n(B), n(C)].into());
+    NOW.with(|c| c.set(2_000));
+    w.v.suspect(&w.dev.name, 2_000).unwrap();
+    assert_eq!(w.marks.forget_data(|_, _| true), Ok(0));
+    let all = w.marks.cut_candidates(&w.dev.name, RecordBound::default());
+    assert_eq!(all.unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn r3_what_record_verified_does_not_record() {
     let w = World::new();

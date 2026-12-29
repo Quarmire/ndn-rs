@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,7 +11,7 @@ use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Refused};
-use ndn_security::RevocationCut;
+use ndn_security::{FirstVerified, RecordBound, RevocationCut, suspect_codec};
 use ndn_sync::test_kit::Life;
 use tokio::sync::oneshot;
 
@@ -606,6 +607,166 @@ async fn sr15_the_lost_device_cannot_delay_its_removal() {
     assert_eq!(at(laptop, &p, "/good").await, good);
     let by = laptop.service.read(&p, &"/good".parse().unwrap()).await;
     assert_eq!(by.unwrap().unwrap().device, laptop.device());
+}
+
+/// The names of `key`'s versions noted by `d`.
+fn noted(d: &Dev, key: &Name) -> usize {
+    let me = d.service.parts();
+    let marks = me.validator.suspect_marks().unwrap();
+    let bound = RecordBound {
+        held_before_ms: Some(u64::MAX),
+    };
+    let all = marks.cut_candidates(key, bound).unwrap();
+    all.iter()
+        .filter(|c| c.full_name.to_string().contains("keyword=obj"))
+        .count()
+}
+
+/// sr16: the note of a version goes once another one, noted long ago, replaced it; one that a
+/// removal may ask for stays; and all of a device's go once it is removed.
+#[tokio::test(start_paused = true)]
+async fn sr16_what_no_removal_asks_for_is_noted_no_more() {
+    let mut f = four(Sharing::Public).await;
+    let p = f.p.clone();
+    let phone = f.phone.service.parts().me.key.clone();
+    {
+        let all = f.all();
+        for i in 0..4 {
+            f.writes(&f.phone, "/a", &format!("{i}"), &all).await;
+        }
+    }
+    hours_pass(100 * 24);
+    f.writes(&f.phone, "/a", "a thief's", &f.all()).await;
+    assert_eq!(noted(&f.laptop, &phone), 5);
+    let kept = f.laptop.kept.clone();
+    f.laptop.service.close().await.unwrap();
+    f.laptop = kept.open().await.unwrap();
+    // The first three lie beneath the fourth. The fourth lies beneath the thief's, of now.
+    until(60, async || noted(&f.laptop, &phone) == 2).await;
+    let mut gone = lost(&f.phone, clock());
+    gone.lost_at -= 3_600_000;
+    f.revokes(&[&gone], &[]);
+    let version = f.w.people["alice"].contexts.len();
+    f.told(&[&f.laptop]);
+    until(900, async || holds(&f.laptop, &f.w, version)).await;
+    let last = Some(("3".to_owned(), f.w.ns("alice"), 1));
+    assert_eq!(at(&f.laptop, &p, "/a").await, last);
+    until(60, async || noted(&f.laptop, &phone) == 0).await;
+}
+
+/// sr16: no more can be noted of a device that wrote without end: a person hears of it, until
+/// what is old enough went.
+#[tokio::test(start_paused = true)]
+async fn sr16_a_full_note_is_told() {
+    let f = four(Sharing::Public).await;
+    let phone = f.phone.service.parts().me.key.clone();
+    let kept = f.laptop.killed().await;
+    let digest = [7; 32];
+    let disk = kept.disk();
+    for seq in 0..70_000_u64 {
+        let rec = FirstVerified {
+            name: "/alice/32=obj/gone"
+                .parse::<Name>()
+                .unwrap()
+                .append_version(seq),
+            implicit_digest: digest,
+            signed_digest: digest,
+            key_digest: digest,
+            at_ms: clock(),
+            seq: seq + 10_000,
+        };
+        let mut wire = phone.encode_to_tlv().to_vec();
+        wire.extend(suspect_codec::encode_record(&rec));
+        let at = crate::store::record("seen").append(rec.seq.to_be_bytes());
+        disk.insert(at, wire.into());
+    }
+    disk.sync().unwrap();
+    let began = std::time::Instant::now();
+    let laptop = kept.open().await.unwrap();
+    println!("opened with 70,000 records in {:?}", began.elapsed());
+    until(1_300, async || alerts(&laptop) == [What::Unrecorded]).await;
+    hours_pass(25);
+    until(1_300, async || alerts(&laptop).is_empty()).await;
+    put(&f.phone, &f.p, "/a", "noted again").await.unwrap();
+    until(600, async || noted(&laptop, &phone) == 1).await;
+}
+
+/// sr17: the agent said that the revocation was signed, and it never comes: after a while all is
+/// as it was, with the service still running. When it does come, it is one made elsewhere.
+#[tokio::test(start_paused = true)]
+async fn sr17_a_revocation_that_never_comes_ends_by_itself() {
+    let mut f = four(Sharing::Public).await;
+    let p = f.p.clone();
+    f.writes(&f.phone, "/a", "phone's", &f.all()).await;
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    asks(&f.laptop, vec![gone.clone()], None).await.unwrap();
+    says(&f.laptop, Event::Revoked(true)).await;
+    let me = f.laptop.service.parts();
+    let marks = || me.validator.suspect_marks().unwrap().suspects();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(marks().len(), 1, "it may still come");
+    until(1_500, async || marks().is_empty()).await;
+    f.revokes(&[&gone], &[]);
+    let version = f.w.people["alice"].contexts.len();
+    f.told(&[&f.laptop]);
+    until(900, async || holds(&f.laptop, &f.w, version)).await;
+    let stands = Some(("phone's".to_owned(), f.w.ns("alice"), 1));
+    assert_eq!(at(&f.laptop, &p, "/a").await, stands);
+}
+
+/// sr18: what a member announces and never gives, and what can't be signed anew because the agent
+/// is locked, hold the removal up for so long and no longer: the others are waited for once, and
+/// for what they owe in the own collections alone; after ten tries it is taken as it is, and the
+/// person hears what is lost.
+#[tokio::test(start_paused = true)]
+async fn sr18_a_removal_that_cannot_be_mended_is_taken_in_the_end() {
+    let mut f = four(Sharing::Shared).await;
+    let p = f.p.clone();
+    f.writes(&f.phone, "/a", "phone's", &[&f.laptop]).await;
+    let q = f.bob.create("bobs", &[f.w.ns("alice")]).await.unwrap();
+    let (first, by) = (heads(&f.bob, &q).await, f.bob.device());
+    f.laptop.service.follow(&q, &first, &by).await.unwrap();
+    until(120, async || heads(&f.laptop, &q).await == first).await;
+    let never = f.bob.put(&q, "/never", &[], "x").await.unwrap();
+    let ready = f.laptop.service.parts().policy.policy_heads(&p).await;
+    let some = KeptOfKey {
+        key: f.phone.service.parts().me.key.clone(),
+        digest: f.phone.service.parts().me.public,
+        exact: vec![
+            ready.unwrap()[0]
+                .name()
+                .clone()
+                .append_implicit_digest([1; 32]),
+        ],
+    };
+    let bobs = f.bob.kept.clone();
+    f.bob.life.die_after(0);
+    let _ = f.bob.service.close().await;
+    drop(bobs);
+    let want = [never.name().clone()];
+    f.laptop.service.follow(&q, &want, &by).await.unwrap();
+    let owes = |d: &Dev, p: &PolicyId| d.service.parts().notices.status(p).owed > 0;
+    until(60, async || owes(&f.laptop, &q)).await;
+
+    let kept = f.laptop.kept.clone();
+    f.laptop.service.close().await.unwrap();
+    kept.agent().locked.store(true, Ordering::SeqCst);
+    f.laptop = kept.open().await.unwrap();
+    f.laptop.service.follow(&q, &want, &by).await.unwrap();
+    until(60, async || owes(&f.laptop, &q)).await;
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    f.revokes(&[&gone], &[some]);
+    let version = f.w.people["alice"].contexts.len();
+    let began = tokio::time::Instant::now();
+    f.told(&[&f.laptop]);
+    until(3 * 3_600, async || holds(&f.laptop, &f.w, version)).await;
+    let took = began.elapsed();
+    // The pauses after nine tries are half an hour, and one turn.
+    let minutes = took.as_secs() / 60;
+    assert!((30..40).contains(&minutes), "{took:?}");
+    assert_eq!(alerts(&f.laptop), [What::Lost { key: gone.key }]);
 }
 
 /// V6, V9: more keys than one run takes; and a key that wrote is not ended.

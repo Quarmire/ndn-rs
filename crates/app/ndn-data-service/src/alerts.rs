@@ -115,9 +115,29 @@ impl Alerts {
 
     /// [`disk_low`](Self::disk_low) is over.
     pub(crate) fn disk_has_room(&self) {
+        self.over(&What::DiskLow);
+    }
+
+    fn over(&self, what: &What) {
         let mut st = self.st.lock();
-        st.known.remove(&What::DiskLow);
-        st.told.retain(|a| a.what != What::DiskLow);
+        st.known.remove(what);
+        st.told.retain(|a| a.what != *what);
+    }
+
+    /// No more of what the person's devices write can be noted here.
+    pub(crate) fn unrecorded(&self) {
+        let why = "your devices wrote more in the last day than this device can note; if one of \
+                   them is lost now, what it wrote from here on is lost with it when you remove \
+                   it, for nobody can tell it from what a thief writes; end the program that \
+                   writes so much"
+            .to_owned();
+        let what = What::Unrecorded;
+        self.told(Alert { what, why });
+    }
+
+    /// [`unrecorded`](Self::unrecorded) is over.
+    pub(crate) fn recorded_again(&self) {
+        self.over(&What::Unrecorded);
     }
 
     /// `key` was revoked: how many things of its device are lost, or `None` when all that wasn't

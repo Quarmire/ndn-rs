@@ -326,6 +326,22 @@ async fn sr12_a_conflict_the_loss_did_not_make_stays() {
     assert_eq!(heads().await, both);
 }
 
+/// Whatever lies beneath one of them that counts is replaced, through whoever's versions; the one
+/// itself isn't, nor what is beneath one that doesn't count.
+#[tokio::test]
+async fn what_is_replaced_lies_beneath_one_that_counts() {
+    let w = by().await;
+    let v0 = w.writes(CAROL, &[]).await;
+    let v1 = w.writes(LOST, &[&v0]).await;
+    let v2 = w.writes(BOB, &[&v1]).await;
+    let v3 = w.writes(CAROL, &[&v2]).await;
+    assert_eq!(w.heads().await[0], *v3.name());
+    let beneath = |v: &VersionName| w.d.policy.replaced(&w.p, &[v.name().clone()].into());
+    assert_eq!(beneath(&v2), [v0.name().clone(), v1.name().clone()].into());
+    assert_eq!(beneath(&v1), [].into());
+    assert_eq!(beneath(&v0), [].into());
+}
+
 /// What stands of the object: each value, and whose it is shown to be.
 async fn shown(w: &By) -> Vec<(String, Name)> {
     let mut out = Vec::new();

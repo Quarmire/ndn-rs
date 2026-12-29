@@ -342,6 +342,37 @@ impl Policy {
         Ok(out)
     }
 
+    /// The held versions of `p` that lie beneath one of `over` which counts: they stand only
+    /// once that one doesn't.
+    pub fn replaced(&self, p: &PolicyId, over: &HashSet<Name>) -> HashSet<Name> {
+        let tops: Vec<(Name, Name)> = {
+            let st = self.st();
+            let members = st.members.get(p).into_iter().flatten();
+            let versions = members
+                .filter(|n| over.contains(*n))
+                .filter_map(|n| st.vers.get(n));
+            versions.map(|v| (v.v.name().clone(), v.v.pid())).collect()
+        };
+        let mut found: HashSet<Name> = HashSet::new();
+        for (top, oid) in tops {
+            // Not one lock for all of them: others judge meanwhile.
+            let st = self.st();
+            let set = st.heads.get(&(p.clone(), oid));
+            if !set.is_some_and(|set| set.counts(&top)) {
+                continue;
+            }
+            let mut next = vec![&top];
+            while let Some(v) = next.pop() {
+                for q in st.vers.get(v).into_iter().flat_map(|v| &v.parents) {
+                    if found.insert(q.clone()) {
+                        next.push(q);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// Something other than a version came that an object of `p` may read differently by: whoever
     /// asked is told that it changed.
     pub fn touched(&self, p: &PolicyId, oid: &Name) {
