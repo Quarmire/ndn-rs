@@ -1,8 +1,14 @@
 //! Which process is at the other end of a socket, and that it is that one still. The number alone
-//! doesn't say: once a process ended, another one may get it.
+//! doesn't say: once a process ended, another one may get it. Only Linux tells more
+//! ([`TELLS`]); elsewhere no process is ever the one asked for, and the program that keeps the
+//! collections lets in whom it knows itself ([`accept_app`](crate::Service::accept_app), as on
+//! Android the Binder says who calls).
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 use rustix::fd::OwnedFd;
+
+/// Whether this system tells that a process is still the one that connected.
+pub(crate) const TELLS: bool = cfg!(target_os = "linux");
 
 /// Whose the connections are that are counted together.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +22,7 @@ pub(crate) enum Whose {
 
 impl Whose {
     /// Of a process that sees the files as `its`, for a service that sees them as `own`.
+    #[cfg(target_os = "linux")]
     fn of(pid: Option<u32>, own: Option<String>, its: Option<String>) -> Whose {
         match its.is_some() && its == own {
             true => Whose::Process(pid),
@@ -27,8 +34,8 @@ impl Whose {
 /// The process that connected.
 pub(crate) struct Peer {
     pid: Option<u32>,
-    /// Where the system has such a thing: the process, whatever gets its number later.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// The process, whatever gets its number later.
+    #[cfg(target_os = "linux")]
     process: Option<OwnedFd>,
 }
 
@@ -37,13 +44,13 @@ impl Peer {
     pub(crate) fn new(pid: Option<u32>) -> Peer {
         Peer {
             pid,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(target_os = "linux")]
             process: pid.and_then(open),
         }
     }
 
     /// Whose connections it is counted with.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn whose(&self) -> Whose {
         // A sandbox has mounts of its own.
         let mounts = |of: &str| {
@@ -54,9 +61,9 @@ impl Peer {
         Whose::of(self.pid, mounts("self"), its)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn whose(&self) -> Whose {
-        Whose::Process(self.pid)
+        Whose::Sandbox(None)
     }
 
     /// For logs.
@@ -64,12 +71,13 @@ impl Peer {
         self.pid
     }
 
-    /// Whether it is the process `pid`, and lives.
+    /// Whether it is the process `pid`, and lives. Never where the system doesn't tell
+    /// ([`TELLS`]).
     pub(crate) fn is(&self, pid: u32) -> bool {
         self.pid == Some(pid) && self.lives()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn lives(&self) -> bool {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         let Some(process) = &self.process else {
@@ -80,20 +88,20 @@ impl Peer {
         poll(&mut ended, Some(&Timespec::default())).is_ok_and(|n| n == 0)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     fn lives(&self) -> bool {
-        true
+        TELLS
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn open(pid: u32) -> Option<OwnedFd> {
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
     let pid = Pid::from_raw(pid.try_into().ok()?)?;
     pidfd_open(pid, PidfdFlags::empty()).ok()
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

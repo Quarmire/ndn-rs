@@ -65,6 +65,16 @@ impl DataStore for Locked {
     }
 }
 
+/// The store itself: fjall in `store/`. On Android SQLite in one file: fjall locks its directory
+/// with std's `File::try_lock`, which always answers `Unsupported` there.
+fn on_disk(dir: &Path) -> std::io::Result<Arc<dyn DataStore>> {
+    #[cfg(not(target_os = "android"))]
+    let store = BackendStore::open_fjall(dir.join("store"))?;
+    #[cfg(target_os = "android")]
+    let store = BackendStore::open_sqlite(dir.join("store.sqlite"))?;
+    Ok(Arc::new(store))
+}
+
 /// Open the store in `dir`, made when it isn't there. `FixLocal` 192 if another program keeps it
 /// for [`LETS_GO_WITHIN`].
 pub(crate) async fn open(dir: &Path) -> Result<Arc<dyn DataStore>, Refused> {
@@ -80,12 +90,8 @@ pub(crate) async fn open(dir: &Path) -> Result<Arc<dyn DataStore>, Refused> {
         }
         tokio::time::sleep(LOOKED_EVERY).await;
     }
-    let inner = BackendStore::open_fjall(dir.join("store"))
-        .map_err(|e| failed("cannot open the store in", e))?;
-    Ok(Arc::new(Locked {
-        inner: Arc::new(inner),
-        _lock: lock,
-    }))
+    let inner = on_disk(dir).map_err(|e| failed("cannot open the store in", e))?;
+    Ok(Arc::new(Locked { inner, _lock: lock }))
 }
 
 /// Make what was written so far durable.

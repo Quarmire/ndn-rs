@@ -16,7 +16,8 @@ The key words MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
 
 ## 1. What it keeps
 
-One directory of the person's, mode `0700`: `lock` and `store/`. One `DataStore` for the objects
+One directory of the person's, mode `0700`: `lock` and `store/` (fjall; on Android, where its
+file lock always fails, SQLite in `store.sqlite`). One `DataStore` for the objects
 and every record, so that there is one order of syncs. The parts keep theirs under
 `/localhost/ndn-object`, `-policy`, `-notice`; the service under `/localhost/ndn-data`:
 
@@ -310,7 +311,9 @@ service (`Service::accept`).
 **Who.** The peer must be of the same user, else it is closed without a word. It greets within
 5 s, in at most 4 KiB, with a pass its agent gave it; `Agent::who` says which process that was,
 and it must be the peer's (`FixRequest` 198) and still live: the service holds the peer's process
-(a pidfd, on Linux and Android) from the moment it connects. At most 64 connections, of them at
+(a pidfd) from the moment it connects. Only Linux tells this, so on every other system no pass
+counts, and only `Service::accept_app` lets an app in: there the program that keeps the service
+knows who calls (on Android, by the Binder). At most 64 connections, of them at
 most 16 that haven't greeted yet, and of these at most 2 of one process; one more is closed. The
 processes that see other mounts than the service, a sandbox's, count as one, and so do those that
 can't be looked at. (So the service itself must not be given mounts of its own.)

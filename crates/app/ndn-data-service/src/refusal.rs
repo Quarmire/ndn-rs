@@ -290,10 +290,16 @@ pub(crate) fn not_in_it(v: &Name) -> Refused {
     of(NextStep::FixRequest, 196, why)
 }
 
-/// `FixRequest` 198: a pass of another program.
+/// `FixRequest` 198: a pass of another program, or on a system that doesn't tell whose it is.
 pub(crate) fn not_its_pass() -> Refused {
-    let why = "the agent gave this pass to another program; get one of your own from the agent, \
-               and use it from the program that asked for it";
+    let why = if crate::peer::TELLS {
+        "the agent gave this pass to another program; get one of your own from the agent, and \
+         use it from the program that asked for it"
+    } else {
+        "this system does not tell for sure which program connected, so a pass proves nothing \
+         here; ask through the program that keeps the collections, which lets in the apps it \
+         knows"
+    };
     of(NextStep::FixRequest, 198, why.into())
 }
 

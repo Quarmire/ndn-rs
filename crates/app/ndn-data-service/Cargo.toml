@@ -29,7 +29,6 @@ ndn-security  = { workspace = true }
 ndn-cert      = { workspace = true }
 ndn-app       = { workspace = true }
 ndn-packet    = { workspace = true, features = ["std"] }
-ndn-sync      = { workspace = true, features = ["store-fjall"] }
 bytes         = { workspace = true, features = ["std"] }
 fs4           = "1.1"
 futures       = { workspace = true }
@@ -41,7 +40,13 @@ tokio         = { workspace = true, features = ["sync", "macros", "time", "rt", 
 tokio-util    = { workspace = true }
 tracing       = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# The store on disk (`store.rs`): fjall, but its file lock always fails on Android.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ndn-sync = { workspace = true, features = ["store-fjall"] }
+[target.'cfg(target_os = "android")'.dependencies]
+ndn-sync = { workspace = true, features = ["store-sqlite"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["process", "event"] }
 
 [dev-dependencies]
