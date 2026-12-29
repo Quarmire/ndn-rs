@@ -336,7 +336,8 @@ join is mended by joining again.
   keys come from the code alone: someone who recorded the exchange and finds the code later
   learns the person, the collection and the role.
 - **Ri2** The secret of an open code lies in the store as plainly as the collection's data. A
-  store restored from before a use lets one more holder of the code in until it expires. A used
+  store restored from before a use lets one more holder of the code in until it expires, and one
+  restored from before a code was closed opens it again: close it again after restoring. A used
   code's secret lies there as long as its record, so that its holder can be told again. In memory
   the secret and the code's text are wiped when done with; the octets of a record on its way to
   the store are not.

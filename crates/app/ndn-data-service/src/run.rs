@@ -68,6 +68,9 @@ mod unix {
         /// ([`Config::grace`](crate::Config::grace)); then the service has ended. Bind the socket
         /// once the service is open: a pass is good for a short while only, and would run out
         /// while its program waits.
+        ///
+        /// `FixLocal` 194 when the store failed, as on a full disk: the service has ended, and
+        /// whoever has it started starts it again.
         pub async fn run(
             &self,
             apps: UnixListener,
@@ -86,7 +89,10 @@ mod unix {
             };
             let why = tokio::select! {
                 () = takes => Ended::Closed,
-                why = self.ended() => return Ok(why),
+                why = self.ended() => {
+                    self.parts().end(why).await?;
+                    return Ok(why);
+                }
                 () = stop.cancelled() => Ended::Closed,
                 () = self.parts().unused() => Ended::NoApps,
             };

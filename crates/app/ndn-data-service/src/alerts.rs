@@ -113,7 +113,15 @@ impl Alerts {
         self.told(Alert::new(what, why));
     }
 
-    /// [`disk_low`](Self::disk_low) is over.
+    /// The disk was full when the service began.
+    pub(crate) fn disk_full(&self) {
+        let why = "the disk is full: nothing more of your collections can be saved on this \
+                   device, neither what you write nor what comes from others; make room on the \
+                   disk";
+        self.told(Alert::new(What::DiskLow, why.into()));
+    }
+
+    /// [`disk_low`](Self::disk_low) or [`disk_full`](Self::disk_full) is over.
     pub(crate) fn disk_has_room(&self) {
         self.over(&What::DiskLow);
     }

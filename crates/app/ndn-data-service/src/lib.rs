@@ -8,6 +8,7 @@ mod answers;
 mod apps;
 mod budget;
 mod contexts;
+mod durable;
 mod duties;
 mod feed;
 mod host;

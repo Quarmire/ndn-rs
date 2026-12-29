@@ -901,6 +901,13 @@ impl Kept {
         self.open_as(&Arc::default()).await
     }
 
+    /// So many octets are free on its disk from now on; how many were before.
+    pub(crate) fn free(&self, octets: u64) -> u64 {
+        let now = used(&self.disk);
+        let before = self.space.swap(now + octets, Ordering::SeqCst);
+        before.saturating_sub(now)
+    }
+
     /// The same device with its disk as it is now, on a disk of its own.
     pub(crate) fn backup(&self) -> Arc<Disk> {
         let copy = Arc::<Disk>::default();

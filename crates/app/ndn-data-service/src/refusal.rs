@@ -63,6 +63,19 @@ pub(crate) fn store_failed(what: impl Display, e: impl Display) -> Refused {
     of(NextStep::FixLocal, 194, why)
 }
 
+/// `FixLocal` 194: something couldn't be written to the disk, and the service ends for it.
+pub(crate) fn not_on_disk(full: bool) -> Refused {
+    let why = if full {
+        "the disk is full, and what was to be saved now is not saved; make room on the disk, \
+         then save again: ndn-data starts again by itself"
+    } else {
+        "the disk could not be written to, and what was to be saved now is not saved; save it \
+         again: ndn-data starts again by itself. If that stays so, check that the disk is not \
+         full or read-only and that the directory of your collections belongs to you"
+    };
+    of(NextStep::FixLocal, 194, why.into())
+}
+
 /// `FixLocal` 195: the agent gives something the collections can't be kept with.
 pub(crate) fn agent_unfit(why: impl Display) -> Refused {
     let what = "restart the agent; if that does not help, pair this device again";

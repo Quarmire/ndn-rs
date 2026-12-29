@@ -592,7 +592,8 @@ impl Parts {
         let mut durable = self.syncs.durable.lock().await;
         if *durable < mine {
             let all = self.syncs.asked.load(Ordering::SeqCst);
-            self.objects.store().barrier().await?;
+            let done = self.objects.store().barrier().await;
+            done.map_err(|e| self.as_told(e))?;
             *durable = all;
         }
         Ok(())

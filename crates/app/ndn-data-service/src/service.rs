@@ -37,6 +37,7 @@ use crate::alerts::Alerts;
 use crate::apps::{Apps, Caller};
 use crate::budget::Budgets;
 use crate::contexts::Persons;
+use crate::durable;
 use crate::duties::Splits;
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
@@ -191,6 +192,8 @@ pub(crate) struct Parts {
     guards: Mutex<Vec<ServeGuard>>,
     ended: watch::Sender<Option<Ended>>,
     closing: tokio::sync::Mutex<()>,
+    /// Cancelled once a sync of the store failed.
+    pub(crate) store_failed: CancellationToken,
     stop: CancellationToken,
     pub(crate) tasks: TaskTracker,
 }
@@ -297,10 +300,25 @@ impl Service {
         Self::over(ds, agent, of).await
     }
 
-    /// [`open`](Self::open) over a store that is open. Each step comes before the next because
-    /// the next would judge wrongly without it.
+    /// [`open`](Self::open) over a store that is open.
     pub(crate) async fn over(
         ds: Arc<dyn DataStore>,
+        agent: Arc<dyn Agent>,
+        of: Surroundings,
+    ) -> Result<Service, Refused> {
+        let (ds, failed) = durable::watched(ds);
+        let full = of.disk.is_full();
+        let opened = Self::over_watched(ds, failed.clone(), agent, of).await;
+        opened.map_err(|e| match failed.is_cancelled() {
+            true => refusal::not_on_disk(full),
+            false => e,
+        })
+    }
+
+    /// Each step comes before the next because the next would judge wrongly without it.
+    async fn over_watched(
+        ds: Arc<dyn DataStore>,
+        store_failed: CancellationToken,
         agent: Arc<dyn Agent>,
         of: Surroundings,
     ) -> Result<Service, Refused> {
@@ -461,6 +479,7 @@ impl Service {
             guards: Mutex::default(),
             ended: watch::Sender::new(None),
             closing: tokio::sync::Mutex::default(),
+            store_failed,
             stop,
             tasks: TaskTracker::new(),
         });
@@ -670,6 +689,8 @@ impl Service {
     }
 
     /// End in order: whatever was answered is on the disk. A second call waits for the first.
+    /// `FixLocal` 194 when the service ended, or ends now, because its store failed: then open
+    /// it again, which reads what is on the disk.
     pub async fn close(&self) -> Result<(), Refused> {
         self.parts.end(Ended::Closed).await
     }
@@ -763,8 +784,9 @@ impl Parts {
         self.run(Self::rounds(me.clone()));
         self.run(Self::attend(me.clone()));
         self.run(Self::keep_index(me.clone(), self.feed.changes()));
-        // Not among the others: it ends them.
+        // Not among the others: they end them.
         tokio::spawn(Self::watch_agent(me, events, self.stop.clone()));
+        tokio::spawn(Arc::clone(self).watch_store());
         Ok(())
     }
 
@@ -1293,7 +1315,7 @@ impl Parts {
     pub(crate) async fn end(&self, why: Ended) -> Result<(), Refused> {
         let _one = self.closing.lock().await;
         if self.ended.borrow().is_some() {
-            return Ok(());
+            return self.store_failure().map_or(Ok(()), Err);
         }
         self.stop.cancel();
         self.guards.lock().clear();
@@ -1312,9 +1334,10 @@ impl Parts {
         };
         let done = tokio::time::timeout(CLOSE_WITHIN, in_order).await;
         self.ended.send_replace(Some(why));
-        done.unwrap_or_else(|_| {
+        let done = done.unwrap_or_else(|_| {
             tracing::warn!("ending took too long; whatever was answered is on the disk");
             Ok(())
-        })
+        });
+        self.store_failure().map_or(done, Err)
     }
 }

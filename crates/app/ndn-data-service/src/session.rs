@@ -464,7 +464,7 @@ impl Session {
             _ => Ok(()),
         };
         let answer = match still.and(came) {
-            Err(e) => Err(e),
+            Err(e) => Err(self.parts.as_told(e)),
             Ok(Came::Answer(answer)) => Ok(answer),
             Ok(Came::Signer(signer)) => {
                 let until = self.asker.core.stands(&signer);

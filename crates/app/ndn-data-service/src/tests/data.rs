@@ -70,7 +70,8 @@ impl Host {
     }
 
     async fn runs(&self) -> Arc<Dev> {
-        if let Some(dev) = self.dev.lock().clone() {
+        let runs = self.dev.lock().clone();
+        if let Some(dev) = runs.filter(|d| d.service.ended().now_or_never().is_none()) {
             return dev;
         }
         let dev = Arc::new(self.kept.open().await.unwrap());
@@ -1754,6 +1755,67 @@ async fn without_a_connection_for_live_data_the_rest_goes_on() {
     assert_eq!(e, no);
     put(&c, "/a", "one").await;
     assert_eq!(read(&c, "/a").await, Some("one".into()));
+}
+
+/// The disk is full, once: what an app saves then is refused, and why. The service has ended, and
+/// another one goes on from what is on the disk; the app saves again, and that is all it does.
+#[tokio::test(start_paused = true)]
+async fn a_full_disk_costs_one_save_and_no_more() {
+    let w = World::new().await;
+    let host = Host::new(w.device("alice", "admin/laptop", EVERYBODY).await);
+    let data = program(&host).await;
+    let c = data.create(Sharing::Private).await.unwrap();
+    put(&c, "/a", "one").await;
+    let first = host.dev();
+    let space = first.kept.free(10 << 20);
+    first.life.fail_sync(true);
+    let save = async |text: &str| {
+        let path = "/a".parse().unwrap();
+        c.put(&path, Bytes::copy_from_slice(text.as_bytes())).await
+    };
+    let e = save("two").await.unwrap_err();
+    assert_eq!(e.reason, Reason::new(NextStep::FixLocal, 194), "{}", e.why);
+    assert!(e.why.contains("make room on the disk"), "{}", e.why);
+    until(30, async || first.service.ended().now_or_never().is_some()).await;
+    let ended = first.service.close().await.unwrap_err();
+    assert_eq!(ended, e);
+
+    // While it is full what is there can still be read, and the person hears of it.
+    assert_eq!(read(&c, "/a").await, Some("one".into()));
+    let second = host.dev();
+    let low = || {
+        let (told, _) = second.service.alerts();
+        told.iter().any(|a| a.what == What::DiskLow)
+    };
+    until(10, async || low()).await;
+    first.kept.free(space);
+    until(120, async || !low()).await;
+    save("three").await.unwrap();
+    assert_eq!(read(&c, "/a").await, Some("three".into()));
+    assert!(second.service.ended().now_or_never().is_none());
+}
+
+/// The program that runs the service ends with the reason, and doesn't begin while the disk
+/// can't be written to.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_fails_ends_the_program() {
+    let w = World::new().await;
+    let dev = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let kept = dev.kept.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(dir.path().join("s")).unwrap();
+    let p = dev.service.create([1; 16], Sharing::Private).await.unwrap();
+    dev.life.fail_sync(true);
+    let (path, value) = ("/a".parse().unwrap(), Bytes::from("x"));
+    let saves = dev.service.put(&p, &path, &value, &[1; 16], false);
+    let runs = dev.service.run(listener, CancellationToken::new());
+    let (saved, ended) = tokio::join!(saves, runs);
+    let why = Reason::new(NextStep::FixLocal, 194);
+    assert_eq!(saved.unwrap_err().reason, why);
+    assert_eq!(ended.unwrap_err().reason, why);
+    let life = Arc::<ndn_sync::test_kit::Life>::default();
+    life.fail_sync(true);
+    assert_eq!(kept.open_as(&life).await.err().unwrap().reason, why);
 }
 
 /// T3: on a battery the service ends some time after the last program left, unless it is to

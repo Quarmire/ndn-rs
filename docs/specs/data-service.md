@@ -102,8 +102,17 @@ in words, each thing once in a run:
 | `Restored` | an own version at or above the next number (`RolledBack`), or two of one number of this device | this device was put back from a backup |
 | `Copied` | two of one number of another device of the person's | somebody signs as that device, or it was put back; remove it |
 | `Odd` | the same of anybody else's, a broken chain, a policy resting on a removed device | tell its owner |
-| `DiskLow` | the disk has less free than it should (§7a) | make room; told no more once there is |
+| `DiskLow` | the disk has less free than it should (§7a), or was as good as full (under 64 MiB) when the service began | make room; told no more once there is |
 | `Unrecorded` | no more of what the person's devices write can be noted (§7c) | end what writes so much; told no more once there is room |
+
+**After a device was put back from a backup** it gets back what the person did since from any device
+it had heard in the collection before and that is on: one of theirs, or of anybody in it. If there
+is none, it doesn't, and nothing tells: whoever was let go since the backup is in again. That is so
+when this is the owner's only device and the only one who knows is the one let go, whose device
+never wrote there, is off, or keeps it to itself. So after restoring a device the person SHOULD
+look at who is in each collection they own, let those go again whom they had let go, and close
+again the codes that are open (join.md Ri2). Who is let go again is out for everybody. What they
+wrote in between counts until then, as with any removal.
 
 ## 6. Following
 
@@ -542,6 +551,12 @@ TLV ‖ `ndn-data/index/1`)[..16].
 - **T5** `close`: nothing new is taken, the joins and the channels are closed, what runs is let
   finish, writes too, then the notices, the objects, the store. After 20 s it ends anyway: whatever
   was answered is on the disk.
+- **T6** When a sync of the store fails, whoever asked for it, as on a full disk, the service ends
+  in order: from then on nobody can tell what is on the disk and what only in memory. What waits
+  for it is refused (`FixLocal` 194: make room, then save again), and so are `Service::run` and
+  `close`; nothing was answered with yes that isn't durable. Whoever runs the service starts it
+  again, with a pause that grows, and the new one reads what is on the disk. The library connects
+  to it by itself.
 
 ## 9. Reasons
 
@@ -577,7 +592,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `FixRequest` 206 | no such code for this collection |
 | `FixRequest` 207 | the program closed its session, and its streams end |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
-| `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
+| `FixLocal` 194 | the store can't be opened or read: where, and what to look at. Or it can't be synced (T6): make room on the disk, then save again |
 | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store; make room |
 | `FixLocal` 197 | the program was given no connection for live data; it saves and reads |
 | `FixLocal` 198 | the system gives no random octets |

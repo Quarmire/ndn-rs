@@ -30,6 +30,9 @@ const LOOK: Duration = Duration::from_secs(60);
 /// After how many objects something else has its turn.
 const BREATH: usize = 64;
 
+/// With less free than this the disk is as good as full: the store needs room for its own files.
+const FULL: u64 = 64 << 20;
+
 /// The disk that holds the store.
 pub(crate) struct Disk {
     /// How many octets are free, and how many there are.
@@ -39,6 +42,10 @@ pub(crate) struct Disk {
 }
 
 impl Disk {
+    pub(crate) fn is_full(&self) -> bool {
+        (self.measure)().is_ok_and(|(free, _)| free < FULL)
+    }
+
     /// Whether `more` octets leave enough free; else how many are free.
     pub(crate) fn room(&self, more: u64) -> Result<(), Option<u64>> {
         let (free, all) = (self.measure)().map_err(|e| {
@@ -99,6 +106,12 @@ impl Parts {
         let mut values = Values::default();
         let mut fetches: FuturesUnordered<BoxFuture<'static, Fetched>> = FuturesUnordered::new();
         let mut ticks = changes.ticks();
+        if let Some(me) = me.upgrade()
+            && me.disk.is_full()
+        {
+            values.low = true;
+            me.alerts.disk_full();
+        }
         loop {
             let due = {
                 let Some(me) = me.upgrade() else { return };

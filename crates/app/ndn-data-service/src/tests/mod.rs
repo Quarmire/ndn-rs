@@ -317,6 +317,87 @@ async fn so7_a_restored_device_says_so_once() {
     assert!(told[0].why.contains("backup"), "{told:?}");
 }
 
+/// `d` saves something in `p`, and `to` has it: from then on `to` knows `d`.
+async fn greets(d: &Dev, p: &PolicyId, to: &Dev) {
+    let path = d.device();
+    let hi = bytes::Bytes::from("hi");
+    let put = async || d.service.put(p, &path, &hi, &[9; 16], false).await;
+    until(60, async || put().await.is_ok()).await;
+    let there = async || {
+        let kept = to.service.read(p, &path).await;
+        kept.is_ok_and(|k| k.is_some())
+    };
+    until(120, there).await;
+}
+
+/// An owner's only device is put back to before they let the only other member go. That person's
+/// device was never heard here, so nothing tells of it, and they are in again; let go once more
+/// they are out, for everybody.
+#[tokio::test(start_paused = true)]
+async fn so7_who_was_let_go_after_the_backup_is_let_go_again() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", &["alice", "bob"]).await;
+    let bob = w.device("bob", "member/phone", &["alice", "bob"]).await;
+    let who = w.ns("bob");
+    let shared = laptop.service.create([1; 16], crate::Sharing::Shared);
+    let p = shared.await.unwrap();
+    let code = laptop.service.invite(&p, ndn_join::Offer::default()).await;
+    bob.service.join(&code.unwrap().text).await.unwrap();
+    let backup = laptop.kept.backup();
+    let is_in = async |d: &Dev| {
+        let members = d.service.parts().policy.members(&p).await.unwrap();
+        members.writers.contains(&who)
+    };
+    laptop.service.let_go(&p, &who, None, None).await.unwrap();
+    until(120, async || !is_in(&bob).await).await;
+    let kept = laptop.kept.with_disk(backup);
+    laptop.service.close().await.unwrap();
+    drop(laptop);
+    let restored = kept.open().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    let gone = restored.service.let_go(&p, &who, None, None).await;
+    gone.unwrap();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    for d in [&restored, &bob] {
+        assert!(!is_in(d).await);
+    }
+    let put = restored.put(&p, "/after", &[], "hers").await;
+    put.unwrap();
+}
+
+/// The same with somebody else still in it whose device was heard here: that one gives the
+/// removal back.
+#[tokio::test(start_paused = true)]
+async fn so7_whoever_is_left_tells_a_restored_owner() {
+    const ALL: &[&str] = &["alice", "bob", "carol"];
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", ALL).await;
+    let who = w.ns("bob");
+    let shared = laptop.service.create([1; 16], crate::Sharing::Shared);
+    let p = shared.await.unwrap();
+    let mut joined = Vec::new();
+    for person in ["bob", "carol"] {
+        let phone = w.device(person, "member/phone", ALL).await;
+        let code = laptop.service.invite(&p, ndn_join::Offer::default()).await;
+        phone.service.join(&code.unwrap().text).await.unwrap();
+        greets(&phone, &p, &laptop).await;
+        joined.push(phone);
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let backup = laptop.kept.backup();
+    let is_in = async |d: &Dev| {
+        let members = d.service.parts().policy.members(&p).await.unwrap();
+        members.writers.contains(&who)
+    };
+    laptop.service.let_go(&p, &who, None, None).await.unwrap();
+    until(120, async || !is_in(&joined[1]).await).await;
+    let kept = laptop.kept.with_disk(backup);
+    laptop.service.close().await.unwrap();
+    drop(laptop);
+    let restored = kept.open().await.unwrap();
+    until(900, async || !is_in(&restored).await).await;
+}
+
 /// The keys the agent calls suspected are the service's own marks, from the beginning and
 /// whenever they change.
 #[tokio::test(start_paused = true)]
