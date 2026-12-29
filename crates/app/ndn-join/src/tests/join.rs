@@ -965,16 +965,35 @@ async fn jj11_no_link_goes_by_a_join_that_rests() {
     let of = || phone.joins.surface().collections().len();
     let (grants, revoked) = told();
     assert_eq!(of(), 1);
+    let shares = || phone.joins.surface().shared_with(&p.owner).len();
+    assert_eq!(shares(), 1);
+    // Also while the index still names it.
+    phone.joins.index_says([p.clone()].into());
     for _ in 0..2 {
         phone.joins.rests([p.clone()].into()).await;
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(told(), (grants, revoked + 1));
-        assert_eq!((of(), records(&phone)), (0, 1));
+        assert_eq!((of(), records(&phone), shares()), (0, 1, 0));
     }
     phone.joins.rests([].into()).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(told(), (grants + 1, revoked + 1));
     assert_eq!(of(), 1);
+}
+
+/// By the index alone there are paths to a collection, and its owner's devices get no link.
+#[tokio::test(start_paused = true)]
+async fn wy_the_index_alone_lets_nobody_in() {
+    let w = World::new().await;
+    let (_laptop, p) = w.alice().await;
+    let phone = w.device("bob", "phone").await;
+    phone.joins.index_says([p.clone()].into());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let s = phone.joins.surface();
+    let joined = s.routes().joined;
+    assert_eq!(joined.len(), 1);
+    assert!(joined[0].owned.contains(&p.owner));
+    assert!(s.shared_with(&p.owner).is_empty());
 }
 
 /// ji11 from the other side: this device joins, and somebody under the inviter's name asks it

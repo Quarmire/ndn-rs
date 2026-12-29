@@ -38,6 +38,7 @@ pub(crate) fn collection_of(p: &PolicyId) -> Collection {
         writers: BTreeSet::new(),
         removed: BTreeSet::new(),
         readers: BTreeSet::new(),
+        doubted: BTreeSet::new(),
         write: false,
         inviter: None,
     }

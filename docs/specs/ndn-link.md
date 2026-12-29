@@ -901,7 +901,7 @@ A device whose collections are policies ([join.md](join.md)) gives its links wha
    - **Ends.** A link whose persons share nothing any more carries nothing from that packet on. If a mark tells by which version its person was let go it is narrowed to that at once (§8.8), else closed after `SHARE_GRACE` = 10 s: whoever tells this device may just have started anew.
    - **A mark of a collection is for each device of its person,** each as often as one alone (`DepartureOptions::attempts`). Letting them in again takes it away.
    - **Nobody is cut off for a restart.** While the table is told nothing it keeps who shares what, as it keeps the grants; a collection's names cross no link meanwhile.
-   - **At most `PERSON_LINKS_MAX` = 8 links** that a grant admitted for one person: a newcomer takes the place of the one idle for longest, which is closed with **0x16**.
+   - **At most `PERSON_LINKS_MAX` = 8 links** that a grant admitted for one person: a newcomer takes the place of the one idle for longest, which is closed with **0x16**, if that one has been idle for `PERSON_LINK_IDLE` = 60 s; else the newcomer is refused with it. Nine devices would else push each other out in a circle.
    - **Residual.** A device its person removed keeps this until the news of it is here, or its certificate has lapsed. No age is demanded of the context: two people who share without a network would stop.
 
 Tests: ndn-ext `crates/faces/ndn-link/tests/collections` (jl1–jl12), real QUIC links between devices that each run policies, lists, notices and joins.
@@ -910,10 +910,11 @@ Tests: ndn-ext `crates/faces/ndn-link/tests/collections` (jl1–jl12), real QUIC
 
 After a recovery the devices of a person hold two versions of their trust context. The recovered device holds the new one, in which every other device's certificate is of a revoked authority. The others hold the old one, in which the recovered device's certificate is of an authority nobody knows. If each only refused the other, the new version would reach none of them. So each admits the other for that trust context alone.
 
-- **Who.** The leaf of the peer's hello is a device certificate of a namespace `ns` held here (step 6 of §7.1), valid now, and `ns`'s held context doesn't revoke it. It then fails because an issuer is revoked (step 9), or because it doesn't validate or its chain isn't complete (step 10). Whoever dialed counts for nothing. Where the link has a peer entry, the peer MUST be what the entry expects: its key and its device, if the entry has them.
+- **Who.** The leaf of the peer's hello is a device certificate of a namespace `ns` held here (step 6 of §7.1), valid now. It then fails because an issuer is revoked (step 9), or because it doesn't validate or its chain isn't complete (step 10). Whoever dialed counts for nothing. Where the link has a peer entry, the peer MUST be what the entry expects: its key and its device, if the entry has them.
 - **Without a certificate.** A device that holds the new version shows none until it is paired again, since the one it has is of a revoked authority. It gets such a link only from a side that has a peer entry with **its key** and a device name under `ns`. A side that dialed the peer has one where the trust context advertises the relay, or its memory of links holds the peer.
 - **The joiner of an open code.** A first contact's hello (§13.3A) shows no certificate either, and the inviter may know the joiner's key: the two were linked before, and the joiner left. While an offer is open, a link the peer dialed therefore carries what an introduction link carries (§8.6) besides. If no slot for news is free then, it is an introduction link (§8.6), in a slot of those.
-- **Never** a peer that a side knows as revoked itself, by the certificate shown or by its key; nor over the dial of a code (§13.3), or a direct path (§14).
+- **A peer revoked itself**, by the certificate shown or by its key, gets such a link only if its hello also shows an issuer that `ns`'s held context revokes. A recovery can revoke the devices' keys together with the old authority, and those devices need the news of it. One removed for itself, whose authority stands, is refused as before (§7.1). Whether that issuer made the certificate isn't checked: what crosses is public, and a stranger with a key nobody revoked gets it too.
+- **Never** over the dial of a code (§13.3), or a direct path (§14).
 - **It admits nobody.** Whoever has the old authority's key can certify any key in any device's name. So the peer has no identity on this link, and it gets no certificate over it, neither a new one nor a renewed one. A device comes back by being paired again with a code, over an enrollment link (§8.1), with an empty hello.
 
 | | |
@@ -922,7 +923,7 @@ After a recovery the devices of a person hold two versions of their trust contex
 | not taken from the peer | an answer under `/<ns>/32=trust-context/32=metadata`. This side's own Interest for it is therefore Nacked at once, here (NoRoute), so a node that looks for a newer version goes on by name without waiting |
 | route | `ns`, at the cost of a joined route, behind every other route of the namespace. What isn't in the scope is Nacked at once |
 | receive rate limit | `ENROLLMENT_ANSWERS`; of Interests `NEWS_INTERESTS` |
-| slots | their own: `NEWS_LINKS_MAX` = 8 at once that others dialed, `NEWS_LINKS_PER_SOURCE` = 1 from one IPv4 address or one IPv6 network (/64); over that, refused **0x16**. One this side dialed takes none |
+| slots | their own: `NEWS_LINKS_MAX` = 8 at once that others dialed, `NEWS_LINKS_PER_SOURCE` = 1 from one IPv4 address or one IPv6 network (/64). When none is free, the newcomer takes the place of the link up longest (of those from its own address, if that has all it may), which is closed with **0x16**, if that one has been up for `NEWS_LINK_STAYS` = 15 s; else the newcomer is refused **0x16**. So strangers can't keep a person's own device out for long. One this side dialed takes none |
 | ends | after `NEWS_LIFE` = 600 s, and when idle for `ENROLLMENT_IDLE`, with **0x02** |
 | verdict told | a full verdict |
 
@@ -1120,6 +1121,7 @@ A listener bounds the inbound connections that have not been admitted yet. A sou
 | cooldown | 60 s |
 
 - An attempt over a limit, or from a source in cooldown, is refused before its handshake (§6.2).
+- **While the device takes first contacts** (an offer is open or a code listed, §8.6), a source in cooldown still gets one handshake a second, four at once (`opened_every`, `opened_burst`), under the limits in flight. The joiner of a code can be behind the same address as devices that were refused, or be one of them: a device cut off by a recovery dials until it is refused outright, and is just the one to be paired again. What it gets after the handshake is what any stranger gets.
 - When at least half the total (32) are in flight, the listener first sends a QUIC Retry to any source whose address is not yet validated.
 - A refusal counts against the source when its handshake fails, when admission refuses it with a close code, or when its hello or verdict exchange fails (§6.3). Refusals older than the refusal window are forgotten: the count starts again at the first refusal after the window of the previous first refusal ends. It also resets when it reaches the threshold and the cooldown starts ([Decision 9](#20-decisions)).
 
@@ -1967,6 +1969,7 @@ impl Links {
 | `ENROLLMENT_ANSWERS` | burst 512, 128 per s | §8.2 |
 | `NEWS_INTERESTS` | burst 288, 4 per s | §8.11 |
 | `NEWS_LINKS_MAX`, `NEWS_LINKS_PER_SOURCE` | 8, 1 | §8.11 |
+| `NEWS_LINK_STAYS` | 15 s | §8.11 |
 | `NEWS_LIFE` | 600 s | §8.11 |
 | scope fragment memory | 32 packets per direction | §8.3 |
 | `DATAGRAM_FLOOR` | 1100 bytes | §9 |

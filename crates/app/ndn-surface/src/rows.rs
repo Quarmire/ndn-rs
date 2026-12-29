@@ -192,6 +192,14 @@ impl Collection {
         c.chain(&self.removed).chain(&self.readers)
     }
 
+    /// Whether `person` is in it now, as its owner, a writer or a reader.
+    pub fn is_in(&self, person: &Name) -> bool {
+        let named = *person == self.owner
+            || self.writers.contains(person)
+            || (self.readers.contains(person) && !self.doubted.contains(person));
+        named && !self.removed.contains(person)
+    }
+
     /// The owner's name, and those under it that a device that joined answers for too.
     pub fn owned(&self) -> Vec<Name> {
         let of = [&self.owner, &self.list, &self.keys];

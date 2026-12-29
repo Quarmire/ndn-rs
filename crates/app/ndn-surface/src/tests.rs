@@ -32,6 +32,7 @@ fn collection(id: &str) -> Collection {
         writers: set(&["/alice", "/bob"]),
         removed: set(&["/dave"]),
         readers: set(&["/carol"]),
+        doubted: BTreeSet::new(),
         write: true,
         inviter: Some((n("/alice/member/tablet"), [4; 32])),
     }
@@ -471,6 +472,7 @@ fn wy4_a_person_shares_what_one_of_the_two_owns() {
         writers: set(&["/erin", "/bob"]),
         removed: set(removed),
         readers: set(readers),
+        doubted: BTreeSet::new(),
         write: false,
         inviter: None,
     };
@@ -486,6 +488,16 @@ fn wy4_a_person_shares_what_one_of_the_two_owns() {
             .unwrap();
         assert_eq!(of(&t, "/erin"), []);
     }
+
+    // Of whom only one of two lists says that she reads, and who writes besides.
+    let doubted = Collection {
+        doubted: set(&["/carol", "/bob"]),
+        ..collection("photos")
+    };
+    t.tell(&[LinkChange::Collection(doubted.clone())]).unwrap();
+    assert_eq!(t.table.collection(&folder("photos")), Some(doubted));
+    assert_eq!(of(&t, "/carol"), []);
+    assert_eq!(of(&t, "/bob").len(), 1);
 
     // Nobody is cut off while the table is told anew; then only what is told counts.
     t.table.end();

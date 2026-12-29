@@ -39,6 +39,9 @@ pub struct Collection {
     pub removed: BTreeSet<Name>,
     /// Whom the list names, if it opens here.
     pub readers: BTreeSet<Name>,
+    /// Those of them whom only one of two lists names: they share nothing by it until one list
+    /// says so ([`Self::is_in`]).
+    pub doubted: BTreeSet<Name>,
     /// Whether this device's person writes.
     pub write: bool,
     /// The device that let this one in, and its key's digest.
@@ -66,18 +69,14 @@ pub fn shares<'a>(
 ) -> Shares {
     let mut out: BTreeMap<Name, Vec<Shared>> = BTreeMap::new();
     for c in of {
-        let is_in = |x: &Name| {
-            let named = *x == c.owner || c.writers.contains(x) || c.readers.contains(x);
-            named && !c.removed.contains(x)
-        };
-        if !is_in(me) {
+        if !c.is_in(me) {
             continue;
         }
         let others: BTreeSet<&Name> = match *me == c.owner {
             true => c.writers.iter().chain(&c.readers).collect(),
             false => [&c.owner].into(),
         };
-        for x in others.into_iter().filter(|x| *x != me && is_in(x)) {
+        for x in others.into_iter().filter(|x| *x != me && c.is_in(x)) {
             out.entry(x.clone()).or_default().push(Shared {
                 folder: c.folder.clone(),
                 writes: *x == c.owner || c.writers.contains(x),

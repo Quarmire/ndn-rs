@@ -89,7 +89,7 @@ impl Telling {
                 out.push(LinkChange::Collection((**c).clone()));
             }
             // Nobody can ask before they are let in.
-            let shared = c.persons().any(|x| *x != inner.person);
+            let shared = c.persons().any(|x| *x != inner.person && c.is_in(x));
             if shared || self.grants.keys().any(|(_, f)| f == folder) {
                 let marks = self.marks(&inner, folder, p, changed);
                 if !marks.is_empty() {
@@ -97,7 +97,7 @@ impl Telling {
                     out.push(LinkChange::Known { folder, marks });
                 }
             } else {
-                // The table drops them too, and what changes until somebody is let in isn't looked at.
+                // What changes until somebody is let in isn't looked at.
                 self.known.remove(folder);
             }
         }

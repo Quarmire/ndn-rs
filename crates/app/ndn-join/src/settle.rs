@@ -128,7 +128,11 @@ impl Inner {
                 .collect()
         };
         let mut all: BTreeSet<PolicyId> = codes.keys().chain(joined.keys()).cloned().collect();
-        all.extend(self.elsewhere.lock().iter().cloned());
+        let elsewhere: BTreeSet<PolicyId> = {
+            let (all, resting) = (self.elsewhere.lock(), self.resting.lock());
+            all.difference(&resting).cloned().collect()
+        };
+        all.extend(elsewhere.iter().cloned());
         all.extend((self.parts.policy.policies().into_iter()).filter(|p| p.owner == self.person));
         let before = self.views.load_full();
         let mut views = Views::new();
@@ -149,15 +153,10 @@ impl Inner {
             let view = view.or_else(|| {
                 (rec.is_some() || !used.is_empty()).then(|| Arc::new(self.recorded(&p, &used, rec)))
             });
-            // Of one joined on another device the index says that its owner and this person are.
+            // One joined on another device has its paths, so that its rules come over the links
+            // that are there. By the index alone nobody gets one: this person isn't in it yet.
             let view = view.or_else(|| {
-                self.elsewhere.lock().contains(&p).then(|| {
-                    Arc::new(Collection {
-                        writers: [p.owner.clone()].into(),
-                        readers: [self.person.clone()].into(),
-                        ..collection_of(&p)
-                    })
-                })
+                (elsewhere.contains(&p)).then(|| Arc::new(self.view(&p, None, None, None)))
             });
             views.extend(view.map(|v| (folder, (p, v))));
         }
@@ -289,7 +288,13 @@ impl Inner {
     ) -> Collection {
         let readers = now.and_then(|n| {
             let named = n.readers.as_ref()?;
-            Some(named.union(&n.doubtful).cloned().collect())
+            let doubted: BTreeSet<Name> = n.doubtful.difference(named).cloned().collect();
+            Some((named.union(&doubted).cloned().collect(), doubted))
+        });
+        // A list that doesn't open just now names whom it named.
+        let (readers, doubted) = readers.unwrap_or_else(|| {
+            old.map(|v| (v.readers.clone(), v.doubted.clone()))
+                .unwrap_or_default()
         });
         let mut writers = now.map(|n| n.writers.clone()).unwrap_or_default();
         writers.insert(p.owner.clone());
@@ -297,11 +302,8 @@ impl Inner {
             write: writers.contains(&self.person),
             writers,
             removed: now.map(|n| n.removed.clone()).unwrap_or_default(),
-            // A list that doesn't open just now names whom it named.
-            readers: match readers {
-                Some(r) => r,
-                None => old.map(|v| v.readers.clone()).unwrap_or_default(),
-            },
+            readers,
+            doubted,
             inviter: joined.map(|r| (r.inviter.clone(), r.inviter_key)),
             ..collection_of(p)
         }

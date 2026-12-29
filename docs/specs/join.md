@@ -234,8 +234,9 @@ The names under the peer's own device are the link layer's to add.
   with this device's (`Surfaced::shared_with`): each collection both are in, as writers or readers
   the list names, if one of the two owns it. Of the owner's collections and those joined here the
   codes and joins know that; those joined on another device of this person's the host names
-  (`Joins::index_says`), without any the person left. While no version of such a one is held, its
-  owner and this person count as in it, so that its rules can come over the owner's links too.
+  (`Joins::index_says`), without any the person left. Of such a one
+  the paths are laid at once; nobody gets a link by it before a version of its rules is held that
+  names this person. A reader whom only one of two lists names isn't in it for this.
 - **Routes** ([ndn-link.md](ndn-link.md) §8.7), beside a grant link's own. To whoever was let in:
   `/<O>/32=sync`, `/<P>/32=enc/KEY`, and of a writer `/<P>/32=obj`. To the owner's devices: `/<O>`,
   `/<O>/32=acl/<lid>`, `/<O>/32=key/<lid>`, `/<O>/32=sync`, and `/<X>` of each other writer and, for
@@ -266,7 +267,7 @@ are one body of changes, applied together; a look sees all of a body or none.
 | Change | Fields, in this order |
 |---|---|
 | `0x91` reset | none. Only at the front of a body: everything told before is void |
-| `0x93` collection | `0xB1` folder, `0xBF`, `0xC1`, `0xC3` the prefixes of its list, key packets and group, `0xC5` each writer, `0xC7` each person removed, `0xC9` each reader, `0xB7` if this person writes, `0xCB` and `0xB3` the inviting device and its key's digest, if any |
+| `0x93` collection | `0xB1` folder, `0xBF`, `0xC1`, `0xC3` the prefixes of its list, key packets and group, `0xC5` each writer, `0xC7` each person removed, `0xC9` each reader, `0xD5` again each of them whom only one of two lists names, `0xB7` if this person writes, `0xCB` and `0xB3` the inviting device and its key's digest, if any |
 | `0x95` gone | `0xB1` folder |
 | `0x97` known | `0xB1` folder, `0xCD` marks of 16 octets each |
 | `0x99` routes | `0xCF` for each collection joined (`0xB3` the inviting device's key digest, zeros if another device joined, `0xD1` owner, `0xD3` each name of the owner's, `0xB5` each other person), `0xC5` each writer for the person's own devices |

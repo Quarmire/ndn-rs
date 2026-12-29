@@ -52,6 +52,8 @@ const MARKS: u64 = 0xCD;
 const JOINED: u64 = 0xCF;
 const OWNER: u64 = 0xD1;
 const OWNED: u64 = 0xD3;
+/// Of the readers, whom only one of two lists names.
+const DOUBTED: u64 = 0xD5;
 
 /// The most octets of changes in one command: it goes in a packet with what signs it.
 const PART_MAX: usize = 48 * 1024;
@@ -91,6 +93,7 @@ fn write_change(w: &mut TlvWriter, change: &LinkChange) {
             write_names(w, WRITER, &c.writers);
             write_names(w, REMOVED, &c.removed);
             write_names(w, READER, &c.readers);
+            write_names(w, DOUBTED, &c.doubted);
             write_flag(w, WRITE, c.write);
             if let Some((device, key)) = &c.inviter {
                 write_name(w, INVITER, device);
@@ -172,7 +175,7 @@ fn read_part(wire: &Bytes) -> Result<Part, FieldError> {
         octets: f.one(OCTETS)?,
         last: f.flag(LAST)?,
     };
-    f.end(NUMBER..=OWNED)?;
+    f.end(NUMBER..=DOUBTED)?;
     Ok(part)
 }
 
@@ -207,7 +210,7 @@ fn change(typ: u64, value: Bytes) -> Result<LinkChange, FieldError> {
                     owned: j.names(OWNED)?,
                     persons: j.names(PERSON)?,
                 });
-                j.end(NUMBER..=OWNED)?;
+                j.end(NUMBER..=DOUBTED)?;
             }
             LinkChange::Routes(Routes {
                 joined,
@@ -235,7 +238,7 @@ fn change(typ: u64, value: Bytes) -> Result<LinkChange, FieldError> {
         })),
         _ => return Err(FieldError::Unknown(typ)),
     };
-    f.end(NUMBER..=OWNED)?;
+    f.end(NUMBER..=DOUBTED)?;
     Ok(out)
 }
 
@@ -267,6 +270,7 @@ fn collection(f: &mut Fields) -> Result<Collection, FieldError> {
         writers: f.names::<BTreeSet<_>>(WRITER)?,
         removed: f.names(REMOVED)?,
         readers: f.names(READER)?,
+        doubted: f.names(DOUBTED)?,
         write: f.flag(WRITE)?,
         inviter: match f.maybe(INVITER) {
             Some(v) => Some((read_name(INVITER, v)?, f.array(KEY)?)),
