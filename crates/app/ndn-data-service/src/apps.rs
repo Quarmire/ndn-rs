@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::agent::{Allowed, Right};
+use crate::index::is_index;
 use crate::make::id_of;
 use crate::refusal;
 use crate::service::{Parts, room};
@@ -35,6 +36,8 @@ const WISHES_MAX: usize = 256;
 /// For whom something is done.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Caller {
+    /// This program, for the list of the person's collections alone.
+    Service,
     /// The person: this program itself, or one that runs with their login.
     Person,
     /// An app in a sandbox, by its id.
@@ -105,19 +108,13 @@ fn used(ds: &Arc<dyn DataStore>, app: &str) -> Result<u64, Refused> {
     read.map_err(|_| refusal::store_failed("what an app stored cannot be read", "it is damaged"))
 }
 
-/// Whether `p` is where the person's devices list their collections. No program names it.
-pub(crate) fn is_index(p: &PolicyId) -> bool {
-    let root = ObjectRoot::derived(&p.owner, b"ndn-data/index/1");
-    let first = p.pid.components().first();
-    first.is_some_and(|c| c.value[..] == root.0)
-}
-
 impl Parts {
     /// Whether `who` may do in `p` what `right` gives.
     pub(crate) fn may(&self, who: &Caller, p: &PolicyId, right: Right) -> Result<(), Refused> {
         match who {
-            Caller::Person if is_index(p) => Err(refusal::not_a_collection()),
-            Caller::Person => Ok(()),
+            Caller::Service if self.index().as_ref() == Some(p) => Ok(()),
+            Caller::Person if !is_index(p) => Ok(()),
+            Caller::Service | Caller::Person => Err(refusal::not_a_collection()),
             Caller::App(app) => {
                 if !is_index(p) && self.apps.right(app, p) >= Some(right) {
                     return Ok(());
@@ -173,7 +170,7 @@ impl Parts {
         sharing: Sharing,
     ) -> Result<PolicyId, Refused> {
         let root = match who {
-            Caller::Person => root,
+            Caller::Service | Caller::Person => root,
             Caller::App(app) => {
                 let id = [&b"ndn-data/app/1\0"[..], app.as_bytes(), &[0], &root].concat();
                 ObjectRoot::derived(&self.me.person, &id).0
@@ -230,7 +227,7 @@ impl Parts {
         let mut all = self.kept();
         all.retain(|p| match who {
             _ if is_index(p) => false,
-            Caller::Person => true,
+            Caller::Service | Caller::Person => true,
             Caller::App(app) => self.apps.right(app, p).is_some(),
         });
         all

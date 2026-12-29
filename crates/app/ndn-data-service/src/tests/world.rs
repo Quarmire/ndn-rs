@@ -370,6 +370,11 @@ impl TestAgent {
     /// The agent's program ends: its forwarder's faces and its role go with it.
     pub(crate) fn dies(&self) {
         self.events.lock().take();
+        self.hangs_up();
+    }
+
+    /// The program that has the role is gone, and its connections with it.
+    fn hangs_up(&self) {
         std::mem::take(&mut *self.faces.lock()).cancel();
     }
 
@@ -1025,11 +1030,16 @@ impl Dev {
     }
 
     /// A new object at `path` for the readers of `p` alone.
-    pub(crate) async fn seal(&self, p: &PolicyId, path: &str, value: &str) -> VersionName {
+    pub(crate) async fn seal(
+        &self,
+        p: &PolicyId,
+        path: &str,
+        value: impl AsRef<[u8]>,
+    ) -> VersionName {
         let me = self.service.parts();
         let head = self.in_force(p).await.unwrap();
         let root = me.objects.reserve_sealed_root().unwrap();
-        let sealed = me.access.seal(&head, root, value.as_bytes()).await;
+        let sealed = me.access.seal(&head, root, value.as_ref()).await;
         let ndn_access::Sealed::Value(value) = sealed.unwrap() else {
             panic!("it waits for something");
         };
@@ -1094,6 +1104,7 @@ impl Dev {
     pub(crate) async fn killed(self) -> Kept {
         self.life.die_after(0);
         let _ = self.service.close().await;
+        self.kept.agent().hangs_up();
         self.kept.clone()
     }
 }

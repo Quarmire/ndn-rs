@@ -40,6 +40,7 @@ use crate::contexts::Persons;
 use crate::duties::Splits;
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
+use crate::index::is_index;
 use crate::keys::AgentKeys;
 use crate::live::Lives;
 use crate::peer::Peer;
@@ -575,10 +576,11 @@ impl Service {
         self.parts.settle(p, people).await
     }
 
-    /// The collections kept here.
+    /// The collections kept here: those this person made or was let into on any of their devices.
     pub fn collections(&self) -> Vec<Collection> {
         let followed = self.parts.followed.lock();
-        let all = followed.iter().map(|(id, waiting)| Collection {
+        let all = followed.iter().filter(|(id, _)| !is_index(id));
+        let all = all.map(|(id, waiting)| Collection {
             id: id.clone(),
             waiting: waiting.clone(),
         });
@@ -721,7 +723,9 @@ impl Parts {
         self.serve().await?;
         self.serve_lists().await;
         self.end_what_was_left().await;
-        self.follow_finished(self.policy.policies()).await;
+        let mut all: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
+        all.extend(self.index());
+        self.follow_finished(all.into_iter().collect()).await;
         self.renew_anchor().await;
         let me = Arc::downgrade(self);
         let joins = Joins::open(self.for_joins(), joins).await?;
@@ -735,6 +739,7 @@ impl Parts {
         self.run(Self::watch_contexts(me.clone(), contexts));
         self.run(Self::rounds(me.clone()));
         self.run(Self::attend(me.clone()));
+        self.run(Self::keep_index(me.clone(), self.feed.changes()));
         // Not among the others: it ends them.
         tokio::spawn(Self::watch_agent(me, events, self.stop.clone()));
         Ok(())
@@ -840,9 +845,9 @@ impl Parts {
 
     /// Follow all of these, asking the agent once; one by one if it carries them all for no
     /// asking again. Those that can't be are kept with the reason; if the links can't name them
-    /// all, another person's before one's own.
+    /// all, another person's before one's own, and the list of all of them last.
     pub(crate) async fn follow_all(&self, mut all: Vec<PolicyId>) {
-        all.sort_by_key(|p| p.owner != self.me.person);
+        all.sort_by_key(|p| (!is_index(p), p.owner != self.me.person));
         let mut over = BTreeMap::new();
         let done = {
             let mut carried = self.carried.lock().await;
@@ -896,12 +901,14 @@ impl Parts {
 
     /// Follow what could not be followed before.
     pub(crate) async fn follow_waiting(&self) {
-        let mut waiting = self.policy.policies();
+        let mut waiting: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
         {
             let followed = self.followed.lock();
+            // Also those that are only known by the person's list.
+            waiting.extend(followed.keys().cloned());
             waiting.retain(|p| followed.get(p).is_none_or(Option::is_some));
         }
-        self.follow_finished(waiting).await;
+        self.follow_finished(waiting.into_iter().collect()).await;
     }
 
     /// Ticks after each turn of the feed.
@@ -1004,6 +1011,10 @@ impl Parts {
         all.extend(self.policy.policies());
         let mut of = Vec::new();
         for p in all {
+            // Nobody else is ever in the list of these.
+            if is_index(&p) {
+                continue;
+            }
             if p.owner == *person || (self.everybody(&p).await).is_none_or(|x| x.contains(person)) {
                 of.push(p.prefix());
             }
@@ -1024,7 +1035,7 @@ impl Parts {
     }
 
     /// The owner of `p`, who may write in it, and who may read it.
-    async fn listed(&self, p: &PolicyId) -> BTreeSet<Name> {
+    pub(crate) async fn listed(&self, p: &PolicyId) -> BTreeSet<Name> {
         let mut all = BTreeSet::from([p.owner.clone()]);
         if let Ok(m) = self.policy.members(p).await {
             all.extend(m.writers);

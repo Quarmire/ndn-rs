@@ -60,7 +60,7 @@ impl Comes {
         match self {
             Comes::With(peer) => peer.whose(),
             Comes::Known(_, Caller::App(id)) => Whose::Sandbox(Some(id.to_string())),
-            Comes::Known(pid, Caller::Person) => Whose::Process(Some(*pid)),
+            Comes::Known(pid, _) => Whose::Process(Some(*pid)),
         }
     }
 }
@@ -557,7 +557,7 @@ impl Session {
     fn split(&mut self, now: &Arc<BTreeSet<PolicyId>>) -> io::Result<()> {
         for p in now.difference(&self.splits) {
             let may = match &self.asker.who {
-                Caller::Person => true,
+                Caller::Service | Caller::Person => true,
                 Caller::App(app) => self.parts.apps.right(app, p) == Some(Right::Own),
             };
             if may {

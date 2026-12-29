@@ -16,6 +16,7 @@ use ndn_refusal::Refused;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::index::is_index;
 use crate::refusal;
 use crate::service::Parts;
 use crate::store::{self, record};
@@ -53,13 +54,21 @@ struct Wanting {
 
 /// When something may be done next, and how long after that.
 #[derive(Clone, Copy, Debug)]
-struct Pace {
-    next: Instant,
+pub(crate) struct Pace {
+    pub(crate) next: Instant,
     pause: Duration,
 }
 
 impl Pace {
-    fn later(self, max: Duration) -> Pace {
+    /// It may be done now, and `pause` after that.
+    pub(crate) fn first(pause: Duration) -> Pace {
+        Pace {
+            next: Instant::now(),
+            pause,
+        }
+    }
+
+    pub(crate) fn later(self, max: Duration) -> Pace {
         Pace {
             next: Instant::now() + self.pause,
             pause: (self.pause * 2).min(max),
@@ -238,6 +247,16 @@ impl Parts {
         let heads = self.policy.policy_heads(p).await?;
         let named: BTreeSet<Name> = heads.iter().filter_map(|v| self.policy.acl_of(v)).collect();
         let readers = self.access.readers(p).await?;
+        if is_index(p) {
+            // It is for the person alone: one that names somebody else is made anew without.
+            let named_any = [&readers.agreed, &readers.confirm, &readers.elsewhere];
+            let alone = named_any.iter().all(|of| of.is_empty());
+            return Ok(Lists {
+                count: if alone { named.len() } else { 2 },
+                everywhere: Vec::new(),
+                apart: Vec::new(),
+            });
+        }
         let gone = self.policy.removed(p).await?;
         let stay = |of: Vec<Reader>| {
             let of = of.into_iter().filter(|r| !gone.contains(&r.person));
@@ -250,6 +269,11 @@ impl Parts {
             everywhere: stay(readers.agreed),
             apart,
         })
+    }
+
+    /// Whether one list of `p` is to be made of several, whoever signed them.
+    pub(crate) async fn is_torn(&self, p: &PolicyId) -> bool {
+        self.wanting(p).await.is_ok_and(|w| w.torn)
     }
 
     /// The split of `p` a person has to settle, if there is one.

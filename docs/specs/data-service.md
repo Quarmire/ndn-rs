@@ -58,7 +58,8 @@ Each step comes before the next:
   held copies (object.md §5.1). **All on the connection it also asks from:** a name answered for on
   another face would be asked of that one, and never of the network.
 - **O8** Every collection held is followed, after one word to the agent for all of them. One that
-  can't be is listed with the reason, and tried again in each round (§7).
+  can't be is listed with the reason, and tried again in each round (§7). The person's list of
+  collections is among them, also before it is here (§7e).
 - **O9** The codes and joins (`ndn_join::Joins`) are opened, on the same connection and store.
 
 A refusal after O6 began ends in order what runs.
@@ -109,7 +110,8 @@ in words, each thing once in a run:
   writers and readers, whoever signed what is held), then joins. **If the agent refuses, nothing is
   joined** and the refusal is given. The set the agent carries is replaced whole; it changes when
   who is in the collections does.
-- At most `ndn_security::FOLLOWED_GROUPS_MAX` = 256 collections, one's own among them, whose
+- At most `ndn_security::FOLLOWED_GROUPS_MAX` = 256 collections, one's own among them and the
+  person's list of them (§7e), whose
   groups' names take at most `FOLLOWED_OCTETS_MAX` = 32 KiB together: a link's greeting can't name
   more. One more is refused `FixLocal` 193 before the agent is asked, and a join before the
   inviter is. Held already at a start, it waits with that reason, one's own last. If the agent
@@ -264,7 +266,8 @@ the alert `Unrecorded` says so, until something went.
   that the lost device can't delay its removal; marks the keys from the time of the loss, each
   with the public key the event names, as this device may hold no certificate of one that signed
   nothing here; ratifies the rules of each own collection,
-  signs the readers' keys anew, and makes each list anew for the new key; signs anew what the loss
+  signs the readers' keys anew, and makes each list anew for the new key, or, if none comes with
+  the event, those the lost device signed; signs anew what the loss
   tears and is here. It answers with the full names the cut is to list, each with the key
   that signed it, and with what the person should know (`Told`: a text, and a code with arguments
   for a program with its own words: `reads-later` person, `left-out` person, `things-lost`
@@ -491,6 +494,41 @@ to apps what they can and can't build on it.
 ## 8. Ending
 
 - **T3** `Service::run` takes in who connects to a socket, which is bound once the service is open:
+## 7e. The person's list of collections
+
+What a person makes or joins on one device appears on all their others by itself. For that their
+devices keep a list, the **index**: the private collection with the root SHA-256(the person's Name
+TLV ‖ `ndn-data/index/1`)[..16].
+
+- **X1** Every admin and member device follows it from its start on, before it is there. One that
+  has something to enter, and finds none within 10 s, makes it. Lists that were made apart are one
+  policy with several heads, and become one list by itself (H8), at once where something is to be
+  entered. A device without the person's encryption key makes none until it has it (X5).
+- **X2 An entry** is a value at the path `<32 hex digits>`, the first 16 octets of SHA-256 of the
+  collection's Name TLV; the value is that Name TLV. It counts only at its own path, only as this
+  person's, and any of several values at a path counts by itself. That an entry was removed counts
+  nowhere. Each device compares: what it holds that this person owns, writes in or reads, and
+  that isn't entered, it enters. So a crash loses nothing, and what a stolen device overwrites or
+  removes is entered again by any other that has the collection: after 60 s, doubling to an hour,
+  so that this can't make a device sign without end. A collection merely asked for isn't entered.
+- **X3** Every collection entered is followed (§6), first this person's own. A new device gets the
+  list first, then the rules, lists and values of all it names. One of another person's needs a way
+  to a device that has it, the person's own at least; until then it waits, with the reason, and is
+  tried again in each round.
+- **X4** No program sees it: it isn't among the collections, and each request that names it is
+  refused as one that isn't here. What a program is told of changes never names it.
+- **For the person alone.** A list of readers that names anybody else is made anew without them
+  before anything is entered, by the device that signed it at once, by the others within 10
+  minutes; nobody is asked. Entries of others' never count.
+- **A guest device and a relay** (roles `guest`, `node`) neither follow nor make it: they aren't
+  told what the person has.
+- **Bounds.** At most 512 collections are followed or wait, whatever is entered. *Left:* a stolen
+  admin or member device can fill the places that are free with names of its own until it is
+  removed, and learns the names of all the person's collections, which it could open anyway. What
+  was entered of such names stays.
+- **Removing a device** (§7c) treats the list as any other own collection: what the device
+  entered before it was lost is signed anew.
+
   the agent's pass is good for a short while only. On a computer with a battery it ends 60 s
   after the last program left (`Ended::NoApps`), unless the person chose that it stays; without
   one it stays. What they chose is kept (`syncing`).
@@ -579,6 +617,8 @@ to apps what they can and can't build on it.
 | `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
+| `sx1`–`sx6`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection |
+| `nobody_else_reads_the_list` | §7e: a reader and a writer let into the list |
 | `cl3b` | K2: a revocation in a new trust context |
 | `cl1`–`cl3`, `cl8`, `cl16`, `cl17` | K1, K3, K2, the room, K6 |
 | `what_is_told_and_not_read_has_an_end` | K5 |

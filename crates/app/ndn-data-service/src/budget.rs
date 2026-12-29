@@ -44,7 +44,7 @@ pub(crate) enum Of {
 impl Of {
     pub(crate) fn new(who: &Caller, pid: u32) -> Of {
         match who {
-            Caller::Person => Of::Process(pid),
+            Caller::Service | Caller::Person => Of::Process(pid),
             Caller::App(id) => Of::App(Arc::clone(id)),
         }
     }

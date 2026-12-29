@@ -88,7 +88,7 @@ impl Asked<'_> {
     fn at(&self) -> Name {
         let at = record("put").append(self.id);
         match self.who {
-            Caller::Person => at,
+            Caller::Service | Caller::Person => at,
             Caller::App(app) => at.append(app.as_bytes()),
         }
     }

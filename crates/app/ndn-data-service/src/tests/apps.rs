@@ -40,7 +40,7 @@ fn kept(d: &Dev, who: &Caller) -> (usize, u64) {
     let all = ds.scan_under(&crate::store::record("put"), 0);
     let len = crate::store::record("put").len();
     let of = |at: &Name| match who {
-        Caller::Person => at.len() == len + 1,
+        Caller::Service | Caller::Person => at.len() == len + 1,
         Caller::App(id) => {
             let last = at.components().get(len + 1);
             last.is_some_and(|c| c.value[..] == *id.as_bytes())
@@ -48,7 +48,7 @@ fn kept(d: &Dev, who: &Caller) -> (usize, u64) {
     };
     let puts = all.iter().filter(|(at, _)| of(at)).count();
     let used = match who {
-        Caller::Person => None,
+        Caller::Service | Caller::Person => None,
         Caller::App(id) => ds.get(&crate::store::record("used").append(&**id)),
     };
     let used = used.map_or(0, |v| u64::from_be_bytes(v[..].try_into().unwrap()));

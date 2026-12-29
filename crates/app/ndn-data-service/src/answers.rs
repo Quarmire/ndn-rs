@@ -13,9 +13,10 @@ use ndn_policy::{PolicyId, Signer};
 use ndn_refusal::Refused;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::apps::{Caller, is_index};
+use crate::apps::Caller;
 use crate::budget::{LARGE_WITHIN, Program, Room};
 use crate::feed::FeedCore;
+use crate::index::is_index;
 use crate::live::size_of;
 use crate::out::Answer;
 use crate::refusal;

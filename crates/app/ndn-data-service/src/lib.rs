@@ -11,6 +11,7 @@ mod contexts;
 mod duties;
 mod feed;
 mod host;
+mod index;
 mod keys;
 #[cfg(feature = "test-kit")]
 pub mod kit;

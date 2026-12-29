@@ -564,6 +564,55 @@ async fn sr20_a_device_that_wrote_nothing_is_removed() {
     }
 }
 
+/// A collection that the removed phone made and entered in the person's list stays known: a new
+/// device finds it, with what was in it; whether the person's key changes with the removal or not.
+#[tokio::test(start_paused = true)]
+async fn sr22_what_a_removed_device_made_stays_known() {
+    for with_key in [true, false] {
+        a_removed_device_made_it(with_key).await;
+    }
+}
+
+async fn a_removed_device_made_it(with_key: bool) {
+    let mut f = four(Sharing::Shared).await;
+    let made = f.phone.service.create([7; 16], Sharing::Private).await;
+    let made = made.unwrap();
+    put(&f.phone, &made, "/a", "phone's").await.unwrap();
+    let there = |c: &crate::Collection| c.id == made && c.waiting.is_none();
+    for d in [&f.laptop, &f.tablet] {
+        until(600, async || d.service.collections().iter().any(there)).await;
+        until(600, async || at(d, &made, "/a").await.is_some()).await;
+    }
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    let person = f.w.people.get_mut("alice").unwrap();
+    let old = person.enc_key();
+    if with_key {
+        person.change_key(2).await;
+    }
+    let cert = with_key.then(|| person.enc_cert());
+    for d in [&f.laptop, &f.tablet] {
+        d.kept.agent().gets_key(&f.w.people["alice"]);
+    }
+    let ready = asks(&f.laptop, vec![gone.clone()], cert).await;
+    let ready = ready.unwrap();
+    assert!(ready.told.is_empty(), "{:?}", ready.told);
+    if with_key {
+        f.w.people.get_mut("alice").unwrap().revoked.push(old);
+    }
+    f.revokes(&[&gone], &ready.kept);
+    let version = f.w.people["alice"].contexts.len();
+    says(&f.laptop, Event::Revoked(true)).await;
+    f.told(&[&f.laptop, &f.tablet, &f.bob]);
+    until(900, async || holds(&f.laptop, &f.w, version)).await;
+
+    let new = f.w.device("alice", "member/new", EVERYBODY).await;
+    until(1_800, async || new.service.collections().iter().any(there)).await;
+    let stands = Some(("phone's".to_owned(), f.w.ns("alice"), 1));
+    until(1_800, async || at(&new, &made, "/a").await == stands).await;
+    assert!(new.service.collections().iter().any(|c| c.id == f.p));
+}
+
 /// Nothing stays owed on a device that has everything: one that was told of the rules by another,
 /// as each that joins or follows is. So letting somebody go from it warns of no loss, and who may
 /// not read is told so.

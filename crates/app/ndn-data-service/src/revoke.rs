@@ -492,6 +492,8 @@ impl Parts {
                 })
                 .collect();
             ready.told.extend(told);
+        } else {
+            self.lists_of_the_lost().await?;
         }
         let mut gone = 0;
         for p in self.policy.policies() {
@@ -625,6 +627,18 @@ impl Parts {
         Ok(())
     }
 
+    /// Make those own lists anew that a key marked or revoked signed: nobody writes for their
+    /// readers.
+    async fn lists_of_the_lost(&self) -> Result<(), Refused> {
+        for p in self.own_policies() {
+            let by = self.access.stale_by(&p).await.unwrap_or_default();
+            if by.contains(&self.me.person) {
+                self.same_list(&p).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Another list of `p` for the same people. Not while its lists name different ones: whom it
     /// is for then, the person settles.
     async fn same_list(&self, p: &PolicyId) -> Result<(), Refused> {
@@ -751,13 +765,7 @@ impl Parts {
             if first {
                 self.wait_for_the_others(ctx, &losses).await;
             }
-            // Nobody writes for the readers of a list that a revoked key signed.
-            for p in self.own_policies() {
-                let by = self.access.stale_by(&p).await.unwrap_or_default();
-                if by.contains(&self.me.person) {
-                    self.same_list(&p).await?;
-                }
-            }
+            self.lists_of_the_lost().await?;
             let (mut gone, mut failed) = (0, None);
             for p in self.policy.policies() {
                 match self.write_anew(&p, &digests).await {

@@ -300,7 +300,8 @@ async fn sd7_a_collection_too_many_is_not_joined() {
     let bob = w.device("bob", "member/phone", &["bob"]).await;
     let p = alice.create("notes", &[]).await.unwrap();
     let code = alice.service.invite(&p, Offer::default()).await.unwrap();
-    for i in 0..FOLLOWED_GROUPS_MAX {
+    // Beside the list of them.
+    for i in 1..FOLLOWED_GROUPS_MAX {
         let other = PolicyId {
             owner: w.ns("carol"),
             pid: Name::root().append([i as u8; 16]),

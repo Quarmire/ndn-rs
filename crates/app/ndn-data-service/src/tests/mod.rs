@@ -3,6 +3,7 @@
 mod apps;
 mod data;
 mod duties;
+mod index;
 mod links;
 mod recovery;
 mod remote;
@@ -409,8 +410,8 @@ async fn a_collection_with_too_many_people_waits_alone() {
 }
 
 /// Nothing is joined that the agent does not carry, and why is said. As many are followed as the
-/// links can name, one's own among them; started again with one more, that one says why it
-/// waits, and all others are followed by one word to the agent.
+/// links can name, one's own among them and the list of them; started again with one more, that
+/// one says why it waits, and all others are followed by one word to the agent.
 #[tokio::test(start_paused = true)]
 async fn a_collection_the_agent_does_not_carry_is_not_joined() {
     let w = World::new().await;
@@ -427,7 +428,7 @@ async fn a_collection_the_agent_does_not_carry_is_not_joined() {
     assert!(dev.service.collections().is_empty());
     *dev.kept.agent().no_carry.lock() = None;
     let first = dev.create("0", &[]).await.unwrap();
-    for i in 1..FOLLOWED_GROUPS_MAX {
+    for i in 2..FOLLOWED_GROUPS_MAX {
         dev.create(&i.to_string(), &[]).await.unwrap();
     }
     let agent = Arc::clone(dev.kept.agent());
@@ -443,7 +444,7 @@ async fn a_collection_the_agent_does_not_carry_is_not_joined() {
     let asked = agent.asked.load(Ordering::SeqCst);
     let again = kept.open().await.unwrap();
     let all = again.service.collections();
-    assert_eq!(all.len(), FOLLOWED_GROUPS_MAX + 1);
+    assert_eq!(all.len(), FOLLOWED_GROUPS_MAX);
     let waiting: Vec<&Refused> = all.iter().filter_map(|c| c.waiting.as_ref()).collect();
     assert!(
         waiting.len() == 1 && is(waiting[0], NextStep::FixLocal, 193),
@@ -451,4 +452,17 @@ async fn a_collection_the_agent_does_not_carry_is_not_joined() {
     );
     let asked = agent.asked.load(Ordering::SeqCst) - asked;
     assert!(asked <= 2, "all at once, and not {asked} times");
+    // The list of them is never the one that waits.
+    let parts = again.service.parts();
+    *parts.carried.lock().await = Default::default();
+    let mut all: Vec<PolicyId> = again
+        .service
+        .collections()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let index = parts.index().unwrap();
+    all.push(index.clone());
+    parts.follow_all(all).await;
+    assert!(parts.followed().contains(&index));
 }
