@@ -332,7 +332,7 @@ async fn sr11_what_stood_stands_after_a_loss() {
     // Thirty turns between somebody lost and somebody who isn't.
     let turns = |i: usize| {
         (
-            if i % 2 == 0 { OTHER } else { BOB },
+            if i.is_multiple_of(2) { OTHER } else { BOB },
             Vec::from_iter(i.checked_sub(1)),
         )
     };
