@@ -35,14 +35,15 @@
 //!   must not wait. A sink that cannot take it costs that sink the frame and is
 //!   counted `sink_full`: relays are lossy under congestion, visibly. **A stream frame is the
 //!   exception, at a face that reads its channel stream apart** (see
-//!   [`Face::side_stream_lane`](ndn_transport::Face::side_stream_lane): a QUIC link): that face's
-//!   stream lane waits, with
+//!   [`Face::side_stream_lane`](ndn_transport::Face::side_stream_lane): a QUIC link, an app's
+//!   socket or shared memory), and from a sender inside this process: that face's stream lane, or
+//!   that sender, waits, with
 //!   the frame in hand, until every live sink has room for it ([`SideTable::stream_room`])
 //!   before it calls `on_frame`, and the face stops taking the stream's octets meanwhile, so
 //!   the peer's flow control and first-hop hold-back slow its sender. The rule is **per link
 //!   stream** (head-of-line: the frames of one stream stay in order, so a sink without room
-//!   holds back every route of that stream), bounded by [`STREAM_HOLD_MAX`] for a link and by
-//!   [`LOCAL_HOLD_MAX`] in all for a program of this device; the NDN packets and
+//!   holds back every route of that stream), and what one sink may cost the others is bounded
+//!   ([`LOCAL_HOLD_MAX`], [`LOCAL_SLOW_MAX`] and those of a link); the NDN packets and
 //!   datagram frames of the face are read by another task and never wait for it.
 //! - `UP` `Keep` refreshes that sink's expiry (its TTL after the Keep) and forwards one Keep to
 //!   the route's source while the sink is within its burst
@@ -107,8 +108,10 @@ use ndn_transport::{FaceId, FaceKind, FaceTable, SideClass, SideFeedback, SideRe
 use tracing::warn;
 
 mod hold;
-pub use hold::LOCAL_HOLD_MAX;
 pub(crate) use hold::Waits;
+pub use hold::{
+    LINK_HOLD_MAX, LINK_SLOW_MAX, LOCAL_HOLD_MAX, LOCAL_SLOW_MAX, PACE_FRAMES, PACE_RATE,
+};
 
 /// The clock a [`SideTable`] reads: monotonic nanoseconds ([`SideTable::new`] builds it from the
 /// engine runtime's `Now::now`, not the wall clock).
@@ -614,7 +617,7 @@ pub const STREAM_HOLD_MAX: Duration = Duration::from_secs(10);
 /// Doubles with each repeat of the same face, to `BAR_MAX` (1 h), and starts again at this after
 /// `BAR_CLEAN` (1 h) without one. What bounds one face's hold of a link's stream to
 /// `STREAM_HOLD_MAX` once in `STREAM_LOSSY_BASE + STREAM_HOLD_MAX`, rather than for every
-/// frame behind it.
+/// frame behind it. The same for one that cost the others too much before ([`LOCAL_HOLD_MAX`]).
 pub const STREAM_LOSSY_BASE: Duration = Duration::from_secs(60);
 
 /// The first bar of a face, doubling per repeat.
@@ -1120,6 +1123,9 @@ pub struct SideTable {
     /// Notified when a ring route's datagram hold is set: what the hold waker
     /// ([`run_hold_waker`]) parks on.
     held: tokio::sync::Notify,
+    /// What the readers of each route cost its sender, for senders inside this process
+    /// ([`send_stream`](Self::send_stream)); only of routes that somebody held up.
+    own: Mutex<HashMap<(FaceId, u64), Waits>>,
 }
 
 impl SideTable {
@@ -1153,6 +1159,7 @@ impl SideTable {
             orphans: Mutex::new(Vec::new()),
             soonest: Default::default(),
             held: tokio::sync::Notify::new(),
+            own: Mutex::default(),
         }
     }
 
@@ -1563,8 +1570,8 @@ impl SideTable {
     /// this frame now ([`Face::side_room_for`](ndn_transport::Face::side_room_for)). The frame
     /// is the sender's again, to keep and offer when there is room ([`SideTable::room`]);
     /// `on_frame` would have dropped it for each full sink and the sender would never have known.
-    /// A stream frame is held back like a datagram: a `Reliable` or `Window` message that the
-    /// first hop dropped would be a gap its own sender caused, with the sender told nothing.
+    /// A stream frame is to wait for every sink instead ([`ForwarderEngine::side_send_stream`](
+    /// crate::ForwarderEngine::side_send_stream)): here one that has room is enough.
     /// Any other frame (an `UP`, a `QUERY`, an `ANSWER`, one for no route, from a barred face,
     /// from a face that is not the route's source) is `on_frame`'s, with its counts, and is `Ok`.
     /// A sink that has room in the hint and refuses all the same (another sender filled it

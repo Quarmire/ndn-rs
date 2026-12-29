@@ -251,9 +251,11 @@ too.
   path, never an older one after it. A message is given once.
 - **G6** A path both put and emitted gives two items. An emission never becomes a kept value.
 - **G7 A slow reader** loses nothing of what is kept. A full queue stops the stream of a `Reliable` or
-  `Window` channel, and with it every channel whose frames come over the same link. A program that
-  holds up the other listeners of its device's forwarder for 2 s in all is not waited for any more, and
-  is told `Lagged` (channel.md §14.4). `Latest` drops the oldest path and says so.
+  `Window` channel, and with it every channel whose frames come over the same link: the sender waits
+  for each reader, wherever the two are. One that takes nothing for 2 s while others wait (2.25 s over
+  a link), or makes them go slower than 256 frames and 1 MiB a second for 30 s in all (40 s), is not
+  waited for any more for a minute or longer, and is told `Lagged` (channel.md §14.4); the others miss
+  nothing. `Latest` drops the oldest path and says so.
 - **G8** Somebody who may no longer read is told `KeptEnded`, and the stream ends.
 - **G8a The connection ends** when either of its readers gives nothing more: the forwarder stopped, was
   killed, or closed the face. Then, once: every stream gives what is kept and can be read now, and

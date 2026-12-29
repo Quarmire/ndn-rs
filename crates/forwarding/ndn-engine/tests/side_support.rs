@@ -425,6 +425,8 @@ pub struct WarpRuntime {
     pub clock: Arc<AtomicU64>,
     mono: AtomicU64,
     warp: Warp,
+    /// The monotonic clock stands still but for [`advance`](Self::advance), from here on.
+    still: Option<ndn_runtime::Instant>,
 }
 
 impl WarpRuntime {
@@ -433,6 +435,17 @@ impl WarpRuntime {
             clock: Arc::new(AtomicU64::new(start_ns)),
             mono: AtomicU64::new(0),
             warp,
+            still: None,
+        })
+    }
+
+    /// [`new`](Self::new), and no time passes but what the test says, however busy the machine is.
+    pub fn still(start_ns: u64, warp: Warp) -> Arc<Self> {
+        Arc::new(Self {
+            clock: Arc::new(AtomicU64::new(start_ns)),
+            mono: AtomicU64::new(0),
+            warp,
+            still: Some(ndn_runtime::Instant::now()),
         })
     }
 
@@ -473,7 +486,8 @@ impl Sleep for WarpRuntime {
 impl Now for WarpRuntime {
     /// Real monotonic time plus what the test advanced.
     fn now(&self) -> ndn_runtime::Instant {
-        ndn_runtime::Instant::now() + Duration::from_nanos(self.mono.load(Ordering::Relaxed))
+        self.still.unwrap_or_else(ndn_runtime::Instant::now)
+            + Duration::from_nanos(self.mono.load(Ordering::Relaxed))
     }
     fn unix_nanos(&self) -> u64 {
         self.clock.load(Ordering::Relaxed)

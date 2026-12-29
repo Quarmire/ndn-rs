@@ -34,12 +34,13 @@ const MODES: [ChannelMode; 3] = [
     ChannelMode::Window,
 ];
 
-/// While the forwarder waits for a slow program the sender's proofs wait too: it gives that program
-/// up, and the next checkpoint leaves, before the other listeners give the sender up.
+/// While the forwarder waits for a reader that takes nothing the sender's proofs wait too: it gives
+/// that reader up, and the next checkpoint leaves, before the other listeners give the sender up.
 #[test]
-fn a_slow_program_is_given_up_before_its_sender_is() {
-    use ndn_engine::side::{LOCAL_HOLD_MAX, room_backoff};
-    let silent = LOCAL_HOLD_MAX + room_backoff(u32::MAX) + checkpoint::CHECKPOINT_DEFAULT;
+fn a_slow_reader_is_given_up_before_its_sender_is() {
+    use ndn_engine::side::{LINK_HOLD_MAX, LOCAL_HOLD_MAX, room_backoff};
+    let longest = LINK_HOLD_MAX.max(LOCAL_HOLD_MAX);
+    let silent = longest + room_backoff(u32::MAX) + checkpoint::CHECKPOINT_DEFAULT;
     assert!(silent * 5 / 4 < UNVERIFIED_MAX, "{silent:?}");
 }
 

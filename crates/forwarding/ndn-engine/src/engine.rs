@@ -509,6 +509,30 @@ impl ForwarderEngine {
         self.inner
             .side
             .send_local(face, frame, &self.inner.face_table)?;
+        self.count_side(face, octets);
+        Ok(())
+    }
+
+    /// Hand the side table a frame of the ordered stream that the application of `face` sends
+    /// itself, once **every** reader of its route that is waited for has room for it: a sender inside
+    /// this process waits as one at a socket or a link does, and gives up a reader that costs the
+    /// others too much by the same rule (docs/specs/channel.md §14.4). `Closed` once `face` is gone.
+    pub async fn side_send_stream(
+        &self,
+        face: FaceId,
+        frame: bytes::Bytes,
+    ) -> Result<(), ndn_transport::SideRefused> {
+        let octets = frame.len() as u64;
+        let (faces, runtime) = (&self.inner.face_table, self.inner.runtime.as_ref());
+        self.inner
+            .side
+            .send_stream(face, frame, faces, runtime)
+            .await?;
+        self.count_side(face, octets);
+        Ok(())
+    }
+
+    fn count_side(&self, face: FaceId, octets: u64) {
         if let Some(state) = self.inner.face_states.get(&face) {
             state
                 .counters
@@ -519,7 +543,6 @@ impl ForwarderEngine {
                 .in_side_bytes
                 .fetch_add(octets, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(())
     }
 
     /// Whether `frame` (a side frame, offered again by a sender told `Full` for it) would find

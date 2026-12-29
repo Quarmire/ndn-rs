@@ -259,36 +259,27 @@ impl Connection for EngineConnection {
     }
 
     /// A datagram frame waits in the face's queue for room (the reader peels it). **A stream
-    /// frame goes to the side table at once, like a datagram, and is held back**: the table
-    /// refuses it `Full` when no sink of its route has room for it (the stream's queue is at its
-    /// bound, or a quota refuses it), and this waits for room and offers it again, so a
-    /// `Reliable` or `Window` frame is never dropped at the first hop for want of room. The
-    /// frames of one connection stay in order: one waits for the one before it.
+    /// frame waits until every reader of its route has room for it**
+    /// ([`ForwarderEngine::side_send_stream`]), but for one that costs the others too much. The
+    /// frames of one route stay in order: one waits for the one before it.
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), AppError> {
         if class != SideClass::Stream {
             return self.inner.send_side(frame, class).await;
         }
         side_check(&frame, self.side_frame_max()).map_err(side_error)?;
-        let (mut yields, mut sleeps) = (0, 0u32);
-        loop {
-            match self.engine.side_send_local(self.face_id, frame.clone()) {
-                Err(SideRefused::Full) => {}
-                other => return other.map_err(side_error),
-            }
-            while !self.engine.side_room(&frame) {
-                if self.engine.faces().get(self.face_id).is_none() {
-                    return Err(AppError::Closed);
-                }
-                if yields < ROOM_YIELDS {
-                    yields += 1;
-                    tokio::task::yield_now().await;
-                } else {
-                    let step = room_backoff(sleeps);
-                    sleeps += 1;
-                    pause(step).await;
-                }
-            }
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let sent = self.engine.side_send_stream(self.face_id, frame).await;
+        // As for `pause`: the browser's timer, by which it waits, is not `Send`.
+        #[cfg(target_arch = "wasm32")]
+        let sent = {
+            let (engine, face) = (self.engine.clone(), self.face_id);
+            let (done, sent) = futures::channel::oneshot::channel();
+            crate::rt::spawn(async move {
+                let _ = done.send(engine.side_send_stream(face, frame).await);
+            });
+            sent.await.unwrap_or(Err(SideRefused::Closed))
+        };
+        sent.map_err(side_error)
     }
 
     /// A datagram frame goes to the engine's side table at once, from here

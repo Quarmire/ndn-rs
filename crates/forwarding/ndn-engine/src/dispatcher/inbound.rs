@@ -37,9 +37,6 @@ pub(crate) fn inbound_meta_from_face_addr(
 /// that still waits for Data keeps its sending end open while it waits.
 pub const APP_FACE_DRAIN: Duration = Duration::from_secs(1);
 
-/// How often a stream lane that waits at a sink tells its ring (`SideFeedback::stream_wait`): at
-/// least once a second, inside the two seconds a ring's writer trusts a declared wait for.
-const LANE_NOTE_EVERY: Duration = Duration::from_secs(1);
 /// Frames a ring's reader takes in one pass before it ends the pass (flushes its sinks) and
 /// yields to the runtime, so a ring that is never empty cannot keep a worker thread: the
 /// ring's own batch of 128.
@@ -57,14 +54,12 @@ struct SideLane {
 
 /// Read the frames of a face's channel stream (`Face::recv_side_stream`) and route each as the
 /// face reader routes a side frame, **after waiting until every live sink of its route has room
-/// for it** ([`SideTable::stream_room`](crate::side::SideTable::stream_room)), for at most
-/// [`STREAM_HOLD_MAX`](crate::side::STREAM_HOLD_MAX). While it waits it takes nothing more from
-/// the stream: the transport stops reading the peer's octets and the peer's flow control, and
-/// the first-hop hold-back behind it, slow the sender. A stream cannot drop a frame without
-/// breaking its channel's order, so the loss of a stream frame at the forwarder is the
-/// exception (a sink that stayed full for the bound, counted, and then **demoted**: the lane
-/// does not wait for that face again for a penalty, so one sink holds the stream once and not
-/// for every frame behind it), not the congestion response.
+/// for it** ([`SideTable::until_room`](crate::side::SideTable::until_room)). While it waits it
+/// takes nothing more from the stream: the transport stops reading the peer's octets and the peer's
+/// flow control, and the first-hop hold-back behind it, slow the sender. A stream cannot drop a
+/// frame without breaking its channel's order, so the loss of a stream frame at the forwarder is
+/// the exception (a sink that cost the others too much is **demoted**: the lane does not wait for
+/// that face again for a penalty), not the congestion response.
 /// Ends when the face's stream ends or the face's token fires; the face reader, which reads
 /// everything else, is not told.
 async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
@@ -78,7 +73,7 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
     } = lane;
     // Frames of a ring were handed to sinks since the last flush, and how many in this pass.
     let (mut flush_due, mut pass) = (false, 0u32);
-    // How long it waited for programs of this device, across frames.
+    // What each sink cost the others, across frames.
     let mut waits = crate::side::Waits::default();
     loop {
         let recv = face.recv_side_stream();
@@ -124,47 +119,14 @@ async fn run_side_stream_lane(face: Arc<ndn_transport::Face>, lane: SideLane) {
             // them, or a sink that batches would never make the room the lane waits for.
             side.flush_sinks(face_id, &face_table);
             (flush_due, pass) = (false, 0);
-            // A ring's writer must not take this wait for a stall of its reader: it is told, and
-            // told again within every second of it (SHAPES-RING §3.5).
-            side.ring_wait(face_id, &face_table, true);
-            let mut noted = runtime.now();
-            let (mut yields, mut sleeps, mut waited) = (0u32, 0u32, Duration::ZERO);
-            side.wait(&mut waits);
-            side.look(&mut waits, face_id, &frame, &face_table);
-            loop {
-                // The one schedule of every wait for room at a sink.
-                if yields < crate::side::ROOM_YIELDS {
-                    yields += 1;
-                    tokio::task::yield_now().await;
-                } else {
-                    let step = crate::side::room_backoff(sleeps);
-                    sleeps += 1;
-                    waited += step;
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        () = runtime.sleep(step) => {}
-                    }
-                }
-                let room = side.stream_room(face_id, &frame, &face_table);
-                if room || sleeps > 0 {
-                    side.look(&mut waits, face_id, &frame, &face_table);
-                }
-                if room {
-                    break;
-                }
-                if waited >= crate::side::STREAM_HOLD_MAX {
-                    side.stream_stalled(face_id, &frame, &face_table);
-                    break;
-                }
-                if runtime.now().saturating_duration_since(noted) >= LANE_NOTE_EVERY {
-                    side.ring_wait(face_id, &face_table, true);
-                    noted = runtime.now();
-                }
+            let one = (face_id, &frame);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                () = side.until_room(&mut waits, true, one, &face_table, runtime.as_ref()) => {}
             }
-            waits.over();
-            side.ring_wait(face_id, &face_table, false);
         }
+        waits.passed(frame.len());
         let outcome = side.on_frame(face_id, frame, &face_table);
         trace!(target: t::FACE_SYSTEM, face=%face_id, ?outcome, "stream lane: side frame");
         // Every frame taken counts toward the pass, delivered or not: a writer whose frames

@@ -239,7 +239,9 @@ struct Streams {
     engine: ndn_engine::ForwarderEngine,
     _shutdown: ndn_engine::ShutdownHandle,
     cancel: CancellationToken,
-    sender: Arc<IpcConnection>,
+    source: ndn_transport::FaceId,
+    sender: Arc<dyn ndn_app::Connection>,
+    faces: Vec<ndn_transport::FaceId>,
     readers: Vec<Arc<IpcConnection>>,
 }
 
@@ -303,6 +305,8 @@ impl Streams {
             engine.side().install(id, from, *face, life).unwrap();
         }
         Streams {
+            source: from,
+            faces: readers.iter().map(|(face, _)| *face).collect(),
             readers: readers.into_iter().map(|(_, conn)| conn).collect(),
             engine,
             _shutdown: shutdown,
@@ -313,7 +317,6 @@ impl Streams {
 
     /// Send `count` frames of `len` octets; how many were taken so far.
     fn sends(&self, count: u32, len: usize) -> Arc<std::sync::atomic::AtomicU32> {
-        use ndn_app::Connection;
         let (sender, sent) = (
             Arc::clone(&self.sender),
             Arc::<std::sync::atomic::AtomicU32>::default(),
@@ -372,7 +375,10 @@ async fn a_stream_waits_for_its_reader_across_both_sockets() {
             last < count / 2,
             "{last} of {count} are on the way and nobody reads"
         );
-        fetches(&w.sender, "sender").await;
+        let mut sender = Consumer::new(Arc::clone(&w.sender));
+        let got = sender.fetch(ndn_packet::name!("/seam/test/sender"));
+        let got = tokio::time::timeout(Duration::from_secs(1), got).await;
+        got.expect("packets don't wait for the stream").unwrap();
         fetches(&w.readers[0], "reader").await;
         reads_all(&w.readers[0], count).await;
         let s = w.engine.side().stats();
@@ -391,6 +397,39 @@ async fn a_reader_that_hangs_takes_nothing_from_the_others() {
     assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), COUNT);
     assert_eq!(w.engine.side().stats().stream_demoted, 1);
     w.cancel.cancel();
+}
+
+/// A sender inside the forwarder's process waits for each reader, too: for a slow one beside a fast
+/// one, and for one that hangs 2 s.
+#[tokio::test]
+async fn a_sender_inside_the_forwarder_waits_for_each_reader() {
+    use std::time::Duration;
+    const COUNT: u32 = 20_000;
+    for hangs in [false, true] {
+        let mut w = Streams::new(2).await;
+        let own = w.engine.app_face(w.cancel.child_token());
+        let id = ndn_engine::side::SideId(STREAM);
+        w.engine.side().remove_face(w.source);
+        let faces: Vec<_> = w.faces.clone();
+        for face in faces {
+            let life = Duration::from_secs(60);
+            w.engine.side().install(id, own.id, face, life).unwrap();
+        }
+        w.sender = own.connection;
+        let sent = w.sends(COUNT, 64);
+        let (fast, slow) = (Arc::clone(&w.readers[0]), Arc::clone(&w.readers[1]));
+        let slow = tokio::spawn(async move {
+            if !hangs {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                reads_all(&slow, COUNT).await;
+            }
+        });
+        reads_all(&fast, COUNT).await;
+        slow.await.unwrap();
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), COUNT);
+        assert_eq!(w.engine.side().stats().stream_demoted, u64::from(hangs));
+        w.cancel.cancel();
+    }
 }
 
 /// One that takes 20 frames a second is waited for however long.
