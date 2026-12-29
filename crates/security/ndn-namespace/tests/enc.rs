@@ -1391,11 +1391,7 @@ async fn a_device_that_looks_answers_others_meanwhile() {
     let looks = aloof(hub.p.engine(), &ns());
     let store = PibContextStore::new(&hub.vault.root);
     let grants = grants_of(&key);
-    let kept = stored_enc_names(&hub.vault.root);
-    let grant = kept
-        .iter()
-        .find(|n| n.has_prefix(&grants) && n.len() == grants.len() + 1);
-    let grant = grant.unwrap().clone();
+    let pib = hub.vault.root.clone();
     let versions = {
         let p = Arc::clone(&hub.p);
         tokio::spawn(async move { ndn_namespace::refresh::refresh_contexts(&p, None).await })
@@ -1404,8 +1400,13 @@ async fn a_device_that_looks_answers_others_meanwhile() {
         let (p, ns) = (Arc::clone(&hub.p), ns());
         tokio::spawn(async move {
             loop {
-                // Lacking one, it looks for them all. What the enrolment began may put it back.
-                store.forget_enc_packet(&ns, &grant).unwrap();
+                // Lacking a grant its set names, it looks for everything. All go: it may keep
+                // one the set names no more. What the enrolment began may put them back.
+                for grant in stored_enc_names(&pib) {
+                    if grant.has_prefix(&grants) && grant.len() == grants.len() + 1 {
+                        store.forget_enc_packet(&ns, &grant).unwrap();
+                    }
+                }
                 ndn_namespace::enc_device::ensure_current(&p).await;
             }
         })
