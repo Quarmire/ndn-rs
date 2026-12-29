@@ -376,13 +376,7 @@ impl Session {
         {
             return Err(broken("it asks more, or otherwise, than was agreed"));
         }
-        let by = match self.may(&ask) {
-            Ok(_) if matches!(ask, Ask::Get { .. }) && self.streams.len() >= STREAMS_MAX => {
-                Err(refusal::too_many_streams())
-            }
-            by => by,
-        };
-        let by = match (by, ask.of()) {
+        let by = match (self.may(&ask), ask.of()) {
             (Ok(by), Some(p)) => self.hears_of(p)?.map(|()| by),
             (by, _) => by,
         };
@@ -420,7 +414,8 @@ impl Session {
                 let _ = a.tell.send(a.got.freeze());
                 Ok(())
             }
-            (false, n) if n <= a.size => {
+            // Each but the last is whole: else a few octets now and then would hold the room.
+            (false, n) if n == a.size || n < a.size && part.len() == wire::PART_MAX => {
                 self.arriving.insert(request, a);
                 Ok(())
             }
@@ -464,6 +459,7 @@ impl Session {
                 self.names(signer, until)?;
                 Ok(Answer::short(octets))
             }
+            Ok(Came::Items(_)) if self.streams() >= STREAMS_MAX => Err(refusal::too_many_streams()),
             Ok(Came::Items(items)) => {
                 let begins = Ok(Answer::short(Bytes::new()));
                 self.out.answer(request, asked.by.clone(), begins);
@@ -482,6 +478,13 @@ impl Session {
         };
         self.out.answer(request, asked.by, answer);
         Ok(())
+    }
+
+    /// How many streams there are; those that ended by themselves are let go.
+    fn streams(&mut self) -> usize {
+        let out = &self.out;
+        self.streams.retain(|n, _| out.takes_kept(*n).is_some());
+        self.streams.len()
     }
 
     /// From now on it hears whether `signer` stands.

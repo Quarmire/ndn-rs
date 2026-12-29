@@ -216,21 +216,37 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-join` | `Upgrade` 160 | an unknown critical field in an answer |
 | `ndn-data-service` | `RetryLater` 192 | the program that keeps the collections is ending, or the forwarder takes no name: ask again |
 | `ndn-data-service` | `FixLocal` 192 | another program of this person has the store: use it, or close it |
-| `ndn-data-service` | `RetryLater` 194 | too much is on its way to this program: read it, then ask again |
+| `ndn-data-service` | `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams: read it or close some, then ask again |
+| `ndn-data-client` | `RetryLater` 195 | a code was made and couldn't be shown: close it, make another |
+| `ndn-data-service`, `ndn-data-client` | `RetryLater` 196 | whether a write was saved isn't known: read what stands, then decide |
 | `ndn-data-service` | `RetryLater` 197 | nobody gives a trust context as it is now |
 | `ndn-data-service` | `RetryLater` 198 | a split was settled otherwise: look who is in |
 | `ndn-data-client` | `RetryLater` 134 | the program that keeps the collections ended: open them again, then read again |
 | `ndn-data-client` | `RetryLater` 192 | the program that keeps the collections doesn't answer |
 | `ndn-data-client` | `RetryLater` 199 | whether a key stands isn't known here |
 | `ndn-data-service`, `ndn-data-client` | `Upgrade` 192 | the program and the one that keeps the collections are of different versions |
+| `ndn-data-service` | `AskOwner` 192 | the person hasn't allowed this app that, or there is no such collection |
+| `ndn-data-service` | `AskOwner` 193 | this app has stored as much as it may |
+| `ndn-data-service` | `AskOwner` 194 | only the owner lets somebody go |
+| `ndn-data-service` | `AskOwner` 195 | only a program with the person's login may ask this |
+| `ndn-data-service` | `FixRequest` 192 | a path with a part named `KEY` |
 | `ndn-data-service` | `FixRequest` 193 | a private collection invites nobody |
+| `ndn-data-client` | `FixRequest` 194 | closed while a collection is in use |
 | `ndn-data-service` | `FixRequest` 195 | a split is settled among whom its lists name |
 | `ndn-data-service` | `FixRequest` 196 | no version of something kept in that collection |
 | `ndn-data-client` | `FixRequest` 197 | more is named than one request may |
 | `ndn-data-service` | `FixRequest` 198 | the pass is another program's |
 | `ndn-data-service` | `FixRequest` 199 | one session hears of 256 collections at most |
+| `ndn-data-service`, `ndn-data-client` | `FixRequest` 200 | no collection's name here, or a root kept for the list of them |
+| `ndn-data-service` | `FixRequest` 201 | a write asked for again with another value |
+| `ndn-data-service` | `FixRequest` 202 | a root used for a collection for others |
+| `ndn-data-service` | `FixRequest` 203 | more than 16 devices removed at once |
+| `ndn-data-client` | `FixRequest` 204 | a value of no octets saved: remove it instead |
+| `ndn-data-service` | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
+| `ndn-data-service` | `FixRequest` 206 | no such code for this collection |
 | `ndn-data-service` | `FixLocal` 193 | 256 collections are followed, or their names are too long together: leave one |
-| `ndn-data-service` | `FixLocal` 194 | the store can't be opened, read or synced |
+| `ndn-data-service`, `ndn-data-client` | `FixLocal` 194 | the store can't be opened, read or synced, or the system gives no random octets |
+| `ndn-data-service` | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store |
 | `ndn-data-service` | `FixLocal` 195 | the agent lacks its person's trust context or this device's certificate: restart it, else pair again |
 | `ndn-surface` | `FixRequest` 224 | the links' table lacks a command before this one: tell it everything anew |
 | `ndn-surface` | `FixRequest` 225 | a command to the links' table is malformed |

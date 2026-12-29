@@ -1042,6 +1042,21 @@ async fn cl9_no_octets_hurt_the_service() {
             }
         }
     }
+    // One octet now and then doesn't keep the room for a long value.
+    let mut raw = Raw::new(&host, app.clone()).await;
+    let ask = Ask::Put {
+        of: id_of(&c),
+        path: n("/p"),
+        id: [1; 16],
+        again: false,
+        value: Load::InParts(MIB as u64),
+    };
+    let request = raw.sends(&ask).await;
+    assert_eq!(raw.next().await.unwrap().typ, wire::MORE);
+    let part = wire::record(wire::PART, request, b"x");
+    raw.socket.write_all(&part).await.unwrap();
+    assert!(raw.next().await.is_none());
+
     for (typ, body) in [
         (wire::PART, &b"x"[..]),
         (wire::MORE, &b"x"[..]),
@@ -1054,6 +1069,35 @@ async fn cl9_no_octets_hurt_the_service() {
         raw.socket.write_all(&record).await.unwrap();
     }
     assert_eq!(c.members().await.unwrap(), members);
+}
+
+/// cl8: one session has 64 streams, and one that ended by itself makes room for another.
+#[tokio::test(start_paused = true)]
+async fn cl8_a_session_has_so_many_streams() {
+    let w = World::new().await;
+    let host = alice(&w).await;
+    let own = program(&host).await;
+    let c = own.create(Sharing::Public).await.unwrap();
+    let app = "org.one";
+    allow(&host, app, Some(Right::Read), c.name()).await;
+    let data = sandboxed(&host, app).await;
+    let theirs = data.open_collection(c.name()).await.unwrap();
+    for _ in 0..2 {
+        let mut all = Vec::new();
+        for _ in 0..64 {
+            all.push(theirs.get(Select::Prefix(Name::root())).await.unwrap());
+        }
+        let e = theirs.get(Select::Prefix(Name::root())).await.unwrap_err();
+        assert!(is(&e, NextStep::RetryLater, 194), "{e}");
+        allow(&host, app, None, c.name()).await;
+        allow(&host, app, Some(Right::Read), c.name()).await;
+        for mut items in all {
+            assert!(matches!(
+                items.next().await,
+                Some(Err(Notice::KeptEnded { .. }))
+            ));
+        }
+    }
 }
 
 /// cl10: a pass of one app gives another process, or the same a second time, nothing, and

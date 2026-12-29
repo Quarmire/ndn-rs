@@ -479,7 +479,8 @@ impl Link {
             return Ok(());
         };
         let (item, weight) = match (record.typ, flow.parts.take()) {
-            (wire::ITEM, None) => match Item::decode(&record.body)? {
+            // Another item: the rest of a message that didn't come whole won't.
+            (wire::ITEM, _) => match Item::decode(&record.body)? {
                 Item::Live {
                     message,
                     load: Load::InParts(size),

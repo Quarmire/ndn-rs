@@ -34,7 +34,7 @@ Odd numbers are critical; the even numbers 0x0866–0x0874 are reserved for addi
 | 0x0873 | `O_BLOB` | exactly 72 octets: size u64 BE ‖ payload SHA-256 (32) ‖ implicit digest of the manifest root piece (32); 1,025 ≤ size ≤ 64 MiB |
 | 0x0875 | `O_SEALED` | a `Name` TLV (type 7, the ACL version), then exactly one `O_INLINE` or `O_BLOB` holding the ciphertext; nothing else |
 | 0x0876 | `O_PATH` | 0 or 1, after `O_SEALED` and only there; 60 to 316 octets, 28 more than a multiple of 32: the object's path, sealed ([access.md](access.md) §7). Even, so a program that doesn't know it skips it and keeps the envelope as it came |
-| 0x0877 | `O_BATCH` | registered for the agent face's `put_many` (stage 7); never encoded here |
+| 0x0877 | `O_BATCH` | retired: it was for apps that sign through the agent, which none does ([data-service.md](data-service.md)); never encoded |
 
 Decoding rules:
 
