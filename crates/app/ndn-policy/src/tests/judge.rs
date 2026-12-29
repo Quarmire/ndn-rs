@@ -333,7 +333,7 @@ async fn pj4_policy_reference() {
         }],
         ..PolicyBody::default()
     };
-    let (_r2, r2w) = k2pen.pol(&q, Vec::new(), &r2_body).await;
+    let (_r2, r2w) = k2pen.pol(&q, vec![r1.clone()], &r2_body).await;
     d.take(&[laptop.wire(r1.name()), r2w, c1w, c2w, m1w, b1w, b2w])
         .await;
     d.adopt(revoking(&s.pp.o_root, 2, &s.pp.k1, &[]));

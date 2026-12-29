@@ -471,6 +471,11 @@ async fn ph9_what_was_written_under_a_revoked_keys_rules_stands() {
         .await;
     let data = [b1w, b2w, mw];
     let revoked = || revoking(&w.pp.o_root, 2, &w.pp.k1, &[]);
+    // The owner's checkpoint names those rules.
+    let writers = body(&[&w.pp.alice, &w.pp.bob, &w.pp.carol]);
+    let (_, names) = Pen::new(&w.pp.k2)
+        .pol(&folder, vec![theirs.clone()], &writers)
+        .await;
 
     let held = w.device().await;
     held.take(std::slice::from_ref(&rules)).await;
@@ -501,6 +506,9 @@ async fn ph9_what_was_written_under_a_revoked_keys_rules_stands() {
     assert!(!full.policy.st().vers.contains_key(theirs.name()));
 
     for d in [&held, &late, &full] {
+        // Without it no device counts them, whether it had them before or not.
+        refused(&d.judge(&b2).await, ndn_refusal::NextStep::AskOwner, 35);
+        d.take(std::slice::from_ref(&names)).await;
         assert!(matches!(d.judge(&b2).await, Verdict::Valid));
         let h = w.heads(d).await;
         assert_eq!(h.winner, Some(b2.clone()));

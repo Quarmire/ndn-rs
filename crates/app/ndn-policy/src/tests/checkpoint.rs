@@ -373,6 +373,9 @@ async fn pa26_late_joiner_with_a_revoked_key_pv() {
         .await;
     let bob = Pen::new(&f.pp.bob);
     let (dd, dw) = bob.data(&p2, &oid(&n("/bob"), "b"), b"b").await;
+    // Another of the owner's devices built on them before it heard of the loss.
+    let over = vec![p2.clone()];
+    let (_, names) = Pen::new(&f.pp.k2).pol(&po, over, &body(&[&f.pp.bob])).await;
     let d = Device::new(&f.pp, &f.pp.k3).await;
     d.policy.set_caps(caps);
     d.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
@@ -382,12 +385,14 @@ async fn pa26_late_joiner_with_a_revoked_key_pv() {
         d.admit(&p2w).await.unwrap(),
         Admitted::Tombstoned(_)
     ));
+    refused(&d.judge(&dd).await, AskOwner, 35);
+    d.take(std::slice::from_ref(&names)).await;
     assert!(valid(&d.judge(&dd).await), "D3.10: a head lists Bob");
     // Past the tombstone cap: the verified-Name set; after eviction asked once more.
     let e = Device::new(&f.pp, &f.pp.k3).await;
     e.policy.set_caps(caps);
     e.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
-    e.take(&[f.w(&f.pv)]).await;
+    e.take(&[f.w(&f.pv), names]).await;
     for i in 0..8u8 {
         let mut b = body(&[]);
         b.unknown = vec![crate::Unknown {
@@ -615,9 +620,10 @@ async fn pa30_the_checkpoint_restates_before_the_bound_only() {
     }
     let xs = [&b1, &b2, &b2t, &c, &a];
     refused(&f.root.judge(&b2).await, AskOwner, 39);
-    refused(&f.root.judge(&b2t).await, AskOwner, 39);
     assert!(valid(&f.root.judge(&c).await));
-    refused(&f.root.judge(&a).await, AskOwner, 37);
+    // Nobody names the thief's rules.
+    refused(&f.root.judge(&b2t).await, AskOwner, 35);
+    refused(&f.root.judge(&a).await, AskOwner, 35);
     let root_view = view(&f.root, &xs, &f.p).await;
     // A joiner given only the checkpoint, the revocation and the data.
     let j = Device::new(&f.pp, &f.pp.k3).await;

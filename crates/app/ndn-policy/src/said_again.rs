@@ -14,8 +14,8 @@ use crate::policy::{Policy, State, Ver};
 use crate::trust::Signer;
 use crate::wire::PolicyId;
 
-/// How many answers are kept (BY5).
-const ANSWERS: usize = 4_096;
+/// How many answers are kept (BY5): a collection with 10,000 values isn't walked at each reading.
+const ANSWERS: usize = 1 << 14;
 
 /// The version said again, and who signed it.
 type Answer = Option<(VersionName, Signer)>;
@@ -23,14 +23,14 @@ type Answer = Option<(VersionName, Signer)>;
 /// The answers given, by object, until one of its versions comes, or begins or ceases to count.
 #[derive(Debug, Default)]
 pub(crate) struct Answers {
-    of: HashMap<(PolicyId, Name), HashMap<Name, Answer>>,
+    pub of: HashMap<(PolicyId, Name), HashMap<Name, Answer>>,
     count: usize,
     #[cfg(test)]
     pub walks: u64,
 }
 
 impl Answers {
-    fn keep(&mut self, at: (PolicyId, Name), version: Name, answer: Answer) {
+    pub fn keep(&mut self, at: (PolicyId, Name), version: Name, answer: Answer) {
         if self.count >= ANSWERS {
             self.of.clear();
             self.count = 0;

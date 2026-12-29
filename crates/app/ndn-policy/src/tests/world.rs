@@ -197,6 +197,9 @@ impl Trust for Counted {
     fn signs_rules(&self, owner: &Name) -> bool {
         self.inner.signs_rules(owner)
     }
+    fn revokes(&self, signer: &crate::Signer) -> bool {
+        self.inner.revokes(signer)
+    }
     fn marked(&self, key_digest: &[u8; 32]) -> bool {
         self.inner.marked(key_digest)
     }

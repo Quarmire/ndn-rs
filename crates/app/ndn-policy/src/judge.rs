@@ -455,11 +455,21 @@ impl Policy {
         }
         // Pv is held, but step 2 has not decided it, or its body is not read: the policy's
         // authority moves once that changes.
-        // Nothing may certify a revoked key any more; what names its rules stands for them.
+        // That a revoked key's rules passed here while it stood is known to this device alone, and
+        // a new one could never tell: what others name, or the revocation lists, is all that
+        // counts everywhere. A mark is this device's own, and so is the record it goes by.
         let vouched = |st: &State, x: &Ver| {
-            !matches!(x.auth, Authentic::Passed | Authentic::Named)
+            !matches!(x.auth, Authentic::Named)
                 && self.revoked_any(&x.signer, &p.owner)
-                && self.vouched(st, p, &pv)
+                && (self.vouched(st, p, &pv) || self.is_listed(p, x))
+        };
+        let counts = |st: &State, x: &Ver| match &x.auth {
+            Authentic::Named => true,
+            Authentic::Passed if !self.revoked_any(&x.signer, &p.owner) => true,
+            Authentic::Passed if self.only_marked(&x.signer) && self.pre_bound(&x.signer, &pv) => {
+                true
+            }
+            _ => vouched(st, x),
         };
         let unmet = {
             let st = self.st();
@@ -480,10 +490,7 @@ impl Policy {
             match st.vers.get(&pv) {
                 Some(x) => (
                     st.auth.get(p).is_some_and(|a| a.inforce.contains(&pv)),
-                    Some((
-                        x.signer.clone(),
-                        matches!(x.auth, Authentic::Passed | Authentic::Named) || vouched(&st, x),
-                    )),
+                    Some((x.signer.clone(), counts(&st, x))),
                     match &x.body {
                         Body::Full(b) => Some(b.clone()),
                         _ => None,
@@ -492,7 +499,10 @@ impl Policy {
                 ),
                 None => (
                     false,
-                    st.verified.get(&pv).map(|x| (x.signer.clone(), true)),
+                    st.verified.get(&pv).map(|x| {
+                        let stands = !self.revoked_any(&x.signer, &p.owner);
+                        (x.signer.clone(), stands || self.vouched(&st, p, &pv))
+                    }),
                     None,
                     None,
                 ),

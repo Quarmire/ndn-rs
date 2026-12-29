@@ -427,7 +427,7 @@ async fn pc5_a_removed_writer_s_context_is_wanted_while_a_cut_keeps_something() 
     let d = &Device::new(&s.pp, &s.pp.k2).await;
     d.certs.insert(phone.certified_by(&root, 0, u64::MAX));
     d.adopt(revoking(&s.pp.o_root, 2, &s.pp.k1, &[]));
-    let (_, cut) = k3.pol(&po, Vec::new(), &only(kept)).await;
+    let (_, cut) = k3.pol(&po, vec![listed.clone()], &only(kept)).await;
     d.take(&[cut, listed_w]).await;
     let word = |c: NameComponent| {
         root.person()

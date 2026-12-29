@@ -228,6 +228,22 @@ async fn by3_an_answer_lasts_until_something_of_the_object_moves() {
     assert_eq!(w.of(&x).await, Some(v2));
 }
 
+/// by8: whose 10,000 values are is still known when the last of them was looked at.
+#[test]
+fn by8_the_answers_of_a_large_collection_are_kept() {
+    let o = oid(&n("/o"), "photos");
+    let p = PolicyId {
+        owner: n("/o"),
+        pid: o.pid(),
+    };
+    let mut answers = crate::said_again::Answers::default();
+    for i in 0..10_000 {
+        let at = (p.clone(), oid(&n("/o"), &i.to_string()).pid());
+        answers.keep(at, n(&format!("/v/{i}")), None);
+    }
+    assert_eq!(answers.of.len(), 10_000);
+}
+
 /// by3: Bob's device is revoked: what it wrote counts no more, and nobody is shown for it.
 #[tokio::test]
 async fn by3_a_revoked_writer_is_shown_no_more() {

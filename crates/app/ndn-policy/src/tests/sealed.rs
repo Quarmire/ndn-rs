@@ -216,6 +216,9 @@ async fn pj9_the_sealed_version_step() {
     // D3.10: K1 is revoked; a head gains a list (A2).
     let ctx = std::sync::Arc::new(revoking(&pp.o_root, 2, &pp.k1, &[]));
     owner.take(&pol_wires).await;
+    // Before the owner's device hears of it, it builds on them.
+    let over = listed(&[&pp.bob, &pp.carol], Some(&a1));
+    let over = owner.change(p, over).await;
     owner.adopt(ctx.clone());
     let head = owner
         .change(p, listed(&[&pp.bob, &pp.carol], Some(&a2)))
@@ -231,7 +234,8 @@ async fn pj9_the_sealed_version_step() {
     root.mark(&pp.k1, 4_000);
     for dev in [d, &late, &root] {
         dev.take(&pol_wires).await;
-        dev.take(&[owner.wire(head.name())]).await;
+        dev.take(&[owner.wire(over.name()), owner.wire(head.name())])
+            .await;
         dev.take(&data).await;
         // Whose list it is, and so whether that one still counts, isn't known without it.
         assert_eq!(unproven(&dev.judge(&ok).await), [a1.name().clone()]);
@@ -273,11 +277,17 @@ async fn pj11_a_thief_s_list_counts_for_nothing() {
     let mine = list(&laptop, p, &s.pv, Vec::new(), b"mine").await;
     let rules = laptop.change(p, listed(&[&pp.bob], Some(&mine))).await;
     let (before, before_w) = sealed(bob, &rules, mine.name()).await;
+    // Another of the owner's devices goes on from there.
+    let photos = oid(&n("/o"), "photos");
+    let on = listed(&[&pp.bob], Some(&mine));
+    let over = vec![rules.clone()];
+    let (_, goes_on) = Pen::new(&pp.k2).pol(&photos, over, &on).await;
     let honest = [
         s.pv_wire(),
         laptop.wire(mine.name()),
         laptop.wire(rules.name()),
         before_w,
+        goes_on,
     ];
     d.take(&honest).await;
     set_clock(6_000);
@@ -315,21 +325,29 @@ async fn pj11_a_thief_s_list_counts_for_nothing() {
     assert_eq!(winner(d).await, Some(after.clone()));
     d.mark(&pp.k1, 5_000);
     assert_eq!(winner(d).await, Some(before.clone()));
-    refused(&d.judge(&after).await, AskOwner, 41);
+    refused(&d.judge(&after).await, AskOwner, 35);
 
     d.adopt(revoking(&pp.o_root, 2, &pp.k1, &[]));
     assert_eq!(winner(d).await, Some(before.clone()));
-    refused(&d.judge(&after).await, AskOwner, 41);
+    refused(&d.judge(&after).await, AskOwner, 35);
+    // Nor once a device that hadn't heard of the loss built on those rules.
+    let over = listed(&[&pp.bob], Some(&mine));
+    let over = Pen::new(&pp.k2)
+        .pol(&photos, vec![rules.clone()], &over)
+        .await;
+    d.take(&[over.1]).await;
+    assert_eq!(winner(d).await, Some(before.clone()));
+    refused(&d.judge(&after).await, AskOwner, 40);
 
-    // Others join later: the laptop's own list counts for them if the revocation names it.
+    // Others join later: the laptop's own list counts for them, as rules in force name it, and
+    // whether the revocation does or not.
     for exact in [vec![full(&laptop.objects, &mine)], vec![]] {
         let late = Device::new(pp, &pp.alice).await;
         late.adopt(revoking(&pp.o_root, 2, &pp.k1, &exact));
         late.take(&honest).await;
         late.take(&stolen).await;
-        let there = (!exact.is_empty()).then(|| before.clone());
-        assert_eq!(winner(&late).await, there);
-        refused(&late.judge(&after).await, AskOwner, 41);
+        assert_eq!(winner(&late).await, Some(before.clone()));
+        refused(&late.judge(&after).await, AskOwner, 35);
     }
 }
 
@@ -673,19 +691,11 @@ async fn a4_extended(caps: Caps) {
     root.policy.refresh().await.unwrap();
     assert!(valid(&root.policy.authenticated_owner(&kp).await));
     let claim = root.claim(&p.pid).await;
-    root.policy
-        .ratify(
-            &claim,
-            p,
-            &[(
-                pp.k1.digest(),
-                RecordBound {
-                    held_before_ms: Some(4_000),
-                },
-            )],
-        )
-        .await
-        .unwrap();
+    let bound = RecordBound {
+        held_before_ms: Some(4_000),
+    };
+    let run = [(pp.k1.digest(), bound)];
+    let made = root.policy.ratify(&claim, p, &run).await.unwrap();
     assert!(
         root.policy
             .recorded_kind(&pp.k1.digest(), RecordBound::default(), KIND_KEY)
@@ -736,10 +746,15 @@ async fn a4_extended(caps: Caps) {
         )
         .await;
     assert!(matches!(d.admit(&ptw).await, Ok(Admitted::Tombstoned(_))));
+    // Nor does the root keep it whole, now that its run is done.
+    assert!(matches!(
+        root.admit(&ptw).await,
+        Ok(Admitted::Tombstoned(_))
+    ));
     assert_eq!(d.policy.tombstones_of(&pp.k1.digest(), KIND_POL), 2);
     assert_eq!(d.policy.st().vers[pt.name()].acl.as_ref(), Some(ak.name()));
     let (x, xw) = sealed(&s.bob, &pk, ak.name()).await;
-    d.take(&[xw]).await;
+    d.take(&[xw, root.wire(made.checkpoints[0].name())]).await;
     assert!(valid(&d.judge(&x).await), "J1 reads pk's tombstone");
     // A late joiner: the K1 acl arrives first (a tombstone), then an in-force packet
     // naming it (re-signed by K2), then the acl again: its body is kept.

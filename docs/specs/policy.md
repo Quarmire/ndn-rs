@@ -404,11 +404,16 @@ count as authenticated by `O` when no certificate shows it, if
 A new device keeps such rules as a tombstone, marked as that. They are never in force, let
 nobody in, lift no removal and end no hold; only the data that names them is judged with them, by
 the heads. What nothing names yet waits in the pending set. What a thief signed with the lost key
-after the loss is named by nobody else's rules, and stays out. While the root is the same a
-certificate decides, as ever.
+after the loss is named by nobody else's rules, and stays out.
 
-**D3.10.** Data naming a `Pv` authenticated as `O` by a key now revoked is judged against the
-in-force heads (step 4), so a revoked key's policy version neither grants nor strands.
+**D3.10.** Data naming a `Pv` of a key of `O`'s that is now revoked is judged against the in-force
+heads (step 4), so a revoked key's policy version neither grants nor strands, if that `Pv` is named
+as said above, or listed by the revocation. That its signature was good here while the key stood
+decides nothing: a device that joins later can't know it, and all are to agree. `ratify` (D3.9)
+names what stood before the loss. What others wrote under rules a thief made afterwards counts
+nowhere, unless a device of `O`'s that hadn't heard of the loss built on them; `left_out(p, lost)`
+says how many such versions there are. While a key is only marked, on one device, the rules that
+device recorded before the mark count there as before.
 
 ## 7. Heads of an object (rules H)
 

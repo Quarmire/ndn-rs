@@ -1123,6 +1123,19 @@ impl Policy {
             .collect()
     }
 
+    /// Whether the revocation of the key that signed `x` lists a held copy of it.
+    pub(crate) fn is_listed(&self, p: &PolicyId, x: &Ver) -> bool {
+        let exact = self.readmitted(&p.owner, &x.signer);
+        let full = |c: &([u8; 32], [u8; 32])| x.v.name().clone().append_implicit_digest(c.0);
+        !exact.is_empty() && x.copies.iter().any(|c| exact.contains(&full(c)))
+    }
+
+    /// Whether `signer`'s key is marked on this device, and its person's trust context doesn't
+    /// revoke it.
+    pub(crate) fn only_marked(&self, signer: &Signer) -> bool {
+        self.inner.trust.marked(&signer.key_digest) && !self.inner.trust.revokes(signer)
+    }
+
     /// Whether a held revocation cut of `key` lists any `pol` version of `owner`: the
     /// owner's run has signed RK6 for it.
     fn cut_signed(&self, owner: &Name, key: &[u8; 32]) -> bool {
@@ -1329,6 +1342,23 @@ impl Policy {
             }
         }
         false
+    }
+
+    /// How many versions of `p` that others wrote count nowhere once the keys `lost` are revoked,
+    /// and nothing was built on them: they were written under rules of such a key that nobody
+    /// names, as those a thief made.
+    pub fn left_out(&self, p: &PolicyId, lost: &BTreeSet<[u8; 32]>) -> usize {
+        let st = self.st();
+        let theirs = |v: &Ver| lost.contains(&v.signer.key_digest);
+        let named = |x: &Ver| self.vouched(&st, p, x.v.name()) || self.is_listed(p, x);
+        let versions = st.members.get(p).into_iter().flatten();
+        let versions = versions.filter_map(|n| st.vers.get(n));
+        let others = versions.filter(|v| v.kind >= KIND_DATA_MIN && !theirs(v));
+        others
+            .filter(|v| st.children.get(v.v.name()).is_none_or(|c| c.is_empty()))
+            .filter_map(|v| st.vers.get(v.policy.as_ref()?))
+            .filter(|x| theirs(x) && !named(x))
+            .count()
     }
 
     /// Take in rules or a list of `O`'s that no certificate held shows to be signed by the key
@@ -1896,7 +1926,7 @@ impl Policy {
 
     /// Whether stage 1c's record shows `a` verified under `signer` before its mark. A mark
     /// closes that set, so it is read once per trust generation of the key.
-    fn pre_bound(&self, signer: &Signer, a: &Name) -> bool {
+    pub(crate) fn pre_bound(&self, signer: &Signer, a: &Name) -> bool {
         let g = self.inner.trust.generation(&signer.key_digest);
         let mut memo = self.inner.pre_bound.lock();
         if memo.get(&signer.key_digest).is_none_or(|(at, _)| *at != g) {

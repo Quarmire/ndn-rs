@@ -114,6 +114,8 @@ pub trait Trust: Send + Sync {
     /// Whether this device marked the key with this digest: a durable suspect mark lists
     /// the digest (D3.9's flow marks every key first).
     fn marked(&self, key_digest: &[u8; 32]) -> bool;
+    /// Whether the trust context held for the signer's person revokes the key.
+    fn revokes(&self, signer: &Signer) -> bool;
     /// The self-certifying person namespace (`/user/<0xA1: …>`) `name` lies in, when no
     /// held context covers it: it is adopted only by name, from its genesis.
     fn unheld_namespace(&self, name: &Name) -> Option<Name>;
@@ -246,11 +248,10 @@ impl ValidatorTrust {
         let (Some(region), Some(sig)) = (i.signed_region(), i.sig_value()) else {
             return TrustVerdict::Refused(refusal::bad_signature(&name, "it is not signed"));
         };
-        match self
-            .validator
-            .validate_interest_cached_as(&i, &device_of(&key))
-            .await
-        {
+        // A schema gives a device what lies below its name, and may leave out the bare name.
+        let below =
+            device_of(&key).append_component(NameComponent::keyword(Bytes::from_static(b"ask")));
+        match self.validator.validate_interest_cached_as(&i, &below).await {
             (InterestValidationOutcome::Valid, _) => {}
             (InterestValidationOutcome::Pending, missing) => {
                 return TrustVerdict::Unproven(vec![missing.map_or(key, |m| (*m).clone())]);
@@ -672,6 +673,11 @@ impl Trust for ValidatorTrust {
         self.validator
             .suspect_marks()
             .is_some_and(|m| m.suspected_digest(key_digest).is_some())
+    }
+
+    fn revokes(&self, signer: &Signer) -> bool {
+        let held = self.validator.keyring().held_for(&signer.person);
+        held.is_some_and(|c| c.is_revoked(&signer.key))
     }
 
     fn unheld_namespace(&self, name: &Name) -> Option<Name> {

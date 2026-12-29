@@ -10,6 +10,7 @@ use ndn_object::{KIND_ACL, KIND_KEY, KIND_POL, Oid, VersionName};
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_refusal::NextStep::AskOwner;
 use ndn_refusal::Refused;
+use ndn_security::RecordBound;
 use ndn_sync::DataStore;
 use parking_lot::Mutex;
 
@@ -244,12 +245,13 @@ async fn pa64_a_revoked_key_s_verified_name_is_refused() {
 }
 
 /// S6: which of a marked key's list versions were recorded before its mark is asked once
-/// for the key, whatever the number of its lists. On a device that can't restate them: it
-/// keeps none of the later ones.
+/// for the key, whatever the number of its lists. A device that can't restate them keeps none
+/// of the later ones; one that can keeps what it held until its run is done, and none after.
 #[tokio::test]
 async fn pa65_a_marked_key_s_record_is_read_once() {
     let mut s = setup().await;
     s.d = Device::new(&s.pp, &s.pp.alice).await;
+    let own = Device::new(&s.pp, &s.pp.k3).await;
     let k = &s.pp.k1;
     let lists: Vec<Bytes> = (1..=1_000)
         .map(|i| copy(k, &by(k, &s, b"acl", KIND_ACL, &lid(&s.p), i), 0))
@@ -269,4 +271,23 @@ async fn pa65_a_marked_key_s_record_is_read_once() {
     );
     s.d.take(&lists).await;
     assert_eq!(s.d.recorded_calls.load(Ordering::SeqCst), calls + 1);
+
+    set_clock(1_000);
+    own.take(&[s.pv_wire()]).await;
+    own.take(before).await;
+    set_clock(5_000);
+    own.take(after).await;
+    own.mark(k, 4_000);
+    own.policy.policy_heads(&s.p).await.unwrap();
+    let dropped = || own.policy.tombstones_of(&k.digest(), KIND_ACL);
+    assert_eq!(dropped(), 0);
+    let bound = RecordBound {
+        held_before_ms: Some(4_000),
+    };
+    let claim = own.claim(&s.p.pid).await;
+    let run = [(k.digest(), bound)];
+    own.policy.ratify(&claim, &s.p, &run).await.unwrap();
+    own.policy.reissued(&[k.digest()]).unwrap();
+    own.policy.policy_heads(&s.p).await.unwrap();
+    assert_eq!(dropped(), 500, "those recorded after the mark");
 }
