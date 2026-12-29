@@ -555,9 +555,10 @@ impl Parts {
         let own = p.owner == self.me.person;
         let is = |n| e.reason == Reason::new(NextStep::RetryLater, n);
         if is(65) {
+            // Where they name the same people one of them is made; else a person has to say who is
+            // in, and nothing is made.
             let why = refusal::lists_disagree(&p.owner, own);
-            // Who is in is for a person to say; several lists of the same people aren't.
-            return match own && matches!(self.split(p).await, Ok(None)) {
+            return match own {
                 true => Not::Yet(why),
                 false => Not::Refused(why),
             };

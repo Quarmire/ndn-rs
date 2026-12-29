@@ -669,6 +669,9 @@ mod tests {
         }
     }
 
+    /// Where the stream says that what was kept at the beginning was given.
+    const BEGUN: i64 = i64::MIN;
+
     /// The items of the stream `1` that are written now: the numbers of messages, and how many
     /// were missed before the next as a negative one.
     fn written(out: &Out) -> Vec<i64> {
@@ -680,7 +683,8 @@ mod tests {
                 (wire::ITEM, Ok(Item::Notice(Notice::Lagged { missed }))) => {
                     all.push(-(missed as i64));
                 }
-                (wire::PART, _) | (wire::ITEM, Ok(Item::Begun)) => {}
+                (wire::PART, _) => {}
+                (wire::ITEM, Ok(Item::Begun)) => all.push(BEGUN),
                 other => panic!("{other:?}"),
             }
         }
@@ -701,7 +705,7 @@ mod tests {
         out.live(1, Ok(message(0, 10)));
         assert!(written(&out).is_empty(), "what is kept comes first");
         out.begun(1);
-        assert_eq!(written(&out), [0]);
+        assert_eq!(written(&out), [BEGUN, 0]);
         for seq in 1..=100 {
             out.live(1, Ok(message(seq, 100 << 10)));
         }

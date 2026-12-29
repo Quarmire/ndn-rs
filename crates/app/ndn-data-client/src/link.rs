@@ -702,3 +702,27 @@ impl Drop for Far {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// cl11: a request goes before the rest of every long value, and long values take turns.
+    #[test]
+    fn cl11_a_request_passes_what_is_long() {
+        let out = Outbox::default();
+        let long = |request| {
+            let octets = Bytes::from(vec![0; wire::PART_MAX * 2]);
+            out.send_long(request, octets, Arc::default());
+        };
+        let next = || {
+            let record = out.next().unwrap();
+            u32::from_be_bytes(record[5..9].try_into().unwrap())
+        };
+        long(1);
+        long(2);
+        assert_eq!([next(), next(), next()], [1, 2, 1]);
+        out.send(wire::record(wire::STOP, 3, &[]), None);
+        assert_eq!([next(), next()], [3, 2]);
+    }
+}

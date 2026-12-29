@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::is;
 use super::world::{Dev, Kept, World, clock, until};
+use crate::apps::Caller;
 use crate::budget::Of;
 use crate::{Agent, Alert, App, AppId, Ended, KeepSyncing, Right, What};
 
@@ -766,6 +767,16 @@ async fn cl6_a_right_that_ends_ends_what_runs() {
     put(&c, "/x", "x").await;
     let signing = place.signing.lock().await;
     let saves = theirs.put(&path, text("late"));
+    let takes = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        allow(&host, app, Some(Right::Read), c.name()).await;
+        drop(signing);
+    };
+    let (saved, ()) = tokio::join!(saves, takes);
+    assert!(mine(&saved.unwrap_err()), "it may still read");
+    allow(&host, app, Some(Right::Write), c.name()).await;
+    let signing = place.signing.lock().await;
+    let saves = theirs.put(&path, text("late"));
     let reads = async {
         // A long read that waits for room it doesn't get while the right goes.
         let of = Of::App(app.into());
@@ -821,6 +832,20 @@ async fn cl6_a_right_that_ends_ends_what_runs() {
     };
     let (sent, ()) = tokio::join!(emits, takes);
     assert!(mine(&sent.unwrap_err()));
+    // Also when its session hasn't heard yet: the last look is the service's.
+    allow(&host, app, Some(Right::Write), c.name()).await;
+    let held = turn.lock().await;
+    let (parts, who) = (dev.service.parts(), Caller::App(app.into()));
+    let program = parts.budgets.program(Of::App(app.into()));
+    let p = id_of(&c);
+    let emits = parts.emit((&who, &program), &p, &m, Mode::Reliable, text("late"));
+    let takes = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        allow(&host, app, None, c.name()).await;
+        drop(held);
+    };
+    let (sent, ()) = tokio::join!(emits, takes);
+    assert!(mine(&sent.unwrap_err()));
     let heard = tokio::time::timeout(Duration::from_secs(5), hears.next()).await;
     assert!(heard.is_err(), "{heard:?}");
 }
@@ -847,6 +872,10 @@ async fn cl7_cl15_one_app_holds_up_no_other() {
     let [lazy, loud, well] = &apps[..] else {
         panic!()
     };
+    // More than goes ahead of who reads nothing: what is kept waits, and the messages don't.
+    for i in 0..8 {
+        put(&c, &format!("/kept/{i}"), &"k".repeat(60 << 10)).await;
+    }
     let everything = || Select::Prefix(Name::root());
     let mut reads_not = lazy.get(everything()).await.unwrap();
     let mut reads = well.get(everything()).await.unwrap();
@@ -880,6 +909,7 @@ async fn cl7_cl15_one_app_holds_up_no_other() {
             match next(&mut reads).await {
                 Ok(Got::Live(m)) if m.path == n("/loud") => loud += 1,
                 Ok(Got::Live(_)) => well += 1,
+                Ok(Got::Kept(_)) => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -895,6 +925,7 @@ async fn cl7_cl15_one_app_holds_up_no_other() {
         {
             match next {
                 Ok(Got::Live(_)) => got += 1,
+                Ok(Got::Kept(_)) => {}
                 Err(Notice::Lagged { missed: n }) => missed += n,
                 other => panic!("{other:?}"),
             }
