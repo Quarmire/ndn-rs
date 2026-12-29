@@ -94,6 +94,8 @@ pub(crate) struct Person {
     pub(crate) ns: Name,
     root: Key,
     anchor: Certificate,
+    /// The key of their recovery kit, and its certificate.
+    kit: (Key, Certificate),
     enc: Key,
     enc_cert: Bytes,
     pub(crate) revoked: Vec<Name>,
@@ -114,10 +116,13 @@ impl Person {
         root.name = ns.clone().append("KEY").append("0");
         let anchor = cert(&root.certified(&root).await);
         let (enc, enc_cert) = Self::encryption_key(&ns, &root, 1).await;
+        let kit = Key::new(ns.clone().append("KEY").append("kit"));
+        let kit_cert = cert(&kit.certified(&kit).await);
         let mut p = Person {
             ns,
             root,
             anchor,
+            kit: (kit, kit_cert),
             enc,
             enc_cert,
             revoked: Vec::new(),
@@ -157,7 +162,8 @@ impl Person {
         self.change_key(2).await;
         self.rooted = Some(main.clone());
         self.cuts.extend(lost);
-        self.publish();
+        // Nobody who held the version before knows the new root.
+        self.publish_by(self.kit.0.signer());
     }
 
     pub(crate) fn enc_cert(&self) -> Bytes {
@@ -175,6 +181,10 @@ impl Person {
 
     /// The next version of the trust context.
     pub(crate) fn publish(&mut self) {
+        self.publish_by(self.root.signer());
+    }
+
+    fn publish_by(&mut self, signer: Ed25519Signer) {
         // What a device may sign is what every real person's schema says. Here the root certifies
         // the devices itself, without a CA between them.
         let vars: String = (0..self.ns.len()).map(|i| format!("/<p{i}>")).collect();
@@ -199,7 +209,10 @@ impl Person {
             ctx = ctx.with_revocation(key).with_revocation_cut(cut.clone());
         }
         assert!(ctx.add_anchor(self.anchor.clone()));
-        let signed = ctx.sign_into_data(&self.root.signer()).unwrap();
+        let (kit, certificate) = &self.kit;
+        ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone());
+        assert!(ctx.add_anchor(certificate.clone()));
+        let signed = ctx.sign_into_data(&signer).unwrap();
         self.contexts.push(signed.raw().clone());
     }
 }

@@ -328,7 +328,8 @@ the alert `Unrecorded` says so, until something went.
     at before each collection, and at the versions themselves right before anything is built on them.
   - A version that revokes this very device's key is never taken: its rules would go from the
     disk. Nothing is saved here any more, `FixLocal` 202: the device was removed, or the identity was
-    recovered elsewhere. It goes on showing what it has.
+    recovered elsewhere, which the version tells that revoked the key first. It says since which
+    day nothing saved here is anywhere else. It goes on showing what it has.
 - A version signed anew names what it is over, and, while there is room, what lies below that and
   doesn't count: a device that was off may have only one of those.
 - A cut without a time: nothing is signed anew, and the alert `Lost` says so. It also says how
@@ -357,18 +358,18 @@ new one. What was shared stays, by §7c B under the new key.
   runs; `SharedComing` stands. Then what stands is compared with the note: `SharedKept`, or
   `SharedMissing`, and the note goes once nothing is missing.
 - **A device paired again** has signed things with its earlier key. Before it signs anything anew it
-  waits until it has heard the device that recovered in one of the own collections and nothing more
-  comes for 60 s, a day at most: what was written over in the meantime would else come back as a
-  second value. What it wrote after the recovery began, before it heard of it, counts too, if this
+  waits until it has heard the device that recovered in one of the own collections, a day at most,
+  and until nothing more of this person's comes there for 60 s, 10 minutes at most: what was
+  written over in the meantime would else come back as a second value. `SharedComing` stands until
+  it is done. What it wrote after the recovery began, before it heard of it, counts too, if this
   device noted that it signed it itself. It doesn't if the key was revoked before the recovery, or if
-  somebody else changed rules with that key. With just one version between the held one and the
-  new one the moment tells: a recovery gives all the keys it knows of the same, its own.
+  somebody else changed rules with that key. Which version revoked the key first is looked at: those
+  between the held one and the new one are asked for by name. If one is missing right before the
+  recovery, it might have been a removal, and nothing past the loss counts.
 
 **What isn't covered.** Whoever had a copy of this device's own key before the recovery signs things
 that count until the moment the recovery began: an earlier loss can be given for the root only. Such a
-person removes what isn't theirs by hand. Two devices removed at one moment, then a recovery on an
-empty computer, all while a third one of them is off and paired again later, look like one
-recovery: what was written on it after it was lost counts.
+person removes what isn't theirs by hand.
 
 ## 7b. Another program's data core
 

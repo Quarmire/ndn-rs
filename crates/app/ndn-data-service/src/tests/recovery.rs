@@ -393,12 +393,16 @@ impl Moved {
         let e = put(&tablet, &self.all[0], "/late", "x").await.unwrap_err();
         assert!(is(&e, NextStep::FixLocal, 202), "{e}");
         assert!(e.why.contains("recovered on another device"), "{e}");
+        assert!(e.why.contains("since 1970-01-01"), "{e}");
         tablet.service.close().await.unwrap();
         hours_pass(1);
         let kept = self.f.w.kept("alice", "admin/slate", EVERYBODY).await;
         kept.agent().gets_secret(&self.before.0, &self.before.1);
         let kept = kept.with_disk(self.f.tablet.kept.backup());
         let tablet = kept.open().await.unwrap();
+        // What only it has comes later, and it says so.
+        let coming = || alerts(&tablet).contains(&What::SharedComing);
+        until(30, async || coming()).await;
         for p in &self.all {
             until(900, async || put(&tablet, p, "/again", "on").await.is_ok()).await;
         }
@@ -417,6 +421,7 @@ impl Moved {
                 assert_eq!(at(d, p, "/copy").await, None);
             }
         }
+        until(900, async || !coming()).await;
     }
 }
 
@@ -644,6 +649,52 @@ async fn sr24_what_was_written_on_a_device_removed_before_stays_out() {
             m.has(d, p, "/again", ("on", "alice"), 900).await;
             assert_eq!(at(d, p, "/thief").await, None, "{}", d.device());
         }
+    }
+}
+
+/// sr24: her tablet was stolen and removed together with the laptop; then she recovered on an
+/// empty computer. When it is found and paired again, what the thief wrote on it counts nowhere:
+/// two of one moment, removed, are no recovery.
+#[tokio::test(start_paused = true)]
+async fn sr24_a_stolen_device_found_after_a_recovery_elsewhere() {
+    let sharing = Sharing::Public;
+    let Away { mut f, all, .. } = away(sharing).await;
+    let kept = f.tablet.kept.clone();
+    let tablet = kept.open().await.unwrap();
+    hours_pass(1);
+    let gone = |d: &Kept| LostKey {
+        key: d.agent().key_name(),
+        digest: None,
+        lost_at: clock(),
+    };
+    let (stolen, laptop) = (gone(&kept), gone(&f.laptop.kept));
+    hours_pass(1);
+    for p in &all {
+        put(&tablet, p, "/thief", "a thief's").await.unwrap();
+    }
+    tablet.service.close().await.unwrap();
+    f.phone.service.close().await.unwrap();
+    hours_pass(1);
+    f.revokes(&[&stolen, &laptop], &[]);
+    let alice = f.w.people.get_mut("alice").unwrap();
+    let before = alice.enc_secret();
+    let main = alice.ns.clone().append("admin").append("new");
+    let main = main.append("KEY").append("1");
+    alice.recovers(&main, Vec::new()).await;
+    let _online = f.w.publishes("alice").await;
+    let new = f.w.device("alice", "admin/new", EVERYBODY).await;
+    new.service.create([8; 16], sharing).await.unwrap();
+    let slate = f.w.kept("alice", "admin/slate", EVERYBODY).await;
+    slate.agent().gets_secret(&before.0, &before.1);
+    let slate = slate.with_disk(kept.backup()).open().await.unwrap();
+    let persons = &slate.service.parts().persons;
+    until(60, async || persons.held_back().is_some()).await;
+    until(1_800, async || persons.held_back().is_none()).await;
+    // What the phone made waits for the phone, which has no new certificate yet.
+    for p in [&all[0], &all[2]] {
+        let tablets = Some(("tablet's".to_owned(), f.w.ns("alice"), 1));
+        assert_eq!(at(&slate, p, "/tablet").await, tablets);
+        assert_eq!(at(&slate, p, "/thief").await, None);
     }
 }
 

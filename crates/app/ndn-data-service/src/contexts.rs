@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_cert::{CaExchange, CertError, ContextRefresh};
+use ndn_cert::{CaExchange, CertError, ContextRefresh, Unfetched, VersionSource, follow_versions};
 use ndn_notice::Contexts;
 use ndn_object::Net;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
@@ -111,16 +111,55 @@ fn newly_revoked(
     keys.filter(of_device).cloned().collect()
 }
 
-/// Whether a recovery made `newer` of `held`: it revokes the root `held` had, and is the version
-/// the kit signed, or the same one signed by the new root. If there may be another one between
-/// them it isn't told, and isn't one.
-pub(crate) fn is_recovery(held: &SignedTrustContext, newer: &SignedTrustContext) -> bool {
+/// Whether a recovery made `next`, the version after `held`: it revokes the root `held` had.
+fn is_recovery(held: &SignedTrustContext, next: &SignedTrustContext) -> bool {
     let mut anchors = held.anchors().iter();
-    newer.version() <= held.version() + 2
-        && anchors.any(|a| {
-            let key = key_name_of(a.key());
-            newer.is_revoked(&key) && !held.has_key_role(&key, KeyRole::RECOVERY_ANCHOR)
-        })
+    anchors.any(|a| {
+        let key = key_name_of(a.key());
+        next.is_revoked(&key) && !held.has_key_role(&key, KeyRole::RECOVERY_ANCHOR)
+    })
+}
+
+/// The own version `newest`, which isn't taken, and the one held.
+#[derive(Clone)]
+pub(crate) struct NotTaken {
+    held: Arc<SignedTrustContext>,
+    pub(crate) newest: Arc<SignedTrustContext>,
+    wire: Bytes,
+}
+
+/// The versions between two, by name.
+struct Between<'a> {
+    from: From<'a>,
+    newest: (u64, Bytes),
+    until: tokio::time::Instant,
+}
+
+impl VersionSource for Between<'_> {
+    async fn fetch(&mut self, at: u64, _: &SignedTrustContext) -> Result<Data, Unfetched> {
+        if at == self.newest.0 {
+            let newest = Data::decode(self.newest.1.clone());
+            return newest.map_err(|e| Unfetched::Missing(e.to_string()));
+        }
+        if tokio::time::Instant::now() >= self.until {
+            return Err(Unfetched::MissingUntil {
+                next: u64::MAX,
+                reason: "it took too long".into(),
+            });
+        }
+        let name = ndn_cert::rdr_prefix(self.from.person).append_version(at);
+        let got = ndn_cert::fetch_versioned_context(&mut self.from, &name).await;
+        got.map_err(|e| Unfetched::Missing(e.to_string()))
+    }
+}
+
+/// What revoked the keys that a version of the own context revokes.
+#[derive(Default)]
+pub(crate) struct Revokers {
+    /// By a recovery, or by a version that one may lie before.
+    pub(crate) perhaps: BTreeSet<Name>,
+    /// By a recovery.
+    pub(crate) recovery: BTreeSet<Name>,
 }
 
 /// `/localhost/ndn-data/treated/<key>`: what this key's loss tears here was mended.
@@ -139,8 +178,8 @@ pub(crate) struct Persons {
     key: Name,
     /// The own keys whose loss is mended, or about to be by whoever revokes them.
     treated: Mutex<BTreeSet<Name>>,
-    /// A version of the own context revokes this device's key: why nothing is to be saved here.
-    removed: Mutex<Option<fn() -> Refused>>,
+    /// A version of the own context revokes this device's key.
+    removed: Mutex<Option<NotTaken>>,
     /// A version of the own context that revokes keys whose loss isn't mended yet.
     back: Mutex<Option<(Arc<SignedTrustContext>, Bytes)>>,
     /// There may be one.
@@ -270,10 +309,7 @@ impl Persons {
         if newest.is_revoked(&self.key)
             && let Some(held) = self.keyring.held(&self.own)
         {
-            *self.removed.lock() = Some(match is_recovery(&held, &newest) {
-                true => refusal::recovered_elsewhere,
-                false => refusal::removed,
-            });
+            *self.removed.lock() = Some(NotTaken { held, newest, wire });
             self.comes.notify_one();
             return Ok(());
         }
@@ -319,9 +355,59 @@ impl Persons {
         keys
     }
 
-    /// Why nothing is to be saved on this device, if it is one of the person's no more.
-    pub(crate) fn removed(&self) -> Option<fn() -> Refused> {
-        *self.removed.lock()
+    /// The version that says that this device is none of the person's any more.
+    pub(crate) fn removed(&self) -> Option<NotTaken> {
+        self.removed.lock().clone()
+    }
+
+    /// Which of the keys that the own version waiting revokes a recovery revoked.
+    pub(crate) async fn revokers_of_held_back(&self) -> Revokers {
+        let back = self.back.lock().clone();
+        let held = self.keyring.held(&self.own);
+        let (Some((newest, wire)), Some(held)) = (back, held) else {
+            return Revokers::default();
+        };
+        self.revokers(&NotTaken { held, newest, wire }).await
+    }
+
+    /// By which version each key was revoked first: the ones between are asked for by name. A
+    /// key counts as revoked by a recovery only if none is missing right before that one.
+    pub(crate) async fn revokers(&self, of: &NotTaken) -> Revokers {
+        let mut between = Between {
+            from: From {
+                net: &self.net,
+                holder: None,
+                person: &self.own,
+                gave: false,
+            },
+            newest: (of.newest.version(), of.wire.clone()),
+            until: tokio::time::Instant::now() + ndn_cert::MAX_CATCH_UP_TIME,
+        };
+        let versions = of.held.version() + 1..=of.newest.version();
+        let mut out = Revokers::default();
+        let walk = follow_versions(&of.held, versions, &mut between);
+        let steps = match self.stop.run_until_cancelled(walk).await {
+            Some(Ok(walk)) => walk.steps,
+            Some(Err(e)) => {
+                tracing::debug!(why = %e, "the own trust contexts between aren't here");
+                return out;
+            }
+            None => return out,
+        };
+        let mut before = &of.held;
+        for step in &steps {
+            let next = &step.context;
+            if is_recovery(before, next) {
+                let new = next.revocations().iter().map(key_name_of);
+                let new: Vec<Name> = new.filter(|key| !before.is_revoked(key)).collect();
+                if next.version() == before.version() + 1 {
+                    out.recovery.extend(new.iter().cloned());
+                }
+                out.perhaps.extend(new);
+            }
+            before = next;
+        }
+        out
     }
 
     /// The own version that waits, if one does.

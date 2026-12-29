@@ -82,18 +82,34 @@ pub(crate) fn recovering() -> Refused {
     of(NextStep::RetryLater, 192, why.into())
 }
 
-/// `FixLocal` 202: this device's key is revoked.
-pub(crate) fn removed() -> Refused {
-    let why = "this device was removed from your devices, so nobody would take what is saved \
-               here; pair it again with one of them, then save again";
-    of(NextStep::FixLocal, 202, why.into())
+/// The day of `ms` in UTC.
+fn day(ms: u64) -> String {
+    let at = ndn_security::iso8601::format_iso_basic(ms.saturating_mul(1_000_000));
+    let digits = |r: std::ops::Range<usize>| String::from_utf8_lossy(&at[r]).into_owned();
+    format!("{}-{}-{}", digits(0..4), digits(4..6), digits(6..8))
 }
 
-/// `FixLocal` 202: the same, by a recovery on another device.
-pub(crate) fn recovered_elsewhere() -> Refused {
-    let why = "your identity was recovered on another device, so nobody would take what is saved \
-               here; pair this device with that one again, then save again";
-    of(NextStep::FixLocal, 202, why.into())
+/// `FixLocal` 202: this device's key is revoked. `since`: when the device was lost, if that was
+/// said.
+pub(crate) fn removed(since: Option<u64>) -> Refused {
+    let since = since.map_or("it was removed".to_owned(), day);
+    let why = format!(
+        "this device was removed from your devices, so nobody would take what is saved here. Pair \
+         it again with one of them. What you saved here since {since} isn't on your other devices \
+         either: save it again after pairing"
+    );
+    of(NextStep::FixLocal, 202, why)
+}
+
+/// `FixLocal` 202: the same, by a recovery on another device that began at `since`.
+pub(crate) fn recovered_elsewhere(since: Option<u64>) -> Refused {
+    let since = since.map_or("then".to_owned(), day);
+    let why = format!(
+        "your identity was recovered on another device, so nobody would take what is saved here. \
+         Pair this device with that one again. What you saved here since {since} isn't on your \
+         other devices yet: look whether it is there after pairing, and save it again if not"
+    );
+    of(NextStep::FixLocal, 202, why)
 }
 
 /// As [`not_on_disk`], for the program that runs the service itself: nothing else starts it again.

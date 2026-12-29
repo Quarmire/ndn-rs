@@ -233,7 +233,7 @@ impl Alerts {
         self.told(Alert::new(what, why));
     }
 
-    fn shared_over(&self) {
+    pub(crate) fn shared_over(&self) {
         let mut st = self.st.lock();
         let of = |what: &What| {
             matches!(

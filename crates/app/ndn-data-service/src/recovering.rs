@@ -21,9 +21,9 @@ use ndn_tlv::TlvWriter;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::time::Instant;
 
 use crate::agent::{LostKey, OtherDevice, Ready, Told};
-use crate::contexts::is_recovery;
 use crate::index::is_index;
 use crate::refusal;
 use crate::service::Parts;
@@ -34,6 +34,7 @@ use crate::store::{self, record};
 const HEARS_WITHIN: Duration = Duration::from_secs(24 * 3_600);
 const LOOKS_EVERY: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_secs(60);
+const COMES_WITHIN: Duration = Duration::from_secs(600);
 
 const KEY: u64 = 0x81;
 const COLLECTION: u64 = 0x83;
@@ -78,7 +79,7 @@ pub(crate) struct Pen {
     with: Arc<dyn PacketSigner>,
     signed: Arc<Signed>,
     /// Why nothing is signed.
-    down: RwLock<Option<fn() -> Refused>>,
+    down: RwLock<Option<Refused>>,
 }
 
 impl Pen {
@@ -91,7 +92,7 @@ impl Pen {
     }
 
     /// Nothing is signed any more once this returns, and `why` says why; or everything again.
-    pub(crate) async fn put_down(&self, why: Option<fn() -> Refused>) {
+    pub(crate) async fn put_down(&self, why: Option<Refused>) {
         *self.down.write().await = why;
     }
 
@@ -99,10 +100,10 @@ impl Pen {
         self.down.read().await.is_some()
     }
 
-    async fn writes(&self) -> Result<RwLockReadGuard<'_, Option<fn() -> Refused>>, Refused> {
+    async fn writes(&self) -> Result<RwLockReadGuard<'_, Option<Refused>>, Refused> {
         let down = self.down.read().await;
-        match *down {
-            Some(why) => Err(why()),
+        match &*down {
+            Some(why) => Err(why.clone()),
             None => Ok(down),
         }
     }
@@ -235,7 +236,7 @@ impl Parts {
     /// written any more until [`writes_again`](Self::writes_again), and what is missing of the
     /// others' is fetched. Nothing can be signed for it here: that is for this device's next key.
     pub(crate) async fn before_recovery(&self, lost: &[LostKey]) -> Result<Ready, Refused> {
-        self.pen.put_down(Some(refusal::recovering)).await;
+        self.pen.put_down(Some(refusal::recovering())).await;
         let done = self.note(lost).await;
         if done.is_err() {
             self.writes_again().await;
@@ -330,12 +331,13 @@ impl Parts {
     }
 
     /// Returns once the device that made `ctx`, if it is a recovery that revoked a key this
-    /// device had, was heard in a collection of this person's, and nothing more of theirs comes
-    /// for a while; or after a day.
-    pub(crate) async fn hears_the_recovery(&self, ctx: &SignedTrustContext) {
+    /// device had, was heard in a collection of this person's, and nothing more of this person's
+    /// comes for a while, which it waits for 10 minutes at most; or after a day. Whether it waited.
+    pub(crate) async fn hears_the_recovery(&self, ctx: &SignedTrustContext) -> bool {
         if !self.waits_for_recovery(ctx) {
-            return;
+            return false;
         }
+        self.alerts.shared_coming();
         let made: BTreeSet<Name> = (ctx.keys_with_role(KeyRole::ROOT_DEVICE))
             .filter(|key| ndn_cert::roles::parse_device_key(&self.me.person, key).is_some())
             .map(device_of)
@@ -347,51 +349,50 @@ impl Parts {
                 all
             };
             let heard = |p: &PolicyId| self.notices.devices(p).iter().any(|d| made.contains(d));
+            let owes = |p: &PolicyId| self.notices.status(p).policy_missing > 0;
             while !own().iter().any(heard) {
                 tokio::time::sleep(LOOKS_EVERY).await;
             }
-            let mut ticks = self.policy.changes();
-            loop {
-                let moved = tokio::time::timeout(QUIET, ticks.changed()).await;
-                let owes = |p: &PolicyId| self.notices.status(p).policy_missing > 0;
-                if moved.is_err() && !own().iter().any(owes) {
-                    return;
+            // Others in these collections, too, may write without end.
+            let theirs = || {
+                let versions = |p: &PolicyId| self.policy.versions(p, None);
+                let all = own().into_iter().flat_map(|p| versions(&p));
+                all.filter(|(_, s)| s.person == self.me.person).count()
+            };
+            let comes = async {
+                let (mut known, mut since) = (theirs(), Instant::now());
+                while since.elapsed() < QUIET || own().iter().any(owes) {
+                    tokio::time::sleep(LOOKS_EVERY).await;
+                    let now = theirs();
+                    if now != known {
+                        (known, since) = (now, Instant::now());
+                    }
                 }
-            }
+            };
+            let _ = tokio::time::timeout(COMES_WITHIN, comes).await;
         };
         let stopping = self.stopping();
         tokio::select! {
             _ = tokio::time::timeout(HEARS_WITHIN, hears) => {}
             () = stopping.cancelled() => {}
         }
+        true
     }
 
-    /// What this device wrote with an earlier key of its own after the recovery `ctx` made, and
-    /// before it heard of it, counts too: until now, not until `lost_at`. Only what it signed
-    /// itself: of what a copy of that key wrote nothing is kept. Nothing is changed when `ctx`
-    /// may not be the recovery itself that revoked the key, or when somebody else changed rules
-    /// with it.
+    /// What this device wrote with an earlier key of its own after the recovery that revoked it,
+    /// and before it heard of it, counts too: until now, not until `lost_at`. Only what it signed
+    /// itself: of what a copy of that key wrote nothing is kept. Nothing is changed for a key
+    /// that isn't among those a recovery `revoked`, or when somebody else changed rules with it.
     pub(crate) fn count_own(
         &self,
-        ctx: &SignedTrustContext,
+        revoked: &BTreeSet<Name>,
         lost: &mut [LostKey],
     ) -> Result<(), Refused> {
-        let held = self.validator.keyring().held(&self.me.person);
-        let recovers = held.as_ref().is_some_and(|held| is_recovery(held, ctx));
-        let (true, Some(marks)) = (recovers, self.validator.suspect_marks()) else {
+        let (false, Some(marks)) = (revoked.is_empty(), self.validator.suspect_marks()) else {
             return Ok(());
         };
-        // With a version between them it isn't told whether the recovery revoked a key or a
-        // removal just before it did. All keys of the devices known to a recovery have one moment,
-        // the latest: when it began.
-        let next = held.is_some_and(|held| ctx.version() == held.version() + 1);
-        let latest = lost.iter().map(|l| l.lost_at).max();
-        let with_it = lost.iter().filter(|l| Some(l.lost_at) == latest).count();
         let own = self.signed_here();
-        for l in lost {
-            if !next && (Some(l.lost_at) != latest || with_it < 2) {
-                continue;
-            }
+        for l in lost.iter_mut().filter(|l| revoked.contains(&l.key)) {
             let of = |ms| {
                 let bound = RecordBound {
                     held_before_ms: Some(ms),

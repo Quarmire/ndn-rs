@@ -14,7 +14,7 @@ use ndn_channel::Core as _;
 use ndn_object::{Draft, VersionName};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_number};
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
-use ndn_policy::{Anew, PolicyId, Torn};
+use ndn_policy::{Anew, PolicyId, Signer, Torn};
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::person_enc::{KeyId, PersonEncKey};
 use ndn_security::{Certificate, RecordBound, SignedTrustContext};
@@ -296,13 +296,24 @@ impl Parts {
         let of = t.anew().map(|a| a.of);
         let theirs = |v: &VersionName| *v == t.head || of.as_ref() == Some(v);
         let signed = self.policy.versions(p, Some(&t.head.pid())).into_iter();
-        signed.filter(|(v, _)| theirs(v)).any(|(_, s)| {
+        let in_doubt = self.in_doubt(ctx);
+        (signed.filter(|(v, _)| theirs(v))).any(|(_, s)| in_doubt(&s))
+    }
+
+    /// Whether a key is to be doubted for the sake of `ctx` and isn't yet: it isn't marked, and
+    /// what it signs stands.
+    fn in_doubt<'a>(
+        &'a self,
+        ctx: &'a SignedTrustContext,
+    ) -> impl Fn(&Signer) -> bool + Send + Sync + 'a {
+        let doubted: BTreeSet<Name> = self.suspected.lock().doubted.keys().cloned().collect();
+        move |s| {
             s.person == self.me.person
                 && s.key != self.me.key
                 && !ctx.is_revoked(&s.key)
-                && !self.suspected.lock().doubted.contains_key(&s.key)
+                && !doubted.contains(&s.key)
                 && self.loses_issuer(ctx, &s.key)
-        })
+        }
     }
 
     /// Sign anew what stands in `p` by the keys `lost`, or on them. How many things can't be:
@@ -785,10 +796,16 @@ impl Parts {
             let persons: Arc<Persons> = {
                 let Some(me) = me.upgrade() else { return };
                 // A recovery under way here has put it down already, and says so.
-                if let Some(why) = me.persons.removed()
+                if let Some(by) = me.persons.removed()
                     && !me.pen.is_down().await
                 {
-                    me.pen.put_down(Some(why)).await;
+                    let cut = by.newest.revocation_cut(&me.me.key);
+                    let since = cut.and_then(|c| c.lost_at());
+                    me.pen.put_down(Some(refusal::removed(since))).await;
+                    if me.persons.revokers(&by).await.perhaps.contains(&me.me.key) {
+                        let why = refusal::recovered_elsewhere(since);
+                        me.pen.put_down(Some(why)).await;
+                    }
                 }
                 me.look_back().await;
                 me.mend().await;
@@ -801,11 +818,13 @@ impl Parts {
 
     async fn mend(&self) {
         let (mut pause, mut tries, mut first) = (PAUSE, 0, true);
+        let (mut waited, mut recovery) = (false, BTreeSet::new());
         while let Some(ctx) = self.persons.held_back() {
-            if first {
-                self.hears_the_recovery(&ctx).await;
+            if first && self.hears_the_recovery(&ctx).await {
+                waited = true;
+                recovery = self.persons.revokers_of_held_back().await.recovery;
             }
-            let mut done = self.mend_one(&ctx, first).await;
+            let mut done = self.mend_one(&ctx, first, &recovery).await;
             first = false;
             // The marks hold meanwhile, however long the person is away from a locked keyring.
             if done.as_ref().is_err_and(|e| !is_locked(e)) {
@@ -826,6 +845,9 @@ impl Parts {
                 self.give_keys().await;
             }
         }
+        if waited {
+            self.alerts.shared_over();
+        }
     }
 
     /// The revocation is taken, whatever it tears: a store or a collection that is broken holds
@@ -838,8 +860,14 @@ impl Parts {
         self.settled(&keys).await
     }
 
-    /// `first`: it wasn't tried before, and the others get their turn.
-    async fn mend_one(&self, ctx: &SignedTrustContext, first: bool) -> Result<(), Refused> {
+    /// `first`: it wasn't tried before, and the others get their turn. `recovery`: the keys a
+    /// recovery on another device revoked.
+    async fn mend_one(
+        &self,
+        ctx: &SignedTrustContext,
+        first: bool,
+        recovery: &BTreeSet<Name>,
+    ) -> Result<(), Refused> {
         let _run = self.revokes.lock().await;
         let keys = self.persons.untreated(ctx);
         let mut lost = Vec::new();
@@ -857,7 +885,7 @@ impl Parts {
         }
         if let Some(since) = lost.iter().map(|l| l.lost_at).min() {
             let since = since.min((self.clock)());
-            self.count_own(ctx, &mut lost)?;
+            self.count_own(recovery, &mut lost)?;
             let before = self.others_listed().await;
             self.doubt(ctx, since)?;
             let mut gone = 0;
@@ -938,8 +966,10 @@ impl Parts {
                 if self.doubt(ctx, since)? {
                     self.policy.refresh().await?;
                 }
+                let in_doubt = self.in_doubt(ctx);
                 for some in bounds.chunks(KEYS_MAX) {
-                    self.policy.ratify(&claim, &p, some).await?;
+                    let made = (self.policy).ratify_without(&claim, &p, some, &in_doubt);
+                    made.await?;
                 }
                 any = true;
             }
