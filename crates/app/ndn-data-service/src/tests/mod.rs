@@ -3,6 +3,7 @@
 mod apps;
 mod data;
 mod duties;
+mod recovery;
 mod remote;
 mod revoke;
 mod values;

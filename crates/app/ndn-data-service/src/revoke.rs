@@ -15,7 +15,7 @@ use ndn_object::{Draft, VersionName};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_number};
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_policy::{Anew, PolicyId, Torn};
-use ndn_refusal::{NextStep, Refused};
+use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::person_enc::{KeyId, PersonEncKey};
 use ndn_security::{Certificate, RecordBound, SignedTrustContext};
 use ndn_tlv::TlvWriter;
@@ -147,6 +147,13 @@ impl Losses {
     fn digests(&self) -> BTreeSet<[u8; 32]> {
         self.by.keys().copied().collect()
     }
+}
+
+/// Whether the agent refused for its keyring is locked: its own refusal to open something, or
+/// `sign-failed`. The numbers of a `RetryLater` below 32 are the agent's.
+fn is_locked(e: &Refused) -> bool {
+    e.reason == Reason::new(NextStep::FixLocal, 6)
+        || (0..32).any(|n| e.reason == Reason::new(NextStep::RetryLater, n))
 }
 
 /// The encryption key that `cert` certifies.
@@ -557,10 +564,18 @@ impl Parts {
             if let Some(list) = self.policy.acl_of(&head)
                 && self.access.wraps_own_to(&list, key).await
             {
-                let readers = self.access.readers(p).await?.agreed;
-                self.access.change_list(p, readers).await?;
-                return Ok(());
+                return self.same_list(p).await;
             }
+        }
+        Ok(())
+    }
+
+    /// Another list of `p` for the same people. Not while its lists name different ones: whom it
+    /// is for then, the person settles.
+    async fn same_list(&self, p: &PolicyId) -> Result<(), Refused> {
+        let of = self.access.readers(p).await?;
+        if of.confirm.is_empty() && of.elsewhere.is_empty() {
+            self.access.change_list(p, of.agreed).await?;
         }
         Ok(())
     }
@@ -598,12 +613,16 @@ impl Parts {
     }
 
     async fn mend(&self) {
-        let (mut pause, mut tries) = (PAUSE, 0);
+        let (mut pause, mut tries, mut first) = (PAUSE, 0, true);
         while let Some(ctx) = self.persons.held_back() {
-            tries += 1;
-            let mut done = self.mend_one(&ctx, tries == 1).await;
-            if done.is_err() && tries >= TRIES {
-                done = self.give_up(&ctx).await;
+            let mut done = self.mend_one(&ctx, first).await;
+            first = false;
+            // The marks hold meanwhile, however long the person is away from a locked keyring.
+            if done.as_ref().is_err_and(|e| !is_locked(e)) {
+                tries += 1;
+                if tries >= TRIES {
+                    done = self.give_up(&ctx).await;
+                }
             }
             if let Err(e) = done {
                 tracing::warn!(why = %e.why, "what a removed device wrote is not written anew yet");
@@ -675,11 +694,18 @@ impl Parts {
             if first {
                 self.wait_for_the_others(ctx, &losses).await;
             }
+            // Nobody writes for the readers of a list that a revoked key signed.
+            for p in self.own_policies() {
+                let by = self.access.stale_by(&p).await.unwrap_or_default();
+                if by.contains(&self.me.person) {
+                    self.same_list(&p).await?;
+                }
+            }
             let (mut gone, mut failed) = (0, None);
             for p in self.policy.policies() {
                 match self.write_anew(&p, &digests).await {
                     Ok(n) => gone += n,
-                    Err(e) => failed = Some(e),
+                    Err(e) => failed = failed.filter(is_locked).or(Some(e)),
                 }
             }
             if let Some(e) = failed {

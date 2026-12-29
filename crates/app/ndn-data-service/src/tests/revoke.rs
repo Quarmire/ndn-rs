@@ -10,7 +10,7 @@ use ndn_join::Offer;
 use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
-use ndn_refusal::{NextStep, Refused};
+use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::{FirstVerified, RecordBound, RevocationCut, suspect_codec};
 use ndn_sync::test_kit::Life;
 use tokio::sync::oneshot;
@@ -22,20 +22,21 @@ use crate::{Event, KeptOfKey, LostKey, Ready, Sharing, What};
 const EVERYBODY: &[&str] = &["alice", "bob"];
 
 /// alice's laptop, phone and tablet and bob's phone in one collection, in which both write.
-struct Four {
-    w: World,
-    laptop: Dev,
-    phone: Dev,
-    tablet: Dev,
-    bob: Dev,
-    p: PolicyId,
+pub(super) struct Four {
+    pub(super) w: World,
+    pub(super) laptop: Dev,
+    pub(super) phone: Dev,
+    pub(super) tablet: Dev,
+    pub(super) bob: Dev,
+    pub(super) p: PolicyId,
     _online: Vec<Box<dyn std::any::Any>>,
 }
 
-async fn four(sharing: Sharing) -> Four {
+pub(super) async fn four(sharing: Sharing) -> Four {
     let mut w = World::new().await;
     let alice = w.people.get_mut("alice").unwrap();
-    alice.rooted = true;
+    let laptop = alice.ns.clone().append("admin").append("laptop");
+    alice.rooted = Some(laptop.append("KEY").append("1"));
     alice.publish();
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
     let phone = w.device("alice", "admin/phone", EVERYBODY).await;
@@ -65,7 +66,7 @@ async fn four(sharing: Sharing) -> Four {
     }
 }
 
-async fn put(d: &Dev, p: &PolicyId, path: &str, value: &str) -> Result<(), Refused> {
+pub(super) async fn put(d: &Dev, p: &PolicyId, path: &str, value: &str) -> Result<(), Refused> {
     let (path, value) = (
         path.parse().unwrap(),
         Bytes::copy_from_slice(value.as_bytes()),
@@ -79,7 +80,7 @@ async fn put(d: &Dev, p: &PolicyId, path: &str, value: &str) -> Result<(), Refus
 }
 
 /// What stands at `path`: the value, whose it is, and how many versions stand.
-async fn at(d: &Dev, p: &PolicyId, path: &str) -> Option<(String, Name, usize)> {
+pub(super) async fn at(d: &Dev, p: &PolicyId, path: &str) -> Option<(String, Name, usize)> {
     let path: Name = path.parse().unwrap();
     let kept = d.service.read(p, &path).await.ok()??;
     let value = String::from_utf8(kept.value?.to_vec()).unwrap();
@@ -92,7 +93,7 @@ impl Four {
     }
 
     /// `d` writes, and everybody of `see` has it.
-    async fn writes(&self, d: &Dev, path: &str, value: &str, see: &[&Dev]) {
+    pub(super) async fn writes(&self, d: &Dev, path: &str, value: &str, see: &[&Dev]) {
         until(300, async || put(d, &self.p, path, value).await.is_ok()).await;
         for x in see {
             let there = || async { at(x, &self.p, path).await.map(|v| v.0) };
@@ -119,7 +120,7 @@ impl Four {
     }
 
     /// The agents of `whom` hold everybody's contexts as they are now.
-    fn told(&self, whom: &[&Dev]) {
+    pub(super) fn told(&self, whom: &[&Dev]) {
         for d in whom {
             let now = self.w.contexts(EVERYBODY);
             d.kept.agent().contexts.send_replace(now);
@@ -140,7 +141,7 @@ fn holds(d: &Dev, w: &World, version: usize) -> bool {
     held.is_some_and(|c| c.version() == version as u64)
 }
 
-fn alerts(d: &Dev) -> Vec<What> {
+pub(super) fn alerts(d: &Dev) -> Vec<What> {
     let (told, _) = d.service.parts().alerts.listen();
     told.into_iter().map(|a| a.what).collect()
 }
@@ -570,10 +571,50 @@ async fn gives_up(f: &mut Four, gone: &LostKey, cert: &Bytes, theirs: &BTreeSet<
     f.writes(&f.laptop, "/told", "still", &[&f.tablet]).await;
 }
 
-/// sr15: the phone announced things and gives nobody their values. All of them together hold its
+/// sr15: the laptop's keyring is locked for hours when the removal comes: nothing can be opened,
+/// nor signed. That uses up no try: once it is unlocked everything is mended.
+#[tokio::test(start_paused = true)]
+async fn sr15_a_locked_keyring_only_delays_it() {
+    for signs in [true, false] {
+        let mut f = four(Sharing::Shared).await;
+        let p = f.p.clone();
+        f.writes(&f.phone, "/a", "phone's", &[&f.laptop]).await;
+        for d in [&f.phone, &f.tablet, &f.bob] {
+            d.service.close().await.unwrap();
+        }
+        let kept = f.laptop.kept.clone();
+        f.laptop.service.close().await.unwrap();
+        let agent = kept.agent();
+        agent.locked.store(true, Ordering::SeqCst);
+        let locked = Refused {
+            reason: Reason::new(NextStep::FixLocal, 6),
+            why: "sign-failed: unlock your keyring, then retry".into(),
+            retry_after_ms: None,
+        };
+        *agent.signs_not.lock() = (!signs).then_some(locked);
+        f.laptop = kept.open().await.unwrap();
+        hours_pass(1);
+        let gone = lost(&f.phone, clock());
+        f.revokes(&[&gone], &[]);
+        let version = f.w.people["alice"].contexts.len();
+        f.told(&[&f.laptop]);
+        // Ten tries are over after three quarters of an hour.
+        tokio::time::sleep(Duration::from_secs(3 * 3_600)).await;
+        assert!(!holds(&f.laptop, &f.w, version));
+        assert!(alerts(&f.laptop).is_empty());
+        agent.locked.store(false, Ordering::SeqCst);
+        *agent.signs_not.lock() = None;
+        until(900, async || holds(&f.laptop, &f.w, version)).await;
+        let stands = Some(("phone's".to_owned(), f.w.ns("alice"), 1));
+        assert_eq!(at(&f.laptop, &p, "/a").await, stands);
+        assert!(alerts(&f.laptop).is_empty());
+    }
+}
+
+/// sr19: the phone announced things and gives nobody their values. All of them together hold its
 /// removal up for ten seconds, not each for itself; what another device has is still fetched.
 #[tokio::test(start_paused = true)]
-async fn sr15_the_lost_device_cannot_delay_its_removal() {
+async fn sr19_the_lost_device_cannot_delay_its_removal() {
     let four = four(Sharing::Public).await;
     let (w, p) = (four.w, four.p);
     let (phone, tablet, _bob, _online) = (four.phone, four.tablet, four.bob, four._online);
@@ -725,8 +766,8 @@ async fn sr17_a_revocation_that_never_comes_ends_by_itself() {
     assert_eq!(at(&f.laptop, &p, "/a").await, stands);
 }
 
-/// sr18: what a member announces and never gives, and what can't be signed anew because the agent
-/// is locked, hold the removal up for so long and no longer: the others are waited for once, and
+/// sr18: what a member announces and never gives, and what can't be signed anew because this
+/// device's key is broken, hold the removal up for so long and no longer: the others are waited for once, and
 /// for what they owe in the own collections alone; after ten tries it is taken as it is, and the
 /// person hears what is lost.
 #[tokio::test(start_paused = true)]
@@ -761,10 +802,14 @@ async fn sr18_a_removal_that_cannot_be_mended_is_taken_in_the_end() {
 
     let kept = f.laptop.kept.clone();
     f.laptop.service.close().await.unwrap();
-    kept.agent().locked.store(true, Ordering::SeqCst);
     f.laptop = kept.open().await.unwrap();
     f.laptop.service.follow(&q, &want, &by).await.unwrap();
     until(60, async || owes(&f.laptop, &q)).await;
+    *kept.agent().signs_not.lock() = Some(Refused {
+        reason: Reason::new(NextStep::FixLocal, 2),
+        why: "this device's key can't be used".into(),
+        retry_after_ms: None,
+    });
     hours_pass(1);
     let gone = lost(&f.phone, clock());
     f.revokes(&[&gone], &[some]);

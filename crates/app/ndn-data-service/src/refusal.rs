@@ -75,6 +75,14 @@ pub(crate) fn on_hold() -> Refused {
     of(NextStep::RetryLater, 128, why.into())
 }
 
+/// `RetryLater` 128, as the channels' own: no rules of the collection are in force here.
+pub(crate) fn no_rules() -> Refused {
+    let why = "the rules of this collection are not here yet; try again later. If this stays so, \
+               its owner replaced the computer that made it: ask them for a new invitation, or \
+               make it again if it is yours";
+    of(NextStep::RetryLater, 128, why.into())
+}
+
 /// `AskOwner` 128, as the channels' own: this person writes nowhere in it.
 pub(crate) fn may_not_write() -> Refused {
     let why = "you may read this collection and not write in it; ask its owner to let you write";

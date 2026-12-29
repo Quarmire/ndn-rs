@@ -106,7 +106,9 @@ impl LocalCore {
         let heads = self.policy.policy_heads(p).await?;
         if heads.is_empty() {
             return Err(refusal::undecided(format_args!(
-                "no version of the policy of {} is in force here yet",
+                "no version of the policy of {} is in force here yet (if this stays so, its owner \
+                 replaced the computer that made it: ask them for a new invitation, or make it \
+                 again if it is yours)",
                 p.pid
             )));
         }

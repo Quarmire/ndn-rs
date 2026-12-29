@@ -76,7 +76,10 @@ impl Key {
     }
 
     async fn certified(&self, issuer: &Key) -> Bytes {
-        let name = self.name.clone().append("NA").append_version(1);
+        // Another root's is another certificate.
+        let root = issuer.name.components().last().unwrap();
+        let of = 1 + u64::from(root.value.as_ref() == b"1");
+        let name = self.name.clone().append("NA").append_version(of);
         let wire = encode_cert_data(&name, &self.raw(), &issuer.signer(), 0, u64::MAX).await;
         wire.unwrap()
     }
@@ -98,8 +101,8 @@ pub(crate) struct Person {
     pub(crate) cuts: Vec<RevocationCut>,
     /// The next versions of the trust context list no encryption key.
     pub(crate) unlisted: bool,
-    /// The context names their laptop as the device that makes it.
-    pub(crate) rooted: bool,
+    /// The key of the device that makes the context, as the context names it.
+    pub(crate) rooted: Option<Name>,
     /// Every version of the trust context, oldest first.
     pub(crate) contexts: Vec<Bytes>,
 }
@@ -120,7 +123,7 @@ impl Person {
             revoked: Vec::new(),
             cuts: Vec::new(),
             unlisted: false,
-            rooted: false,
+            rooted: None,
             contexts: Vec::new(),
         };
         p.publish();
@@ -143,8 +146,27 @@ impl Person {
         (self.enc, self.enc_cert) = Self::encryption_key(&self.ns, &self.root, n).await;
     }
 
+    /// The person lost what signs their trust context, and has a new one from their recovery
+    /// kit: the next version has it as its anchor, and an encryption key it certified, names
+    /// `main` as the device that makes it, and revokes the keys of `lost`.
+    pub(crate) async fn recovers(&mut self, main: &Name, lost: Vec<RevocationCut>) {
+        self.revoked.push(self.root.name.clone());
+        self.revoked.push(self.enc.name.clone());
+        self.root = Key::new(self.ns.clone().append("KEY").append("1"));
+        self.anchor = cert(&self.root.certified(&self.root).await);
+        self.change_key(2).await;
+        self.rooted = Some(main.clone());
+        self.cuts.extend(lost);
+        self.publish();
+    }
+
     pub(crate) fn enc_cert(&self) -> Bytes {
         self.enc_cert.clone()
+    }
+
+    /// Their encryption key, to give to another device.
+    pub(crate) fn enc_secret(&self) -> (Name, [u8; 32]) {
+        (self.enc.name.clone(), self.enc.seed)
     }
 
     pub(crate) fn enc_key(&self) -> Name {
@@ -162,10 +184,8 @@ impl Person {
         let mut ctx = SignedTrustContext::hierarchical(self.ns.clone())
             .with_version(self.contexts.len() as u64 + 1)
             .schema_authoritative();
-        if self.rooted {
-            let laptop = self.ns.clone().append("admin").append("laptop");
-            let laptop = laptop.append("KEY").append("1");
-            ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, laptop);
+        if let Some(main) = &self.rooted {
+            ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, main.clone());
         }
         if !self.unlisted {
             ctx = ctx.with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.name.clone());
@@ -213,8 +233,19 @@ impl Gate {
     }
 }
 
-/// The agent's signatures, at a gate.
-struct Signs(LocalSigner<Ed25519Signer>, Arc<Gate>);
+/// The agent's signatures, at a gate, and refused while a refusal is set.
+struct Signs(
+    LocalSigner<Ed25519Signer>,
+    Arc<Gate>,
+    Arc<Mutex<Option<Refused>>>,
+);
+
+impl Signs {
+    async fn may(&self) -> Result<(), Refused> {
+        self.1.pass().await;
+        self.2.lock().clone().map_or(Ok(()), Err)
+    }
+}
 
 impl PacketSigner for Signs {
     fn key(&self) -> &Name {
@@ -222,7 +253,7 @@ impl PacketSigner for Signs {
     }
     fn sign<'a>(&'a self, data: DataBuilder) -> BoxFuture<'a, Result<Bytes, Refused>> {
         Box::pin(async move {
-            self.1.pass().await;
+            self.may().await?;
             self.0.sign(data).await
         })
     }
@@ -231,7 +262,7 @@ impl PacketSigner for Signs {
         data: Vec<DataBuilder>,
     ) -> BoxFuture<'a, Result<Vec<Bytes>, Refused>> {
         Box::pin(async move {
-            self.1.pass().await;
+            self.may().await?;
             self.0.sign_many(data).await
         })
     }
@@ -313,6 +344,8 @@ pub(crate) struct TestAgent {
     pib: Arc<FilePib>,
     pub(crate) opens: Gate,
     pub(crate) signs: Arc<Gate>,
+    /// Why it signs nothing now.
+    pub(crate) signs_not: Arc<Mutex<Option<Refused>>>,
     /// How often it was asked for a content key.
     pub(crate) opened: AtomicU64,
     /// How many commands it took.
@@ -401,7 +434,8 @@ impl Agent for TestAgent {
     }
     fn signer(&self) -> Arc<dyn PacketSigner> {
         let signer = LocalSigner::new(Arc::new(self.key.signer()));
-        Arc::new(Signs(signer, Arc::clone(&self.signs)))
+        let (gate, refuses) = (Arc::clone(&self.signs), Arc::clone(&self.signs_not));
+        Arc::new(Signs(signer, gate, refuses))
     }
     fn serve(&self) -> BoxFuture<'_, Result<Serving, Refused>> {
         Box::pin(async move {
@@ -593,10 +627,22 @@ impl Agent for TestAgent {
 }
 
 impl TestAgent {
+    /// The person certified this device's key anew.
+    pub(crate) async fn gets_certificate(&self, person: &Person) {
+        *self.chain.lock() = vec![self.key.certified(&person.root).await];
+        let role = self.events.lock().clone();
+        if let Some(role) = role {
+            role.send(Event::Chain).await.unwrap();
+        }
+    }
+
     /// The person's encryption key as it is now is held on this device too.
     pub(crate) fn gets_key(&self, person: &Person) {
-        let done = self.pib.store_secret(&person.enc.name, &person.enc.seed);
-        done.unwrap();
+        self.gets_secret(&person.enc.name, &person.enc.seed);
+    }
+
+    pub(crate) fn gets_secret(&self, key: &Name, seed: &[u8; 32]) {
+        self.pib.store_secret(key, seed).unwrap();
     }
 }
 
@@ -736,6 +782,7 @@ impl World {
             pib: Arc::clone(&pib),
             opens: Gate::default(),
             signs: Arc::default(),
+            signs_not: Arc::default(),
             opened: AtomicU64::new(0),
             commands: AtomicU64::new(0),
             passes: Mutex::default(),

@@ -450,7 +450,10 @@ impl Parts {
             return Err(refusal::on_hold());
         }
         if !writers.contains(&self.me.person) {
-            return Err(refusal::may_not_write());
+            return Err(match self.heads(p).await?.is_empty() {
+                true => refusal::no_rules(),
+                false => refusal::may_not_write(),
+            });
         }
         // Written now, it would be plain.
         if self.is_unfinished(p) {
@@ -463,7 +466,10 @@ impl Parts {
                 return Ok((head.clone(), heads));
             }
         }
-        Err(refusal::on_hold())
+        Err(match heads.is_empty() {
+            true => refusal::no_rules(),
+            false => refusal::on_hold(),
+        })
     }
 
     /// Whether the version `v`, which stands, is sealed.
