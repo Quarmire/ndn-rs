@@ -285,6 +285,13 @@ pub(crate) fn no_such_code() -> Refused {
     of(NextStep::FixRequest, 206, why.into())
 }
 
+/// `FixRequest` 208: one's own collection is left by nobody.
+pub(crate) fn own_collection() -> Refused {
+    let why = "this collection is yours, and stays on your devices; you can leave only what \
+               somebody else let you into";
+    of(NextStep::FixRequest, 208, why.into())
+}
+
 /// `RetryLater` 134, as the client's own: a session is closed.
 pub(crate) fn closed(e: impl Display) -> Refused {
     let why = format!(

@@ -455,6 +455,13 @@ impl Joins {
         self.inner.joined()
     }
 
+    /// This device is in `p` no more: its join is forgotten and the inviter's device may no
+    /// longer link back for it. Nobody is told, and to join again takes a new code. Nothing, if
+    /// it was never joined here.
+    pub async fn leave(&self, p: &PolicyId) -> Result<(), Refused> {
+        self.inner.leave(p).await
+    }
+
     /// Stop answering and settling, once what is under way has ended.
     pub async fn close(&self) -> Result<(), Refused> {
         self.serving.lock().take();

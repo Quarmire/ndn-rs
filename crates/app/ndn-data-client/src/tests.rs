@@ -266,6 +266,7 @@ fn every_request_of_an_app_reads_as_it_was_written() {
             id: [3; 16],
         },
         Ask::Split(of.clone()),
+        Ask::Leave(of.clone()),
         Ask::Settle {
             of: of.clone(),
             people: vec![n("/bob"), n("/carol")],

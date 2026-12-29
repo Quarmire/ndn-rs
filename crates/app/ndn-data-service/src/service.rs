@@ -509,6 +509,7 @@ impl Service {
     /// people from then on, and this device's changes are announced to them. `FixLocal` 193 when
     /// that would be one too many.
     pub async fn follow(&self, p: &PolicyId, want: &[Name], by: &Name) -> Result<(), Refused> {
+        self.parts.wants_again(p);
         self.parts.follow(p).await?;
         self.parts.notices.want_from(p, want, by);
         Ok(())
@@ -600,7 +601,16 @@ impl Service {
 
     /// The collections of others this device was let into, and what each still lacks.
     pub fn joined(&self) -> Result<Vec<JoinedEntry>, Refused> {
-        Ok(self.parts.joins()?.joined())
+        let mut all = self.parts.joins()?.joined();
+        all.retain(|j| !self.parts.reasons.is_left(&j.joined.collection));
+        Ok(all)
+    }
+
+    /// Leave `p`, which is somebody else's: it goes from all this person's devices, except what
+    /// was read or written there. Its owner isn't told, and lets them in again by a new code.
+    /// `FixRequest` 208 for one of their own.
+    pub async fn leave(&self, p: &PolicyId) -> Result<(), Refused> {
+        self.parts.leave(p).await
     }
 
     /// This person's collections in which nobody can write until a person settles who is in,
@@ -1038,8 +1048,15 @@ impl Parts {
         Ok(true)
     }
 
-    /// Follow `p`, for which somebody asked here.
+    /// Follow `p`, for which somebody asked here. One that was left only a join brings back, not
+    /// what is still to be done of an earlier one.
     pub(crate) async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {
+        if self.reasons.is_joining(p) {
+            self.wants_again(p);
+        }
+        if self.reasons.is_left(p) {
+            return Err(refusal::not_a_collection());
+        }
         self.reasons.asked(p);
         self.follow_one(p).await
     }

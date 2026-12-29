@@ -2,6 +2,7 @@
 //! collection appears on all of them (`docs/specs/data-service.md`, §7e). It is a private
 //! collection itself; no program names it, and no guest device follows it.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -13,8 +14,8 @@ use ndn_channel::Core as _;
 use ndn_data_client::Sharing;
 use ndn_notice::Changed;
 use ndn_object::{ObjectRoot, VersionName, envelope};
-use ndn_packet::Name;
-use ndn_packet::fields::{Fields, write_name, write_names};
+use ndn_packet::fields::{FieldError, Fields, write_flag, write_name, write_names, write_number};
+use ndn_packet::{Name, NameComponent};
 use ndn_policy::{PolicyId, Verdict};
 use ndn_refusal::Refused;
 use ndn_security::FOLLOWED_GROUPS_MAX;
@@ -29,6 +30,7 @@ use crate::feed::Changes;
 use crate::make::id_of;
 use crate::refusal;
 use crate::service::Parts;
+use crate::store::record;
 
 /// How long a device that has something to enter waits for another's list before it makes one.
 const COMES_WITHIN: Duration = Duration::from_secs(10);
@@ -67,13 +69,50 @@ fn path_of(p: &PolicyId, device: &Name) -> Name {
 
 const COLLECTION: u64 = 0x81;
 const FROM: u64 = 0x83;
+const TURN: u64 = 0x85;
+const LEFT: u64 = 0x87;
 /// So many entries one may rest on: more than the person has devices.
 const FROM_MAX: usize = 32;
+
+/// Whether the person has a collection or left it: the greatest said by any device holds. Each
+/// time it is joined after it was left, the turn rises by one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Word {
+    turn: u64,
+    left: bool,
+}
+
+/// Where the last word said on this device about `p` is.
+fn word_at(p: &PolicyId) -> Name {
+    record("word").append_component(NameComponent::generic(p.prefix().encode_to_tlv()))
+}
+
+impl Word {
+    fn write(self, w: &mut TlvWriter) {
+        write_number(w, TURN, self.turn);
+        write_flag(w, LEFT, self.left);
+    }
+
+    fn read(f: &mut Fields) -> Result<Word, FieldError> {
+        Ok(Word {
+            turn: f.number(TURN)?,
+            left: f.flag(LEFT)?,
+        })
+    }
+
+    fn decode(kept: Bytes) -> Result<Word, FieldError> {
+        let mut f = Fields::read(kept)?;
+        let word = Word::read(&mut f)?;
+        f.end(TURN..=LEFT)?;
+        Ok(word)
+    }
+}
 
 /// What a value in the list says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     p: PolicyId,
+    word: Word,
     /// The versions this device found it by, each resting on the ones before; none, if it made or
     /// joined the collection. The entry counts only while all of them do: writing again what
     /// another device entered doesn't vouch for it.
@@ -85,6 +124,7 @@ impl Entry {
         let mut w = TlvWriter::new();
         write_name(&mut w, COLLECTION, &self.p.prefix());
         write_names(&mut w, FROM, &self.from);
+        self.word.write(&mut w);
         w.finish()
     }
 
@@ -93,9 +133,10 @@ impl Entry {
         let mut f = Fields::read(value).ok()?;
         let p = PolicyId::of_prefix(&f.name(COLLECTION).ok()?)?;
         let from: Vec<Name> = f.names(FROM).ok()?;
-        f.end(COLLECTION..=FROM).ok()?;
+        let word = Word::read(&mut f).ok()?;
+        f.end(COLLECTION..=LEFT).ok()?;
         let is = !is_index(&p) && from.len() <= FROM_MAX;
-        is.then_some(Entry { p, from })
+        is.then_some(Entry { p, word, from })
     }
 }
 
@@ -109,6 +150,7 @@ struct Read {
 /// How a collection is entered.
 #[derive(Clone, Debug, Default)]
 struct Stands {
+    word: Word,
     /// Some entry is sealed for everybody who can read the list now: also a device that was
     /// paired after the person's key changed.
     open: bool,
@@ -127,6 +169,10 @@ pub(crate) struct Reasons {
     made: Mutex<BTreeSet<PolicyId>>,
     /// Asked for on this device in this run, whether anybody let the person in or not.
     asked: Mutex<BTreeSet<PolicyId>>,
+    /// What was said on this device of those that were left or joined again.
+    words: Mutex<BTreeMap<PolicyId, Word>>,
+    /// Whose collections are being joined.
+    joining: Mutex<Vec<Name>>,
     /// Named by the person's list, as far as that can be read.
     listed: Mutex<Option<BTreeMap<PolicyId, Stands>>>,
     /// Every version of the list that was opened.
@@ -142,6 +188,37 @@ impl Reasons {
         self.asked.lock().insert(p.clone());
     }
 
+    /// The word that holds of `p`, if any was said.
+    fn word(&self, p: &PolicyId) -> Option<Word> {
+        let listed = self.listed.lock();
+        let listed = listed.as_ref().and_then(|all| all.get(p)).map(|s| s.word);
+        listed.max(self.words.lock().get(p).copied())
+    }
+
+    /// Whether the person left `p`, on this device or another.
+    pub(crate) fn is_left(&self, p: &PolicyId) -> bool {
+        self.word(p).is_some_and(|w| w.left)
+    }
+
+    /// A collection of `owner`'s is being joined until what is returned is dropped.
+    pub(crate) fn joins<'a>(&'a self, owner: &Name) -> impl Drop + use<'a> {
+        struct Joining<'a>(&'a Mutex<Vec<Name>>, Name);
+        impl Drop for Joining<'_> {
+            fn drop(&mut self) {
+                let mut all = self.0.lock();
+                if let Some(i) = all.iter().position(|o| *o == self.1) {
+                    all.swap_remove(i);
+                }
+            }
+        }
+        self.joining.lock().push(owner.clone());
+        Joining(&self.joining, owner.clone())
+    }
+
+    pub(crate) fn is_joining(&self, p: &PolicyId) -> bool {
+        self.joining.lock().contains(&p.owner)
+    }
+
     /// Those only the person's list names, not this device.
     pub(crate) fn only_listed(&self) -> BTreeSet<PolicyId> {
         let mut all = self.listed();
@@ -152,7 +229,10 @@ impl Reasons {
 
     fn listed(&self) -> BTreeSet<PolicyId> {
         let listed = self.listed.lock();
-        listed.iter().flat_map(|all| all.keys()).cloned().collect()
+        let all = listed.iter().flatten();
+        all.filter(|(_, s)| !s.word.left)
+            .map(|(p, _)| p.clone())
+            .collect()
     }
 
     #[cfg(test)]
@@ -160,7 +240,7 @@ impl Reasons {
         self.listed
             .lock()
             .as_ref()
-            .is_some_and(|all| all.contains_key(p))
+            .is_some_and(|all| all.get(p).is_some_and(|s| !s.word.left))
     }
 }
 
@@ -174,7 +254,7 @@ struct Keeping {
     /// The next try after one that failed.
     tried: Option<Pace>,
     /// When an entry of this device's may be written again.
-    again: BTreeMap<PolicyId, Pace>,
+    again: BTreeMap<(PolicyId, Word), Pace>,
 }
 
 impl Parts {
@@ -221,9 +301,23 @@ impl Parts {
         }
     }
 
-    /// The collections this device made or joined itself: those it enters. Of no other it can
-    /// tell whether the person wanted it: who has a stolen device can write a collection's rules
-    /// so that they name the person, or join one there.
+    /// What this device enters: [those](Self::to_enter), and what it said of any.
+    fn to_say(&self) -> BTreeMap<PolicyId, Word> {
+        let words = self.reasons.words.lock().clone();
+        let mut all: BTreeMap<PolicyId, Word> = (self.to_enter().into_iter())
+            .map(|p| (p, Word::default()))
+            .collect();
+        for (p, word) in words {
+            if word.left || all.contains_key(&p) {
+                all.insert(p, word);
+            }
+        }
+        all
+    }
+
+    /// The collections this device made or joined itself. Of no other it can tell whether the
+    /// person wanted it: who has a stolen device can write a collection's rules so that they name
+    /// the person, or join one there.
     fn to_enter(&self) -> BTreeSet<PolicyId> {
         let mut all = self.reasons.made.lock().clone();
         all.extend(self.joined_here());
@@ -239,6 +333,17 @@ impl Parts {
     /// Find those this device made in earlier runs: their first rules are its own. That it
     /// changed the rules of one says nothing.
     pub(crate) fn find_made(&self) {
+        for (at, kept) in self.ds.scan_under(&record("word"), 0) {
+            let last = at.components().last();
+            let name = last.and_then(|c| Name::decode_from_tlv(c.value.clone()).ok());
+            match (
+                name.as_ref().and_then(PolicyId::of_prefix),
+                Word::decode(kept),
+            ) {
+                (Some(p), Ok(word)) => _ = self.reasons.words.lock().insert(p, word),
+                _ => tracing::warn!(%at, "a damaged record of what was left is passed over"),
+            }
+        }
         for p in self.policy.policies() {
             if p.owner != self.me.person {
                 continue;
@@ -261,12 +366,56 @@ impl Parts {
     /// is here is one.
     pub(crate) fn is_wanted(&self, p: &PolicyId, joined: &BTreeSet<PolicyId>) -> bool {
         let of = |all: &Mutex<BTreeSet<PolicyId>>| all.lock().contains(p);
+        if self.reasons.is_left(p) {
+            return false;
+        }
         let listed = self.reasons.listed.lock();
         is_index(p)
-            || listed.as_ref().is_none_or(|all| all.contains_key(p))
+            || (listed.as_ref()).is_none_or(|all| all.get(p).is_some_and(|s| !s.word.left))
             || of(&self.reasons.made)
             || of(&self.reasons.asked)
             || joined.contains(p)
+    }
+
+    fn says(&self, p: &PolicyId, word: Word) {
+        let mut w = TlvWriter::new();
+        word.write(&mut w);
+        self.ds.insert(word_at(p), w.finish());
+        self.reasons.words.lock().insert(p.clone(), word);
+    }
+
+    /// The person wants `p`, also if they had left it.
+    pub(crate) fn wants_again(&self, p: &PolicyId) {
+        if let Some(word) = self.reasons.word(p).filter(|w| w.left) {
+            let turn = word.turn.saturating_add(1);
+            self.says(p, Word { turn, left: false });
+        }
+    }
+
+    /// This person has `p`, another's, no more, on any device. What was read or written here
+    /// stays.
+    pub(crate) async fn leave(&self, p: &PolicyId) -> Result<(), Refused> {
+        if p.owner == self.me.person {
+            return Err(match is_index(p) {
+                true => refusal::not_a_collection(),
+                false => refusal::own_collection(),
+            });
+        }
+        if !self.kept().contains(p) && !self.joined_here().contains(p) {
+            return Err(refusal::not_a_collection());
+        }
+        // How often it was joined again: a word below that would count nowhere.
+        self.read_index().await?;
+        let turn = self.reasons.word(p).unwrap_or_default().turn;
+        self.says(p, Word { turn, left: true });
+        self.reasons.asked.lock().remove(p);
+        self.joins()?.leave(p).await?;
+        self.synced().await?;
+        self.leave_unwanted().await?;
+        self.follow_waiting().await;
+        // The list says so next.
+        self.feed.turn();
+        Ok(())
     }
 
     /// Those of `all` that are [wanted](Self::is_wanted), in the order in which they get a place:
@@ -334,10 +483,22 @@ impl Parts {
             else {
                 continue;
             };
-            if !entry.from.iter().all(|v| count.contains_key(v)) {
+            if !entry.from.iter().all(|v| count.contains_key(v))
+                || (entry.word.left && entry.p.owner == self.me.person)
+            {
                 continue;
             }
             let stands = all.entry(entry.p.clone()).or_default();
+            match entry.word.cmp(&stands.word) {
+                Ordering::Less => continue,
+                Ordering::Equal => {}
+                Ordering::Greater => {
+                    *stands = Stands {
+                        word: entry.word,
+                        ..Stands::default()
+                    }
+                }
+            }
             stands.open |= acl.as_ref().is_some_and(|acl| now.contains(acl));
             let mut from = entry.from.clone();
             // What this device wrote it need not find again.
@@ -368,9 +529,9 @@ impl Parts {
         let Some(index) = self.index() else {
             return BTreeSet::new();
         };
-        let all = self.entries(&index).await.unwrap_or_default();
-        let all = all.into_keys();
-        all.filter(|p| p.owner != self.me.person).collect()
+        let mut all = self.entries(&index).await.unwrap_or_default();
+        all.retain(|p, stands| p.owner != self.me.person && !stands.word.left);
+        all.into_keys().collect()
     }
 
     /// Read the list, if it is here and can be: what isn't wanted any more is known then.
@@ -434,7 +595,7 @@ impl Keeping {
         {
             return Some(tried.next);
         }
-        let mine = me.to_enter();
+        let mine = me.to_say();
         if !made {
             if mine.is_empty() {
                 return None;
@@ -457,15 +618,29 @@ impl Keeping {
         let mut missing = Vec::new();
         let mut shut = me.reasons.listed.lock().clone().unwrap_or_default();
         let mut wanted: Vec<Entry> = Vec::new();
-        for p in mine {
-            if shut.remove(&p).is_none_or(|stands| !stands.open) {
-                wanted.push(Entry { p, from: vec![] });
+        for (p, word) in mine {
+            let there = shut.get(&p);
+            let word = match there {
+                // Another device said more of it.
+                Some(s) if s.word > word && s.word.left => continue,
+                Some(s) => s.word.max(word),
+                None => word,
+            };
+            if there.is_none_or(|s| s.word < word || !s.open) {
+                let entry = Entry {
+                    p: p.clone(),
+                    word,
+                    from: vec![],
+                };
+                wanted.push(entry);
             }
+            shut.remove(&p);
         }
         shut.retain(|_, stands| !stands.open);
         // The others stay in the list as long as they can be read, which a device paired later
         // can't do.
         for (p, stands) in shut {
+            let word = stands.word;
             let from = stands.from.unwrap_or_default();
             if from.len() > FROM_MAX {
                 continue;
@@ -473,12 +648,13 @@ impl Keeping {
             // Another's device is let do it first.
             if !from.is_empty() {
                 let pace = || Pace::first(AGAIN).later(AGAIN_MAX);
-                self.again.entry(p.clone()).or_insert_with(pace);
+                self.again.entry((p.clone(), word)).or_insert_with(pace);
             }
-            wanted.push(Entry { p, from });
+            wanted.push(Entry { p, word, from });
         }
         for entry in wanted {
-            match self.again.get(&entry.p).filter(|a| now < a.next) {
+            let at = (entry.p.clone(), entry.word);
+            match self.again.get(&at).filter(|a| now < a.next) {
                 Some(again) => next = sooner(next, again.next),
                 None => missing.push(entry),
             }
@@ -497,9 +673,10 @@ impl Keeping {
             if let Err(e) = me.enter(index, &entry).await {
                 return self.failed("a collection isn't entered", &e.why);
             }
-            let pace = self.again.get(&entry.p).copied();
+            let at = (entry.p, entry.word);
+            let pace = self.again.get(&at).copied();
             let pace = pace.unwrap_or(Pace::first(AGAIN)).later(AGAIN_MAX);
-            self.again.insert(entry.p, pace);
+            self.again.insert(at, pace);
         }
         self.tried = None;
         // It is read again once it ticks.

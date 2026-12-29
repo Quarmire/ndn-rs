@@ -926,6 +926,31 @@ async fn jj8_let_go_and_in_again_by_a_new_code() {
     assert_eq!(records(&phone), 1);
 }
 
+/// jj10: who leaves is in no more, and the inviter's device may not link back; a new code lets
+/// them in again.
+#[tokio::test(start_paused = true)]
+async fn jj10_who_left_comes_back_by_a_new_code() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let first = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    phone.joins.leave(&p).await.unwrap();
+    phone.joins.join(&first.text).await.unwrap();
+    let before = phone.told(|t| t.revoked.len());
+    phone.joins.leave(&p).await.unwrap();
+    assert_eq!(records(&phone), 0);
+    assert!(phone.joins.joined().is_empty());
+    assert_eq!(phone.joins.joined_by(&first.text).unwrap(), None);
+    assert_eq!(phone.told(|t| t.revoked.len()), before + 1);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(phone.told(|t| t.revoked.len()), before + 1);
+
+    let second = code(&laptop, &p).await;
+    phone.joins.join(&second.text).await.unwrap();
+    phone.write(&p, "back").await.unwrap();
+    assert_eq!(records(&phone), 1);
+}
+
 /// ji11 from the other side: this device joins, and somebody under the inviter's name asks it
 /// at the same moment.
 #[tokio::test(start_paused = true)]

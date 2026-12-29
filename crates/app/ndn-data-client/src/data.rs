@@ -629,6 +629,14 @@ impl Collection {
         self.shared.call(&ask, |_| Ok(())).await
     }
 
+    /// Leave it: it is somebody else's, and this person wants it no more. It goes from all their
+    /// devices, except what was read or written there; whose it is isn't told, and lets them in
+    /// again by a new code. `FixRequest` 208 for one's own.
+    pub async fn leave(&self) -> Result<(), Refused> {
+        let ask = Ask::Leave(self.id.clone());
+        self.shared.call(&ask, |_| Ok(())).await
+    }
+
     /// Whom its lists agree on and whom only some name, if they don't agree: then nobody can
     /// write in it until a person says who is in, with [`settle`](Self::settle).
     pub async fn split(&self) -> Result<Option<Split>, Refused> {

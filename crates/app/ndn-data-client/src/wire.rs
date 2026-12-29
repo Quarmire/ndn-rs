@@ -80,6 +80,7 @@ const CLOSE_CODE: u8 = 31;
 const SPLIT: u8 = 32;
 const SETTLE: u8 = 33;
 const KEEP_SYNCING: u8 = 34;
+const LEAVE: u8 = 35;
 const PARTIES: u8 = 40;
 const MAY_READ: u8 = 41;
 const AUTHENTICATE: u8 = 42;
@@ -333,6 +334,8 @@ pub enum Ask {
         people: Vec<Name>,
     },
     KeepSyncing(Option<bool>),
+    /// Forget somebody else's collection on every device of the person.
+    Leave(PolicyId),
     /// Send a message; only of an app in a sandbox.
     Emit {
         of: PolicyId,
@@ -441,6 +444,7 @@ impl Ask {
                 (CLOSE_CODE, b)
             }
             Ask::Split(p) => of_one(SPLIT, p),
+            Ask::Leave(p) => of_one(LEAVE, p),
             Ask::Settle { of, people } => {
                 let b = body(|w| {
                     write_collection(w, of);
@@ -532,7 +536,7 @@ impl Ask {
     pub fn of(&self) -> Option<&PolicyId> {
         match self {
             Ask::Open(p) | Ask::Members(p) | Ask::Codes(p) | Ask::Split(p) => Some(p),
-            Ask::Parties(p) | Ask::MayRead(p) => Some(p),
+            Ask::Parties(p) | Ask::MayRead(p) | Ask::Leave(p) => Some(p),
             Ask::Put { of, .. } | Ask::Read { of, .. } | Ask::LetGo { of, .. } => Some(of),
             Ask::Invite { of, .. } | Ask::CloseCode { of, .. } => Some(of),
             Ask::Settle { of, .. } | Ask::Emit { of, .. } | Ask::Get { of, .. } => Some(of),
@@ -594,6 +598,7 @@ impl Ask {
                     id: f.array(ID)?,
                 },
                 SPLIT => Ask::Split(collection(f)?),
+                LEAVE => Ask::Leave(collection(f)?),
                 SETTLE => Ask::Settle {
                     of: collection(f)?,
                     people: f.names(PERSON)?,

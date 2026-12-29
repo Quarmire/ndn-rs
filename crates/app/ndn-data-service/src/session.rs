@@ -253,7 +253,7 @@ fn needs(ask: &Ask) -> Right {
         Ask::Invite { .. } | Ask::Codes(_) | Ask::CloseCode { .. } | Ask::LetGo { .. } => {
             Right::Own
         }
-        Ask::Split(_) | Ask::Settle { .. } => Right::Own,
+        Ask::Split(_) | Ask::Settle { .. } | Ask::Leave(_) => Right::Own,
         _ => Right::Read,
     }
 }

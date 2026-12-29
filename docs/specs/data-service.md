@@ -452,6 +452,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 | 30, 31 | codes; close code | this collection's; an id among them, else `FixRequest` 206 |
 | 32, 33 | split; settle | who is in everywhere, who apart and the devices that signed the lists, or none; who is in |
 | 34 | keep syncing | what is chosen: what holds |
+| 35 | leave | nothing; `FixRequest` 208 for one's own |
 | 48 | emit | path, mode, message; only of an app in a sandbox |
 | 49 | get | a path, or everything below it: a stream of 68; only of an app in a sandbox |
 | 68 | item | what stands at a path, a message, a notice of ndn-channel.md, or that all that was kept at the beginning was given |
@@ -520,9 +521,10 @@ TLV ‖ `ndn-data/index/1`)[..16].
   entered. A device without the person's encryption key makes none until it has it (X5).
 - **X2 An entry** is a value at the path `<32 hex digits>`, the first 16 octets of
   SHA-256(collection's Name TLV ‖ entering device's Name TLV): `COLLECTION` 0x81, that Name; then
-  `FROM` 0x83, the Name of a version of the list, at most 32 times. It counts only as this
-  person's, and only while every version in `FROM` does. Each version that counts does so by
-  itself, whatever was written over it or removed it: nobody takes an entry away. **A device
+  `FROM` 0x83, the Name of a version of the list, at most 32 times; `TURN` 0x85, a number; `LEFT`
+  0x87, empty, if the collection was left. It counts only as this person's, and only while every
+  version in `FROM` does. Each version that counts does so by itself, whatever was written over
+  it or removed it: nobody takes an entry away. **A device
   enters only what it made or joined itself, with no `FROM`.**
   That it holds a collection, or that its rules name the person, says nothing: a stolen device may
   have entered it, joined it by a code, or be the reason why this one changed its rules. What it
@@ -543,6 +545,16 @@ TLV ‖ `ndn-data/index/1`)[..16].
   So what a stolen device entered goes with its removal: an entry a lost key signed counts no more,
   and the others sign anew only those they first saw before it was lost (§7c). How many collections
   of others are left by that the person is told: `collections-left`, or the alert `Lost`.
+- **To leave** another person's collection (`Service::leave`, `Collection::leave`) is to say so in
+  an entry with `LEFT`; so it goes from every device, also from one that joined it. What was read
+  or written stays (H12). Of all entries of one collection those with the greatest `TURN` hold,
+  and of those one with `LEFT` before any other. Joining it again, by a new code, enters it with a
+  `TURN` one higher. What a device said last it keeps in `word/<collection>`, so that it holds
+  while the list can't be written. The owner isn't told, and the person stays in the rules until
+  they are let go. One's own can't be left (`FixRequest` 208), and an entry saying so counts
+  nowhere. Another device keeps the record of its join: if a removed device had said `LEFT` after
+  it was lost, the collection is there again. *Left:* such a device can keep others' collections
+  away until its removal.
 - **X3** Every collection entered is followed (§6). Places go first to the list, then to the
   person's own, to those joined or asked for here, to those whose rules name the person, to the
   others, and last to those of which no rules ever came. A new device gets the
@@ -617,6 +629,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
 | `FixRequest` 206 | no such code for this collection |
 | `FixRequest` 207 | the program closed its session, and its streams end |
+| `FixRequest` 208 | one's own collection can't be left |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened or read: where, and what to look at. Or it can't be synced (T6): make room on the disk, then save again |
 | `FixLocal` 196 | the disk has too little room for what an app in a sandbox would store; make room |
@@ -661,7 +674,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |
 | `sr5` | V: the most keys; `Wrote` |
-| `sx1`–`sx6`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection |
+| `sx1`–`sx12`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection, what a stolen device listed or left, a device paired after the key changed, values nobody asked for, a collection left |
 | `nobody_else_reads_the_list` | §7e: a reader and a writer let into the list |
 | `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |

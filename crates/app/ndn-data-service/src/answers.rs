@@ -180,6 +180,10 @@ impl Asker {
                 parts.joins()?.close_code(&id).await?;
                 return done();
             }
+            Ask::Leave(p) => {
+                parts.leave(&p).await?;
+                return done();
+            }
             Ask::Split(p) => wire::encode_split(parts.split(&p).await?.as_ref()),
             Ask::Settle { of, people } => {
                 parts.settle(&of, &people).await?;

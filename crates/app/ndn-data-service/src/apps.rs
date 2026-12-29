@@ -203,7 +203,10 @@ impl Parts {
         self.has_room(&group_of(&one)).await?;
         let mut before: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
         before.extend(joins.joined().into_iter().map(|j| j.joined.collection));
-        let done = joins.join(code).await;
+        let done = {
+            let _joining = self.reasons.joins(&one.owner);
+            joins.join(code).await
+        };
         // Let in and not usable yet: it is here all the same.
         let came = joins.joined_by(code)?;
         let new = came.filter(|p| !before.contains(p) && self.apps.came.lock().insert(p.clone()));

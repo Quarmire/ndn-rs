@@ -401,6 +401,21 @@ impl Inner {
         self.settled.lock().joined.insert(p.clone(), next);
     }
 
+    pub(crate) async fn leave(&self, p: &PolicyId) -> Result<(), Refused> {
+        {
+            // A look under way would grant what is taken back here.
+            let _one = self.settling.lock().await;
+            let _turn = self.turn.lock().await;
+            self.records.drop_joined(p).await?;
+            if let Some(left) = self.joined.lock().remove(p) {
+                let host = &self.parts.host;
+                host.revoke_grant(&left.rec.inviter_key, &p.prefix());
+            }
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
     /// A split of `p` in which somebody this device let in has a part, or a list that names them
     /// among `keyless`: this device makes one list for all at once if the lowest-named head is
     /// its own, else after a pause.

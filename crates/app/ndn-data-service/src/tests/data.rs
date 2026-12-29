@@ -528,6 +528,7 @@ fn requests(p: &PolicyId, v: &VersionName) -> Vec<(Right, Ask)> {
             id: [1; 16],
         }),
         owns(Ask::Split(of.clone())),
+        owns(Ask::Leave(of.clone())),
         owns(Ask::Settle {
             of: of.clone(),
             people: Vec::new(),
