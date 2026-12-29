@@ -113,7 +113,7 @@ async fn who_may_take_part() {
     let (hub, watch) = ("/carol/member/hub", "/carol/member/watch");
     let laptop = people.device(LAPTOP, &[]).await;
     let plain = laptop.create("notes", &["/bob", "/dave"]).await;
-    let sealed = laptop.create("photos", &["/bob"]).await;
+    let sealed = laptop.create_shared("photos", &["/bob"]).await;
     let list = readers(&["/bob", "/carol"]);
     laptop.access.create_list(&sealed, list).await.unwrap();
     let both = async |device: &str| {
@@ -175,7 +175,7 @@ async fn readers_are_who_every_list_names() {
     let people = People::new().await;
     let laptop = people.device(LAPTOP, &[]).await;
     let phone = people.device(PHONE, &[]).await;
-    let p = laptop.create("photos", &[]).await;
+    let p = laptop.create_shared("photos", &[]).await;
     let three = readers(&["/bob", "/carol", "/dave"]);
     laptop.access.create_list(&p, three).await.unwrap();
     phone.take(&laptop).await;
@@ -190,7 +190,7 @@ async fn readers_are_who_every_list_names() {
         assert_eq!(parties.readers.into_iter().collect::<Vec<_>>(), [n("/bob")]);
     }
     // A removal of its own, beside a list that still names her.
-    let q = laptop.create("films", &[]).await;
+    let q = laptop.create_shared("films", &[]).await;
     let two = readers(&["/bob", "/carol"]);
     laptop.access.create_list(&q, two).await.unwrap();
     laptop
@@ -213,12 +213,14 @@ async fn what_is_not_decided_is_said_so() {
     let laptop = people.device(LAPTOP, &[]).await;
     let bob = people.device(BOB, &[]).await;
     let dave = people.device("/dave/member/phone", &[]).await;
-    let p = laptop.create("photos", &["/bob"]).await;
+    let p = laptop.create_shared("photos", &["/bob"]).await;
     let undecided = (NextStep::RetryLater, 128);
     assert_eq!(reason(bob.core.parties(&p).await), undecided);
     assert_eq!(reason(bob.core.may_read(&p).await), undecided);
     bob.take(&laptop).await;
-    assert_eq!(bob.core.may_read(&p).await, Ok(()));
+    // For few, says its name, and its list isn't here.
+    assert_eq!(reason(bob.core.parties(&p).await), undecided);
+    assert_eq!(reason(bob.core.may_read(&p).await), undecided);
     laptop
         .access
         .create_list(&p, readers(&["/bob"]))
@@ -255,7 +257,7 @@ async fn the_parties_are_of_one_state() {
     let people = People::new().await;
     let laptop = Arc::new(people.device(LAPTOP, &[]).await);
     let phone = Arc::new(people.device(PHONE, &[]).await);
-    let p = laptop.create("photos", &[]).await;
+    let p = laptop.create_shared("photos", &[]).await;
     let two = readers(&["/bob", "/carol"]);
     laptop.access.create_list(&p, two).await.unwrap();
     phone.take(&laptop).await;
@@ -279,7 +281,7 @@ async fn no_frame_opens_for_a_reader_whose_removal_is_stored() {
         let people = People::new().await;
         let laptop = people.device(LAPTOP, &[]).await;
         let phone = people.device(PHONE, &[]).await;
-        let p = laptop.create("photos", &[]).await;
+        let p = laptop.create_shared("photos", &[]).await;
         let two = readers(&["/bob", "/carol"]);
         laptop.access.create_list(&p, two).await.unwrap();
         phone.take(&laptop).await;
@@ -393,7 +395,7 @@ async fn where_an_object_lies() {
     assert_eq!(found[1].stands.version, removal);
     assert!(found[1].removed && !found[0].removed);
 
-    let p = laptop.create("photos", &[]).await;
+    let p = laptop.create_shared("photos", &[]).await;
     let one = readers(&["/bob"]);
     laptop.access.create_list(&p, one).await.unwrap();
     let v = laptop.seal(&p, Some("/album/1"), &[], b"cat").await;
@@ -437,7 +439,7 @@ async fn every_device_shows_the_same_at_one_path() {
     let people = People::new().await;
     let laptop = people.device(LAPTOP, &[]).await;
     let phone = people.device(PHONE, &[]).await;
-    let p = laptop.create("photos", &[]).await;
+    let p = laptop.create_shared("photos", &[]).await;
     let one = readers(&["/bob"]);
     laptop.access.create_list(&p, one).await.unwrap();
     let base = laptop.seal(&p, Some("/moves"), &[], b"0").await;
@@ -489,7 +491,10 @@ async fn what_is_said_again_is_shown_as_its_writers() {
         let laptop = people.device(LAPTOP, &[]).await;
         let phone = people.device(PHONE, &[]).await;
         let bob = people.device(BOB, &[]).await;
-        let p = laptop.create("notes", &["/bob"]).await;
+        let p = match sealed {
+            true => laptop.create_shared("notes", &["/bob"]).await,
+            false => laptop.create("notes", &["/bob"]).await,
+        };
         if sealed {
             let bobs = readers(&["/bob"]);
             laptop.access.create_list(&p, bobs).await.unwrap();
@@ -549,7 +554,7 @@ async fn a_stream_follows_the_data_core() {
         let people = People::new().await;
         let laptop = people.device(LAPTOP, &[]).await;
         let bob = people.device(BOB, &[]).await;
-        let p = laptop.create("photos", &[]).await;
+        let p = laptop.create_shared("photos", &[]).await;
         let two = readers(&["/bob", "/carol"]);
         laptop.access.create_list(&p, two).await.unwrap();
         let v = laptop.seal(&p, Some("/a"), &[], b"1").await;
@@ -587,7 +592,7 @@ async fn anybody_reads_what_is_kept_without_a_list() {
     let dave = people.device("/dave/member/phone", &[]).await;
     let plain = laptop.create("notes", &[]).await;
     laptop.put(&plain, "/a", &[], b"for all").await;
-    let p = laptop.create("photos", &[]).await;
+    let p = laptop.create_shared("photos", &[]).await;
     let one = readers(&["/bob"]);
     laptop.access.create_list(&p, one).await.unwrap();
     dave.take(&laptop).await;

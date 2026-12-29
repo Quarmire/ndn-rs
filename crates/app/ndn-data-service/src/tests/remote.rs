@@ -76,7 +76,7 @@ fn packet(d: &Dev, v: &VersionName) -> Bytes {
 async fn rc1_the_answers_are_the_cores_own() {
     let w = World::new().await;
     let (alice, bob, plain) = shared(&w).await;
-    let sealed = alice.create("sealed", &[]).await.unwrap();
+    let sealed = alice.create_shared("sealed", &[]).await.unwrap();
     alice.list(&sealed, &[w.ns("bob")]).await.unwrap();
     let short = alice.put(&plain, "/short", &[], "hi").await.unwrap();
     let long = alice.put(&plain, "/long", &[], &"l".repeat(3 * MIB)).await;
@@ -427,7 +427,7 @@ async fn cl8_a_program_that_reads_nothing_takes_its_room_and_no_more() {
     let mut kept = w.kept("alice", "admin/laptop", EVERYBODY).await;
     kept.room = 4 * MIB as u64;
     let alice = kept.open().await.unwrap();
-    let p = alice.create("notes", &[]).await.unwrap();
+    let p = alice.create_shared("notes", &[]).await.unwrap();
     let store = alice.service.parts().objects.store();
     store.insert(w.people["alice"].enc_cert()).unwrap();
     alice.list(&p, &[]).await.unwrap();

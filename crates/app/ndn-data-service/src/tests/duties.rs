@@ -437,7 +437,7 @@ async fn sd3_the_round() {
     let w = World::new().await;
     let _online = w.publishes("bob").await;
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     laptop.list(&p, &[w.ns("bob")]).await.unwrap();
     let kept = laptop.kept.clone();
     laptop.service.close().await.unwrap();
@@ -472,7 +472,7 @@ async fn sd9_a_reader_without_a_key_gets_one_later() {
         person.publish();
     }
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     let me = laptop.service.parts();
     let packets = || {
         let of = ndn_access::key_list_prefix(&p.owner, &ndn_access::lid_of(&p));
@@ -512,7 +512,7 @@ async fn sd4_one_device_makes_a_stale_list_anew() {
     let _carol = w.publishes("carol").await;
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
     let phone = w.device("alice", "admin/phone", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     let online = w.publishes("bob").await;
     let readers = [w.ns("bob"), w.ns("carol")];
     for d in [&laptop, &phone] {
@@ -573,7 +573,7 @@ async fn sw12_an_owner_saves_though_the_list_is_stale() {
     let mut w = World::new().await;
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
     let phone = w.device("alice", "admin/phone", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     let online = w.publishes("bob").await;
     let bob = w.ns("bob");
     for d in [&laptop, &phone] {
@@ -631,7 +631,7 @@ async fn sw12_an_owner_saves_though_the_list_is_stale() {
 async fn sd5_one_reader_is_heeded_once_an_hour() {
     let mut w = World::new().await;
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     let access = &laptop.service.parts().access;
     let mut online = w.publishes("bob").await;
     laptop.service.parts().refresh(&w.ns("bob")).await.unwrap();
@@ -659,7 +659,7 @@ async fn sd5_one_reader_is_heeded_once_an_hour() {
 async fn sd5_the_hour_outlives_the_service() {
     let mut w = World::new().await;
     let mut laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     let mut online = w.publishes("bob").await;
     laptop.service.parts().refresh(&w.ns("bob")).await.unwrap();
     laptop.list(&p, &[w.ns("bob")]).await.unwrap();
@@ -710,7 +710,7 @@ async fn three(w: &World) -> ((Dev, PolicyId), Dev, Dev) {
     let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
     let phone = w.device("alice", "admin/phone", EVERYBODY).await;
     let tablet = w.device("alice", "admin/tablet", EVERYBODY).await;
-    let p = laptop.create("notes", &[]).await.unwrap();
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
     laptop.list(&p, &[w.ns("bob")]).await.unwrap();
     for d in [&phone, &tablet] {
         follows(d, &p, &laptop).await;

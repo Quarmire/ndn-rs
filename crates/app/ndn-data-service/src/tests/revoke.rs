@@ -301,7 +301,10 @@ async fn sr7_killed_while_it_mends_it_mends_the_rest() {
     f.revokes(&[&gone], &[]);
     let version = f.w.people["alice"].contexts.len();
     let kept = f.laptop.kept.clone();
-    f.laptop.service.close().await.unwrap();
+    // The others would give back what it signed anew on an earlier disk.
+    for d in f.all() {
+        d.service.close().await.unwrap();
+    }
     let now = f.w.contexts(EVERYBODY);
     kept.agent().contexts.send_replace(now);
     let mut done = false;

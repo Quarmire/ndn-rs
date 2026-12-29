@@ -668,7 +668,8 @@ impl Access {
     /// The readers a new list over those `base` names keeps without asking anyone. One list, the
     /// others being what it was made from: its own. Several: each must have been made from the
     /// same ones, so that whom each side added and dropped can be read off exactly; then those
-    /// all name, and those one added.
+    /// all name, and those one added. [First](Self::is_first) lists are all the same one, from
+    /// which every other was made: beside others they say nothing.
     async fn kept_readers(
         &self,
         p: &PolicyId,
@@ -692,9 +693,26 @@ impl Access {
             };
             made.push((a, env.parents.into_iter().collect()));
         }
-        let tops: Vec<&(Name, BTreeSet<Name>)> = (made.iter())
+        let mut tops: Vec<(Name, BTreeSet<Name>)> = (made.iter())
             .filter(|(a, _)| !made.iter().any(|(_, from)| from.contains(a)))
+            .cloned()
             .collect();
+        if tops.len() > 1 {
+            for (a, mut from) in std::mem::take(&mut tops) {
+                if self.is_first(&a).await? {
+                    continue;
+                }
+                for x in from.clone() {
+                    if self.is_first(&x).await? {
+                        from.remove(&x);
+                    }
+                }
+                tops.push((a, from));
+            }
+            if tops.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         if tops.iter().any(|(_, from)| *from != tops[0].1) {
             return split("its heads name lists that were not made from the same one");
         }
@@ -728,6 +746,15 @@ impl Access {
         }
         let r = intersect(&sets, &added);
         Ok([r.agreed, r.confirm].concat())
+    }
+
+    /// Whether the list `a` was made from none and names nobody: what a collection for few begins
+    /// with. Two devices may each make one, before either has the other's.
+    async fn is_first(&self, a: &Name) -> Result<bool, Refused> {
+        let Some(env) = self.envelope_of(a)? else {
+            return Err(refusal::not_held(std::slice::from_ref(a)));
+        };
+        Ok(env.parents.is_empty() && self.opened(a).await?.readers.is_empty())
     }
 
     /// The reader list of the list version `a`, or `RetryLater` 67.
@@ -827,6 +854,9 @@ impl Access {
     /// told in `pending`, as the change is made by then. `made`: list versions put for it
     /// before.
     ///
+    /// Only a `p` whose id says from its first rules on that it is for few gets a list
+    /// (`FixRequest` 66): what others took for public they may have written in clear.
+    ///
     /// The list, its packets and the policy version are synced and told of together, the
     /// history after them: so nobody gets a key the policy doesn't give them, on whatever a
     /// power loss leaves.
@@ -841,6 +871,9 @@ impl Access {
         mut made: Vec<VersionName>,
         edit: impl FnOnce(&mut PolicyBody) -> Result<(), Refused>,
     ) -> Result<Changed, Refused> {
+        if !is_for_few(&p.pid) {
+            return Err(refusal::for_everybody(&p.pid));
+        }
         let pv = heads
             .first()
             .map(|(h, _)| h.clone())
@@ -1210,7 +1243,8 @@ impl Access {
             .collect())
     }
 
-    /// [`Self::readers`] over the lists `heads` name.
+    /// [`Self::readers`] over the lists `heads` name. A list that names nobody and was made from
+    /// none lets nobody go: beside others it says nothing.
     async fn readers_of(&self, heads: &[(VersionName, PolicyBody)]) -> Result<Readers, Refused> {
         let mut sets: Vec<BTreeMap<Name, From>> = Vec::new();
         let mut added: BTreeSet<Name> = BTreeSet::new();
@@ -1226,6 +1260,10 @@ impl Access {
                 })
                 .await?
             {
+                Got::Yes((set, _))
+                    if set.is_empty()
+                        && (self.envelope_of(&a.name())?).is_some_and(|e| e.parents.is_empty()) => {
+                }
                 Got::Yes((set, add)) => {
                     sets.push(set);
                     added.extend(add);

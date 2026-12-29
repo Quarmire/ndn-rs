@@ -171,9 +171,12 @@ The service is the host of `Joins` (join.md §4):
   then, by nobody: a save, letting somebody in or go are refused (`RetryLater` 67), who is in it
   isn't known, no message is sent, and `collections` says why it waits. If the list stays away for
   60 s, for the device that made the collection may be gone, another own device makes one, and
-  again after 60 s if it can't; lists made apart become one. A public collection has no mark in
-  its name: one that is given a list by other software is shared from then on, and what was
-  written before was meant for everybody.
+  again after 60 s if it can't. The maker may have let people in that this device doesn't know of:
+  its list, which names nobody, takes none of them out, and any own device makes one list of both
+  (access.md, `admit` 4), at a save or by itself within 10 minutes; whom the rules remove stays
+  out. No list is made of several while something of the collection is named that hasn't come: at
+  a save for 1 s, else for 10 minutes. A public collection has no mark in its name and never gets
+  a list (`FixRequest` 66, access.md).
 - **P1** A path has 1 to 255 octets (`FixRequest` 128), a value at most 64 MiB (130). No part of a path
   is `KEY`, in a sealed collection either (`FixRequest` 192): the agent signs no such name.
 - **P2** Who may write is decided by the rules alone: somebody let go, who can't open the list any

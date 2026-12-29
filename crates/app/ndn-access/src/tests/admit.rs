@@ -87,7 +87,7 @@ async fn ja1_one_version_lets_in_and_the_next_call_signs_nothing() {
     let access = &laptop.access;
     let alice = w.ns("alice");
     // Plain: the policy version alone.
-    let (q, _) = laptop.create("notes", &[w.ns("carol")]).await;
+    let (q, _) = laptop.create_public("notes", &[w.ns("carol")]).await;
     let before = stored(&laptop);
     let v = let_in(access, &q, &writer(&w.ns("bob"))).await.unwrap();
     assert_eq!(laptop.head(&q).await, v);
@@ -183,7 +183,9 @@ async fn ja2_who_was_let_go_comes_back_only_by_the_removals_named() {
     let tablet = w.device("alice", "tablet").await;
     let bob = w.device("bob", "laptop").await;
     let (alice, b) = (w.ns("alice"), w.ns("bob"));
-    let (p, pv) = laptop.create("photos", std::slice::from_ref(&b)).await;
+    let (p, pv) = laptop
+        .create_public("photos", std::slice::from_ref(&b))
+        .await;
     bob.take(&laptop, &alice).await;
     let mut before = Vec::new();
     for i in 0..3 {
@@ -295,7 +297,7 @@ async fn ja2_a_cut_that_ends_at_the_last_number_there_is() {
     let w = World::new().await;
     let laptop = w.device("alice", "laptop").await;
     let bob = w.ns("bob");
-    let (p, _) = laptop.create("photos", &[]).await;
+    let (p, _) = laptop.create_public("photos", &[]).await;
     let (_, mut body) = laptop.policy.merge_base(&p).await.unwrap();
     body.removes.push(ndn_policy::Removal {
         person: bob.clone(),
@@ -330,6 +332,47 @@ pub(super) async fn two_devices(w: &World, first: &[&str]) -> (Dev, Dev, PolicyI
     let c = laptop.access.create_list(&p, first).await.unwrap();
     tablet.take(&laptop, &w.ns("alice")).await;
     (laptop, tablet, p, c.version.name().clone())
+}
+
+/// A list that names nobody and was made from none is where each list of its collection begins:
+/// two of them, each made by a device that lacked the other's, take nobody out.
+#[tokio::test]
+async fn ja3_first_lists_made_apart_are_one() {
+    let w = World::new().await;
+    let alice = w.ns("alice");
+    let laptop = w.device("alice", "laptop").await;
+    let tablet = w.device("alice", "tablet").await;
+    let (p, _) = laptop.create("photos", &[]).await;
+    tablet.take(&laptop, &alice).await;
+    for d in [&laptop, &tablet] {
+        d.access.create_list(&p, Vec::new()).await.unwrap();
+    }
+    for who in ["bob", "carol"] {
+        let a = writer(&w.ns(who));
+        laptop.access.admit(&p, &a).await.unwrap();
+    }
+    tablet.take(&laptop, &alice).await;
+    // Only one let anybody in: they are in.
+    tablet.access.mergeable(&p).await.unwrap();
+    let r = tablet.access.readers(&p).await.unwrap();
+    assert_eq!(names(&r.agreed), w.all(&["bob", "carol"]));
+    assert!(r.confirm.is_empty() && r.elsewhere.is_empty());
+
+    // Both did: each named by one.
+    let phone = w.device("alice", "phone").await;
+    let (q, _) = laptop.create("notes", &[]).await;
+    phone.take(&laptop, &alice).await;
+    for (d, who) in [(&laptop, "bob"), (&phone, "dave")] {
+        d.access.create_list(&q, Vec::new()).await.unwrap();
+        d.access.admit(&q, &writer(&w.ns(who))).await.unwrap();
+    }
+    laptop.take(&phone, &alice).await;
+    laptop
+        .access
+        .admit(&q, &writer(&w.ns("bob")))
+        .await
+        .unwrap();
+    assert_eq!(the_list(&laptop, &q).await.1, w.all(&["bob", "dave"]));
 }
 
 #[tokio::test]
@@ -580,7 +623,7 @@ async fn ja5_what_stops_it_stops_it_before_anything_is_signed() {
 async fn ja6_a_reader_of_a_plain_collection_and_somebody_else_s() {
     let w = World::new().await;
     let laptop = w.device("alice", "laptop").await;
-    let (p, _) = laptop.create("notes", &[w.ns("bob")]).await;
+    let (p, _) = laptop.create_public("notes", &[w.ns("bob")]).await;
     let nothing = stored(&laptop);
     for who in ["carol", "bob"] {
         let r = laptop.access.admit(&p, &reader(&w.ns(who))).await;
@@ -700,7 +743,7 @@ async fn ja10_mergeable_says_what_admit_would_and_to_whom() {
     let alice = w.ns("alice");
     let (laptop, tablet, p, _) = two_devices(&w, &["carol"]).await;
     let (bob, dave) = (w.ns("bob"), w.ns("dave"));
-    let (q, _) = laptop.create("notes", &[]).await;
+    let (q, _) = laptop.create_public("notes", &[]).await;
     for x in [&p, &q] {
         laptop.access.mergeable(x).await.unwrap();
     }
@@ -742,7 +785,10 @@ async fn ja10_mergeable_says_what_admit_would_and_to_whom() {
     tablet.take(&laptop, &alice).await;
     let one = readers(&[w.ns("carol")]);
     laptop.access.create_list(&q, one).await.unwrap();
-    tablet.access.admit(&q, &writer(&dave)).await.unwrap();
+    let (_, mut body) = tablet.policy.merge_base(&q).await.unwrap();
+    body.writers.push(dave);
+    let claim = tablet.claim(&q.pid).await;
+    tablet.policy.change(&claim, &q, body).await.unwrap();
     laptop.take(&tablet, &alice).await;
     assert_reason(laptop.access.mergeable(&q).await, RetryLater, 65);
     let r = laptop.access.admit(&q, &writer(&bob)).await;

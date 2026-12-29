@@ -351,7 +351,8 @@ Rules:
      under it is for few (`is_for_few`). The first rules of such a policy can't name a list of
      readers, whose key packets name those rules; so a device may hold them and not the list.
      `put` refuses a version of kind ≥ 16 under it that isn't sealed, `RetryLater` 4, whoever
-     asks; and one that comes from elsewhere never counts ([policy.md](policy.md) J1).
+     asks; and one that comes from elsewhere never counts ([policy.md](policy.md) J1). A policy
+     with another id never gets a list ([access.md](access.md) L1).
 2. **One writer per store and key.** A process-wide registry keyed by the `DataStore` pointer
    and the signer key refuses a second `open` (`FixLocal` 3). The entry is released when the
    `Objects` drops.

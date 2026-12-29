@@ -730,9 +730,7 @@ async fn sw13_nothing_is_written_in_clear_before_the_list_is_there() {
         assert!(phone.service.members(&p).await.is_err());
         let e = phone.service.core().parties(&p).await.unwrap_err();
         assert_eq!(e.reason.next(), NextStep::RetryLater);
-        let shown = phone.service.collections();
-        let waiting = shown.iter().find(|c| c.id == p).unwrap().waiting.clone();
-        assert_eq!(waiting.unwrap().reason, later);
+        assert!(waits_for_list(&phone, &p));
         // Neither may anybody be let in or go, or be asked in.
         let e = phone.service.invite(&p, Offer::default()).await;
         match (e.unwrap_err().reason.next(), sharing) {
@@ -793,6 +791,135 @@ async fn sw13_nothing_is_entered_in_clear() {
     assert!(!all.is_empty() && all.iter().all(|v| parts.is_sealed(v.name()).unwrap()));
 }
 
+/// Whether `d` says that `p` waits for its list.
+fn waits_for_list(d: &Dev, p: &PolicyId) -> bool {
+    let shown = d.service.collections().into_iter().find(|c| c.id == *p);
+    let why = shown.and_then(|c| c.waiting).map(|e| e.reason);
+    why == Some(Reason::new(NextStep::RetryLater, 67))
+}
+
+/// sw13: a list that counts no more is none: the device that made it is revoked, with all it did.
+/// That is told, and another device makes one.
+#[tokio::test(start_paused = true)]
+async fn sw13_a_list_that_counts_no_more_is_none() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let tablet = w.device("alice", "member/tablet", EVERYBODY).await;
+    let p = begins(&laptop, [1; 16], Sharing::Shared).await;
+    let want = heads(&laptop, &p).await;
+    let by = laptop.device();
+    for d in [&laptop, &tablet] {
+        d.service.follow(&p, &want, &by).await.unwrap();
+        until(30, async || heads(d, &p).await == want).await;
+    }
+    tablet
+        .service
+        .parts()
+        .refresh(&w.ns("alice"))
+        .await
+        .unwrap();
+    tablet.list(&p, &[]).await.unwrap();
+    until(30, async || heads(&laptop, &p).await != want).await;
+    put(&laptop, &p, "/a", "x").await.unwrap();
+    let key = tablet.kept.agent().key_name();
+    tablet.killed().await;
+
+    let person = w.people.get_mut("alice").unwrap();
+    person.revoked.push(key);
+    person.publish();
+    laptop
+        .kept
+        .agent()
+        .contexts
+        .send_replace(w.contexts(EVERYBODY));
+    until(30, async || heads(&laptop, &p).await == want).await;
+    until(30, async || waits_for_list(&laptop, &p)).await;
+    until(180, async || put(&laptop, &p, "/b", "y").await.is_ok()).await;
+    assert!(!waits_for_list(&laptop, &p));
+}
+
+/// sw13: the list another device made meanwhile lets nobody go: whom the maker let in is in, and
+/// everybody can save, also when the maker is gone. Whom the maker let go stays out.
+#[tokio::test(start_paused = true)]
+async fn sw13_a_list_made_apart_takes_nobody_out() {
+    for goes in [false, true] {
+        let w = World::new().await;
+        let _online = (w.publishes("bob").await, w.publishes("carol").await);
+        let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+        let laptop = w.device("alice", "member/laptop", EVERYBODY).await;
+        let bob = w.device("bob", "member/phone", EVERYBODY).await;
+        let carol = w.device("carol", "member/phone", EVERYBODY).await;
+        let p = begins(&phone, [1; 16], Sharing::Shared).await;
+        let want = heads(&phone, &p).await;
+        let by = phone.device();
+        for d in [&phone, &laptop] {
+            d.service.follow(&p, &want, &by).await.unwrap();
+        }
+        until(30, async || heads(&laptop, &p).await == want).await;
+        // Each makes a list while the other is off.
+        let phone = phone.killed().await;
+        until(180, async || !laptop.lists(&p).await.is_empty()).await;
+        let theirs = heads(&laptop, &p).await;
+        until(60, async || put(&laptop, &p, "/before", "x").await.is_ok()).await;
+        let laptop = laptop.killed().await;
+        let phone = phone.open().await.unwrap();
+        until(180, async || !phone.lists(&p).await.is_empty()).await;
+        assert_ne!(heads(&phone, &p).await, theirs);
+        for d in [&bob, &carol] {
+            let code = phone.service.invite(&p, Offer::default()).await.unwrap();
+            d.service.join(&code.text).await.unwrap();
+        }
+        let (who, other) = (w.ns("bob"), w.ns("carol"));
+        if goes {
+            phone.service.let_go(&p, &who, None, None).await.unwrap();
+        }
+        put(&phone, &p, "/a", "hers").await.unwrap();
+        until(120, async || read(&carol, &p, "/a").await.is_some()).await;
+        phone.killed().await;
+
+        let laptop = laptop.open().await.unwrap();
+        let want = heads(&carol, &p).await;
+        let by = carol.device();
+        laptop.service.follow(&p, &want, &by).await.unwrap();
+        let store = laptop.service.parts().objects.store();
+        until(60, async || {
+            want.iter().all(|v| store.fetch(v).unwrap().is_some())
+        })
+        .await;
+        assert!(laptop.service.split(&p).await.unwrap().is_none());
+        // The next time it saves it makes one of both, and at the latest after 10 minutes.
+        if goes {
+            until(900, async || laptop.lists(&p).await.len() == 1).await;
+        }
+        until(60, async || match put(&laptop, &p, "/b2", "x").await {
+            Ok(_) => true,
+            // What it is still to learn is asked for then; nobody has to do anything.
+            Err(e) => {
+                assert!(e.why.contains("try again soon"), "{e}");
+                false
+            }
+        })
+        .await;
+        assert_eq!(laptop.lists(&p).await.len(), 1);
+        let now = laptop.service.parts().access.readers(&p).await.unwrap();
+        let has = |x: &Name| now.agreed.iter().any(|r| r.person == *x);
+        assert_eq!((has(&who), has(&other)), (!goes, true));
+        // The laptop may lack their keys, which it never met: they have them after a round.
+        until(1_200, async || put(&carol, &p, "/c", "y").await.is_ok()).await;
+        // What was sealed for the laptop's own list too.
+        let path = "/before".parse().unwrap();
+        until(1_200, async || {
+            let there = carol.service.read(&p, &path).await;
+            there.is_ok_and(|v| v.is_some_and(|v| v.value.as_deref() == Some(b"x")))
+        })
+        .await;
+        if !goes {
+            until(1_200, async || put(&bob, &p, "/d", "z").await.is_ok()).await;
+        }
+        assert_eq!(put(&bob, &p, "/d", "z").await.is_ok(), !goes);
+    }
+}
+
 /// The first rules of a collection, as they are before it has its list; `d` never makes that.
 async fn begins(d: &Dev, root: [u8; 16], sharing: Sharing) -> PolicyId {
     let me = d.service.parts();
@@ -807,7 +934,9 @@ async fn begins(d: &Dev, root: [u8; 16], sharing: Sharing) -> PolicyId {
         scope: vec![Name::root()],
         ..PolicyBody::default()
     };
-    me.policy.create(&claim.unwrap(), oid, body).await.unwrap()
+    let p = me.policy.create(&claim.unwrap(), oid, body).await.unwrap();
+    me.objects.store().barrier().await.unwrap();
+    p
 }
 
 /// sw8: asked for twice with one root it is one collection, and killed at any write in between

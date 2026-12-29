@@ -34,6 +34,10 @@ const AGAIN_MAX: Duration = Duration::from_secs(24 * 3_600);
 /// How long after a list could not be made it is tried again: at first, and at most.
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
+/// How long a save waits for the rest of what other devices did before a list is made of theirs
+/// and this one's, and how often it looks.
+const COMES_WITHIN: Duration = Duration::from_secs(1);
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// Whom the current lists of a collection name; nobody who was let go.
 struct Lists {
@@ -419,6 +423,11 @@ impl Parts {
     /// list could be made: rules that came since the last time aren't built on before.
     pub(crate) async fn mend_list(self: Arc<Self>, p: &PolicyId) -> Result<(), Refused> {
         let mut whom = self.wanting(p).await?.by;
+        // As above, but the save waits.
+        let until = Instant::now() + COMES_WITHIN;
+        while self.is_torn(p).await && self.lacks_some(p) && Instant::now() < until {
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
         let lists = self.lists(p).await?;
         if !lists.apart.is_empty() {
             return Err(refusal::lists_disagree(&p.owner, true));
@@ -428,6 +437,12 @@ impl Parts {
         let me = Arc::clone(&self);
         self.run(async move { me.refresh_all(&whom).await });
         made
+    }
+
+    /// Whether something of `p` is named here that hasn't come yet.
+    fn lacks_some(&self, p: &PolicyId) -> bool {
+        let now = self.notices.status(p);
+        now.owed > 0 || now.policy_missing > 0
     }
 
     async fn refresh_all(&self, whom: &BTreeSet<Name>) {
@@ -547,6 +562,11 @@ impl Duties {
         }
         if let Some(t) = self.tried.get(p) {
             at = at.max(t.next);
+        }
+        // One made of only a part of what another device did would be apart from the rest.
+        if want.torn && me.lacks_some(p) {
+            let since = self.since.get(p).copied().unwrap_or(now);
+            at = at.max((now + RETRY).min(since + OTHERS_AFTER));
         }
         if now < at {
             return Ok(Some(at));

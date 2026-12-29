@@ -62,11 +62,12 @@ impl Scene {
         for person in ["bob", "carol"] {
             d.fetched_fresh(&w.ns(person));
         }
-        let (p, mut pv) = d.create("photos", &[]).await;
-        if !matches!(
-            act,
-            Act::Create | Act::Change | Act::Put | Act::CreateList | Act::AdmitPlain
-        ) {
+        let public = matches!(act, Act::Create | Act::Change | Act::Put | Act::AdmitPlain);
+        let (p, mut pv) = match public {
+            true => d.create_public("photos", &[]).await,
+            false => d.create("photos", &[]).await,
+        };
+        if !public && act != Act::CreateList {
             // Carol's packet is still to be made.
             d.spec.stops.hide(Some(w.ns("carol")));
             let one = readers(&w.all(&["carol"]));
@@ -431,7 +432,7 @@ async fn a_power_loss_takes_back_nothing_of_a_rekey() {
 async fn a_hold_proof_is_of_what_the_disk_keeps() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let (_, pv) = al.create_public("photos", &[w.ns("bob")]).await;
     let value = ndn_object::Value::Plain(vec![7u8; 10_000].into());
     let doc = oid(al.person(), "doc");
     let v = al.put(&pv, Some(doc), Vec::new(), value).await.unwrap();
@@ -457,7 +458,7 @@ async fn a_hold_proof_is_of_what_the_disk_keeps() {
 async fn a_version_held_back_is_a_refusal() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let (_, pv) = al.create_public("photos", &[w.ns("bob")]).await;
     let without = Opts {
         without: vec!["bob".into()],
         ..Opts::default()
@@ -498,7 +499,7 @@ async fn what_the_calls_take() {
     };
     for i in 0..200 {
         let t = Instant::now();
-        let (p, _) = d.create(&format!("plain{i}"), &[]).await;
+        let (p, _) = d.create_public(&format!("plain{i}"), &[]).await;
         note("create, and a claim", t);
         let t = Instant::now();
         d.access.admit(&p, &writer(&bob)).await.unwrap();

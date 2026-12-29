@@ -651,7 +651,24 @@ impl Dev {
 
     /// The policy `id` of this device's person, with `writers` and every oid in scope.
     pub(crate) async fn create(&self, id: &str, writers: &[Name]) -> (PolicyId, VersionName) {
-        let o = oid(self.person(), id);
+        let shared = NameComponent::generic(Bytes::from_static(ndn_object::SHARED));
+        let o = Oid {
+            readable: vec![shared],
+            ..oid(self.person(), id)
+        };
+        self.create_at(o, writers).await
+    }
+
+    /// One that everybody reads, and that never has a list.
+    pub(crate) async fn create_public(
+        &self,
+        id: &str,
+        writers: &[Name],
+    ) -> (PolicyId, VersionName) {
+        self.create_at(oid(self.person(), id), writers).await
+    }
+
+    async fn create_at(&self, o: Oid, writers: &[Name]) -> (PolicyId, VersionName) {
         let claim = self.claim(&o.pid()).await;
         let mut w = writers.to_vec();
         w.sort();

@@ -67,11 +67,11 @@ pub(crate) fn store_failed(what: impl Display, e: impl Display) -> Refused {
 pub(crate) fn not_on_disk(full: bool) -> Refused {
     let why = if full {
         "the disk is full, and what was to be saved now is not saved; make room on the disk, \
-         then save again: ndn-data starts again by itself"
+         then save again; if it still fails, open the program again"
     } else {
         "the disk could not be written to, and what was to be saved now is not saved; save it \
-         again: ndn-data starts again by itself. If that stays so, check that the disk is not \
-         full or read-only and that the directory of your collections belongs to you"
+         again. If it still fails, check that the disk is not full or read-only and that the \
+         directory of your collections belongs to you, then open the program again"
     };
     of(NextStep::FixLocal, 194, why.into())
 }
@@ -226,6 +226,15 @@ pub(crate) fn lists_disagree(owner: &Name, own: bool) -> Refused {
              decide; try again then"
         ),
     };
+    of(NextStep::RetryLater, 65, why)
+}
+
+/// `RetryLater` 65 where nobody has to decide anything.
+pub(crate) fn lists_not_one_yet(owner: &Name) -> Refused {
+    let why = format!(
+        "two devices of {owner} each made a list of readers, and one of them makes one of both; \
+         try again soon"
+    );
     of(NextStep::RetryLater, 65, why)
 }
 

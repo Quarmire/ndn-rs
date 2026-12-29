@@ -729,6 +729,23 @@ async fn al5_let_go_gives_nobody_let_go_elsewhere_a_key() {
     assert_eq!(persons(&g.pending), set(&[w.ns("dave")]), "Bob is let go");
 }
 
+/// A collection whose name doesn't say that it is for few never gets a list: whoever took it for
+/// public may have written in it in clear.
+#[tokio::test]
+async fn al1_a_public_collection_gets_no_list() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let (p, _) = laptop.create_public("photos", &[]).await;
+    let before = laptop.versions(&w.ns("alice"));
+    for of in [readers(&[w.ns("bob")]), Vec::new()] {
+        let r = laptop.access.create_list(&p, of.clone()).await;
+        assert_reason(r, FixRequest, 66);
+        let r = laptop.access.change_list(&p, of).await;
+        assert_reason(r, FixRequest, 66);
+    }
+    assert_eq!(laptop.versions(&w.ns("alice")), before, "nothing signed");
+}
+
 /// Letting someone go from a collection without a list leaves it open: no list is made, and the
 /// others' plain values stand. It needs no encryption key, and a re-key passes it by.
 #[tokio::test]
@@ -737,7 +754,9 @@ async fn al5_let_go_leaves_a_plain_collection_plain() {
     let laptop = w.device("alice", "laptop").await;
     let bob = w.device("bob", "laptop").await;
     let carol = w.device("carol", "d").await;
-    let (p, _) = laptop.create("notes", &[w.ns("bob"), w.ns("carol")]).await;
+    let (p, _) = laptop
+        .create_public("notes", &[w.ns("bob"), w.ns("carol")])
+        .await;
     let g = laptop
         .access
         .let_go(&p, &w.ns("carol"), nothing_of(&p), &[])
@@ -1111,7 +1130,7 @@ async fn al5_a_re_key_tells_of_a_head_it_could_not_move() {
 async fn al5_let_go_loses_no_version_unasked() {
     let w = World::new().await;
     let laptop = w.device("alice", "laptop").await;
-    let (p, pv) = laptop.create("photos", &[w.ns("bob")]).await;
+    let (p, pv) = laptop.create_public("photos", &[w.ns("bob")]).await;
     let bob = w.device("bob", "phone").await;
     bob.take(&laptop, &w.ns("alice")).await;
     let root = ndn_object::ObjectRoot([3; 16]);

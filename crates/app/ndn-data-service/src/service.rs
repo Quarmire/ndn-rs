@@ -189,7 +189,7 @@ pub(crate) struct Parts {
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// Why each is.
     pub(crate) reasons: Reasons,
-    /// Own collections whose list didn't come, and when this device gives them one.
+    /// Collections for few whose list isn't here, and when this device gives an own one a list.
     pub(crate) unlisted: Mutex<BTreeMap<PolicyId, tokio::time::Instant>>,
     pub(crate) unasked: Unasked,
     /// What the agent carries, held while that and the followed collections change.
@@ -643,12 +643,13 @@ impl Service {
 
     /// The collections kept here: those this person made or was let into on any of their devices.
     pub fn collections(&self) -> Vec<Collection> {
+        let unlisted = self.parts.unlisted.lock();
         let followed = self.parts.followed.lock();
         let all = followed.iter().filter(|(id, _)| !is_index(id));
         let all = all.map(|(id, waiting)| Collection {
             id: id.clone(),
             waiting: match waiting {
-                None if self.parts.is_unlisted(id) => Some(refusal::key_not_here(&id.owner)),
+                None if unlisted.contains_key(id) => Some(refusal::key_not_here(&id.owner)),
                 waiting => waiting.clone(),
             },
         });

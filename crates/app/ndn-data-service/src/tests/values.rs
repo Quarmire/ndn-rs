@@ -34,11 +34,15 @@ async fn shared(w: &World) -> (Dev, Dev, PolicyId) {
     let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
     let bob = w.device("bob", "member/phone", EVERYBODY).await;
     let p = alice.create("notes", &[w.ns("bob")]).await.unwrap();
-    let want = heads(&alice, &p).await;
-    let done = bob.service.follow(&p, &want, &alice.device()).await;
-    done.unwrap();
-    until(30, async || heads(&bob, &p).await == want).await;
+    follows(&bob, &p, &alice).await;
     (alice, bob, p)
+}
+
+/// `d` has the rules `from` has of `p`.
+async fn follows(d: &Dev, p: &PolicyId, from: &Dev) {
+    let want = heads(from, p).await;
+    d.service.follow(p, &want, &from.device()).await.unwrap();
+    until(30, async || heads(d, p).await == want).await;
 }
 
 fn low_disk(d: &Dev) -> usize {
@@ -195,7 +199,10 @@ async fn va4_what_was_left_out_comes_after_a_restart() {
 #[tokio::test(start_paused = true)]
 async fn va5_a_sealed_value_is_stored_unopened() {
     let w = World::new().await;
-    let (alice, bob, p) = shared(&w).await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let p = alice.create_shared("sealed", &[w.ns("bob")]).await.unwrap();
+    follows(&bob, &p, &alice).await;
     let carol = w.device("carol", "member/phone", EVERYBODY).await;
     // Alice has the key of Bob's that she lets read.
     let online = w.publishes("bob").await;

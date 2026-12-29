@@ -978,7 +978,11 @@ impl Dev {
 
     /// A collection anyone reads, with these writers.
     pub(crate) async fn plain(&self, id: &str, writers: &[Name]) -> PolicyId {
-        let o = oid(self.objects.writer(), id);
+        self.collection(oid(self.objects.writer(), id), writers)
+            .await
+    }
+
+    async fn collection(&self, o: Oid, writers: &[Name]) -> PolicyId {
         let claim = self.claim(&o.pid()).await;
         let body = PolicyBody {
             scope: vec![Name::root()],
@@ -992,7 +996,12 @@ impl Dev {
 
     /// One with a list of these readers.
     pub(crate) async fn sealed(&self, id: &str, readers: &[Name]) -> PolicyId {
-        let p = self.plain(id, &[]).await;
+        let shared = NameComponent::generic(Bytes::from_static(ndn_object::SHARED));
+        let o = Oid {
+            readable: vec![shared],
+            ..oid(self.objects.writer(), id)
+        };
+        let p = self.collection(o, &[]).await;
         let list = readers.iter().map(reader).collect();
         self.access.create_list(&p, list).await.unwrap();
         p

@@ -85,7 +85,7 @@ async fn create_keep(
 async fn no2_one_handler_answers_proofs_and_copies() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let (_, pv) = al.create_public("photos", &[w.ns("bob")]).await;
     let doc = oid(al.person(), "doc");
     let v = al
         .put(&pv, Some(doc), vec![], payload(1, 10_000))
@@ -127,7 +127,7 @@ async fn ah1_answer_and_accept() {
     let mut w = World::new().await;
     let al = w.device("alice", "laptop").await;
     let (_, pv) = al
-        .create("photos", &[w.ns("bob"), w.ns("carol"), w.ns("dave")])
+        .create_public("photos", &[w.ns("bob"), w.ns("carol"), w.ns("dave")])
         .await;
     let doc = oid(al.person(), "doc");
     let v = al
@@ -458,7 +458,7 @@ async fn ah2_forget() {
 async fn ah3_ask_budget() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let (_, pv) = al.create_public("photos", &[w.ns("bob")]).await;
     let v = al
         .put(
             &pv,
@@ -535,7 +535,7 @@ async fn ask_signed(signer: Ed25519Signer, holder: &Dev, v: &VersionName, nonce:
 async fn ah4_ask_by_an_unvouched_certificate() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let (_, pv) = al.create_public("photos", &[w.ns("bob")]).await;
     let v = al
         .put(
             &pv,
@@ -577,7 +577,7 @@ async fn ah4_ask_by_an_unvouched_certificate() {
 async fn ah5_key_budget_per_face() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (_, pv) = al.create("photos", &[w.ns("bob")]).await;
+    let (_, pv) = al.create_public("photos", &[w.ns("bob")]).await;
     let v = al
         .put(
             &pv,
@@ -635,20 +635,12 @@ async fn ah6_a_list_that_does_not_open_is_not_tried_at_each_look() {
 async fn ah6_holders_and_payload_memoised() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (p, pv) = al.create("photos", &[]).await;
+    let (p, _) = al.create("photos", &[]).await;
     al.access
         .create_list(&p, readers(&[w.ns("bob"), w.ns("carol")]))
         .await
         .unwrap();
-    let v = al
-        .put(
-            &pv,
-            Some(oid(al.person(), "doc")),
-            vec![],
-            payload(1, 9_000),
-        )
-        .await
-        .unwrap();
+    let v = al.put_sealed(&al.head(&p).await, &[1; 9_000]).await;
     let bl = w.device("bob", "laptop").await;
     let cd = w.device("carol", "d").await;
     bl.take(&al, &w.ns("alice")).await;
@@ -705,7 +697,7 @@ async fn ah6_holders_and_payload_memoised() {
 async fn ah7_forgettable_linear() {
     let w = World::new().await;
     let al = w.device("alice", "laptop").await;
-    let (p, pv) = al.create("photos", &[]).await;
+    let (p, pv) = al.create_public("photos", &[]).await;
     for i in 0..5u16 {
         al.put(
             &pv,

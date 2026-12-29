@@ -563,7 +563,10 @@ impl Parts {
         if is(65) {
             // Where they name the same people one of them is made; else a person has to say who is
             // in, and nothing is made.
-            let why = refusal::lists_disagree(&p.owner, own);
+            let why = match self.split(p).await {
+                Ok(None) => refusal::lists_not_one_yet(&p.owner),
+                _ => refusal::lists_disagree(&p.owner, own),
+            };
             return match own {
                 true => Not::Yet(why),
                 false => Not::Refused(why),

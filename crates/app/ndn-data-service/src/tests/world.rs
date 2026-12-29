@@ -956,10 +956,30 @@ impl Dev {
 
     /// A collection anybody reads and these persons write in.
     pub(crate) async fn create(&self, id: &str, writers: &[Name]) -> Result<PolicyId, Refused> {
+        self.create_for(id, crate::Sharing::Public, writers).await
+    }
+
+    /// The first rules of one for few, which [`list`](Self::list) is to follow.
+    pub(crate) async fn create_shared(
+        &self,
+        id: &str,
+        writers: &[Name],
+    ) -> Result<PolicyId, Refused> {
+        self.create_for(id, crate::Sharing::Shared, writers).await
+    }
+
+    async fn create_for(
+        &self,
+        id: &str,
+        sharing: crate::Sharing,
+        writers: &[Name],
+    ) -> Result<PolicyId, Refused> {
         let me = self.service.parts();
+        let root = ObjectRoot::derived(&self.kept.person, id.as_bytes());
+        let p = crate::make::id_of(&self.kept.person, root.0, sharing);
         let oid = Oid {
-            root: ObjectRoot::derived(&self.kept.person, id.as_bytes()),
-            readable: Vec::new(),
+            root,
+            readable: p.pid.components()[1..].to_vec(),
         };
         let ledger = me.objects.ledger();
         let pid = oid.pid();

@@ -417,11 +417,27 @@ impl Dev {
         assert!(self.policy.refreshed(&own, &began, held));
     }
 
-    /// The collection `id` of this device's person, which `writers` write in too.
+    /// The collection `id` of this device's person, which `writers` write in too and everybody
+    /// reads.
     pub(crate) async fn create(&self, id: &str, writers: &[&str]) -> PolicyId {
+        self.create_at(id, Vec::new(), writers).await
+    }
+
+    /// One for a list of readers.
+    pub(crate) async fn create_shared(&self, id: &str, writers: &[&str]) -> PolicyId {
+        let shared = NameComponent::generic(Bytes::from_static(ndn_object::SHARED));
+        self.create_at(id, vec![shared], writers).await
+    }
+
+    async fn create_at(
+        &self,
+        id: &str,
+        readable: Vec<NameComponent>,
+        writers: &[&str],
+    ) -> PolicyId {
         let oid = Oid {
             root: ObjectRoot::derived(&self.key.person(), id.as_bytes()),
-            readable: Vec::new(),
+            readable,
         };
         let claim = self.claim(&oid.pid()).await;
         let mut persons: Vec<Name> = writers.iter().map(|w| n(w)).collect();

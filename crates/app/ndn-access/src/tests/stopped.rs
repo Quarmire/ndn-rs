@@ -108,7 +108,10 @@ async fn a_device_killed_at_any_write_lets_in_once() {
         for k in 0.. {
             let crash = Arc::new(Crash::new());
             let laptop = w.device_on("alice", "laptop", crash.clone()).await;
-            let (p, pv) = laptop.create("photos", &[]).await;
+            let (p, pv) = match sealed {
+                true => laptop.create("photos", &[]).await,
+                false => laptop.create_public("photos", &[]).await,
+            };
             let mut before = 1;
             if sealed {
                 let one = readers(&w.all(&["carol"]));
@@ -175,7 +178,7 @@ async fn a_failed_or_dropped_signature_locks_no_collection() {
         let (sealed, _) = laptop.create("sealed", &[]).await;
         let list = readers(&w.all(&["carol"]));
         access.create_list(&sealed, list).await.unwrap();
-        let (plain, _) = laptop.create("plain", &[]).await;
+        let (plain, _) = laptop.create_public("plain", &[]).await;
         for p in [&sealed, &plain] {
             for _ in 0..9 {
                 fails(p.clone()).await;
@@ -186,7 +189,7 @@ async fn a_failed_or_dropped_signature_locks_no_collection() {
         }
         // One left open in each of more collections than an instance holds claims.
         for i in 0..20 {
-            let (p, _) = laptop.create(&format!("more{i}"), &[]).await;
+            let (p, _) = laptop.create_public(&format!("more{i}"), &[]).await;
             fails(p).await;
         }
         access.admit(&plain, &writer(&dave)).await.unwrap();
@@ -229,14 +232,23 @@ async fn a_removal_that_comes_meanwhile_stops_the_list() {
     let (alice, carol) = (w.ns("alice"), w.ns("carol"));
     let stops = &laptop.spec.stops;
     let two = readers(&w.all(&["bob", "carol"]));
+    let removes = async |d: &Dev, p: &PolicyId| {
+        let (_, mut body) = d.policy.merge_base(p).await.unwrap();
+        body.removes.push(Removal {
+            person: carol.clone(),
+            rid: [7; 16],
+            cuts: Vec::new(),
+        });
+        let claim = d.claim(&p.pid).await;
+        d.policy.change(&claim, p, body).await.unwrap();
+    };
     for elsewhere in [false, true] {
         let mut stopped = 0;
         for k in 0.. {
             let (p, _) = laptop.create(&format!("{elsewhere}{k}"), &[]).await;
             if elsewhere {
                 tablet.take(&laptop, &alice).await;
-                let r = tablet.access.let_go(&p, &carol, nothing_of(&p), &[]);
-                r.await.unwrap();
+                removes(&tablet, &p).await;
             } else {
                 let one = readers(&w.all(&["bob"]));
                 laptop.access.create_list(&p, one).await.unwrap();
@@ -247,14 +259,7 @@ async fn a_removal_that_comes_meanwhile_stops_the_list() {
                     laptop.take(&tablet, &alice).await;
                     return;
                 }
-                let (_, mut body) = laptop.policy.merge_base(&p).await.unwrap();
-                body.removes.push(Removal {
-                    person: carol.clone(),
-                    rid: [7; 16],
-                    cuts: Vec::new(),
-                });
-                let claim = laptop.claim(&p.pid).await;
-                laptop.policy.change(&claim, &p, body).await.unwrap();
+                removes(&laptop, &p).await;
             };
             let call = async {
                 match elsewhere {

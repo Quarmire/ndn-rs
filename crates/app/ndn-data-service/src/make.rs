@@ -125,32 +125,40 @@ impl Parts {
         self.ds.get(&making(p)).is_some()
     }
 
-    /// Whether `p` is for few and no rules here name a list yet: another device makes it, and
-    /// nothing can be sealed.
-    pub(crate) fn is_unlisted(&self, p: &PolicyId) -> bool {
-        if !is_for_few(&p.pid) {
-            return false;
-        }
-        let mut rules = self.policy.versions(p, Some(&p.pid)).into_iter();
-        !rules.any(|(v, _)| self.policy.acl_of(&v).is_some())
+    /// Whether `p` is for few and none of its rules in force names a list: another device makes
+    /// it, and nothing can be sealed.
+    async fn lacks_list(&self, p: &PolicyId) -> bool {
+        is_for_few(&p.pid)
+            && (self.policy.policy_heads(p).await).is_ok_and(|heads| {
+                !heads.is_empty() && heads.iter().all(|v| self.policy.acl_of(v).is_none())
+            })
     }
 
-    /// Give a list to those of this person's collections that another device made and whose list
-    /// didn't come: that device may be gone. Lists made apart become one. When to look again.
+    /// Learn which collections lack their list, and give one to those of this person's that
+    /// another device made and whose list didn't come: that device may be gone. Lists made apart
+    /// become one. When to look again.
     pub(crate) async fn list_the_unlisted(&self) -> Option<Instant> {
-        let mut own = self.policy.policies();
-        own.retain(|p| p.owner == self.me.person && self.is_unlisted(p));
-        self.unlisted.lock().retain(|p, _| own.contains(p));
-        let mut next: Option<Instant> = None;
-        for p in own {
-            // The one that makes it here, or is told to again at each round.
-            if self.is_unfinished(&p) {
-                continue;
+        let mut without = BTreeSet::new();
+        for p in self.policy.policies() {
+            if self.lacks_list(&p).await {
+                without.insert(p);
             }
+        }
+        self.unlisted.lock().retain(|p, _| without.contains(p));
+        let mut next: Option<Instant> = None;
+        for p in without {
             let now = Instant::now();
             let mut at = *(self.unlisted.lock().entry(p.clone())).or_insert(now + LISTED_WITHIN);
+            // The one that makes it here is told to again at each round.
+            if p.owner != self.me.person || self.is_unfinished(&p) {
+                continue;
+            }
             if at <= now {
                 let _one = self.making.lock().await;
+                // Rules of another device are built on by what the person's context says since.
+                if let Err(e) = self.refresh(&self.me.person).await {
+                    tracing::debug!(why = %e.why, "the person's own context is not fetched fresh");
+                }
                 match self.list_first(&p).await {
                     Ok(()) => continue,
                     Err(e) => {

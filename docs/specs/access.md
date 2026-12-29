@@ -112,7 +112,9 @@ that is gone would be keys for somebody not let in.
 
 - **L1 `create_list(p, readers)`**: this device's person is `p`'s `O` (else `AskOwner` 65),
   `p` has no `P_ACL`, and this device holds its person's current code-3 key (else `RetryLater`
-  2 `enc-grant-missing`); then L2's version with no parents and the policy change.
+  2 `enc-grant-missing`); then L2's version with no parents and the policy change. Neither this
+  nor any other call makes a list version for a policy whose id doesn't say that it is for few
+  (object.md, "Never in clear"): `FixRequest` 66, for others may have taken it for public.
 - **L2 `change_list(p, readers)`**: the readers are the complete list. Before signing, the
   device opens its own packet under every `P_ACL` of the in-force heads and holds the current
   key (else `RetryLater` 2). A fresh CK and tag key; `A`'s parents are those list versions (so
@@ -195,13 +197,16 @@ that is gone would be keys for somebody not let in.
      named by its cut, one above the highest position in either: a stream left out would be
      lifted from 1, and with it what they wrote on a fresh lane while they were out. A removal the
      merged body lifts already keeps its `FROM`.
-  4. *The list.* Of the lists these versions name, those another was made from fall away. One
-     left: its readers. Several: each must have been made in one step from the same ones
-     (`O_PARENT`), as only a list's last step tells whom it added. Else `RetryLater` 65: a
-     person merges with `change_list`. The same goes for a version that names a list beside one
-     that names none, and for lists made from one that names nobody but was itself made from
-     others. The lists they were
-     made from must be held and open here (`RetryLater` 67). Then the readers are L5's `agreed` and
+  4. *The list.* Of the lists these versions name, those another was made from fall away. So do,
+     beside others, those that name nobody and were made from none: a collection for few begins
+     with such a one, and each of `O`'s devices that lacks the others' may make it. It lets nobody
+     go; removals stand in the rules. For the same reason it doesn't count among those a list was
+     made from, nor in L5 beside other lists. One left: its readers. Several: each must have been
+     made in one step from the same ones (`O_PARENT`), as only a list's last step tells whom it
+     added. Else `RetryLater` 65: a person merges with `change_list`. The same goes for a version
+     that names a list beside one that names none, and for lists made from one that names nobody
+     but was itself made from others. The lists they were made from must be held and open here
+     (`RetryLater` 67). Then the readers are L5's `agreed` and
      `confirm`: whom either side added stays, whom either dropped stays out. The person is added
      with `A_FROM` = current; whom any head removes and the merged body doesn't lift is taken
      out; and the person's current key must resolve (`RetryLater` 67). Then as `change_list`: the

@@ -137,6 +137,19 @@ pub(crate) fn no_readers_here(pid: &ndn_packet::Name) -> Refused {
     )
 }
 
+/// `FixRequest` 66: a list for a collection whose id doesn't say that it is for few.
+pub(crate) fn for_everybody(pid: &ndn_packet::Name) -> Refused {
+    refused(
+        NextStep::FixRequest,
+        66,
+        format!(
+            "anyone can read what is in {pid}, and it stays so: its name doesn't end in \
+             \"private\" or \"shared\" behind its root; make another collection with such a name \
+             for what only some may read"
+        ),
+    )
+}
+
 /// `RetryLater` 67: the first rules of a collection for few are here, its list isn't yet.
 pub(crate) fn no_list_yet(pid: &ndn_packet::Name) -> Refused {
     refused(
