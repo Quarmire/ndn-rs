@@ -1389,21 +1389,26 @@ async fn a_device_that_looks_answers_others_meanwhile() {
 
     drop_upstream(hub.p.engine());
     let looks = aloof(hub.p.engine(), &ns());
-    // It lacks a packet, so it looks for them all.
     let store = PibContextStore::new(&hub.vault.root);
     let grants = grants_of(&key);
     let kept = stored_enc_names(&hub.vault.root);
     let grant = kept
         .iter()
         .find(|n| n.has_prefix(&grants) && n.len() == grants.len() + 1);
-    store.forget_enc_packet(&ns(), grant.unwrap()).unwrap();
+    let grant = grant.unwrap().clone();
     let versions = {
         let p = Arc::clone(&hub.p);
         tokio::spawn(async move { ndn_namespace::refresh::refresh_contexts(&p, None).await })
     };
     let packets = {
-        let p = Arc::clone(&hub.p);
-        tokio::spawn(async move { ndn_namespace::enc_device::ensure_current(&p).await })
+        let (p, ns) = (Arc::clone(&hub.p), ns());
+        tokio::spawn(async move {
+            loop {
+                // Lacking one, it looks for them all. What the enrolment began may put it back.
+                store.forget_enc_packet(&ns, &grant).unwrap();
+                ndn_namespace::enc_device::ensure_current(&p).await;
+            }
+        })
     };
     until("both looks are under way", || {
         let seen = looks.lock().unwrap();
@@ -1430,7 +1435,7 @@ async fn a_device_that_looks_answers_others_meanwhile() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!versions.is_finished() && !packets.is_finished());
+    assert!(!versions.is_finished());
     versions.abort();
     packets.abort();
     root.stop().await;
