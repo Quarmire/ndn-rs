@@ -910,7 +910,7 @@ After a recovery the devices of a person hold two versions of their trust contex
 | | |
 |---|---|
 | carries, both ways | Interests for names under `/<ns>/32=trust-context`, and their answers: the versions, their metadata and the sync group. Nothing else |
-| not taken from the peer | an answer under `/<ns>/32=trust-context/32=metadata` |
+| not taken from the peer | an answer under `/<ns>/32=trust-context/32=metadata`. This side's own Interest for it is therefore Nacked at once, here (NoRoute), so a node that looks for a newer version goes on by name without waiting |
 | route | `ns`, at the cost of a joined route, behind every other route of the namespace. What isn't in the scope is Nacked at once |
 | receive rate limit | `ENROLLMENT_ANSWERS`; of Interests `NEWS_INTERESTS` |
 | slots | their own: `NEWS_LINKS_MAX` = 8 at once that others dialed, `NEWS_LINKS_PER_SOURCE` = 1 from one IPv4 address or one IPv6 network (/64); over that, refused **0x16**. One this side dialed takes none |

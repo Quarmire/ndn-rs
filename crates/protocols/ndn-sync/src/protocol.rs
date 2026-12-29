@@ -156,6 +156,8 @@ pub struct SyncHandle {
     /// that records it. `None` for protocols that don't observe peer vectors
     /// (PSync). Strictly observational — never on the validity/fetch path.
     observed: Option<Arc<ObservedState>>,
+    /// Asks the driver to announce ([`SyncHandle::announcer`]).
+    announce: Arc<tokio::sync::Notify>,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -171,8 +173,23 @@ impl SyncHandle {
             subscribe_tx: None,
             ack_tx: None,
             observed: None,
+            announce: Default::default(),
             cancel,
         }
+    }
+
+    /// Attach what asks the driver to announce (used by the SVS driver).
+    pub(crate) fn with_announcer(mut self, announce: Arc<tokio::sync::Notify>) -> Self {
+        self.announce = announce;
+        self
+    }
+
+    /// Told (`notify_one`), a group with a task of its own (`join_svs_group`)
+    /// emits its state at once and starts its period anew: somebody can hear it
+    /// who couldn't, as over a face that came up. Nothing in other protocols
+    /// and in a group of the shared driver, which has `announce`.
+    pub fn announcer(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.announce)
     }
 
     /// Attach a two-phase-commit ack channel (used by the SVS driver when `auto_ack` is off).
@@ -217,6 +234,7 @@ impl SyncHandle {
             subscribe_tx: Some(subscribe_tx),
             ack_tx: None,
             observed: None,
+            announce: Default::default(),
             cancel,
         }
     }

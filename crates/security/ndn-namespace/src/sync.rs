@@ -26,11 +26,11 @@
 //! only subscribe.
 //!
 //! **Routes.** SVS floods Sync Interests to every member, so the group needs
-//! a route both ways. Up: the group is routed over the non-local faces the
+//! a route both ways. Up: the group is routed over the links the
 //! namespace itself is routed over (the route a device has toward the root
-//! device or a relay), taken when the group is joined and again for each
-//! Sync Interest this node sends or receives (SVS may suppress this node's
-//! own for as long as its neighbours' keep arriving).
+//! device or a relay), taken when the group is joined and at every change of
+//! the routes. A link that is new gets a Sync Interest at once: whoever is
+//! there may hold a version this node lacks, or lack one it holds.
 //! Down: each face a Sync Interest of the group arrives on is added to the
 //! group's route, so the root device reaches the devices that joined
 //! without a route configured toward them. Each such face routes both the
@@ -67,7 +67,7 @@ use ndn_packet::{Data, Interest, NackReason, Name, NameComponent};
 use ndn_security::SignedTrustContext;
 use ndn_strategy::{ErasedStrategy, MulticastStrategy};
 use ndn_sync::{SvsConfig, join_svs_group};
-use ndn_transport::{FaceId, FacePersistency, FaceScope};
+use ndn_transport::{FaceId, FacePersistency};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -430,6 +430,7 @@ impl Group {
         let publish = handle.tx.clone();
         pump(
             routes,
+            handle.announcer(),
             Arc::new(sync_face),
             out_rx,
             in_tx,
@@ -632,11 +633,12 @@ struct Routes {
 
 impl Routes {
     /// Route the group's Sync Interests and group Data over `face` too,
-    /// where they are not already.
-    fn add(&self, face: FaceId) {
+    /// where they are not already. Whether one was not.
+    fn add(&self, face: FaceId) -> bool {
         if face == self.own {
-            return;
+            return false;
         }
+        let mut added = false;
         let fib = self.engine.fib();
         for prefix in [&self.group, &self.sync] {
             let routed = fib
@@ -658,26 +660,28 @@ impl Routes {
                     return;
                 }
                 fib.add_nexthop(prefix, face, MEMBER_COST);
+                added = true;
                 tracing::debug!(target: "security", prefix = %prefix, face = face.0, "trust-context sync group routed over a face");
             });
         }
+        added
     }
 
-    /// Up: the non-local faces the namespace is routed over.
-    fn upstream(&self) {
+    /// Up: the links the namespace is routed over, to this computer too (an
+    /// address says nothing about who is there), and no program's face.
+    /// Whether one is new.
+    fn upstream(&self) -> bool {
         let Some(entry) = self.engine.fib().lpm(&self.namespace) else {
-            return;
+            return false;
         };
+        let mut added = false;
         for hop in &entry.nexthops {
-            let non_local = self
-                .engine
-                .faces()
-                .get(hop.face_id)
-                .is_some_and(|face| face.scope() == FaceScope::NonLocal);
-            if non_local {
-                self.add(hop.face_id);
+            let face = self.engine.faces().get(hop.face_id);
+            if face.is_some_and(|face| face.kind().uses_lp_framing()) {
+                added |= self.add(hop.face_id);
             }
         }
+        added
     }
 
     /// Whether `name` is one of the group's Sync Interests
@@ -689,22 +693,34 @@ impl Routes {
 
 /// Carry SVS's packets between it and the sync face: the group's Sync
 /// Interests out and in, after routing the group upstream (at once, and again
-/// for each Sync Interest either way: SVS suppresses this node's own while its
-/// neighbours' keep arriving, so a relay may send none for minutes, and its
-/// members' Sync Interests must still reach the root device through it); and
+/// at every change of the routes: SVS suppresses this node's own Sync Interests
+/// while its neighbours' keep arriving, so a relay may send none for minutes,
+/// and its members' must still reach the root device through it); and
 /// in, after routing the group toward the face each arrived on. Nothing
-/// else is routed to the face (see the module docs).
+/// else is routed to the face (see the module docs). Over a link that is new,
+/// `announce` has a Sync Interest sent.
 fn pump(
     routes: Routes,
+    announce: Arc<tokio::sync::Notify>,
     face: Arc<InProcHandle>,
     mut out: mpsc::Receiver<Bytes>,
     into_svs: mpsc::Sender<Bytes>,
     cancel: CancellationToken,
     tasks: &TaskTracker,
 ) {
+    // Before the first look, so that no change falls between them.
+    let mut changes = routes.engine.fib().changes();
     routes.upstream();
     let routes = Arc::new(routes);
-    let (out_face, out_routes) = (Arc::clone(&face), Arc::clone(&routes));
+    let (up, ended) = (Arc::clone(&routes), cancel.clone());
+    tasks.spawn(async move {
+        while let Some(Ok(())) = ended.run_until_cancelled(changes.changed()).await {
+            if up.upstream() {
+                announce.notify_one();
+            }
+        }
+    });
+    let out_face = Arc::clone(&face);
     // Ends only when the SVS task drops its sending half, so that a holder
     // awaiting `tasks` also waits for the SVS task: after the face is gone it
     // drains what SVS still sends.
@@ -712,7 +728,6 @@ fn pump(
         let mut face_up = true;
         while let Some(pkt) = out.recv().await {
             if face_up {
-                out_routes.upstream();
                 face_up = out_face.send(pkt).await.is_ok();
             }
         }
@@ -736,7 +751,6 @@ fn pump(
             if let Some(from) = routes.engine.source_face_id(&interest) {
                 routes.add(from);
             }
-            routes.upstream();
             if into_svs.send(pkt).await.is_err() {
                 break;
             }
@@ -778,6 +792,30 @@ mod tests {
 
     use super::*;
     use crate::{ParticipantParts, PibContextStore};
+
+    /// A link to an address.
+    struct At(InProcFace, &'static str);
+
+    impl ndn_transport::Transport for At {
+        fn id(&self) -> FaceId {
+            self.0.id()
+        }
+        fn kind(&self) -> FaceKind {
+            self.0.kind()
+        }
+        fn trust(&self) -> ndn_transport::FaceTrust {
+            self.0.trust()
+        }
+        fn remote_uri(&self) -> Option<String> {
+            Some(self.1.into())
+        }
+        async fn recv_bytes(&self) -> Result<Bytes, ndn_transport::FaceError> {
+            self.0.recv_bytes().await
+        }
+        async fn send_bytes(&self, pkt: Bytes) -> Result<(), ndn_transport::FaceError> {
+            self.0.send_bytes(pkt).await
+        }
+    }
 
     /// The next trust event `events` receives (within a few seconds).
     async fn next_event(events: &mut tokio::sync::broadcast::Receiver<TrustEvent>) -> TrustEvent {
@@ -1252,22 +1290,42 @@ mod tests {
             "the group must be routed toward the root device once joined"
         );
 
-        // A route toward the namespace added later is taken when a member's
-        // Sync Interest arrives.
-        let (up2, _up2) = non_local_face(&engine);
-        engine.fib().add_nexthop(&ns, up2, 10);
-        let (_, member) = non_local_face(&engine);
-        let sync = ndn_packet::encode::InterestBuilder::new(
-            prefix
-                .clone()
-                .append_version(quick().dialect.sync_version()),
-        )
-        .build();
-        member.send(sync).await.unwrap();
-        assert!(
-            routed_over(up2).await,
-            "a member's Sync Interest must take the namespace's routes up again"
-        );
+        // One added later is taken at once, and whoever is there hears this
+        // node, whose next Sync Interest is an hour away. A link to an address
+        // of this computer is a link like any other; a program's face is none.
+        let sync = prefix
+            .clone()
+            .append_version(quick().dialect.sync_version());
+        for loopback in [false, true] {
+            let id = engine.faces().alloc_id();
+            let (face, link) = InProcFace::new_kind(id, FACE_BUFFER, FaceKind::Quic);
+            let remote = match loopback {
+                true => "quic://127.0.0.1:6367",
+                false => "quic://192.0.2.1:6367",
+            };
+            engine.add_face(At(face, remote), cancel.child_token());
+            engine.fib().add_nexthop(&ns, id, 10);
+            assert!(routed_over(id).await, "loopback {loopback}");
+            let heard = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(wire) = link.recv().await {
+                    let wire = ndn_packet::lp::LpPacket::decode(wire.clone())
+                        .ok()
+                        .and_then(|lp| lp.fragment)
+                        .unwrap_or(wire);
+                    if Interest::decode(wire).is_ok_and(|i| i.name.has_prefix(&sync)) {
+                        return;
+                    }
+                }
+            });
+            assert!(heard.await.is_ok(), "no Sync Interest, loopback {loopback}");
+        }
+        let app = engine.faces().alloc_id();
+        let (face, _app) = InProcFace::new(app, FACE_BUFFER);
+        engine.add_face(face, cancel.child_token());
+        engine.fib().add_nexthop(&ns, app, 10);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let entry = engine.fib().lpm(&prefix).unwrap();
+        assert!(entry.nexthops.iter().all(|hop| hop.face_id != app));
 
         cancel.cancel();
         down.shutdown().await;

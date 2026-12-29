@@ -335,7 +335,9 @@ pub fn join_svs_group(
     // Observed per-name high-water (N-9): the task records inbound advertisements
     // into this; the handle exposes it read-only. A depth on the data, not a peer roster.
     let observed = Arc::new(ObservedState::default());
+    let announce = Arc::new(tokio::sync::Notify::new());
 
+    let task_announce = Arc::clone(&announce);
     let task_cancel = cancel.clone();
     let task_observed = Arc::clone(&observed);
     rt::spawn(async move {
@@ -348,6 +350,7 @@ pub fn join_svs_group(
             ack_rx,
             update_tx,
             task_observed,
+            task_announce,
             config,
             task_cancel,
         )
@@ -357,6 +360,7 @@ pub fn join_svs_group(
     SyncHandle::new(update_rx, publish_tx, cancel)
         .with_ack_channel(ack_tx)
         .with_observed(observed)
+        .with_announcer(announce)
 }
 
 /// Per-group SVS state + the operations one Sync Interest / publish / ack / timer
@@ -675,6 +679,7 @@ async fn svs_task(
     mut ack_rx: mpsc::Receiver<(String, u64)>,
     update_tx: mpsc::Sender<SyncUpdate>,
     observed: Arc<ObservedState>,
+    announce: Arc<tokio::sync::Notify>,
     config: SvsConfig,
     cancel: CancellationToken,
 ) {
@@ -718,6 +723,8 @@ async fn svs_task(
             }
 
             Some((key, seq)) = ack_rx.recv() => { gc.on_ack(&key, seq).await; }
+
+            () = announce.notified() => gc.announce(&send).await,
 
             Some((pub_name, mapping)) = publish_rx.recv() => {
                 let _ = pub_name;
