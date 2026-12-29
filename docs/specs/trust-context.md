@@ -2047,12 +2047,13 @@ nodes behind it can walk the same way.
 answer has no `M`. The node then asks for the versions after `N` by exact name,
 one after the other, and takes each that passes §5.2 against the last one
 reached. It goes on past a version that isn't there or doesn't pass. It ends at
-a name nobody answers for (a forwarder that has the namespace refuses a version
-it hasn't at once), after `MAX_CATCH_UP_MISSES` such versions, or at the
+a name nobody answers for within 3 s (a forwarder that has the namespace refuses
+a version it hasn't at once), after `MAX_CATCH_UP_MISSES` such versions, or at the
 deadline. The last version reached is adopted; none reached is
 **unreachable**, as without the search. A link that carries a namespace's news
 takes no metadata (ndn-link.md §8.11), so this is how a node without the sync
-group finds them.
+group finds them. Where nobody answers for anything, one name is asked for and no
+walk is made: the metadata is waited for 10.5 s, the version 3 s.
 
 ## 6. Applying a context (validation)
 
@@ -2342,9 +2343,10 @@ device's data layer alike):
    its issuer revoked — answer for the Data its key signed) only when anybody
    could not have made it up: the certificates held show it genuine (signed,
    up to an anchor, by issuers the context lets certify it), or it is
-   self-signed by its own key. One of a revoked issuer of which no
+   self-signed by its own key. One of a revoked issuer of which no genuine
    certificate is held is remembered too: nothing can tell, and after a
-   compromise the CA's certificate is served no more. In that one case a
+   compromise the CA's certificate is served no more, or the root that signed
+   it is no anchor any more. In that one case a
    made-up certificate can delay the good one, until the fetcher would ask
    again (`retry_after`); it lets nothing in. A refusal `InvalidSignature`
    is a verdict on bytes and says nothing of the key.
@@ -2361,7 +2363,9 @@ device's data layer alike):
    ones whose chain is refused. When it meets a certificate that an earlier
    walk vouched for and that has been revoked since, itself or by its
    issuer, it drops that one and looks for another of the key, as for a
-   missing certificate; if none holds, the packet is refused. Only the
+   missing certificate; if none is to be had, or none holds, the packet is
+   refused as revoked, as if the certificate were still held: it is a final
+   answer, not one to ask again after. Only the
    context that governs the certificate's name (rule 1) drops it so: another
    person's context that revokes it refuses the packet, and takes nothing
    out of the shared cache. One the network served and the walk refused for
@@ -2798,6 +2802,11 @@ twice within `ROUTE_PAUSE` (15 s) for that reason: who dials again and again
 brings a new face each time. Whom the face reaches may hold what nobody
 reachable did before. So a device behind a relay that itself just learned of a
 recovery does not wait for the next period.
+
+**Who goes first.** A look nobody asked for (the schedule, a new way) gives way
+to what somebody asks for on this device: a refresh, an adoption, an update
+handed over, a forget. It ends at once, with nothing half taken, and begins
+again after it (`refresh::refresh_when_free`).
 
 **Background tasks (ndn-namespace).** Every task the library runs for a
 holder runs on the holder's `TaskTracker`, the last argument of each call

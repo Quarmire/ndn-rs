@@ -405,6 +405,7 @@ async fn adopt_link_following(
     link: &AnchorLink,
     follow: Follow,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
+    let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
     let by_name = link.fetches(p.keyring()) && link.is_self_certifying();
     // A fetched context must come from the forwarders serving the
@@ -506,6 +507,7 @@ pub async fn adopt_introduced(
         .map(|wire| Data::decode(wire.clone()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
+    let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
     let not_stored = |e: String| {
         refuse(
@@ -625,6 +627,7 @@ pub async fn apply_update(
             data.name
         ))
     })?;
+    let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
     let held = p.held_context(&namespace).ok_or_else(|| {
         refuse(
@@ -800,6 +803,7 @@ pub async fn forget(
     namespace: &Name,
     listed_by: &[Name],
 ) -> Result<Forgotten, TrustRefusal> {
+    let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
     if let Some(held) = p.held_context(namespace) {
         let relation = crate::membership::relation_now(p, &held);

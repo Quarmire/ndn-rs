@@ -2072,7 +2072,18 @@ where
         refusal,
     };
 
-    let pointer = match fetch_context_pointer(exchange, namespace).await {
+    let asked = fetch_context_pointer(exchange, namespace);
+    let pointer = match tokio::time::timeout(NEWEST_WAITS, asked).await {
+        Ok(pointer) => pointer,
+        Err(_) => Err(FetchContextError::Transport {
+            name: crate::onboarding::rdr_metadata_name(namespace).to_string(),
+            source: CertError::Transport(format!(
+                "nobody answered within {} s",
+                NEWEST_WAITS.as_secs_f32()
+            )),
+        }),
+    };
+    let pointer = match pointer {
         Ok(pointer) => pointer,
         Err(source @ FetchContextError::Transport { .. }) => {
             let mut versions = ByName {
@@ -2168,15 +2179,21 @@ fn adopt_reached(
     }))
 }
 
-/// Longer than a forwarder that has the namespace takes to say that it hasn't
-/// a version: nobody answers then.
-const SEEK_ANSWERS: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the newest version's name is waited for. With [`SEEK_WAITS`], what
+/// a look costs where nobody answers.
+const NEWEST_WAITS: std::time::Duration = std::time::Duration::from_millis(10_500);
+
+/// How long a version looked for by name is waited for: longer than a
+/// forwarder that has the namespace takes to give it, or to say that it hasn't
+/// that one. Nobody answers then.
+const SEEK_WAITS: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The versions that follow from `held`, looked for by exact name one after
 /// the other from the one after it, oldest first: where nothing says which is
 /// the newest. A link that carries a namespace's news takes nobody's word for
 /// that (ndn-link.md §8.11), and whoever has versions refuses one it hasn't
-/// at once. It ends at a name nobody answers for, after
+/// at once. So where nobody answers for anything, one name is asked for. It ends
+/// at a name nobody answers for within [`SEEK_WAITS`], after
 /// [`MAX_CATCH_UP_MISSES`] that aren't there or don't follow, and when the
 /// time of `versions` is over. Adopts nothing.
 async fn seek_upward<E>(
@@ -2190,14 +2207,13 @@ where
     let (mut position, mut misses) = (held.version() + 1, 0);
     while misses < MAX_CATCH_UP_MISSES {
         let from = found.last().map_or(held, |s| s.context.as_ref());
-        let asked = web_time::Instant::now();
-        let step = match versions.fetch(position, from).await {
-            Ok(data) => (open_context_update(from, &data).await.ok())
+        let asked = tokio::time::timeout(SEEK_WAITS, versions.fetch(position, from));
+        let step = match asked.await {
+            Ok(Ok(data)) => (open_context_update(from, &data).await.ok())
                 .map(|(context, signer)| (Arc::new(context), data, signer)),
-            Err(Unfetched::MissingUntil { .. }) => break,
-            Err(Unfetched::InProgress(e)) => return Err(e.into()),
-            Err(_) if asked.elapsed() > SEEK_ANSWERS => break,
-            Err(_) => None,
+            Err(_) | Ok(Err(Unfetched::MissingUntil { .. })) => break,
+            Ok(Err(Unfetched::InProgress(e))) => return Err(e.into()),
+            Ok(Err(_)) => None,
         };
         match step {
             Some((context, data, signer)) => found.push(ContextStep {

@@ -91,8 +91,28 @@ pub async fn faces_up(engine: &ForwarderEngine, namespaces: &[Name], within: Dur
 }
 
 /// Check the held context of `namespace` (every held one when `None`) for a
-/// newer version.
+/// newer version, because somebody asked. A look this device makes by itself
+/// gives way ([`refresh_when_free`]).
 pub async fn refresh_contexts(
+    p: &Participant,
+    namespace: Option<Name>,
+) -> Result<Vec<ContextRefreshInfo>, TrustRefusal> {
+    let _first = p.turns.first().await;
+    look(p, namespace).await
+}
+
+/// [`refresh_contexts`] nobody asked for: it waits while somebody's operation
+/// changes or checks a trust context here, and when one comes it ends at once
+/// and begins anew after it. Dropping it is safe at any point: a version is
+/// adopted, stored and published with no await in between.
+pub async fn refresh_when_free(
+    p: &Participant,
+    namespace: Option<Name>,
+) -> Result<Vec<ContextRefreshInfo>, TrustRefusal> {
+    p.turns.when_free(|| look(p, namespace.clone())).await
+}
+
+async fn look(
     p: &Participant,
     namespace: Option<Name>,
 ) -> Result<Vec<ContextRefreshInfo>, TrustRefusal> {
@@ -573,8 +593,9 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
 /// back after being off, catches up at once rather than a period later. One
 /// namespace is checked between them once its route has a face it hadn't: whom
 /// that reaches may hold what nobody before did, as a relay the versions of a
-/// recovery. Not twice within `ROUTE_PAUSE`. A check in flight at the cancel completes (each fetch is bounded by its
-/// Interest lifetime) and no new one starts: an adoption is never cut short.
+/// recovery. Not twice within `ROUTE_PAUSE`. Each gives way to what somebody asks
+/// for here ([`refresh_when_free`]). A check in flight at the cancel ends there; an
+/// adoption is never cut short.
 pub fn spawn_periodic(
     p: Arc<Participant>,
     period: Duration,
@@ -592,10 +613,15 @@ pub fn spawn_periodic(
         }
         loop {
             // Each namespace's outcome is logged by `refresh_one`.
-            if !p.keyring().is_empty()
-                && let Err(e) = refresh_contexts(&p, None).await
-            {
-                tracing::warn!(target: "security", error = %e.reason, "trust-context refresh failed");
+            if !p.keyring().is_empty() {
+                let looked = cancel.run_until_cancelled(refresh_when_free(&p, None));
+                match looked.await {
+                    None => return,
+                    Some(Err(e)) => {
+                        tracing::warn!(target: "security", error = %e.reason, "trust-context refresh failed");
+                    }
+                    Some(Ok(_)) => {}
+                }
             }
             let next = tokio::time::Instant::now() + period;
             loop {
@@ -612,7 +638,10 @@ pub fn spawn_periodic(
                 }
                 for namespace in routes.take_due() {
                     // One forgotten meanwhile isn't held any more.
-                    let _ = refresh_contexts(&p, Some(namespace)).await;
+                    let looked = refresh_when_free(&p, Some(namespace));
+                    if cancel.run_until_cancelled(looked).await.is_none() {
+                        return;
+                    }
                 }
             }
         }
@@ -1001,6 +1030,125 @@ mod tests {
         });
         assert!(adopted.await.is_ok(), "no check once there was another way");
         cancel.cancel();
+        shutdown.shutdown().await;
+    }
+
+    /// A look nobody asked for holds nobody up: nobody answers it for a version, which is when it
+    /// has the namespace to itself, and what somebody asks for goes at once. It doesn't begin
+    /// again before that is over.
+    #[tokio::test]
+    async fn a_look_gives_way_to_what_somebody_asks_for() {
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_face::local::InProcFace;
+        use ndn_security::{Keyring, SecurityManager};
+
+        let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ns: Name = "/home/bob".parse().unwrap();
+        let pib =
+            FilePib::create(root_dev.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+        let init = ndn_cert::init_namespace_in_pib(
+            &pib,
+            &ns,
+            "desk",
+            false,
+            &ndn_cert::NewRootStore::File,
+        )
+        .await
+        .unwrap();
+        let root = RootStore::open_for(&pib, &ns).unwrap().unwrap();
+        let root = root.signer(None).await.unwrap();
+        let revoked: [Name; 1] = ["/home/bob/member/tablet/KEY/1".parse().unwrap()];
+        let first = &init.init.context_data;
+        let v2 = ndn_cert::bump_context_revoking(root.as_ref(), first, &revoked, &[], None);
+        let v2 = v2.await.unwrap().unwrap();
+
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .security_profile(ndn_security::SecurityProfile::Default)
+            .security(Arc::new(SecurityManager::new()))
+            .build()
+            .await
+            .unwrap();
+        // It has no metadata, and says nothing about versions.
+        let id = engine.faces().alloc_id();
+        let (face, handle) = InProcFace::new(id, 64);
+        engine.add_face(face, CancellationToken::new());
+        engine.fib().add_nexthop(&ns, id, 0);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let producer = ndn_app::Producer::from_handle(handle, ns.clone());
+        tokio::spawn(async move {
+            let kept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let _ = producer
+                .serve(move |interest, responder| {
+                    let version = (interest.name.components().last())
+                        .is_some_and(|c| c.as_version().is_some());
+                    let (count, kept) = (Arc::clone(&count), Arc::clone(&kept));
+                    async move {
+                        if version {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            kept.lock().push(responder);
+                        } else {
+                            let _ = responder.nack(ndn_packet::NackReason::NoRoute).await;
+                        }
+                    }
+                })
+                .await;
+        });
+        let keyring = Arc::new(Keyring::new());
+        let held = ndn_cert::open_signed_context(first).unwrap().0;
+        keyring.adopt(Arc::new(held)).unwrap();
+        let p = Arc::new(Participant::new(ParticipantParts {
+            engine,
+            keyring,
+            store: Arc::new(crate::PibContextStore::new(device.path())),
+            publisher: None,
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: Default::default(),
+        }));
+        let (cancel, tasks) = (CancellationToken::new(), TaskTracker::new());
+        spawn_periodic(
+            Arc::clone(&p),
+            Duration::from_millis(100),
+            cancel.clone(),
+            &tasks,
+        );
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        let looks = async |more: usize| {
+            let looking = async {
+                while asked() < more {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let within = tokio::time::timeout(Duration::from_secs(5), looking);
+            within.await.expect("no look");
+        };
+
+        looks(1).await;
+        let results = refresh_contexts(&p, Some(ns.clone())).await.unwrap();
+        assert_eq!(
+            results[0].state,
+            RefreshState::Unreachable,
+            "{:?}",
+            results[0].detail
+        );
+        looks(asked() + 1).await;
+        {
+            let _first = p.turns.first().await;
+            let before = asked();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(asked(), before, "a look began meanwhile");
+        }
+        looks(asked() + 1).await;
+        let began = std::time::Instant::now();
+        let taken = crate::keep::apply_update(&p, v2.data.raw().clone()).await;
+        assert_eq!(taken.unwrap().state, RefreshState::Updated);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert_eq!(p.keyring().version_of(&ns), Some(2));
+        cancel.cancel();
+        tasks.close();
+        tasks.wait().await;
         shutdown.shutdown().await;
     }
 

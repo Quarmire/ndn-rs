@@ -101,6 +101,7 @@ pub mod sync;
 pub mod sync_group;
 #[cfg(test)]
 mod task_tests;
+mod turns;
 mod words;
 
 use std::sync::Arc;
@@ -179,6 +180,9 @@ pub struct Participant {
     /// replacing. A refresh takes no lock: it adopts only if the version it
     /// fetched against is still held.
     pub(crate) context_change: tokio::sync::Mutex<()>,
+    /// What is asked for goes before the looks for newer versions this device
+    /// makes by itself.
+    pub(crate) turns: turns::Turns,
     /// One certificate renewal at a time.
     pub(crate) renewing: tokio::sync::Mutex<()>,
     /// Per key, the last renewal of it that failed: of which certificate,
@@ -235,6 +239,7 @@ impl Participant {
             seen: parking_lot::Mutex::new(membership::seen_now(&keyring)),
             keeping: std::sync::Mutex::new(()),
             context_change: tokio::sync::Mutex::new(()),
+            turns: Default::default(),
             renewing: tokio::sync::Mutex::new(()),
             renewal_failures: parking_lot::Mutex::new(std::collections::HashMap::new()),
             certificates_changed: tokio::sync::Notify::new(),

@@ -530,6 +530,39 @@ async fn versions_are_found_by_name_where_nobody_names_the_newest() {
     assert_eq!((update.context.version(), walked), (3, vec![2]));
 }
 
+/// Never answers; what it was asked for.
+#[derive(Default)]
+struct Silent(Vec<Name>);
+
+impl CaExchange for Silent {
+    async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+        self.0
+            .push((*Interest::decode(interest).unwrap().name).clone());
+        std::future::pending().await
+    }
+}
+
+/// Where nobody answers at all, one version is asked for beside the metadata, since who leaves the
+/// one unanswered may have the other, and then it is over: not later than three asks for the
+/// metadata took, and its namespace is locked for the last of it only.
+#[tokio::test(start_paused = true)]
+async fn a_look_nobody_answers_ends_soon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = root_device(dir.path());
+    let (relay, validator) = node_holding(&root);
+    let ns = n("/home/bob");
+    let mut silent = Silent::default();
+    let began = tokio::time::Instant::now();
+    let found = refresh_context(&relay, Some(&validator), &mut silent, &ns).await;
+    assert!(
+        matches!(found, Err(ndn_cert::RefreshError::NoAnswer { .. })),
+        "{found:?}"
+    );
+    let took = began.elapsed().as_millis();
+    assert!(took <= 13_500, "{took} ms");
+    assert_eq!(silent.0.len(), 2, "{:?}", silent.0);
+}
+
 #[tokio::test]
 async fn a_failed_refresh_never_drops_a_good_context() {
     let dir = tempfile::tempdir().unwrap();
