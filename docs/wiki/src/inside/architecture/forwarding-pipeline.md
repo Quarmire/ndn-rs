@@ -102,9 +102,8 @@ path:
 The dispatcher runs the pipeline as tokio tasks over sharded, interior-mutable
 tables (`DashMap` for the PIT, per-node `RwLock` in the FIB trie). Interest and
 Data for the same name are steered to the same shard so aggregation and
-matching stay correct without a global lock. A partitioned data-plane mode
-(NDN-DPDK style) hashes the first name components to worker lanes for
-throughput. The key invariant that keeps this safe: **stages consume their
+matching stay correct without a global lock.
+The key invariant that keeps this safe: **stages consume their
 `PacketContext`** — every stage variant except "continue" takes the context by
 value, so a use-after-handoff is a compile error rather than a data race.
 

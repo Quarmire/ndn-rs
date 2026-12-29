@@ -1535,6 +1535,7 @@ impl Default for ReflexiveTomlConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     /// Deprecated; use `[cs] capacity_mb`.
     #[serde(default = "default_cs_capacity_mb_engine")]
@@ -1546,14 +1547,6 @@ pub struct EngineConfig {
     /// 0 = auto-detect, otherwise so many tasks forward packets.
     #[serde(default)]
     pub pipeline_threads: usize,
-    /// Data-plane runtime: `"shared"` (default) or `"partitioned"`. The
-    /// partitioned (per-worker) runtime requires `ndn-fwd` built with the
-    /// `partitioned-fwd` feature; otherwise it falls back to shared.
-    #[serde(default = "default_data_plane")]
-    pub data_plane: String,
-    /// Worker count for the partitioned data plane. 0 = auto (physical cores).
-    #[serde(default)]
-    pub workers: usize,
     /// Require Data signature validation even on program faces (in-process,
     /// shared memory, Unix sockets with peer credentials), which otherwise skip
     /// it. Every other face (TCP, UDP, WebSocket, WebTransport, QUIC, even to a
@@ -1570,9 +1563,6 @@ fn default_cs_capacity_mb_engine() -> usize {
 fn default_pipeline_channel_cap() -> usize {
     4096
 }
-fn default_data_plane() -> String {
-    "shared".to_string()
-}
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -1580,8 +1570,6 @@ impl Default for EngineConfig {
             cs_capacity_mb: default_cs_capacity_mb_engine(),
             pipeline_channel_cap: default_pipeline_channel_cap(),
             pipeline_threads: 0,
-            data_plane: default_data_plane(),
-            workers: 0,
             require_local_validation: false,
         }
     }
@@ -3601,6 +3589,21 @@ channel = 161
             cfg.security.mgmt.trust_anchor_pib.as_deref(),
             Some("/etc/ndn/mgmt-pib")
         );
+    }
+
+    /// A setting of `[engine]` there is none of any more is refused, and the text says what to do.
+    #[test]
+    fn a_removed_engine_setting_is_refused() {
+        for line in ["data_plane = \"partitioned\"", "workers = 4"] {
+            let toml = format!("[engine]\npipeline_threads = 1\n{line}\n");
+            let refused = ForwarderConfig::from_str(&toml)
+                .expect_err(line)
+                .to_string();
+            let name = line.split(' ').next().unwrap();
+            for said in [line, &format!("unknown field `{name}`"), "Remove the line"] {
+                assert!(refused.contains(said), "{refused}");
+            }
+        }
     }
 
     /// Invites are made at runtime, never configured: a leftover `[ca]

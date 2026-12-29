@@ -204,11 +204,8 @@ impl TlvDecodeStage {
     /// One-shot inbound decode entrypoint: NDNLPv2 fragment fast-path followed
     /// by full TLV/LP decode. Turns raw link-layer bytes into a decoded
     /// `PacketContext` (`Action::Continue`), a buffered fragment
-    /// (`Action::Drop(FragmentCollect)`), or a drop. Both data-plane runtimes
-    /// decode through here so they behave identically — the dispatcher pipeline
-    /// via `decode_resolved` (it runs the fast-path itself for batch/spawn
-    /// shaping), the partitioned-forwarding RX path via this one-shot form (see
-    /// `docs/wiki/src/inside/architecture/forwarding-pipeline.md`).
+    /// (`Action::Drop(FragmentCollect)`), or a drop: what the dispatcher
+    /// pipeline does in two steps, for callers outside it.
     pub fn decode_inbound(
         &self,
         raw: Bytes,
@@ -891,8 +888,7 @@ mod reassembly_endpoint_tests {
         assert_eq!(got_b.expect("peer B reassembles"), b);
     }
 
-    /// `decode_inbound` (the one-shot entrypoint the partitioned RX path will
-    /// use) runs the fragment fast-path and then full decode: non-final
+    /// `decode_inbound` runs the fragment fast-path and then full decode: non-final
     /// fragments buffer (`Drop(FragmentCollect)`), the final fragment yields a
     /// decoded `PacketContext`. Same outcome the dispatcher reaches via
     /// `try_collect_fragment` + `decode_resolved`.

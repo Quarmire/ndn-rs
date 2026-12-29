@@ -54,7 +54,7 @@ pub use activity::NameActivityObserver;
 pub use builder::{EngineBuilder, EngineConfig};
 pub use compose::ComposedStrategy;
 pub use discovery_context::EngineDiscoveryContext;
-pub use dispatcher::{APP_FACE_DRAIN, DataPlane};
+pub use dispatcher::APP_FACE_DRAIN;
 pub use egress::{
     DeficitRoundRobinScheduler, EgressClassifier, EgressScheduler, EgressSchedulerFactory,
     PrefixClassifier, PriorityScheduler, TrafficClass,

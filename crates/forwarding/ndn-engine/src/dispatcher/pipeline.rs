@@ -163,12 +163,9 @@ impl PacketDispatcher {
     }
 
     /// Forward an already-decoded packet: discovery hook, ingress counters,
-    /// inbound rate limit, then the Interest/Data/Nack pipeline. Split out of
-    /// `process_packet_inner` so the shared runtime (decode + forward in one
-    /// task) and the partitioned runtime (decode in the RX front-end, forward
-    /// in a worker) run the identical forwarding path. See
+    /// inbound rate limit, then the Interest/Data/Nack pipeline. See
     /// `docs/wiki/src/inside/architecture/forwarding-pipeline.md`.
-    pub(crate) async fn forward_decoded(&self, ctx: PacketContext, meta: InboundMeta) {
+    async fn forward_decoded(&self, ctx: PacketContext, meta: InboundMeta) {
         if let Some(ref name) = ctx.name {
             tracing::Span::current().record("name", name.to_string());
         }

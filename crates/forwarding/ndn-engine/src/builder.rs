@@ -78,11 +78,6 @@ pub struct EngineConfig {
     /// broadcast bearer. Admitted Data is cached only, never forwarded, and
     /// still must pass validation before entering the CS.
     pub unsolicited_data: crate::unsolicited::UnsolicitedDataPolicy,
-    /// Which data-plane runtime to run. Default `Shared` (one pipeline over a
-    /// single PIT). `Partitioned` selects the decode-in-RX + per-worker model
-    /// and requires the `partitioned-fwd` feature (otherwise it falls back to
-    /// `Shared` with a warning). See `crate::dispatcher::DataPlane`.
-    pub data_plane: crate::dispatcher::DataPlane,
     /// Require cryptographic Data validation even on program faces
     /// ([`ndn_transport::FaceTrust::Program`]: in-process app faces, shared
     /// memory, Unix sockets of the daemon's user, root or a `[security]
@@ -111,7 +106,6 @@ impl Default for EngineConfig {
             require_local_validation: false,
             network_region: Vec::new(),
             unsolicited_data: crate::unsolicited::UnsolicitedDataPolicy::default(),
-            data_plane: crate::dispatcher::DataPlane::default(),
             side: crate::side::SideConfig::default(),
         }
     }
@@ -850,7 +844,6 @@ impl EngineBuilder {
             name_classifier: self.egress_classifier,
             traceroute_responder: self.traceroute_responder,
             path_control,
-            data_plane: self.config.data_plane,
         };
 
         let inbox = dispatcher.spawn(cancel.clone(), &mut tasks);

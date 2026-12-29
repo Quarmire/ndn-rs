@@ -1,8 +1,6 @@
 mod inbound;
 mod inbox;
 mod outbound;
-#[cfg(feature = "partitioned-fwd")]
-mod partitioned;
 mod pipeline;
 
 use std::sync::Arc;
@@ -53,21 +51,6 @@ pub(crate) struct InboundPacket {
     pub(crate) meta: InboundMeta,
 }
 
-/// Which data-plane runtime the engine runs. `Shared` is the default: one
-/// pipeline task over a single (`DashMap`) PIT. `Partitioned` selects the
-/// decode-in-RX + per-worker forwarding model (`partitioned-fwd` feature; the
-/// variant is always present so config round-trips even in a build without the
-/// feature, where it falls back to `Shared`). See
-/// `docs/wiki/src/inside/architecture/forwarding-pipeline.md`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DataPlane {
-    #[default]
-    Shared,
-    Partitioned {
-        workers: usize,
-    },
-}
-
 pub struct PacketDispatcher {
     pub face_table: Arc<FaceTable>,
     pub face_states: Arc<dashmap::DashMap<FaceId, FaceState>>,
@@ -114,8 +97,6 @@ pub struct PacketDispatcher {
     /// (default); when `Some`, a marked trace probe whose HopLimit expires here is answered
     /// with this node's identity.
     pub traceroute_responder: Option<Arc<crate::traceroute::TracerouteResponder>>,
-    /// Which data-plane runtime to spawn. Default `Shared`.
-    pub data_plane: DataPlane,
 }
 
 impl PacketDispatcher {
@@ -210,24 +191,7 @@ impl PacketDispatcher {
             }
         }
 
-        let cancel2 = cancel.clone();
-        #[cfg(feature = "partitioned-fwd")]
-        match dispatcher.data_plane {
-            DataPlane::Partitioned { workers } => {
-                dispatcher.spawn_partitioned(Arc::clone(&inbox), cancel2, tasks, workers.max(1));
-            }
-            DataPlane::Shared => dispatcher.spawn_shared_pipeline(&inbox, cancel2, tasks),
-        }
-        #[cfg(not(feature = "partitioned-fwd"))]
-        {
-            if matches!(dispatcher.data_plane, DataPlane::Partitioned { .. }) {
-                tracing::warn!(
-                    target: crate::observability::targets::FWD_PIPELINE,
-                    "data_plane=partitioned requested but the `partitioned-fwd` feature is not built; using the shared runtime"
-                );
-            }
-            dispatcher.spawn_shared_pipeline(&inbox, cancel2, tasks);
-        }
+        dispatcher.spawn_pipeline(&inbox, &cancel, tasks);
 
         if dispatcher.validation.validator.is_some() {
             let d = Arc::clone(&dispatcher);
@@ -246,13 +210,12 @@ impl PacketDispatcher {
         inbox
     }
 
-    /// Spawn the shared (default) data-plane: `pipeline_threads` tasks that take
-    /// what waits over the single PIT. No more is in hand than they work on, so
-    /// what waits, waits where the faces take turns.
-    fn spawn_shared_pipeline(
+    /// Spawn the `pipeline_threads` tasks that take what waits. No more is in
+    /// hand than they work on, so what waits, waits where the faces take turns.
+    fn spawn_pipeline(
         self: &Arc<Self>,
         inbox: &Arc<Inbox>,
-        cancel: CancellationToken,
+        cancel: &CancellationToken,
         tasks: &mut TaskTracker,
     ) {
         for _ in 0..self.pipeline_threads {

@@ -399,8 +399,6 @@ impl WasmEngineBuilder {
             // PathControl (producer mobility) is a multi-forwarder concern; not wired
             // into the in-browser single-node engine.
             path_control: None,
-            // wasm is single-threaded: the partitioned runtime never applies.
-            data_plane: crate::dispatcher::DataPlane::Shared,
         };
 
         let inbox = dispatcher.spawn(cancel.clone(), &mut tasks);

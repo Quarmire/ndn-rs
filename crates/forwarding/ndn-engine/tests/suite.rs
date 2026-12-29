@@ -4,10 +4,6 @@
 //! this one `[[test]]` target, so the crate links ONE test binary instead of
 //! seventeen. The per-topic files stay in place as modules; add a new
 //! `#[path]` line here when adding a test file.
-//!
-//! Feature gating is unchanged: `partitioned_parity` and
-//! `partition_throughput` carry `#![cfg(feature = "partitioned-fwd")]` inner
-//! attributes, which empty those modules unless the feature is on.
 
 #[path = "answers_to_asker.rs"]
 mod answers_to_asker;
@@ -51,10 +47,6 @@ mod nack_multicast;
 mod nack_origin;
 #[path = "next_hop_face_id_local_fields.rs"]
 mod next_hop_face_id_local_fields;
-#[path = "partition_throughput.rs"]
-mod partition_throughput;
-#[path = "partitioned_parity.rs"]
-mod partitioned_parity;
 #[path = "path_control.rs"]
 mod path_control;
 #[path = "personal_namespace_not_held.rs"]

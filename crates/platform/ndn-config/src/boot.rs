@@ -105,19 +105,6 @@ pub fn engine_config(cfg: &ForwarderConfig) -> ndn_engine::EngineConfig {
             max_per_face: cfg.reflexive.max_per_face,
             max_lifetime: std::time::Duration::from_millis(cfg.reflexive.max_lifetime_ms),
         },
-        data_plane: match cfg.engine.data_plane.as_str() {
-            "partitioned" => {
-                let workers = if cfg.engine.workers == 0 {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1)
-                } else {
-                    cfg.engine.workers
-                };
-                ndn_engine::DataPlane::Partitioned { workers }
-            }
-            _ => ndn_engine::DataPlane::Shared,
-        },
         require_local_validation: cfg.engine.require_local_validation,
         ..ndn_engine::EngineConfig::default()
     }
