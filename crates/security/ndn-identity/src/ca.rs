@@ -384,8 +384,9 @@ async fn handle_interest(
                         .iter()
                         .map(|b| format!("{b:02x}"))
                         .collect();
-                    let body = interest.app_parameters().cloned().unwrap_or_default();
-                    state.handle_challenge(&request_id_hex, &body).await
+                    state
+                        .handle_challenge_interest(&request_id_hex, &interest)
+                        .await
                 }
                 None => Err(bad_interest_format("CHALLENGE")),
             };

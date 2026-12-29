@@ -407,17 +407,28 @@ The CA chooses the record as follows:
    public-key digest. Two of them are not used:
    - one pending past its expiry: the CA removes it and continues with
      step 3;
-   - a **denied** one when the request brings a live invite its role needs
-     (§5.1, under the invite's scope): the CA continues with step 3, and
-     MUST remove the denied record only once the new one is saved. The CA
-     checks the invite first. If it is missing, unknown, redeemed,
-     withdrawn, expired or out of scope, the denied record is the answer,
-     in the same words as without an invite, and nothing is spent. So an
-     admin is asked again about a denied key only for an invite made for
-     that, once for each.
+   - a **denied** one, or a **pending** one when the CHALLENGE Interest is
+     signed by the request key, if the request brings a live invite its
+     role needs (§5.1, under the invite's scope): the CA continues with step
+     3, and MUST remove the old record only once the new one is saved and
+     its invite redeemed. The signature counts only when it verifies under
+     the public key of this session's `cert_request` and the Interest is
+     named under this CA with this session's RequestId (§3.1 items 1 and 3):
+     a key's name and public key are public, so without it anybody with an
+     invite could push out what a device waits for. Not so signed, the
+     pending record is the answer. The CA checks the invite first. If it is
+     missing, unknown, redeemed, withdrawn, expired or out of scope, the old record
+     is the answer, in the same words as without an invite, and nothing is
+     spent. So an admin is asked again about a key only for an invite made
+     for that, once for each, whoever made an invite finds the request it
+     brought, and a request repeated because its answer was lost gets the
+     same record.
 
-   If a CA finds both a denied record and a later one of the same key (it
-   stopped between saving and removing), the later one counts.
+   The new request has its own id, verification code, deadline and link. An
+   approval of the old id or code finds no request; the old id's status is
+   `expired`. If a CA finds two denied or pending records of one key when it
+   starts (it stopped, or its disk failed, between saving and removing), it
+   keeps the newest and removes the other.
 3. Otherwise it opens a new record (§6.3).
 
 A namespace CA refuses, before any record, a key not shaped

@@ -885,6 +885,47 @@ impl CaState {
         request_id: &str,
         body: &[u8],
     ) -> Result<Vec<u8>, CertError> {
+        self.challenge(request_id, body, None).await
+    }
+
+    /// [`Self::handle_challenge`] of the signed Interest that carried it, whose name ends in
+    /// `request_id` (hex): its signature shows whether the requester holds the key it asks a
+    /// certificate for ([`KEY_PROVEN_PARAM`](crate::approval::KEY_PROVEN_PARAM)).
+    pub async fn handle_challenge_interest(
+        &self,
+        request_id: &str,
+        interest: &ndn_packet::Interest,
+    ) -> Result<Vec<u8>, CertError> {
+        let body = interest.app_parameters().cloned().unwrap_or_default();
+        self.challenge(request_id, &body, Some(interest)).await
+    }
+
+    /// Whether `interest`, a CHALLENGE of this CA's session `request_id`, is signed by the key
+    /// `req` asks a certificate for. The name it signs holds both, so no signature made for
+    /// another CA or another session counts.
+    async fn signed_by_request_key(
+        &self,
+        request_id: &[u8; 8],
+        req: &CertRequest,
+        interest: &ndn_packet::Interest,
+    ) -> bool {
+        let names_session = interest.name.has_prefix(&self.config.prefix)
+            && (interest.name.components().iter()).any(|c| c.value.as_ref() == request_id);
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&req.public_key);
+        match (interest.signed_region(), interest.sig_value(), key) {
+            (Some(region), Some(signature), Ok(key)) if names_session => {
+                verify_possession(&region, signature, &key).await
+            }
+            _ => false,
+        }
+    }
+
+    async fn challenge(
+        &self,
+        request_id: &str,
+        body: &[u8],
+        interest: Option<&ndn_packet::Interest>,
+    ) -> Result<Vec<u8>, CertError> {
         let (
             cert_request,
             existing_state,
@@ -912,7 +953,16 @@ impl CaState {
         let mut dec_iv_state = dec_iv;
         let plaintext = session_key.open_envelope(body, &request_id_bytes, &mut dec_iv_state)?;
 
-        let (challenge_type, parameters) = decode_challenge_plaintext(&plaintext)?;
+        let (challenge_type, mut parameters) = decode_challenge_plaintext(&plaintext)?;
+        // The CA's to say, whatever the requester sent under that name.
+        parameters.remove(crate::approval::KEY_PROVEN_PARAM);
+        if let Some(interest) = interest
+            && self
+                .signed_by_request_key(&request_id_bytes, &cert_request, interest)
+                .await
+        {
+            parameters.insert(crate::approval::KEY_PROVEN_PARAM.into(), true.into());
+        }
 
         if let Some(ref locked_type) = existing_type
             && locked_type != &challenge_type

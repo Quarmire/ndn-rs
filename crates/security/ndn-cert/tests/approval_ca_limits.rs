@@ -327,8 +327,96 @@ async fn a_no_gives_way_to_a_live_invite_only() {
     assert!(store.pending().is_empty(), "one invite, one request");
 }
 
-/// The "no" goes only once the new request is saved. A CA that stopped between the two finds
-/// both, and the new one counts.
+/// What the CA hands the challenge when the CHALLENGE was signed by the request key.
+fn proven(token: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut params = token_params(token);
+    params.insert(ndn_cert::approval::KEY_PROVEN_PARAM.into(), true.into());
+    params
+}
+
+/// A second live invite, from who holds the key, opens a request of its own for a key whose
+/// first one still waits: with its invite and other digits, and approving the first one's id
+/// approves nothing. Without a live one, or the key, the waiting request is the answer, also to
+/// an answer lost.
+#[tokio::test]
+async fn a_second_live_invite_replaces_the_waiting_request() {
+    let tokens = TokenStore::new();
+    for token in ["first", "second"] {
+        invite_for(&tokens, token, "member");
+    }
+    invite_for(&tokens, "for-a-node", "node");
+    let shelf: Arc<Shelf> = Arc::default();
+    let (store, ch) = member_ca(&shelf, &tokens);
+    let old = pending_id(&ask(&ch, PHONE, b"pk", token_params("first")).await);
+    let before = store.get(&old).unwrap();
+    for token in ["first", "unknown", "for-a-node"] {
+        let again = pending_id(&ask(&ch, PHONE, b"pk", proven(token)).await);
+        assert_eq!(again, old, "with the invite {token:?}");
+    }
+    let stranger = pending_id(&ask(&ch, PHONE, b"pk", token_params("second")).await);
+    assert_eq!(stranger, old, "without the key");
+    assert!(tokens.is_live("second"));
+    assert!(tokens.is_live("for-a-node"));
+    let mut resumed = proven("second");
+    resumed.insert("request".into(), old.clone().into());
+    assert_eq!(pending_id(&ask(&ch, PHONE, b"pk", resumed).await), old);
+    assert!(tokens.is_live("second"));
+
+    // Not saved, the first one stays, and the invite too.
+    shelf.full.store(true, Ordering::Relaxed);
+    denied(ask(&ch, PHONE, b"pk", proven("second")).await);
+    shelf.full.store(false, Ordering::Relaxed);
+    assert!(store.get(&old).unwrap().is_pending() && tokens.is_live("second"));
+
+    let new = pending_id(&ask(&ch, PHONE, b"pk", proven("second")).await);
+    assert!(!tokens.is_live("second"));
+    let kept = store.records();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].request_id, new);
+    assert_ne!(kept[0].invite_id, before.invite_id);
+    assert_eq!(kept[0].invite_id, Some(tokens.get("second").unwrap().id));
+    let refused = store.decide_locally(&old, Decision::Approve, "test");
+    assert_eq!(refused.unwrap_err().kind, RefusalKind::NotFound);
+    assert!(store.get(&new).unwrap().is_pending());
+    let again = pending_id(&ask(&ch, PHONE, b"pk", proven("second")).await);
+    assert_eq!(again, new, "a repeat of what was answered");
+
+    // An approved one stays whatever comes.
+    store
+        .decide_locally(&new, Decision::Approve, "test")
+        .unwrap();
+    invite_for(&tokens, "third", "member");
+    let approved = ask(&ch, PHONE, b"pk", proven("third")).await;
+    assert!(matches!(approved, ChallengeOutcome::Approved { .. }));
+    assert!(tokens.is_live("third"));
+}
+
+/// A waiting request whose removal failed on the disk isn't back after a restart, not even once
+/// the one that replaced it was denied: nobody approves by its digits.
+#[tokio::test]
+async fn a_replaced_request_is_not_back_after_a_restart() {
+    let tokens = TokenStore::new();
+    for token in ["first", "second"] {
+        invite_for(&tokens, token, "member");
+    }
+    let shelf: Arc<Shelf> = Arc::default();
+    let (store, ch) = member_ca(&shelf, &tokens);
+    let old = pending_id(&ask(&ch, PHONE, b"pk", proven("first")).await);
+    let earlier = |r: &mut ApprovalRecord| r.created_secs -= 5;
+    (shelf.records.lock().unwrap().get_mut(&old)).map(earlier);
+    shelf.keeps_removed.store(true, Ordering::Relaxed);
+    let new = pending_id(&ask(&ch, PHONE, b"pk", proven("second")).await);
+    shelf.keeps_removed.store(false, Ordering::Relaxed);
+    deny(&store, &new);
+
+    let (store, ch) = member_ca(&shelf, &tokens);
+    assert!(store.get(&old).is_none() && store.pending().is_empty());
+    let why = denied(ask(&ch, PHONE, b"pk", Default::default()).await);
+    assert!(why.contains(&new), "{why}");
+}
+
+/// The "no" goes only once the new request is saved. A CA that stopped between the two keeps
+/// the new one.
 #[tokio::test]
 async fn a_no_goes_once_the_new_request_is_saved() {
     let tokens = TokenStore::new();
@@ -360,7 +448,7 @@ async fn a_no_goes_once_the_new_request_is_saved() {
     }
 
     let (store, ch) = member_ca(&shelf, &tokens);
-    assert_eq!(store.records().len(), 2 * phones.len());
+    assert_eq!(store.records().len(), phones.len());
     for (key, new) in phones.iter().zip(&asked) {
         let found = pending_id(&ask(&ch, key, b"pk", Default::default()).await);
         assert_eq!(&found, new);

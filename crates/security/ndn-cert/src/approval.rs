@@ -173,6 +173,11 @@ pub const EXPIRES_PARAM: &str = "expires";
 /// CHALLENGE parameter: an invite token, when the CA requires one beside
 /// the approval.
 pub const TOKEN_PARAM: &str = "token";
+/// What the CA itself tells a challenge with the parameters: `true` when the
+/// CHALLENGE Interest was signed by the key the request is for
+/// ([`CaState::handle_challenge_interest`](crate::ca::CaState::handle_challenge_interest)).
+/// Never taken from the requester.
+pub const KEY_PROVEN_PARAM: &str = "key-proven";
 /// CHALLENGE parameter: lowercase hex of the fingerprint of the key the
 /// requester's link to the CA's device proves (a pairing joiner's enrolment
 /// link), recorded with a new request ([`ApprovalRecord::link_fingerprint`]).
@@ -317,6 +322,11 @@ impl ApprovalRecord {
 
     fn is_denied(&self) -> bool {
         matches!(self.state, ApprovalState::Denied { .. })
+    }
+
+    /// Whether a new request of its key, with a live invite, takes its place.
+    fn gives_way(&self) -> bool {
+        self.is_pending() || self.is_denied()
     }
 
     /// Until when (Unix s) the requester's link to the CA's device is kept for this request
@@ -509,8 +519,32 @@ impl ApprovalStore {
             .map(|r| (r.request_id.clone(), r))
             .collect();
         let me = Self::build(ca_prefix, namespace, ttl, records, Some(store));
+        me.drop_replaced();
         me.prune();
         Ok(me)
+    }
+
+    /// A request that another of its key replaced is still kept when the CA
+    /// stopped, or its disk failed, before it was removed
+    /// ([`Self::open_request`]). The newest of a key is the one that counts.
+    fn drop_replaced(&self) {
+        let mut records = self.lock();
+        let of_key = |r: &ApprovalRecord| (r.key_name.clone(), r.public_key_sha256.clone());
+        // Within one second, one that waits is the later.
+        let age = |r: &ApprovalRecord| (r.created_secs, r.is_pending());
+        let mut newest = HashMap::new();
+        for r in records.values().filter(|r| r.gives_way()) {
+            let at = newest.entry(of_key(r)).or_insert_with(|| age(r));
+            *at = age(r).max(*at);
+        }
+        let replaced: Vec<String> = records
+            .values()
+            .filter(|r| r.gives_way() && newest.get(&of_key(r)).is_some_and(|at| age(r) < *at))
+            .map(|r| r.request_id.clone())
+            .collect();
+        for id in replaced {
+            self.forget(&mut records, &id);
+        }
     }
 
     fn build(
@@ -720,11 +754,15 @@ impl ApprovalStore {
 
     /// The record a poll for `key_name` (with `public_key`) is about:
     /// `resume` names the request it continues; without it, the key's
-    /// current record, or a new one. A denied record gives way to a new one
-    /// when `invite` answers with a claim, and goes once that one is saved;
-    /// else it stays the answer, whatever `invite` refused. So an admin is
-    /// asked about a denied key again only for an invite made for it, once
-    /// for each. `invite` runs only for a new one,
+    /// current record, or a new one. A denied record gives way to
+    /// a new one when `invite` answers with a claim, and goes once that one is
+    /// saved and the invite spent; else it stays the answer, whatever `invite`
+    /// refused. So an admin is asked about a key again only for an invite made
+    /// for it, once for each, and whoever made that invite finds its request.
+    /// A pending one gives way alike, but only to who holds its key
+    /// (`proven`): the names of a key are public, and nobody else may push
+    /// out what its device waits for.
+    /// `invite` runs only for a new one,
     /// before the pending caps (so a request carrying a live invite is
     /// counted against the share kept for invited requests): `Ok(None)`
     /// when no invite is needed, `Ok(Some(claim))` when one is, and the
@@ -733,10 +771,12 @@ impl ApprovalStore {
     /// `link_fingerprint` (hex) is recorded with a new record only; `endpoints` runs only for a
     /// new one, before `invite` (a refusal opens nothing and spends nothing), and gives the
     /// node's verified endpoints it records.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_request<'r>(
         &self,
         key_name: &Name,
         public_key: &[u8],
+        proven: bool,
         resume: Option<&str>,
         link_fingerprint: Option<String>,
         endpoints: impl FnOnce() -> Result<Vec<SocketAddr>, crate::node_endpoints::Refused>,
@@ -766,31 +806,29 @@ impl ApprovalStore {
             }
             return Ok(record);
         }
-        // More than one only when the CA stopped after it saved a new request and before the
-        // denied one it replaces was gone: the new one counts.
         let current = records
             .values()
-            .filter(|r| r.key_name == key_uri && r.public_key_sha256 == digest)
-            .min_by_key(|r| (r.is_denied(), std::cmp::Reverse(r.created_secs)))
+            .find(|r| r.key_name == key_uri && r.public_key_sha256 == digest)
             .cloned();
         let mut claim = None;
         if let Some(record) = current {
-            if record.is_denied() {
-                claim = invite().ok().flatten();
+            if record.is_pending() && now > record.expires_secs {
+                self.forget(&mut records, &record.request_id);
+            } else {
+                if record.is_denied() || (record.is_pending() && proven) {
+                    claim = invite().ok().flatten();
+                }
                 if claim.is_none() {
                     return Ok(record);
                 }
-            } else if record.is_pending() && now > record.expires_secs {
-                self.forget(&mut records, &record.request_id);
-            } else {
-                return Ok(record);
             }
         }
         let live: Vec<&ApprovalRecord> = records
             .values()
             .filter(|r| r.is_pending() && now <= r.expires_secs)
             .collect();
-        if let Some(other) = live.iter().find(|r| r.key_name == key_uri) {
+        let own = |r: &ApprovalRecord| r.key_name == key_uri && r.public_key_sha256 == digest;
+        if let Some(other) = live.iter().find(|r| r.key_name == key_uri && !own(r)) {
             return Err(OpenRefusal::Refused(format!(
                 "request {} for {key_uri} (another public key) is already waiting for an \
                  admin's decision; only one request per key name may wait: if it is yours, \
@@ -804,7 +842,8 @@ impl ApprovalStore {
             Some(claim) => Some(claim),
             None => invite().map_err(OpenRefusal::Refused)?,
         };
-        if live.len() >= MAX_PENDING {
+        // One that gives way makes room for the new one.
+        if live.iter().filter(|r| !own(r)).count() >= MAX_PENDING {
             return Err(OpenRefusal::Refused(format!(
                 "this CA already holds {MAX_PENDING} requests waiting for an admin's decision; \
                  nothing is pending for {key_uri}: ask an admin to decide the waiting requests, \
@@ -882,16 +921,16 @@ impl ApprovalStore {
             self.forget(&mut records, &request_id);
             return Err(OpenRefusal::Refused(why));
         }
-        let denied: Vec<String> = records
+        let replaced: Vec<String> = records
             .values()
             .filter(|r| {
-                r.is_denied()
+                r.gives_way()
                     && r.key_name == record.key_name
                     && r.public_key_sha256 == record.public_key_sha256
             })
             .map(|r| r.request_id.clone())
             .collect();
-        for id in denied {
+        for id in replaced {
             self.forget(&mut records, &id);
         }
         records.insert(request_id, record.clone());
@@ -2518,6 +2557,7 @@ mod tests {
             .open_request(
                 &key,
                 &[i as u8; 32],
+                false,
                 None,
                 Some(hex(&LINK)),
                 || Ok(Vec::new()),

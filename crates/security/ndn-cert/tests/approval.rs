@@ -99,7 +99,7 @@ impl CaExchange for CaWire {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            self.ca.handle_challenge(&rid, &params()).await?
+            self.ca.handle_challenge_interest(&rid, &interest).await?
         } else {
             let wire = self
                 .ca
@@ -152,10 +152,20 @@ impl RootDevice {
     /// in issued certificates, the `device-approval` challenge with request
     /// TTL `ttl`, and the APPROVAL / PENDING endpoints.
     fn start_ca(&self, ttl: Duration) -> CaWire {
+        self.start_ca_asking(ttl, |challenge| challenge)
+    }
+
+    /// [`Self::start_ca`], its challenge as `edit` makes it.
+    fn start_ca_asking(
+        &self,
+        ttl: Duration,
+        edit: impl FnOnce(DeviceApprovalChallenge) -> DeviceApprovalChallenge,
+    ) -> CaWire {
         let store = Arc::new(FileCaStore::open(self.dir.path().join("ca")).unwrap());
         let approvals = ApprovalStore::with_store(ns(), Some(ns()), ttl, store.clone()).unwrap();
-        let challenges: Vec<Box<dyn ChallengeHandler>> =
-            vec![Box::new(DeviceApprovalChallenge::new(approvals.clone()))];
+        let challenges: Vec<Box<dyn ChallengeHandler>> = vec![Box::new(edit(
+            DeviceApprovalChallenge::new(approvals.clone()),
+        ))];
         let mut config = CaConfig::new(
             ns(),
             "namespace CA".to_string(),
@@ -1593,6 +1603,70 @@ async fn the_host_is_told_of_every_request_opened_and_decided() {
             (approved, "approved"),
         ]
     );
+}
+
+/// Sends on what a requester asks, its CHALLENGE signed anew by another key.
+struct SignedByAnother(CaWire, Ed25519Signer);
+
+impl CaExchange for SignedByAnother {
+    async fn express(&mut self, wire: Bytes) -> Result<Data, CertError> {
+        let interest = Interest::decode(wire.clone()).unwrap();
+        let comps = interest.name.components();
+        if !comps.iter().any(|c| c.value.as_ref() == b"CHALLENGE") {
+            return self.0.express(wire).await;
+        }
+        let name = Name::from_components(comps[..comps.len() - 1].iter().cloned());
+        let signed = ndn_packet::encode::InterestBuilder::new(name)
+            .app_parameters(interest.app_parameters().unwrap().to_vec())
+            .sign_fallible(self.1.sig_type(), Some(self.1.key_name()), |region| {
+                let signature = self.1.sign_sync(region);
+                async move { signature }
+            })
+            .await
+            .map_err(CertError::Security)?;
+        self.0.express(signed).await
+    }
+}
+
+/// Who holds another code can send a device's key name and public key, both public. The request
+/// that device waits for stays, and the code isn't spent; the device itself, whose every poll is
+/// signed by its key, replaces it.
+#[tokio::test]
+async fn only_the_devices_own_key_replaces_its_waiting_request() {
+    let rd = RootDevice::new().await;
+    let tokens = ndn_cert::TokenStore::new();
+    for token in ["first", "second"] {
+        let scope = "/home/bob/member".parse().unwrap();
+        tokens.add_scoped(token, None, Some(scope)).unwrap();
+    }
+    let ca = rd.start_ca_asking(DEFAULT_REQUEST_TTL, |challenge| {
+        challenge.requiring_invite(ns(), vec![ndn_cert::roles::Role::Member], tokens.clone())
+    });
+    let phone = key("member", "phone", 31);
+    async fn ask<E: CaExchange>(
+        by: &mut E,
+        rd: &RootDevice,
+        key: &Arc<dyn Signer>,
+        token: &str,
+    ) -> String {
+        let key = Arc::clone(key);
+        let (keyring, token) = (&rd.keyring, Some(token));
+        let polled = poll_approval(by, keyring, &ns(), &ns(), key, None, token, None, None).await;
+        match polled {
+            Ok(ApprovalPoll::Pending(p)) => p.request_id,
+            other => panic!("expected a pending request: {other:?}"),
+        }
+    }
+    let first = ask(&mut ca.clone(), &rd, &phone, "first").await;
+    let mallory = Ed25519Signer::from_seed(&[32; 32], phone.key_name().clone());
+    let mut stranger = SignedByAnother(ca.clone(), mallory);
+    assert_eq!(ask(&mut stranger, &rd, &phone, "second").await, first);
+    assert!(tokens.is_live("second"));
+
+    let second = ask(&mut ca.clone(), &rd, &phone, "second").await;
+    assert_ne!(second, first);
+    assert!(!tokens.is_live("second"));
+    assert_eq!(ca.approvals.pending().len(), 1);
 }
 
 /// A node's pairing join: its endpoints, signed by the request key, are recorded with the

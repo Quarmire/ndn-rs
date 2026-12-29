@@ -175,7 +175,9 @@ offline still learns the outcome.
 A denial reaches the device with the admin's reason; `enroll --status` shows
 it. Expiry says to ask again. A denied key can ask again at once with a new
 invite or pairing code; without one the CA repeats the denial for
-`approval_request_ttl_days`.
+`approval_request_ttl_days`. A new invite or code replaces a request that still
+waits, too: the device then shows other digits, and those are the ones to
+approve.
 
 ## Wire
 

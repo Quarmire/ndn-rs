@@ -14,8 +14,8 @@ use ndn_packet::Name;
 use crate::{
     approval::{
         ApprovalRecord, ApprovalState, ApprovalStore, Approver, CODE_PARAM, DEVICE_APPROVAL,
-        EXPIRES_PARAM, InviteClaim, LINK_PARAM, OpenRefusal, POLL_SESSION_SECS, REQUEST_PARAM,
-        TOKEN_PARAM,
+        EXPIRES_PARAM, InviteClaim, KEY_PROVEN_PARAM, LINK_PARAM, OpenRefusal, POLL_SESSION_SECS,
+        REQUEST_PARAM, TOKEN_PARAM,
     },
     attestation::{AttestationSet, ChallengeAttestation},
     challenge::{
@@ -281,28 +281,31 @@ impl ChallengeHandler for DeviceApprovalChallenge {
                 None => Ok(Vec::new()),
                 Some(v) => self.node_endpoints(&key, &public_key, v),
             };
-            let record =
-                match self
-                    .store
-                    .open_request(&key, &public_key, resume, link, endpoints, || {
-                        self.redeem_invite(&key, parameters)
-                    }) {
-                    Ok(record) => record,
-                    Err(OpenRefusal::Expired(reason)) => {
-                        return Ok(ChallengeOutcome::Expired(reason));
-                    }
-                    Err(OpenRefusal::Refused(reason)) => {
-                        return Ok(ChallengeOutcome::Denied(reason));
-                    }
-                    Err(OpenRefusal::Endpoints(refused)) => {
-                        return Ok(ChallengeOutcome::Refused {
-                            reason: format!(
-                                "{refused}; no request was opened and no invite was used"
-                            ),
-                            parameters: refused.parameters(),
-                        });
-                    }
-                };
+            let proven = parameters.get(KEY_PROVEN_PARAM) == Some(&true.into());
+            let invite = || self.redeem_invite(&key, parameters);
+            let record = match self.store.open_request(
+                &key,
+                &public_key,
+                proven,
+                resume,
+                link,
+                endpoints,
+                invite,
+            ) {
+                Ok(record) => record,
+                Err(OpenRefusal::Expired(reason)) => {
+                    return Ok(ChallengeOutcome::Expired(reason));
+                }
+                Err(OpenRefusal::Refused(reason)) => {
+                    return Ok(ChallengeOutcome::Denied(reason));
+                }
+                Err(OpenRefusal::Endpoints(refused)) => {
+                    return Ok(ChallengeOutcome::Refused {
+                        reason: format!("{refused}; no request was opened and no invite was used"),
+                        parameters: refused.parameters(),
+                    });
+                }
+            };
             Ok(match &record.state {
                 ApprovalState::Pending => ChallengeOutcome::Pending {
                     status_message: format!(

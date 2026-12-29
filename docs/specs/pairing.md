@@ -596,7 +596,8 @@ A relay carries the pairing without new link kinds or scopes:
   CA's device directly) only for the request's link life: pending, or 240 s
   after an approval; never after a denial.
 - **The link fingerprint is the code holder's claim** (residual). The CA checks
-  no request-key signature on NEW or CHALLENGE (no proof of possession), so
+  the request key's signature on a CHALLENGE only before a new request
+  replaces a waiting one (ndncert-extensions §6.1), so when none waits,
   `link-fingerprint` is authenticated only to the NDNCERT session that redeemed
   the code, and nothing ties it to the link that carried the CHALLENGE: a code
   holder can name any link key `F`. The CA's device carries a packet on the link
