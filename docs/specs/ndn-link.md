@@ -910,16 +910,18 @@ After a recovery the devices of a person hold two versions of their trust contex
 | | |
 |---|---|
 | carries, both ways | Interests for names under `/<ns>/32=trust-context`, and their answers: the versions, their metadata and the sync group. Nothing else |
+| not taken from the peer | an answer under `/<ns>/32=trust-context/32=metadata` |
 | route | `ns`, at the cost of a joined route, behind every other route of the namespace. What isn't in the scope is Nacked at once |
 | receive rate limit | `ENROLLMENT_ANSWERS`; of Interests `NEWS_INTERESTS` |
-| slots, idle close | those of enrollment links (§8.4), also for the side that dialed |
+| slots | their own: `NEWS_LINKS_MAX` = 8 at once that others dialed, `NEWS_LINKS_PER_SOURCE` = 1 from one IPv4 address or one IPv6 network (/64); over that, refused **0x16**. One this side dialed takes none |
+| ends | after `NEWS_LIFE` = 600 s, and when idle for `ENROLLMENT_IDLE`, with **0x02** |
 | verdict told | a full verdict |
 
 `NEWS_INTERESTS` lets a device look for every version it may have missed: a recovery numbers on by some sixty, and the walk to the newest tries each number in between.
 
-What crosses is public and carries its own signature: a version counts only by the continuity rule ([trust-context.md](trust-context.md)), whoever gave it. A peer that says "nothing newer", or announces a version that isn't there, costs a bounded walk and changes nothing.
+What crosses is public and carries its own signature: a version counts only by the continuity rule ([trust-context.md](trust-context.md)), whoever gave it. Which version is the newest is signed by nobody, and anybody can show a certificate that gets such a link. So what a peer says about that isn't taken: with it a stranger could make a held version count as looked up just now, and a removed device's key would go on counting. News comes by the sync group, and by the exact names of the versions after the held one (trust-context.md §5.4). An announcement of a version that isn't there costs a bounded walk and changes nothing.
 
-When this side's certificates change (it was paired again), it closes the link with **0x03** (Enrolled), as §8.5 does, and whoever dialed it dials again.
+**Made again.** When this side adopts a version of `ns`, whoever gave it, it closes each of its links for the news of `ns` with **0x03** (Enrolled), and whoever dialed one dials again; the two then judge each other by that version. It does the same when its own certificates change (it was paired again), as §8.5 does. A link for the news alone is no link to somebody who dials the same device by a code: the code's link takes its place.
 
 ## 9. NDN packets: datagram framing
 
@@ -1941,6 +1943,8 @@ impl Links {
 | `ENROLLMENT_INTERESTS` | burst 32, 4 per s | §8.1 |
 | `ENROLLMENT_ANSWERS` | burst 512, 128 per s | §8.2 |
 | `NEWS_INTERESTS` | burst 288, 4 per s | §8.11 |
+| `NEWS_LINKS_MAX`, `NEWS_LINKS_PER_SOURCE` | 8, 1 | §8.11 |
+| `NEWS_LIFE` | 600 s | §8.11 |
 | scope fragment memory | 32 packets per direction | §8.3 |
 | `DATAGRAM_FLOOR` | 1100 bytes | §9 |
 | `ChannelCaps` | TLV-TYPE 0x044E, one byte; bit 0 = channel frames v1 | §5.2 |

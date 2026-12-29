@@ -2036,6 +2036,17 @@ stopped walk changes nothing. After a successful walk, the node SHOULD keep
 and serve every version it walked through as well as the newest (§7), so
 nodes behind it can walk the same way.
 
+**When nobody names the newest.** A refresh whose metadata Interest gets no
+answer has no `M`. The node then asks for the versions after `N` by exact name,
+one after the other, and takes each that passes §5.2 against the last one
+reached. It goes on past a version that isn't there or doesn't pass. It ends at
+a name nobody answers for (a forwarder that has the namespace refuses a version
+it hasn't at once), after `MAX_CATCH_UP_MISSES` such versions, or at the
+deadline. The last version reached is adopted; none reached is
+**unreachable**, as without the search. A link that carries a namespace's news
+takes no metadata (ndn-link.md §8.11), so this is how a node without the sync
+group finds them.
+
 ## 6. Applying a context (validation)
 
 ### 6.1 Context selection
@@ -2868,7 +2879,10 @@ version changed meanwhile, ndn-rs retries the announcement:
 A member none of whose announcements ever passed §5.2 is tried at most
 **6** times, and at most **8** such members wait at once. A refused
 announcement, or one whose walk stopped, is not retried: the pull refresh
-follows genuine versions by name.
+follows genuine versions by name. For **15 s** after a walk that stopped, no
+other walk begins for such a member: member names cost nothing, and each
+announcement could cost a walk under a new one. Meanwhile one that needs a walk
+waits as if it couldn't be fetched.
 
 ### 9.6 Routing (informative, ndn-fwd)
 
