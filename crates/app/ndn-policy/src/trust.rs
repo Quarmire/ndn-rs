@@ -77,6 +77,10 @@ pub trait Trust: Send + Sync {
     /// certificate is valid now and which that context does not revoke. No schema walk on
     /// the Interest's own Name: an Interest is signed under another device's name.
     fn authenticate_packet<'a>(&'a self, wire: &'a Bytes) -> BoxFuture<'a, TrustVerdict>;
+    /// Whether a certificate held for the key Name `key`, vouched for or not, shows that `wire`
+    /// isn't signed by the key of digest `key_digest`: none of them certifies that one, or the
+    /// signature isn't its.
+    fn contradicted(&self, wire: &Bytes, key: &Name, key_digest: &[u8; 32]) -> bool;
     /// Moves whenever step 2 may change for that key (its chain, its context; schema and
     /// anchor changes move all).
     fn generation(&self, key_digest: &[u8; 32]) -> u64;
@@ -579,6 +583,21 @@ impl Trust for ValidatorTrust {
                     "a packet to authenticate is neither a Data nor an Interest",
                 )),
             }
+        })
+    }
+
+    fn contradicted(&self, wire: &Bytes, key: &Name, key_digest: &[u8; 32]) -> bool {
+        let certs = self.validator.cert_cache().all(key);
+        if certs.is_empty() {
+            return false;
+        }
+        let Ok(data) = Data::decode(wire.clone()) else {
+            return true;
+        };
+        let (region, sig) = (data.signed_region(), data.sig_value());
+        !certs.iter().any(|c| {
+            <[u8; 32]>::from(Sha256::digest(&c.public_key)) == *key_digest
+                && Ed25519Verifier.verify_sync(region, sig, &c.public_key) == VerifyOutcome::Valid
         })
     }
 

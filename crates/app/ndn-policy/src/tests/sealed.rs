@@ -2,6 +2,8 @@
 //! the sealed-version step (J1), step 4's scope for data kinds only, lists and `P_KEEP` in
 //! merges (P1, P2), and A4 extended to `acl` and `key`.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use ndn_object::{
     Draft, KIND_ACL, KIND_CAP, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Oid, Value,
@@ -11,6 +13,7 @@ use ndn_packet::tlv_type::VERSION_DIGEST;
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::NextStep::{AskOwner, FixRequest};
 use ndn_security::RecordBound;
+use ndn_sync::MemoryStore;
 
 use super::judge::{S, setup};
 use super::world::*;
@@ -327,6 +330,158 @@ async fn pj11_a_thief_s_list_counts_for_nothing() {
         let there = (!exact.is_empty()).then(|| before.clone());
         assert_eq!(winner(&late).await, there);
         refused(&late.judge(&after).await, AskOwner, 41);
+    }
+}
+
+/// D3.10 after a recovery: `O`'s new context has another anchor, and nothing certifies the lost
+/// laptop's key any more. Its rules and list count as before for what Bob wrote under them, on a
+/// device that held them, also after a restart, and on a new one, whatever comes first: the
+/// checkpoint that another of `O`'s devices signed names them. Rules that nothing names stay out,
+/// though they say that the laptop signed them.
+#[tokio::test]
+async fn pj12_a_lost_root_takes_nobody_else_s_values_with_it() {
+    let s = setup().await;
+    let S { pp, owner, bob, .. } = &s;
+    let laptop = Device::new(pp, &pp.k1).await;
+    let folder = oid(&n("/o"), "album");
+    let (p, first) = laptop.create(&folder, body(&[&pp.bob])).await;
+    let p = &p;
+    let a = list(&laptop, p, &first, Vec::new(), b"a").await;
+    let rules = laptop.change(p, listed(&[&pp.bob], Some(&a))).await;
+    let (v, vw) = sealed(bob, &rules, a.name()).await;
+    let (plain, plain_w) = bob.data(&first, &oid(&n("/bob"), "p"), b"plain").await;
+    let there = [
+        laptop.wire(first.name()),
+        laptop.wire(a.name()),
+        laptop.wire(rules.name()),
+        vw,
+        plain_w,
+    ];
+    owner.take(&there).await;
+    let held = Device::new(pp, &pp.alice).await;
+    held.take(&there).await;
+    set_clock(6_000);
+    owner.mark(&pp.k1, 5_000);
+    let claim = owner.claim(&p.pid).await;
+    let bound = RecordBound {
+        held_before_ms: Some(5_000),
+    };
+    let keys = [(pp.k1.digest(), bound)];
+    let made = owner.policy.ratify(&claim, p, &keys).await.unwrap();
+    let checkpoint = owner.wire(made.checkpoints[0].name());
+
+    // The recovery: another root, which certifies the devices that are left.
+    let root = Key::new("/o/KEY/9", 90);
+    let recovers = |d: &Device| {
+        let mut cut = ndn_security::RevocationCut::new(pp.k1.name.clone());
+        cut.set_lost_at(5_000);
+        let ctx = context(&root, 2)
+            .with_revocation(pp.o_root.name.clone())
+            .with_revocation(pp.k1.name.clone())
+            .with_revocation_cut(cut);
+        d.adopt(ctx);
+        for key in [&pp.k2, &pp.k3] {
+            d.certs.insert(key.certified_by(&root, 0, u64::MAX));
+        }
+    };
+    let stands = async |d: &Device| {
+        let heads = d.policy.policy_heads(p).await.unwrap();
+        assert_eq!(heads, made.checkpoints);
+        for v in [&v, &plain] {
+            assert!(valid(&d.judge(v).await), "{:?}", d.judge(v).await);
+        }
+        let list = d.policy.authenticated_owner(&a).await;
+        assert!(valid(&list), "{list:?}");
+    };
+    recovers(&held);
+    // The list went with its key, and is fetched again for the rules that name it.
+    held.take(&[checkpoint.clone(), laptop.wire(a.name())])
+        .await;
+    stands(&held).await;
+    let certs = Arc::clone(&held.certs);
+    let held = held.restart(certs).await;
+    stands(&held).await;
+
+    // Rules somebody made up, with the laptop's name on them; and rules that a thief signed on
+    // the laptop itself after the loss, over those before.
+    let thief = Pen::new(&Key::new("/o/admin/laptop/KEY/1", 99));
+    let (made_up, made_up_w) = thief.pol(&folder, vec![], &body(&[&pp.bob])).await;
+    let stolen = Pen::new(&pp.k1);
+    let over = vec![rules.clone()];
+    let (stolen, stolen_w) = stolen.pol(&folder, over, &body(&[&pp.bob])).await;
+    let mut under = Vec::new();
+    let mut wrong = vec![made_up_w, stolen_w];
+    for rules in [&made_up, &stolen] {
+        let (v, w) = bob.data(rules, &oid(&n("/bob"), "q"), b"q").await;
+        under.push(v);
+        wrong.push(w);
+    }
+    for (certified, rest_first) in [(true, false), (true, true), (false, false), (false, true)] {
+        let late = match certified {
+            // The laptop's old certificate is at hand, and nothing vouches for it.
+            true => Device::new(pp, &pp.k3).await,
+            false => {
+                let keyring = Arc::new(ndn_security::Keyring::new());
+                for root in pp.roots.values() {
+                    keyring.adopt(Arc::new(context(root, 1))).unwrap();
+                }
+                let certs = Arc::new(ndn_security::CertCache::new());
+                certs.insert(pp.bob.certified_by(pp.root_of(&pp.bob), 0, u64::MAX));
+                let (ds, records) = (Arc::new(MemoryStore::new()), Arc::default());
+                Device::with(&pp.k3, keyring, certs, ds, records, Vec::new()).await
+            }
+        };
+        recovers(&late);
+        // A copy of the rules with another signature.
+        let mut broken = laptop.wire(rules.name()).to_vec();
+        *broken.last_mut().unwrap() ^= 1;
+        let broken = Bytes::from(broken);
+        if !rest_first {
+            late.take(std::slice::from_ref(&checkpoint)).await;
+            if certified {
+                let taken = late.admit(&broken).await;
+                assert!(!matches!(taken, Ok(Admitted::Tombstoned(_))), "{taken:?}");
+            }
+        }
+        for w in there.iter().chain(&wrong) {
+            let _ = late.admit(w).await;
+        }
+        if rest_first {
+            late.take(std::slice::from_ref(&checkpoint)).await;
+        }
+        stands(&late).await;
+        for v in &under {
+            assert!(matches!(late.judge(v).await, Verdict::Unproven { .. }));
+        }
+        // It lets nobody in and out, and stays what it is after a restart.
+        let who = late.policy.members(p).await.unwrap().writers;
+        assert_eq!(who, [n("/o"), n("/bob")]);
+        let certs = Arc::clone(&late.certs);
+        stands(&late.restart(certs).await).await;
+    }
+
+    // It ends no hold: the new context lists rules of the lost one, and they come in only
+    // because others name them. Listed by this very copy, they are what the root vouches for.
+    for this_copy in [false, true] {
+        let late = Device::new(pp, &pp.k3).await;
+        let at = match this_copy {
+            true => full(&laptop.objects, &rules),
+            false => rules.name().clone().append_implicit_digest([9; 32]),
+        };
+        let mut cut = ndn_security::RevocationCut::new(pp.k1.name.clone());
+        cut.set_key_digest(pp.k1.digest());
+        cut.readmit(at).unwrap();
+        let ctx = context(&root, 2)
+            .with_revocation(pp.k1.name.clone())
+            .with_revocation_cut(cut);
+        late.adopt(ctx);
+        late.certs.insert(pp.k2.certified_by(&root, 0, u64::MAX));
+        late.take(std::slice::from_ref(&checkpoint)).await;
+        for w in &there {
+            let _ = late.admit(w).await;
+        }
+        let holds = late.policy.on_hold(p).await.unwrap();
+        assert_eq!(holds, !this_copy);
     }
 }
 

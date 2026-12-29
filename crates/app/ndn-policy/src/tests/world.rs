@@ -188,6 +188,9 @@ impl Trust for Counted {
     fn record_full(&self, key: &Name) -> bool {
         self.inner.record_full(key)
     }
+    fn contradicted(&self, wire: &Bytes, key: &Name, key_digest: &[u8; 32]) -> bool {
+        self.inner.contradicted(wire, key, key_digest)
+    }
     fn root_device(&self, owner: &Name) -> bool {
         self.inner.root_device(owner)
     }

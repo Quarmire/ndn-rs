@@ -177,6 +177,10 @@ pub(crate) enum Body {
 #[derive(Clone, Debug)]
 pub(crate) enum Authentic {
     Passed,
+    /// Nothing certifies its key any more, which is revoked: a version that passed, or is such a
+    /// one itself, names it, and its Name fixes what it says. It is never in force; only data
+    /// that names it is judged by it (D3.10).
+    Named,
     /// Refused; the certificate to ask for when only that may mend it.
     Refused(Refused, Option<Name>),
     /// Not decided: what it waits for.
@@ -325,11 +329,15 @@ impl Ver {
             c.extend_from_slice(s);
             w = w.bytes(9, &c);
         }
-        match &self.body {
+        w = match &self.body {
             Body::Plain => w.bytes(10, &[0]),
             Body::Full(b) => w.bytes(10, &[1]).bytes(11, &b.encode()),
             Body::Tomb => w.bytes(10, &[2]),
             Body::Unread => w.bytes(10, &[3]),
+        };
+        match self.auth {
+            Authentic::Named => w.u64(15, 1),
+            _ => w,
         }
         .finish()
     }
@@ -373,7 +381,10 @@ impl Ver {
             acl: r.name(12),
             payload: r.d32(13),
             v: vn,
-            auth: Authentic::Passed,
+            auth: match r.one(15) {
+                Some(_) => Authentic::Named,
+                None => Authentic::Passed,
+            },
             auth_gen: 0,
             step2: None,
         };
@@ -1139,8 +1150,13 @@ impl Policy {
         while let Some(n) = woke.pop() {
             let ready: Vec<Pending> = {
                 let mut st = self.st();
-                let (r, keep): (Vec<_>, Vec<_>) =
-                    st.pending.drain(..).partition(|p| p.waits_for(&n));
+                // Rules may name some that nothing else authenticates.
+                let named: HashSet<Name> = (st.vers.get(&n).into_iter())
+                    .filter(|v| v.kind == KIND_POL)
+                    .flat_map(|v| v.parents.iter().chain(&v.acl).cloned())
+                    .collect();
+                let (r, keep): (Vec<_>, Vec<_>) = (st.pending.drain(..))
+                    .partition(|p| p.waits_for(&n) || named.contains(&p.name));
                 st.pending = keep.into();
                 r
             };
@@ -1197,7 +1213,26 @@ impl Policy {
             trust_gen: g,
             until: self.inner.trust.recheck_at(&env.signer),
         };
-        let signer = match self.inner.trust.authenticate(&wire).await {
+        let verdict = self.inner.trust.authenticate(&wire).await;
+        let no_certificate = match &verdict {
+            TrustVerdict::Ok(_) => false,
+            TrustVerdict::Unproven(_) | TrustVerdict::Renewable { .. } => true,
+            TrustVerdict::Refused(e) => lagging(e),
+        };
+        if no_certificate && owned {
+            match self.admit_named(&wire, &env).await? {
+                Some(Admitted::Pending { want }) if want.is_empty() => {
+                    // What names it may come yet.
+                    if matches!(verdict, TrustVerdict::Renewable { .. }) {
+                        self.pend(&wire, &env, face, Awaits::default(), g)?;
+                        return Ok(Admitted::Pending { want });
+                    }
+                }
+                Some(done) => return Ok(done),
+                None => {}
+            }
+        }
+        let signer = match verdict {
             TrustVerdict::Ok(s) => s,
             TrustVerdict::Unproven(mut want) => {
                 want.extend(self.context_want(&w).await.unwrap_or_default());
@@ -1263,6 +1298,111 @@ impl Policy {
             return Err(e);
         }
         self.store(wire, env, signer, false, Some(read)).await
+    }
+
+    /// Whether the version `name` of `p` lies beneath a rules version that passed step 2, of a
+    /// key that isn't revoked, or one that came in by being named itself. Whoever signed that one
+    /// judged its parents, and each Name fixes what it says. As far as one answer of §7b goes.
+    pub(crate) fn vouched(&self, st: &State, p: &PolicyId, name: &Name) -> bool {
+        let mut seen: HashSet<&Name> = HashSet::new();
+        let mut next = vec![name];
+        while let Some(at) = next.pop() {
+            for c in st.children.get(at).into_iter().flatten() {
+                let Some(v) = st
+                    .vers
+                    .get(c)
+                    .filter(|v| v.kind == KIND_POL && v.policy_id().as_ref() == Some(p))
+                else {
+                    continue;
+                };
+                match v.auth {
+                    Authentic::Named => return true,
+                    Authentic::Passed if !self.revoked_any(&v.signer, &p.owner) => return true,
+                    _ => {}
+                }
+                if seen.len() >= st.caps.said_steps {
+                    return false;
+                }
+                if seen.insert(c) {
+                    next.push(c);
+                }
+            }
+        }
+        false
+    }
+
+    /// Take in rules or a list of `O`'s that no certificate held shows to be signed by the key
+    /// they name, which is revoked: after a recovery nothing certifies the lost root's devices
+    /// any more. What names them stands for them, if it passed step 2 itself or came in this way:
+    /// a rules version has them as a parent, one in force names the list; or the revocation lists
+    /// this very copy. `None`: that is no such version; pending for nothing: it may be one, and
+    /// nothing names it yet.
+    async fn admit_named(
+        &self,
+        wire: &Bytes,
+        env: &ndn_object::Envelope,
+    ) -> Result<Option<Admitted>, Refused> {
+        let (name, w) = (env.name.name(), env.name.writer());
+        let p = match (env.kind, &env.policy) {
+            (KIND_POL, _) => PolicyId::of(&env.name),
+            (KIND_ACL, Some(pv)) => PolicyId::of(&VersionName::parse(pv.clone())?),
+            _ => return Ok(None),
+        };
+        let Some(key) = locator(wire).map(|k| ndn_security::cert_name::key_name_of(&k)) else {
+            return Ok(None);
+        };
+        let signer = Signer {
+            device: crate::trust::device_of(&key),
+            person: w.clone(),
+            key,
+            key_digest: env.signer,
+        };
+        if !signer.key.has_prefix(&w)
+            || !self.revoked_any(&signer, &w)
+            || (self.inner.trust).contradicted(wire, &signer.key, &signer.key_digest)
+        {
+            return Ok(None);
+        }
+        let copy = copy_of(wire, name)?;
+        let full = name.clone().append_implicit_digest(copy.0);
+        if self.readmitted(&w, &signer).contains(&full) {
+            return (self
+                .store(wire.clone(), env.clone(), signer, false, None)
+                .await)
+                .map(Some);
+        }
+        self.ensure_auth(&p).await?;
+        let tombs = (w.clone(), signer.key_digest, env.kind);
+        {
+            let st = self.st();
+            let named = match env.kind {
+                KIND_POL => self.vouched(&st, &p, name),
+                _ => self.referenced(&st, &p, name),
+            };
+            if !named {
+                return Ok(Some(Admitted::Pending { want: Vec::new() }));
+            }
+            // A list whose content went is taken whole again.
+            if env.kind == KIND_POL && st.vers.contains_key(name) {
+                return Ok(Some(Admitted::Tombstoned(env.name.clone())));
+            }
+            if env.kind == KIND_POL
+                && st
+                    .tombs
+                    .get(&tombs)
+                    .is_some_and(|n| *n >= st.caps.tombs_per_key)
+            {
+                return Ok(None);
+            }
+        }
+        if env.kind == KIND_ACL {
+            return (self
+                .store(wire.clone(), env.clone(), signer, false, None)
+                .await)
+                .map(Some);
+        }
+        let kept = self.keep_revoked(env.clone(), signer, copy, false, &p, Authentic::Named);
+        Ok(Some(kept))
     }
 
     /// C5.2: whether a removal of its writer keeps `env`, a data version of `signer`'s key
@@ -1487,7 +1627,8 @@ impl Policy {
                 return Ok(Admitted::Verified(env.name));
             }
             if revoked && !held && !whole {
-                return Ok(self.keep_revoked(env, signer, copy, listed, &p));
+                let auth = Authentic::Passed;
+                return Ok(self.keep_revoked(env, signer, copy, listed, &p, auth));
             }
             if revoked && tomb && !whole {
                 // A revoked key's tombstone stays one: a re-sent copy is never stored again.
@@ -1687,6 +1828,7 @@ impl Policy {
         copy: ([u8; 32], [u8; 32]),
         listed: bool,
         p: &PolicyId,
+        auth: Authentic,
     ) -> Admitted {
         let name = env.name.name().clone();
         let owner = env.name.writer();
@@ -1702,7 +1844,10 @@ impl Policy {
         let n = st.tombs.get(&k).copied().unwrap_or(0);
         if listed || n < st.caps.tombs_per_key {
             st.at += 1;
-            let ver = Ver::of(&env, signer, copy, st.at, Body::Tomb, acl);
+            let ver = Ver {
+                auth,
+                ..Ver::of(&env, signer, copy, st.at, Body::Tomb, acl)
+            };
             let mut ops: Vec<StoreOp> = Vec::new();
             if !listed {
                 ops.push(count_tomb(&mut st, &name, &k.0, k.1, k.2));
@@ -1790,7 +1935,7 @@ impl Policy {
     /// Whether an authenticated reference names list version `a` of `p`: the `P_ACL` of an
     /// in-force version, or the `<A vd>` of a held in-force key packet (steps 3–5 and 7 on
     /// the held envelope, step 2 having passed at its admission).
-    fn referenced(&self, st: &State, p: &PolicyId, a: &Name) -> bool {
+    pub(crate) fn referenced(&self, st: &State, p: &PolicyId, a: &Name) -> bool {
         let Some(auth) = st.auth.get(p) else {
             return false;
         };
@@ -2731,7 +2876,9 @@ impl Policy {
                 .filter(|n| {
                     // Unread, it tells nobody yet whom it lets go.
                     let v = st.vers.get(n);
-                    let read = v.is_some_and(|v| !matches!(v.body, Body::Unread));
+                    let read = v.is_some_and(|v| {
+                        !matches!(v.body, Body::Unread) && !matches!(v.auth, Authentic::Named)
+                    });
                     !read && !st.verified.contains_key(n)
                 })
                 .collect();
@@ -4158,6 +4305,7 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
 fn basic(st: &State, revoked: &HashMap<[u8; 32], Option<Refused>>, v: &Ver) -> Result<(), Unmet> {
     match &v.auth {
         Authentic::Passed => {}
+        Authentic::Named => return Err(refusal::revoked(&v.signer.key).into()),
         Authentic::Refused(e, _) => return Err(e.clone().into()),
         Authentic::Unproven(want) => return Err(Unmet::Unproven(want.clone())),
     }

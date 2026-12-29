@@ -455,15 +455,21 @@ impl Policy {
         }
         // Pv is held, but step 2 has not decided it, or its body is not read: the policy's
         // authority moves once that changes.
-        let unmet = self
-            .st()
-            .vers
-            .get(&pv)
-            .and_then(|x| match (&x.auth, &x.body) {
+        // Nothing may certify a revoked key any more; what names its rules stands for them.
+        let vouched = |st: &State, x: &Ver| {
+            !matches!(x.auth, Authentic::Passed | Authentic::Named)
+                && self.revoked_any(&x.signer, &p.owner)
+                && self.vouched(st, p, &pv)
+        };
+        let unmet = {
+            let st = self.st();
+            st.vers.get(&pv).and_then(|x| match (&x.auth, &x.body) {
+                (Authentic::Unproven(_), Body::Tomb) if vouched(&st, x) => None,
                 (Authentic::Unproven(want), _) => Some(want.clone()),
                 (_, Body::Unread) => Some(vec![pv.clone()]),
                 _ => None,
-            });
+            })
+        };
         if let Some(want) = unmet {
             return Verdict::Unproven { want, why: None };
         }
@@ -474,7 +480,10 @@ impl Policy {
             match st.vers.get(&pv) {
                 Some(x) => (
                     st.auth.get(p).is_some_and(|a| a.inforce.contains(&pv)),
-                    Some((x.signer.clone(), matches!(x.auth, Authentic::Passed))),
+                    Some((
+                        x.signer.clone(),
+                        matches!(x.auth, Authentic::Passed | Authentic::Named) || vouched(&st, x),
+                    )),
                     match &x.body {
                         Body::Full(b) => Some(b.clone()),
                         _ => None,
@@ -931,7 +940,15 @@ impl Policy {
         };
         let g = self.inner.trust.generation(&ver.signer.key_digest);
         let now = self.inner.trust.now_ms();
-        if !ver.step2.is_some_and(|s| s.holds_for(&wire, g, now)) {
+        // It passed when it was admitted; nothing may certify a revoked key any more, and what
+        // names its list stands for it.
+        let named = || {
+            let p = ver.policy_id();
+            ver.kind == KIND_ACL
+                && self.revoked_any(&ver.signer, &v.writer())
+                && p.is_some_and(|p| self.referenced(&self.st(), &p, name))
+        };
+        if !ver.step2.is_some_and(|s| s.holds_for(&wire, g, now)) && !named() {
             match self.inner.trust.authenticate(&wire).await {
                 TrustVerdict::Ok(_) => {}
                 TrustVerdict::Unproven(want) => return Verdict::Unproven { want, why: None },

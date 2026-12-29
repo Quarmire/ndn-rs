@@ -387,6 +387,24 @@ tombstoned or verified. A `pol` version whose value isn't here yet counts as not
 can tell whom it lets go. Its end is recorded durably per (revocation, `p`). A mark alone starts
 no hold; a revocation published without the flow lists nothing (R3e).
 
+**Rules that nothing certifies any more.** After a recovery `O`'s context has another root, and
+the lost device's certificate leads to none. Its rules would be `Unproven` for good, and with them
+every value somebody else wrote under them. So for D3.10 alone rules of `O`'s of a **revoked** key
+count as authenticated by `O` when no certificate shows it, if
+
+- a rules version of the same policy has them as a parent that passed step 2 and whose key isn't
+  revoked, or that itself came in this way (up to 4,096 versions back); or a head's `P_ACL` is that
+  very list; or the revocation lists that very copy. Whoever signed that one had judged its
+  parents, and their Names have the digest of their content;
+- their KeyLocator names a key of `O`'s, and no certificate held for that key Name contradicts
+  them: one at hand must certify the key they name, and the signature must verify under it.
+
+A new device keeps such rules as a tombstone, marked as that. They are never in force, let
+nobody in, lift no removal and end no hold; only the data that names them is judged with them, by
+the heads. What nothing names yet waits in the pending set. What a thief signed with the lost key
+after the loss is named by nobody else's rules, and stays out. While the root is the same a
+certificate decides, as ever.
+
 **D3.10.** Data naming a `Pv` authenticated as `O` by a key now revoked is judged against the
 in-force heads (step 4), so a revoked key's policy version neither grants nor strands.
 
