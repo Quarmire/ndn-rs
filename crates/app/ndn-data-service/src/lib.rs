@@ -30,7 +30,9 @@ mod tests;
 mod values;
 mod write;
 
-pub use agent::{Agent, Allowed, App, AppId, Event, KeptOfKey, LostKey, Me, Ready, Right, Serving};
+pub use agent::{
+    Agent, Allowed, App, AppId, Event, KeptOfKey, LostKey, Me, Ready, Right, Serving, Told,
+};
 pub use feed::{Changes, FeedCore};
 pub use ndn_data_client::{Alert, KeepSyncing, LetGo, Lost, Members, Sharing, Split, What};
 pub use service::{Collection, Config, Ended, Service};

@@ -9,11 +9,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use ndn_access::Opened;
+use ndn_access::{LEFT_OUT, Opened};
 use ndn_channel::Core as _;
 use ndn_object::{Draft, VersionName};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_number};
-use ndn_packet::{Data, Name, NameComponent};
+use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_policy::{Anew, PolicyId, Torn};
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::person_enc::{KeyId, PersonEncKey};
@@ -22,7 +22,7 @@ use ndn_tlv::TlvWriter;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use crate::agent::{KeptOfKey, LostKey, Ready};
+use crate::agent::{KeptOfKey, LostKey, Ready, Told};
 use crate::contexts::Persons;
 use crate::refusal;
 use crate::service::Parts;
@@ -197,6 +197,13 @@ impl Parts {
             }
         }
         self.mark_all()?;
+        // Of one that signed nothing here no certificate may be held.
+        for l in losses.lost.iter().filter(|l| l.digest.is_some()) {
+            let marked = self.validator.suspect_marks();
+            let marked = marked.and_then(|m| m.suspected(&l.key));
+            let since = marked.unwrap_or(l.lost_at.min(now));
+            self.validator.suspect_with(&l.key, since, l.digest)?;
+        }
         self.policy.refresh().await?;
         for (digest, l) in self.keys_of(&losses.lost) {
             let bound = RecordBound {
@@ -375,6 +382,33 @@ impl Parts {
         }
     }
 
+    /// Fetch the key of every reader of an own collection for whom none is here: a list made
+    /// anew gives nobody one without it.
+    async fn fetch_readers_keys(&self) {
+        let mut readers = BTreeSet::new();
+        for p in self.own_policies() {
+            readers.extend(self.access.agreed(&p).await.unwrap_or_default());
+        }
+        let fetches: FuturesUnordered<_> = readers.iter().map(|r| self.fetch_key(r)).collect();
+        fetches.collect::<()>().await;
+    }
+
+    /// The lists are made anew and count: whoever is in one without a key gets theirs, without
+    /// waiting for the next round.
+    async fn give_keys(&self) {
+        let given = async {
+            for p in self.own_policies() {
+                for person in self.access.keyless(&p).await.unwrap_or_default() {
+                    self.fetch_key(&person).await;
+                }
+                if let Err(e) = self.access.wrap_pending(&p).await {
+                    tracing::debug!(collection = %p.prefix(), why = %e.why, "nobody is given a key");
+                }
+            }
+        };
+        let _ = tokio::time::timeout(FETCH_WITHIN, given).await;
+    }
+
     // Before a revocation is made (V).
 
     /// Make the collections ready for a revocation of `lost`. Whatever comes of it,
@@ -411,9 +445,14 @@ impl Parts {
 
     async fn make_ready(&self, run: &Run) -> Result<Ready, Refused> {
         // The lost device may hold back what it announced: one wait for all of it.
-        if let Ok(fetched) = tokio::time::timeout(FETCH_WITHIN, self.fetch_lost(&run.lost)).await {
-            fetched?;
-        }
+        let lost = async {
+            tokio::time::timeout(FETCH_WITHIN, self.fetch_lost(&run.lost))
+                .await
+                .unwrap_or(Ok(()))
+        };
+        let keys = tokio::time::timeout(FETCH_WITHIN, self.fetch_readers_keys());
+        let (fetched, _) = tokio::join!(lost, keys);
+        fetched?;
         let losses = self.mark_lost(run.lost.clone()).await?;
         let (bounds, digests) = (losses.bounds(), losses.digests());
         let mut ready = Ready::default();
@@ -438,24 +477,28 @@ impl Parts {
             let key = enc_key(&cert).ok_or_else(unfit)?;
             self.objects.store().insert(wire.clone())?;
             let by: Vec<[u8; 32]> = digests.iter().copied().collect();
-            for changed in self.access.reversion(&key, &by).await? {
-                for (person, _) in changed.pending {
-                    ready.told.push(format!(
-                        "{person} reads the collections they are in again once a current key of \
-                         theirs is known here"
-                    ));
-                }
-            }
+            let changed = self.access.reversion(&key, &by).await?;
+            // Beside people it names versions, which lie under a keyword.
+            let of_people = |(name, _): &(Name, Refused)| {
+                let keyword = |c: &NameComponent| c.typ == tlv_type::KEYWORD;
+                !name.components().iter().any(keyword)
+            };
+            let told: BTreeSet<Told> = (changed.into_iter())
+                .flat_map(|c| c.pending)
+                .filter(of_people)
+                .map(|(person, why)| match why.reason == LEFT_OUT {
+                    true => Told::LeftOut(person),
+                    false => Told::ReadsLater(person),
+                })
+                .collect();
+            ready.told.extend(told);
         }
         let mut gone = 0;
         for p in self.policy.policies() {
             gone += self.write_anew(&p, &digests).await?;
         }
         if gone > 0 {
-            ready.told.push(format!(
-                "{gone} things the removed device wrote are not on this one, or can't be written \
-                 anew by you, and will be gone or show as they were before"
-            ));
+            ready.told.push(Told::ThingsLost(gone));
         }
         let listed = self.access.readmits(&bounds, &tops)?;
         self.synced().await?;
@@ -516,8 +559,15 @@ impl Parts {
         if signed != Some(false) && !self.is_revoked(&run) && at.elapsed() < SIGNED_WITHIN {
             return;
         }
-        if let Err(e) = self.ends(&run).await {
-            tracing::warn!(why = %e.why, "a revocation's end is not in order; it is tried again");
+        match self.ends(&run).await {
+            Ok(()) => {
+                drop(said);
+                self.give_keys().await;
+            }
+            Err(e) => {
+                let why = &e.why;
+                tracing::warn!(%why, "a revocation's end is not in order; it is tried again");
+            }
         }
     }
 
@@ -632,6 +682,8 @@ impl Parts {
                     () = stopping.cancelled() => return,
                 }
                 pause = (pause * 2).min(PAUSE_MAX);
+            } else {
+                self.give_keys().await;
             }
         }
     }

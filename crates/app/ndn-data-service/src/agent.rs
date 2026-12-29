@@ -104,8 +104,64 @@ pub struct KeptOfKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ready {
     pub kept: Vec<KeptOfKey>,
-    /// What the person should know before they say yes, a line each.
-    pub told: Vec<String>,
+    /// What the person should know before they say yes.
+    pub told: Vec<Told>,
+}
+
+/// One thing the person should know before a revocation is signed: its text by `Display`, and a
+/// code with arguments for a program that says it in its own words.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Told {
+    /// This person can't read what is new until a current key of theirs is known here.
+    ReadsLater(Name),
+    /// This person was let in on one device while another changed who is in, and isn't any more.
+    LeftOut(Name),
+    /// So many things the removed device wrote aren't here, or can't be written anew.
+    ThingsLost(usize),
+}
+
+impl Told {
+    /// Never changed, nor used again for another thing.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Told::ReadsLater(_) => "reads-later",
+            Told::LeftOut(_) => "left-out",
+            Told::ThingsLost(_) => "things-lost",
+        }
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        match self {
+            Told::ReadsLater(person) | Told::LeftOut(person) => vec![person.to_string()],
+            Told::ThingsLost(n) => vec![n.to_string()],
+        }
+    }
+}
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Told::ReadsLater(person) => write!(
+                f,
+                "{person} reads the collections they are in again once a current key of theirs is \
+                 known here"
+            ),
+            Told::LeftOut(person) => write!(
+                f,
+                "{person} was let into a collection on one of your devices while another changed \
+                 who is in it, and will not be in it; invite them again if they should be"
+            ),
+            Told::ThingsLost(1) => f.write_str(
+                "1 thing the removed device wrote is not on this one, or can't be written anew by \
+                 you, and will be gone or show as it was before",
+            ),
+            Told::ThingsLost(n) => write!(
+                f,
+                "{n} things the removed device wrote are not on this one, or can't be written \
+                 anew by you, and will be gone or show as they were before"
+            ),
+        }
+    }
 }
 
 /// What an app in a sandbox may do in a collection; each gives what those before it do.

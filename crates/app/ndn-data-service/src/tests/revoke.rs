@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use super::world::{Dev, World, clock, hours_pass, until};
 use super::{heads, is};
-use crate::{Event, KeptOfKey, LostKey, Ready, Sharing, What};
+use crate::{Event, KeptOfKey, LostKey, Ready, Sharing, Told, What};
 
 const EVERYBODY: &[&str] = &["alice", "bob"];
 
@@ -94,7 +94,8 @@ impl Four {
 
     /// `d` writes, and everybody of `see` has it.
     pub(super) async fn writes(&self, d: &Dev, path: &str, value: &str, see: &[&Dev]) {
-        until(300, async || put(d, &self.p, path, value).await.is_ok()).await;
+        // Somebody listed before their key was known has theirs after a round.
+        until(900, async || put(d, &self.p, path, value).await.is_ok()).await;
         for x in see {
             let there = || async { at(x, &self.p, path).await.map(|v| v.0) };
             let want = (!value.is_empty()).then(|| value.to_owned());
@@ -509,6 +510,7 @@ async fn removal(given_up: bool) {
     }
     let ready = asks(&f.laptop, vec![gone.clone()], Some(cert)).await;
     let ready = ready.unwrap();
+    assert!(ready.told.is_empty(), "{:?}", ready.told);
     f.w.people.get_mut("alice").unwrap().revoked.push(old);
     f.revokes(&[&gone], &ready.kept);
     let version = f.w.people["alice"].contexts.len();
@@ -537,6 +539,84 @@ async fn removal(given_up: bool) {
     until(600, async || at(&f.tablet, &p, "/new").await.is_some()).await;
     let me = f.laptop.service.parts();
     assert!(me.ds.get(&crate::store::record("revoking")).is_none());
+}
+
+/// sr20: a device that never signed anything in a collection is removed like any other, whether
+/// it is asked for by its key's name or by its public key too, before the revocation or after.
+#[tokio::test(start_paused = true)]
+async fn sr20_a_device_that_wrote_nothing_is_removed() {
+    let mut f = four(Sharing::Shared).await;
+    let p = f.p.clone();
+    f.writes(&f.laptop, "/a", "stays", &[&f.bob]).await;
+    let mut gone = lost(&f.phone, clock());
+    gone.digest = Some(f.phone.service.parts().objects.key_digest());
+    let ready = asks(&f.laptop, vec![gone.clone()], None).await.unwrap();
+    assert!(ready.told.is_empty(), "{:?}", ready.told);
+    f.revokes(&[&gone], &ready.kept);
+    let version = f.w.people["alice"].contexts.len();
+    says(&f.laptop, Event::Revoked(true)).await;
+    f.told(&[&f.laptop, &f.tablet, &f.bob]);
+    for d in [&f.laptop, &f.tablet, &f.bob] {
+        until(900, async || holds(d, &f.w, version)).await;
+        assert!(alerts(d).is_empty());
+        let stands = Some(("stays".to_owned(), f.w.ns("alice"), 1));
+        until(60, async || at(d, &p, "/a").await == stands).await;
+    }
+}
+
+/// sr21: a collection that the removed phone made, into which the laptop let bob, and one of the
+/// laptop's own. Bob reads and writes on in both at once.
+#[tokio::test(start_paused = true)]
+async fn sr21_others_read_on_after_a_removal() {
+    let mut f = four(Sharing::Shared).await;
+    let made = f.phone.service.create([7; 16], Sharing::Shared).await;
+    let made = made.unwrap();
+    let want = heads(&f.phone, &made).await;
+    let by = f.phone.device();
+    let laptop = &f.laptop.service;
+    laptop.follow(&made, &want, &by).await.unwrap();
+    until(120, async || heads(&f.laptop, &made).await == want).await;
+    laptop.parts().refresh(&f.w.ns("alice")).await.unwrap();
+    let code = laptop.invite(&made, Offer::default()).await.unwrap();
+    f.bob.service.join(&code.text).await.unwrap();
+    let both = [f.p.clone(), made];
+    for p in &both {
+        until(600, async || {
+            put(&f.phone, p, "/before", "phone's").await.is_ok()
+        })
+        .await;
+        for d in [&f.laptop, &f.bob] {
+            until(600, async || at(d, p, "/before").await.is_some()).await;
+        }
+    }
+    hours_pass(1);
+    let mut gone = lost(&f.phone, clock());
+    gone.digest = Some(f.phone.service.parts().objects.key_digest());
+    let person = f.w.people.get_mut("alice").unwrap();
+    let old = person.enc_key();
+    person.change_key(2).await;
+    let cert = person.enc_cert();
+    f.laptop.kept.agent().gets_key(&f.w.people["alice"]);
+    let ready = asks(&f.laptop, vec![gone.clone()], Some(cert)).await;
+    let ready = ready.unwrap();
+    assert!(ready.told.is_empty(), "{:?}", ready.told);
+    f.w.people.get_mut("alice").unwrap().revoked.push(old);
+    f.revokes(&[&gone], &ready.kept);
+    let version = f.w.people["alice"].contexts.len();
+    f._online.push(Box::new(f.w.publishes("alice").await));
+    says(&f.laptop, Event::Revoked(true)).await;
+    f.told(&[&f.laptop, &f.bob]);
+    for d in [&f.laptop, &f.bob] {
+        until(10, async || holds(d, &f.w, version)).await;
+    }
+    for p in &both {
+        for (d, other, path) in [(&f.laptop, &f.bob, "/hers"), (&f.bob, &f.laptop, "/his")] {
+            until(10, async || put(d, p, path, "on").await.is_ok()).await;
+            let on = async || at(other, p, path).await.is_some_and(|v| v.0 == "on");
+            until(10, on).await;
+        }
+        until(10, async || at(&f.bob, p, "/before").await.is_some()).await;
+    }
 }
 
 async fn gives_up(f: &mut Four, gone: &LostKey, cert: &Bytes, theirs: &BTreeSet<Name>) {
@@ -653,8 +733,9 @@ async fn sr19_the_lost_device_cannot_delay_its_removal() {
         "{:?}",
         asked.elapsed()
     );
-    let told = ready.told.iter().filter(|t| t.starts_with("12 things"));
-    assert_eq!(told.count(), 1, "{:?}", ready.told);
+    assert_eq!(ready.told, [Told::ThingsLost(12)]);
+    let text = ready.told[0].to_string();
+    assert!(text.starts_with("12 things"), "{text}");
     assert_eq!(at(laptop, &p, "/good").await, good);
     let by = laptop.service.read(&p, &"/good".parse().unwrap()).await;
     assert_eq!(by.unwrap().unwrap().device, laptop.device());

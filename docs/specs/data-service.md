@@ -41,8 +41,8 @@ Integers are big-endian. None of it leaves the device.
 
 Each step comes before the next:
 
-- **O1** The lock of the directory, held as long as anything holds the store. Held elsewhere:
-  `FixLocal` 192.
+- **O1** The lock of the directory, held as long as anything holds the store. Held elsewhere, it is
+  waited for 5 s, as a killed program's ends a moment after it; then `FixLocal` 192.
 - **O2** The role, `Agent::serve`: one for each person and device, whatever the store. Held
   elsewhere: the agent's `RetryLater`.
 - **O4** A keyring of the service's own takes every trust context the agent keeps, then those kept
@@ -252,12 +252,18 @@ the alert `Unrecorded` says so, until something went.
 - **V Before the revocation is made here.** The agent's event `Revoking` names the keys, since
   when each is lost, and the certificate of the encryption key that is listed instead. At most 16
   keys (`FixRequest` 203). The service keeps that in `revoking`, synced, and holds its notices
-  back; fetches all at once what is still missing of its own collections' rules and of the values
-  the loss tears, 10 s at most for everything together, so that the lost device can't delay its
-  removal; marks the keys from the time of the loss; ratifies the rules of each own collection,
+  back; fetches all at once what is still missing of its own collections' rules, of the values
+  the loss tears and of the readers' encryption keys, 10 s at most for everything together, so
+  that the lost device can't delay its removal; marks the keys from the time of the loss, each
+  with the public key the event names, as this device may hold no certificate of one that signed
+  nothing here; ratifies the rules of each own collection,
   signs the readers' keys anew, and makes each list anew for the new key; signs anew what the loss
   tears and is here. It answers with the full names the cut is to list, each with the key
-  that signed it, and with what the person should know. A refusal: nothing is to be signed.
+  that signed it, and with what the person should know (`Told`: a text, and a code with arguments
+  for a program with its own words: `reads-later` person, `left-out` person, `things-lost`
+  count). A refusal: nothing is to be signed.
+- After a removal, made here or elsewhere, whoever is in a list without a key gets theirs at
+  once, 10 s at most, and in the next round if theirs isn't found.
 - `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
   marks go. `Revoked(true)`: everything waits for the new trust context, which is then taken at
   once. If it isn't here after 10 minutes that is undone too, and it is one made elsewhere (B)

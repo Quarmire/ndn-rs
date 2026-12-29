@@ -482,6 +482,17 @@ impl Validator {
     /// anything else); an anchor's key, `FixRequest` 5 (a root is replaced
     /// by a new context version); no marks attached, `FixLocal` 4.
     pub fn suspect(&self, key: &Name, since_ms: u64) -> Result<(), ndn_refusal::Refused> {
+        self.suspect_with(key, since_ms, None)
+    }
+
+    /// As [`suspect`](Self::suspect), and `public_key` is a digest of the key too: whoever marks
+    /// it knows that, and no certificate of it need be held here.
+    pub fn suspect_with(
+        &self,
+        key: &Name,
+        since_ms: u64,
+        public_key: Option<[u8; 32]>,
+    ) -> Result<(), ndn_refusal::Refused> {
         use crate::cert_name::{is_cert_name, is_key_name, key_name_of};
         use ndn_refusal::NextStep;
         if !is_key_name(key) && !is_cert_name(key) {
@@ -531,6 +542,7 @@ impl Validator {
             .0
             .iter()
             .map(|c| crate::public_key_digest(&c.public_key))
+            .chain(public_key)
             .filter(|d| !anchor_keys.contains(d))
             .collect();
         marks.suspect(key, since_ms, public_keys)
