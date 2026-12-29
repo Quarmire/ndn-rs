@@ -3167,7 +3167,17 @@ async fn kit_then_loss(kind: Kind, format: KitFormat, reach: HubReach) -> KitThe
         // Its follow asked for the person key's newest grant set, then for
         // the one the version names, by its exact name (and, reaching only
         // the contexts, for the escrow key's certificate): each Nacked, and
-        // no set is asked for after. Then the Hub reaches the root again.
+        // no set is asked for after. Then the Hub reaches the root again:
+        // once each Nack has come, for an Interest whose Nack finds another
+        // route goes over that one, and brings what the Hub is to lack.
+        let own = hub_p.publisher().expect("the hub publishes").face().0;
+        let pending = |name: &Name| {
+            use ndn_store::PitKeyDiscriminator::{Classical, Past};
+            let pit = hub_engine.pit();
+            [Past(own), Classical]
+                .into_iter()
+                .any(|kind| pit.with_named_entry(name, kind, |_| ()).is_some())
+        };
         let escrow = made_kit.escrow.clone().expect("escrow listed");
         let ctx = hub_p.keyring().held(&ns()).unwrap();
         let named = ctx
@@ -3180,6 +3190,7 @@ async fn kit_then_loss(kind: Kind, format: KitFormat, reach: HubReach) -> KitThe
                 let heard = heard.lock();
                 heard.contains(named)
                     && (reach == HubReach::StaleSet || heard.iter().any(|n| n.has_prefix(&escrow)))
+                    && !heard.iter().any(pending)
             },
         )
         .await;
