@@ -573,7 +573,7 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
 /// back after being off, catches up at once rather than a period later. One
 /// namespace is checked between them once its route has a face it hadn't: whom
 /// that reaches may hold what nobody before did, as a relay the versions of a
-/// recovery. Not twice within [`ROUTE_PAUSE`]. A check in flight at the cancel completes (each fetch is bounded by its
+/// recovery. Not twice within `ROUTE_PAUSE`. A check in flight at the cancel completes (each fetch is bounded by its
 /// Interest lifetime) and no new one starts: an adoption is never cut short.
 pub fn spawn_periodic(
     p: Arc<Participant>,
