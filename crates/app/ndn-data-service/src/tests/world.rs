@@ -12,7 +12,7 @@ use bytes::Bytes;
 use ndn_access::wire::WRAPPED_LEN;
 use ndn_access::{From, HeldPersonKeys, PersonOpen, Reader};
 use ndn_app::{Connection, EngineAppExt, Node, ServeGuard};
-use ndn_cert::AnchorLink;
+use ndn_cert::{AnchorLink, namespace_schema};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
 use ndn_join::{Adoption, Anchor};
 use ndn_object::{Draft, KIND_DATA_MIN, ObjectRoot, Oid, Value, VersionName};
@@ -25,7 +25,7 @@ use ndn_security::keeper::KeyStore;
 use ndn_security::self_certifying::{Genesis, self_certifying_name};
 use ndn_security::{
     Certificate, ContentKey, Ed25519Signer, EncKeys, FilePib, KeyRole, Keyring, RecipientKey,
-    RevocationCut, SchemaRule, SignedTrustContext, TrustSchema, encode_cert_data, wrap_x25519,
+    RevocationCut, SchemaBlob, SignedTrustContext, encode_cert_data, wrap_x25519,
 };
 use ndn_signer::{BoxFuture, LocalSigner, PacketSigner, StreamLedger};
 use ndn_strategy::{ErasedStrategy, MulticastStrategy};
@@ -175,13 +175,14 @@ impl Person {
 
     /// The next version of the trust context.
     pub(crate) fn publish(&mut self) {
-        let mut schema = TrustSchema::new();
+        // What a device may sign is what every real person's schema says. Here the root certifies
+        // the devices itself, without a CA between them.
         let vars: String = (0..self.ns.len()).map(|i| format!("/<p{i}>")).collect();
-        for by in ["KEY/<k>", "admin/<d>/KEY/<k>", "member/<d>/KEY/<k>"] {
-            let rule = format!("{vars}/<**r> => {vars}/{by}");
-            schema.add_rule(SchemaRule::parse(&rule).unwrap());
-        }
+        let mut rules = namespace_schema(&self.ns).unwrap().native_rules;
+        rules.push_str(&format!("{vars}/<**r> => {vars}/KEY/<k>\n"));
         let mut ctx = SignedTrustContext::hierarchical(self.ns.clone())
+            .with_schema_blob(SchemaBlob::native_text(rules))
+            .unwrap()
             .with_version(self.contexts.len() as u64 + 1)
             .schema_authoritative();
         if let Some(main) = &self.rooted {
@@ -198,7 +199,6 @@ impl Person {
             ctx = ctx.with_revocation(key).with_revocation_cut(cut.clone());
         }
         assert!(ctx.add_anchor(self.anchor.clone()));
-        ctx.set_schema(schema);
         let signed = ctx.sign_into_data(&self.root.signer()).unwrap();
         self.contexts.push(signed.raw().clone());
     }
