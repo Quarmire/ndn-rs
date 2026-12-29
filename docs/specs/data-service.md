@@ -159,7 +159,10 @@ The service is the host of `Joins` (join.md §4):
   signed.
 - **P4** A save waits for no other person and not for the network. What sealing needs and lacks
   (`Sealed::Unproven`), also this person's key to a list that came before it, is asked for and the
-  save refused at once, `RetryLater` 67. Lists that don't name the same people: 65. A stale list: 66,
+  save refused at once, `RetryLater` 67. A reader whose trust context was never here holds up
+  nothing: the owner's list gave them its key already. If they took that key back and this device
+  hasn't heard, whoever stole it reads this value too, as with a context that is held and old; it
+  is asked for once the list is here (§7). Lists that don't name the same people: 65. A stale list: 66,
   with who took a key back. Each names who can help. **On an owner's device** the save makes a
   stale list anew itself, and one list of several for the same people, whichever device signed the
   last and however short ago (§7), by the trust contexts held; what is newer is asked for after
@@ -190,7 +193,10 @@ The service is the host of `Joins` (join.md §4):
 
 - **H7 The round,** at the start and every 600 s: what couldn't be followed is tried again; the
   own context and that of everybody a list names is refreshed (H2); every own list gives its
-  readers the packets they lack. Somebody listed whose context changes is refreshed at once.
+  readers the packets they lack. Somebody listed whose context changes is refreshed at once. The
+  context of somebody in a collection that was never here is fetched as soon as the rules or the
+  list that name them are, eight people at once, from the network, else from the devices in that
+  collection: who took a key back is known by it.
 - **H8** An own list is made anew with the same readers when a revocation made it stale; when a
   reader who had no key has one now, and the key of nobody else it names is unknown (they would
   lose theirs); and when several current lists name the same people. The device that signed the

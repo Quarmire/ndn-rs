@@ -10,7 +10,6 @@ use ndn_signer::KeyOpener;
 
 use super::assert_reason;
 use super::world::*;
-use crate::keys::context_want;
 use crate::{Opened, Placed, Sealed};
 
 /// The sealed value of `v` held on `d`.
@@ -234,6 +233,43 @@ async fn ac16_agreed_follows_a_change_of_list() {
     assert_eq!(agreed(&bob).await, of(&["bob", "dave"]));
 }
 
+/// Q16: a co-reader whose context was never here holds up no seal; once it comes and shows their
+/// key revoked, nothing is sealed under that list.
+#[tokio::test]
+async fn av1_a_reader_never_met() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let carol = w.device("carol", "d").await;
+    let (p, _) = laptop.create("photos", &[w.ns("bob")]).await;
+    let both = readers(&[w.ns("bob"), w.ns("carol")]);
+    laptop.access.create_list(&p, both).await.unwrap();
+    let opts = Opts {
+        without: vec!["carol".into()],
+        ..Opts::default()
+    };
+    let bob = w.device_with("bob", "phone", opts).await;
+    for d in [&bob, &carol] {
+        d.take(&laptop, &w.ns("alice")).await;
+    }
+    let pv = laptop.head(&p).await;
+    let x = bob.put_sealed(&pv, b"for both").await;
+    carol.take(&bob, &w.ns("bob")).await;
+    assert_eq!(
+        carol.access.open_value(&x).await.unwrap(),
+        Opened::Value(Bytes::from_static(b"for both"))
+    );
+
+    let old = w.p("carol").enc_now().key.clone();
+    w.new_enc("carol").await;
+    let ctx = w.publish("carol", |c| {
+        c.revoked.push(old);
+        c.listed = 1;
+    });
+    bob.adopt(&ctx);
+    let root = bob.objects.reserve_sealed_root().unwrap();
+    assert_reason(bob.access.seal(&pv, root, b"x").await, RetryLater, 66);
+}
+
 #[tokio::test]
 async fn av1_seal_and_open() {
     let w = World::new().await;
@@ -264,31 +300,6 @@ async fn av1_seal_and_open() {
     // A writer not in the list → AskOwner 64.
     let root = mallory.objects.reserve_sealed_root().unwrap();
     assert_reason(mallory.access.seal(&pv, root, b"m").await, AskOwner, 64);
-
-    // First contact: a co-reader whose context was never held → Unproven, then a seal.
-    let first = w
-        .device_with(
-            "bob",
-            "phone",
-            Opts {
-                without: vec!["carol".into()],
-                ..Opts::default()
-            },
-        )
-        .await;
-    first.take(&laptop, &w.ns("alice")).await;
-    let root = first.objects.reserve_sealed_root().unwrap();
-    assert_eq!(
-        first.access.seal(&pv, root, b"f").await.unwrap(),
-        Sealed::Unproven {
-            want: context_want(&w.ns("carol"))
-        }
-    );
-    first.adopt(&w.p("carol").ctx);
-    assert!(matches!(
-        first.access.seal(&pv, root, b"f").await.unwrap(),
-        Sealed::Value(Value::Sealed { .. })
-    ));
 
     // AAD bound: the same ct at another root, or by another writer → 67.
     let (acl, ct) = sealed_of(&bob, &x).await;

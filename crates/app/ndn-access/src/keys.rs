@@ -34,7 +34,7 @@ pub trait PersonKeys: Send + Sync {
     /// The key the newest held context of `person` lists, resolved (`ndn_security::resolve`).
     fn current<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, KeyAnswer>;
     /// The newest context held for `person`, used as held (no refresh): staleness (L7) is a
-    /// Name comparison against its revocations; `None` is first contact (V1 waits once).
+    /// Name comparison against its revocations; `None` for somebody never met.
     fn held(&self, person: &Name) -> Option<Arc<SignedTrustContext>>;
 }
 

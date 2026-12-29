@@ -277,10 +277,13 @@ unwraps exactly its own packet (one unwrap per call).
 
 - **V1 `seal(pv, root, plaintext)`**: `pv` is held and `Valid`; every in-force head and `pv`
   name one `P_ACL` `A` (else `RetryLater` 65; none → `AskOwner` 66); this device's packet
-  under `A` opens (else `AskOwner` 64 `seal-not-a-reader`); a context of `O` and of every
-  reader recorded with a key Name is held (else `Sealed::Unproven` wanting it, once: Q16);
-  `A` is not stale (else `RetryLater` 66). `ct = OpenedKey::seal(plaintext, AAD)` for a
-  `Draft` naming `pv`; `root` is a `reserve_sealed_root` root or the parents'.
+  under `A` opens (else `AskOwner` 64 `seal-not-a-reader`); `A` is not stale by the contexts held
+  (else `RetryLater` 66). `ct = OpenedKey::seal(plaintext, AAD)` for a `Draft` naming `pv`; `root`
+  is a `reserve_sealed_root` root or the parents'. A reader whose context was never held holds up
+  nothing (Q16, decided by the owner): the signed list gave their key its content key already.
+  *Residual:* if they took that key back and this device hasn't heard, whoever stole it reads this
+  value too, as with a context that is held and old. The host fetches the context once the list is
+  here (data-service.md §7).
 - **V2 `open_value(v)`**: `judge(v)` `Valid`; this person's packet under `ACL_REF` held
   (else `Unproven` naming `/<O>/32=key/<lid>/<A vd>/<B>` for each of its tags, also when a
   revocation arriving during the call forgot the last one); an AEAD failure is `FixRequest`

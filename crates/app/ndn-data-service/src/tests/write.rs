@@ -492,17 +492,6 @@ async fn sw6_sealing_waits_for_nobody_else() {
         assert!(e.why.contains(&w.ns(who).to_string()), "{e}");
     }
 
-    // Another device of the owner's that never heard of Carol: only who may seal is asked.
-    let phone = w.device("alice", "admin/phone", &["alice"]).await;
-    let want = heads(&alice, &p).await;
-    let from = alice.device();
-    phone.service.follow(&p, &want, &from).await.unwrap();
-    until(60, async || !heads(&phone, &p).await.is_empty()).await;
-    let begun = tokio::time::Instant::now();
-    let e = put(&phone, &p, "/b", "x").await.unwrap_err();
-    assert!(is(&e, NextStep::RetryLater, 67), "{e}");
-    assert!(begun.elapsed() < Duration::from_secs(1));
-
     // Somebody who is nobody here.
     let dora = w.device("dora", "member/phone", EVERYBODY).await;
     let want = heads(&alice, &p).await;
@@ -511,6 +500,98 @@ async fn sw6_sealing_waits_for_nobody_else() {
     until(60, async || !heads(&dora, &p).await.is_empty()).await;
     let e = put(&dora, &p, "/c", "x").await.unwrap_err();
     assert_eq!(e.reason.next(), NextStep::AskOwner, "{e}");
+}
+
+/// sw6: a reader this device never met holds up no save, and reads it once he has his key.
+#[tokio::test(start_paused = true)]
+async fn sw6_a_reader_never_met_holds_up_no_save() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop
+        .service
+        .create([1; 16], Sharing::Shared)
+        .await
+        .unwrap();
+    let carol = w.ns("carol");
+    {
+        let _online = w.publishes("carol").await;
+        laptop.service.parts().refresh(&carol).await.unwrap();
+    }
+    laptop.list(&p, std::slice::from_ref(&carol)).await.unwrap();
+    let phone = w.device("alice", "admin/phone", &["alice"]).await;
+    let (want, from) = (heads(&laptop, &p).await, laptop.device());
+    phone.service.follow(&p, &want, &from).await.unwrap();
+    until(60, async || put(&phone, &p, "/a", "x").await.is_ok()).await;
+
+    // Every link is cut, and nothing of hers was ever here.
+    let laptop = laptop.killed().await;
+    let parts = phone.service.parts();
+    parts.validator.keyring().forget(&carol);
+    for (at, _) in parts.ds.scan_under(&crate::store::record("context"), 0) {
+        parts.ds.remove(&at);
+    }
+    let begun = tokio::time::Instant::now();
+    put(&phone, &p, "/b", "for carol").await.unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert!(parts.validator.keyring().held(&carol).is_none());
+
+    let hers = w.device("carol", "member/phone", EVERYBODY).await;
+    let from = phone.device();
+    hers.service.follow(&p, &want, &from).await.unwrap();
+    let _laptop = laptop.open().await.unwrap();
+    until(60, async || {
+        let b = hers.service.read(&p, &"/b".parse().unwrap()).await;
+        b.is_ok_and(|b| b.is_some_and(|b| b.value.unwrap() == "for carol"))
+    })
+    .await;
+}
+
+/// sw6: what is known of a reader never met is asked for as soon as the list is here; if they took
+/// their key back, nothing more is sealed under that list.
+#[tokio::test(start_paused = true)]
+async fn sw6_a_reader_never_met_who_took_a_key_back() {
+    let mut w = World::new().await;
+    let (alice, bob, p) = shared(&w, Sharing::Shared).await;
+    let carol = w.ns("carol");
+    {
+        let _online = w.publishes("carol").await;
+        alice.service.parts().refresh(&carol).await.unwrap();
+    }
+    // The laptop's agent goes on saying that nothing changed.
+    let person = w.people.get_mut("carol").unwrap();
+    person.revoked.push(person.enc_key());
+    person.change_key(2).await;
+    person.publish();
+    let _online = w.publishes("carol").await;
+    alice.list(&p, &[w.ns("bob"), carol.clone()]).await.unwrap();
+    let before = alice.lists(&p).await;
+
+    let phone = w.device("alice", "admin/phone", &["alice", "bob"]).await;
+    let tablet = w.device("bob", "member/tablet", &["alice", "bob"]).await;
+    let (want, from) = (heads(&alice, &p).await, alice.device());
+    let begun = tokio::time::Instant::now();
+    for d in [&phone, &tablet] {
+        d.service.follow(&p, &want, &from).await.unwrap();
+        until(30, async || d.lists(&p).await == before).await;
+        until(30, async || {
+            let stale = d.service.parts().access.stale(&p).await;
+            stale.is_ok_and(|stale| stale)
+        })
+        .await;
+    }
+    assert!(begun.elapsed() < Duration::from_secs(60), "at a round");
+    let e = put(&tablet, &p, "/b", "x").await.unwrap_err();
+    assert!(
+        is(&e, NextStep::RetryLater, 66) && e.why.contains(&carol.to_string()),
+        "{e}"
+    );
+    // The phone has to know first that the rules it was given are its person's newest.
+    let begun = tokio::time::Instant::now();
+    let done = async || put(&phone, &p, "/a", "sealed anew").await.is_ok();
+    until(30, done).await;
+    assert!(begun.elapsed() < Duration::from_secs(30));
+    assert_ne!(phone.lists(&p).await, before);
+    drop(bob);
 }
 
 /// P4: who was let go opens nothing that is signed after that was done: not what was being sealed

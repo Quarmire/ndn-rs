@@ -341,6 +341,8 @@ pub(crate) struct TestAgent {
     /// Before the links look at a command.
     pub(crate) links: Gate,
     pub(crate) entries: Mutex<Vec<Entry>>,
+    /// The ways to inviters it opened and ended, in order: whether one was opened.
+    pub(crate) ways: Mutex<Vec<bool>>,
     /// It has the person's keys and can't use them now.
     pub(crate) locked: AtomicBool,
     pib: Arc<FilePib>,
@@ -573,9 +575,11 @@ impl Agent for TestAgent {
         _: Option<SocketAddr>,
         _: Duration,
     ) -> BoxFuture<'a, Result<(), Refused>> {
+        self.ways.lock().push(true);
         Box::pin(async { Ok(()) })
     }
     fn release<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
+        self.ways.lock().push(false);
         Box::pin(async { Ok(()) })
     }
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<u64, Refused>> {
@@ -781,6 +785,7 @@ impl World {
             table,
             no_links: AtomicU64::new(0),
             entries: Mutex::default(),
+            ways: Mutex::default(),
             locked: AtomicBool::new(false),
             pib: Arc::clone(&pib),
             opens: Gate::default(),
@@ -954,7 +959,7 @@ impl Dev {
             person: person.clone(),
             from: From::Now,
         });
-        let first = me.access.readers(p).await?.agreed.is_empty();
+        let first = self.lists(p).await.is_empty();
         match first {
             true => me.access.create_list(p, of.collect()).await?,
             false => me.access.change_list(p, of.collect()).await?,

@@ -154,9 +154,7 @@ impl Parts {
             whom.extend(self.access.keyless(p).await.unwrap_or_default());
         }
         for person in &whom {
-            if let Err(e) = self.refresh(person).await {
-                tracing::debug!(%person, why = %e.why, "not refreshed");
-            }
+            self.meet(person).await;
         }
         for p in &own {
             self.wrap(p).await;
@@ -386,18 +384,19 @@ impl Parts {
     }
 
     /// Make the list of `p` anew, for which a save waits: whoever's turn it is and however often
-    /// it was made, by the trust contexts held. What is newer is asked for after it.
+    /// it was made, by the trust contexts held. What is newer is asked for after it, also when no
+    /// list could be made: rules that came since the last time aren't built on before.
     pub(crate) async fn mend_list(self: Arc<Self>, p: &PolicyId) -> Result<(), Refused> {
         let mut whom = self.wanting(p).await?.by;
         let lists = self.lists(p).await?;
         if !lists.apart.is_empty() {
             return Err(refusal::lists_disagree(&p.owner, true));
         }
-        self.make_list(p, lists.everywhere, false).await?;
+        let made = self.make_list(p, lists.everywhere, false).await;
         whom.insert(self.me.person.clone());
         let me = Arc::clone(&self);
         self.run(async move { me.refresh_all(&whom).await });
-        Ok(())
+        made
     }
 
     async fn refresh_all(&self, whom: &BTreeSet<Name>) {

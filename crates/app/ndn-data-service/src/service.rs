@@ -149,6 +149,8 @@ pub(crate) struct Parts {
     pub(crate) revokes: revoke::Revokes,
     pub(crate) clock: fn() -> u64,
     pub(crate) persons: Arc<Persons>,
+    /// The people whose context was asked for in this run because it was never here.
+    pub(crate) met: Mutex<BTreeSet<Name>>,
     /// The encryption keys of everybody whose context is held.
     pub(crate) keys: Arc<dyn PersonKeys>,
     pub(crate) objects: Arc<Objects>,
@@ -416,6 +418,7 @@ impl Service {
             marks,
             clock,
             persons,
+            met: Mutex::default(),
             keys,
             objects,
             policy,
@@ -865,6 +868,7 @@ impl Parts {
                 }
                 over.insert(p, e);
             }
+            let persons = self.and_by_code(persons);
             self.carry(&mut carried, groups, persons).await
         };
         for p in all {
@@ -917,6 +921,7 @@ impl Parts {
         if let Some(e) = crowded.remove(p) {
             return Err(e);
         }
+        let persons = self.and_by_code(persons);
         if groups.insert(group) || persons != carried.1 {
             self.carry(&mut carried, groups, persons).await?;
         }
@@ -930,9 +935,9 @@ impl Parts {
         Ok(())
     }
 
-    /// Everybody in the followed collections and in `more`, and those that come by a code, as
-    /// many as the agent carries; and the collections whose people are too many beside the
-    /// others', another person's before one's own: of those nobody.
+    /// Everybody in the followed collections and in `more`, as many as the agent carries; and the
+    /// collections whose people are too many beside the others', another person's before one's
+    /// own: of those nobody.
     async fn gather(&self, more: &[PolicyId]) -> (BTreeSet<Name>, BTreeMap<PolicyId, Refused>) {
         let (mut persons, mut crowded) = (BTreeSet::new(), BTreeMap::new());
         let mut all = self.followed();
@@ -947,12 +952,17 @@ impl Parts {
                 persons.extend(people);
             }
         }
+        (persons, crowded)
+    }
+
+    /// `persons`, and those that come by a code, as long as the agent carries more.
+    fn and_by_code(&self, mut persons: BTreeSet<Name>) -> BTreeSet<Name> {
         for x in self.hosted.persons.lock().iter() {
             if persons.len() < self.crowd && *x != self.me.person {
                 persons.insert(x.clone());
             }
         }
-        (persons, crowded)
+        persons
     }
 
     async fn carry(
@@ -1026,21 +1036,23 @@ impl Parts {
     }
 
     /// Have the agent carry whoever is in the followed collections now, or is about to be. A
-    /// collection whose people are too many beside the others' waits, one's own last.
-    pub(crate) async fn carry_people(&self) {
+    /// collection whose people are too many beside the others' waits, one's own last. Who is in
+    /// the others.
+    pub(crate) async fn carry_people(&self) -> BTreeSet<Name> {
         let mut carried = self.carried.lock().await;
-        let (persons, crowded) = self.gather(&[]).await;
+        let (members, crowded) = self.gather(&[]).await;
         for (p, e) in crowded {
             tracing::warn!(collection = %p.prefix(), why = %e.why, "its people are not carried");
             self.followed.lock().insert(p, Some(e));
         }
-        if persons == carried.1 {
-            return;
+        let persons = self.and_by_code(members.clone());
+        if persons != carried.1 {
+            let groups = carried.0.clone();
+            if let Err(e) = self.carry(&mut carried, groups, persons).await {
+                tracing::warn!(why = %e.why, "the agent does not carry everybody in the collections");
+            }
         }
-        let groups = carried.0.clone();
-        if let Err(e) = self.carry(&mut carried, groups, persons).await {
-            tracing::warn!(why = %e.why, "the agent does not carry everybody in the collections");
-        }
+        members
     }
 
     /// After each change: the alerts, the lists to answer for, and the people to carry.
@@ -1051,7 +1063,8 @@ impl Parts {
                 ticks.borrow_and_update();
                 me.tell_alerts();
                 me.serve_lists().await;
-                me.carry_people().await;
+                let members = me.carry_people().await;
+                me.meet_new(members);
             }
             let Some(asked) = me.upgrade() else { return };
             tokio::select! {

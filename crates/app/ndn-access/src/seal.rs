@@ -9,7 +9,6 @@ use ndn_policy::{PolicyId, Verdict};
 use ndn_refusal::Refused;
 use ndn_signer::OpenedKey;
 
-use crate::keys::context_want;
 use crate::wire::ListName;
 use crate::{Access, Got, refusal};
 
@@ -25,7 +24,8 @@ enum Key {
 pub enum Sealed {
     /// `Value::Sealed { acl: A, ct }` for a `Draft` naming the policy version.
     Value(Value),
-    /// First contact: fetch these contexts once, then seal again (Q16).
+    /// Fetch these (what proves the policy version, the list version, this person's key packet),
+    /// then seal again.
     Unproven { want: Vec<Name> },
 }
 
@@ -105,7 +105,8 @@ pub(crate) fn value_aad(writer: &Name, root: &ObjectRoot, acl: &Name) -> Vec<u8>
 
 impl Access {
     /// V1: seal `plaintext` for a version of this device's person under policy version `pv`
-    /// at `root` (a `reserve_sealed_root` root, or the parents' root of a continuation).
+    /// at `root` (a `reserve_sealed_root` root, or the parents' root of a continuation). A reader
+    /// whose trust context was never held holds up nothing: the owner's list gave them its key.
     pub async fn seal(
         &self,
         pv: &VersionName,
@@ -156,22 +157,6 @@ impl Access {
             }
             Err(e) => return Err(e),
         };
-        // First contact: O and every reader recorded with a key Name must be held (once).
-        let mut want = Vec::new();
-        let listed = std::iter::once(&list.owner).chain(
-            rl.readers
-                .iter()
-                .filter(|e| !e.key.is_empty())
-                .map(|e| &e.person),
-        );
-        for person in listed {
-            if person != self.person() && self.keys.held(person).is_none() {
-                want.extend(context_want(person));
-            }
-        }
-        if !want.is_empty() {
-            return Ok(Sealed::Unproven { want });
-        }
         // L7: never seal under a stale list.
         let signer_revoked = matches!(
             self.policy.judge(&VersionName::parse(a.clone())?).await,

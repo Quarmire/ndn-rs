@@ -402,7 +402,7 @@ impl Persons {
     }
 
     /// Ask whoever may have `person`'s context, one after the other, then the network.
-    async fn round(&self, person: &Name, sources: Vec<Name>) {
+    pub(crate) async fn round(&self, person: &Name, sources: Vec<Name>) {
         for holder in sources.into_iter().map(Some).chain([None]) {
             let mut from = From {
                 net: &self.net,
