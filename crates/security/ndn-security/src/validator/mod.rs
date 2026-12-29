@@ -616,6 +616,17 @@ impl Validator {
         marks.record_authority(key, key_digest, safe.data())
     }
 
+    /// Record `safe`, a data version whose signature a policy layer just checked, as first
+    /// verified now, among the data records the suspect gate makes: what its key signed before a
+    /// loss is told by them from what it signed after. Nothing for a key that is marked or under
+    /// no watched prefix, nor past the caps ([`record_full`](crate::SuspectMarks::record_full)).
+    pub fn record_data(&self, safe: &crate::SafeData) {
+        if let (Some(key), Some(digest)) = (safe.signer(), safe.signer_key_digest()) {
+            // A marked key's is refused here; whoever judges it asks the marks itself.
+            let _ = self.gate_data(safe.data(), &[(key.clone(), Some(digest))], true);
+        }
+    }
+
     /// The suspect gate on a `Valid` Data result: `keys` are the signer
     /// (the key of the certificate or anchor that verified it) then the keys
     /// above it, each with its public-key digest; `record`: the walk reached

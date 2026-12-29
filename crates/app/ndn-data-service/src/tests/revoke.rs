@@ -1,0 +1,459 @@
+//! A device of the person's is removed: what stood stands afterwards.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_join::Offer;
+use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN};
+use ndn_packet::Name;
+use ndn_policy::PolicyId;
+use ndn_refusal::{NextStep, Refused};
+use ndn_security::RevocationCut;
+use ndn_sync::test_kit::Life;
+use tokio::sync::oneshot;
+
+use super::world::{Dev, World, clock, hours_pass, until};
+use super::{heads, is};
+use crate::{Event, KeptOfKey, LostKey, Ready, Sharing, What};
+
+const EVERYBODY: &[&str] = &["alice", "bob"];
+
+/// alice's laptop, phone and tablet and bob's phone in one collection, in which both write.
+struct Four {
+    w: World,
+    laptop: Dev,
+    phone: Dev,
+    tablet: Dev,
+    bob: Dev,
+    p: PolicyId,
+    _online: Vec<Box<dyn std::any::Any>>,
+}
+
+async fn four(sharing: Sharing) -> Four {
+    let mut w = World::new().await;
+    let alice = w.people.get_mut("alice").unwrap();
+    alice.rooted = true;
+    alice.publish();
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+    let tablet = w.device("alice", "admin/tablet", EVERYBODY).await;
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let online: Vec<Box<dyn std::any::Any>> = vec![Box::new(w.publishes("bob").await)];
+    laptop.service.parts().refresh(&w.ns("bob")).await.unwrap();
+    let p = laptop.service.create([1; 16], sharing).await.unwrap();
+    let code = laptop.service.invite(&p, Offer::default()).await.unwrap();
+    bob.service.join(&code.text).await.unwrap();
+    let want = heads(&laptop, &p).await;
+    for d in [&phone, &tablet] {
+        let by = laptop.device();
+        d.service.follow(&p, &want, &by).await.unwrap();
+        until(120, async || heads(d, &p).await == want).await;
+        // What the others changed is built on from here.
+        d.service.parts().refresh(&w.ns("alice")).await.unwrap();
+    }
+    Four {
+        w,
+        laptop,
+        phone,
+        tablet,
+        bob,
+        p,
+        _online: online,
+    }
+}
+
+async fn put(d: &Dev, p: &PolicyId, path: &str, value: &str) -> Result<(), Refused> {
+    let (path, value) = (
+        path.parse().unwrap(),
+        Bytes::copy_from_slice(value.as_bytes()),
+    );
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id).unwrap();
+    d.service
+        .put(p, &path, &value, &id, false)
+        .await
+        .map(|_| ())
+}
+
+/// What stands at `path`: the value, whose it is, and how many versions stand.
+async fn at(d: &Dev, p: &PolicyId, path: &str) -> Option<(String, Name, usize)> {
+    let path: Name = path.parse().unwrap();
+    let kept = d.service.read(p, &path).await.ok()??;
+    let value = String::from_utf8(kept.value?.to_vec()).unwrap();
+    Some((value, kept.by, kept.heads.len()))
+}
+
+impl Four {
+    fn all(&self) -> [&Dev; 4] {
+        [&self.laptop, &self.phone, &self.tablet, &self.bob]
+    }
+
+    /// `d` writes, and everybody of `see` has it.
+    async fn writes(&self, d: &Dev, path: &str, value: &str, see: &[&Dev]) {
+        until(300, async || put(d, &self.p, path, value).await.is_ok()).await;
+        for x in see {
+            let there = || async { at(x, &self.p, path).await.map(|v| v.0) };
+            let want = (!value.is_empty()).then(|| value.to_owned());
+            until(600, async || there().await == want).await;
+        }
+    }
+
+    /// The next version of alice's trust context revokes `of`, lost at `lost_at`.
+    fn revokes(&mut self, of: &[&LostKey], kept: &[KeptOfKey]) {
+        let person = self.w.people.get_mut("alice").unwrap();
+        for l in of {
+            let mut cut = RevocationCut::new(l.key.clone());
+            cut.set_lost_at(l.lost_at);
+            if let Some(kept) = kept.iter().find(|k| k.key == l.key) {
+                cut.set_key_digest(kept.digest);
+                for full in &kept.exact {
+                    cut.readmit(full.clone()).unwrap();
+                }
+            }
+            person.cuts.push(cut);
+        }
+        person.publish();
+    }
+
+    /// The agents of `whom` hold everybody's contexts as they are now.
+    fn told(&self, whom: &[&Dev]) {
+        for d in whom {
+            let now = self.w.contexts(EVERYBODY);
+            d.kept.agent().contexts.send_replace(now);
+        }
+    }
+}
+
+fn lost(d: &Dev, lost_at: u64) -> LostKey {
+    LostKey {
+        key: d.service.parts().me.key.clone(),
+        digest: None,
+        lost_at,
+    }
+}
+
+fn holds(d: &Dev, w: &World, version: usize) -> bool {
+    let held = d.service.parts().validator.keyring().held(&w.ns("alice"));
+    held.is_some_and(|c| c.version() == version as u64)
+}
+
+fn alerts(d: &Dev) -> Vec<What> {
+    let (told, _) = d.service.parts().alerts.listen();
+    told.into_iter().map(|a| a.what).collect()
+}
+
+/// sr6: a revocation made without this service's help. What the removed phone wrote stands on
+/// every device, as alice's; what bob wrote over it stays bob's and older values don't come
+/// back; what it removed stays removed; and each thing was written anew once.
+#[tokio::test(start_paused = true)]
+async fn sr6_what_a_removed_device_wrote_stands() {
+    for sharing in [Sharing::Public, Sharing::Shared] {
+        let mut f = four(sharing).await;
+        let (alice, bob) = (f.w.ns("alice"), f.w.ns("bob"));
+        let others = |f: &Four| vec![f.laptop.device(), f.tablet.device()];
+        let p = f.p.clone();
+        {
+            let all = f.all();
+            f.writes(&f.bob, "/turns", "bob 1", &all).await;
+            f.writes(&f.phone, "/turns", "phone 2", &all).await;
+            f.writes(&f.bob, "/turns", "bob 3", &all).await;
+            f.writes(&f.phone, "/last", &"long".repeat(1_000), &all)
+                .await;
+            f.writes(&f.bob, "/gone", "x", &all).await;
+            f.writes(&f.phone, "/gone", "", &all).await;
+            f.writes(&f.laptop, "/other", "untouched", &all).await;
+        }
+        hours_pass(1);
+        let gone = lost(&f.phone, clock());
+        f.revokes(&[&gone], &[]);
+        let version = f.w.people["alice"].contexts.len();
+        f.told(&[&f.laptop, &f.tablet]);
+        for d in [&f.laptop, &f.tablet] {
+            until(900, async || holds(d, &f.w, version)).await;
+        }
+        f.told(&[&f.bob]);
+        until(60, async || holds(&f.bob, &f.w, version)).await;
+        let stands = |path: &str| match path {
+            "/turns" => Some(("bob 3".to_owned(), bob.clone(), 1)),
+            "/last" => Some(("long".repeat(1_000), alice.clone(), 1)),
+            "/other" => Some(("untouched".to_owned(), alice.clone(), 1)),
+            _ => None,
+        };
+        for d in [&f.laptop, &f.tablet, &f.bob] {
+            for path in ["/turns", "/last", "/other", "/gone"] {
+                until(900, async || at(d, &p, path).await == stands(path)).await;
+            }
+        }
+        // Once each: the second device found nothing left to do.
+        let me = f.bob.service.parts();
+        let (mut anew, mut again) = (0, 0);
+        for (v, s) in me.policy.versions(&p, None) {
+            if !others(&f).contains(&s.device) || v.keyword() != b"obj" {
+                continue;
+            }
+            let wire = me.objects.store().fetch(v.name()).unwrap().unwrap();
+            let kind = ndn_object::envelope(&wire).unwrap().kind;
+            anew += usize::from(kind == KIND_DATA_MIN);
+            again += usize::from(kind == KIND_SAID_AGAIN);
+        }
+        // `/other`, `/last` and `/gone`; `/turns`.
+        assert_eq!((anew, again), (3, 1), "{sharing:?}");
+        assert!(alerts(&f.laptop).is_empty());
+    }
+}
+
+/// sr10: a thief writes on after the phone was lost, and the tablet hears of the loss last. What
+/// was written after it stands nowhere, though the tablet had taken it for good.
+#[tokio::test(start_paused = true)]
+async fn sr10_what_a_thief_wrote_stands_nowhere() {
+    let mut f = four(Sharing::Public).await;
+    let p = f.p.clone();
+    {
+        let all = f.all();
+        f.writes(&f.phone, "/a", "honest", &all).await;
+        f.writes(&f.bob, "/b", "bob's", &all).await;
+    }
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    hours_pass(1);
+    {
+        let all = f.all();
+        f.writes(&f.phone, "/a", "a thief's", &all).await;
+        f.writes(&f.phone, "/b", "", &all).await;
+        f.writes(&f.phone, "/c", "a thief's", &all).await;
+    }
+    f.revokes(&[&gone], &[]);
+    let version = f.w.people["alice"].contexts.len();
+    // The tablet is killed on the way, and comes back an hour later.
+    let life = Arc::clone(&f.tablet.life);
+    f.told(&[&f.tablet]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    life.die_after(0);
+    let kept = f.tablet.kept.clone();
+    let _ = f.tablet.service.close().await;
+    hours_pass(1);
+    f.tablet = kept.open().await.unwrap();
+    f.told(&[&f.laptop, &f.bob]);
+    for d in [&f.laptop, &f.tablet, &f.bob] {
+        until(1_800, async || holds(d, &f.w, version)).await;
+    }
+    let (alice, bob) = (f.w.ns("alice"), f.w.ns("bob"));
+    for d in [&f.laptop, &f.tablet, &f.bob] {
+        let honest = Some(("honest".to_owned(), alice.clone(), 1));
+        until(900, async || at(d, &p, "/a").await == honest).await;
+        let bobs = Some(("bob's".to_owned(), bob.clone(), 1));
+        until(900, async || at(d, &p, "/b").await == bobs).await;
+        assert_eq!(at(d, &p, "/c").await, None);
+    }
+}
+
+/// sr7, sr3: the version doesn't say since when: nothing is written anew, and the person hears
+/// of it. The service is killed at each of its writes while it mends, and in the end all stands.
+#[tokio::test(start_paused = true)]
+async fn sr7_killed_while_it_mends_it_mends_the_rest() {
+    let mut f = four(Sharing::Public).await;
+    let p = f.p.clone();
+    {
+        let all = f.all();
+        for i in 0..3 {
+            f.writes(&f.phone, &format!("/{i}"), "phone's", &all).await;
+        }
+    }
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    f.revokes(&[&gone], &[]);
+    let version = f.w.people["alice"].contexts.len();
+    let kept = f.laptop.kept.clone();
+    f.laptop.service.close().await.unwrap();
+    let now = f.w.contexts(EVERYBODY);
+    kept.agent().contexts.send_replace(now);
+    let mut done = false;
+    for n in 0..60 {
+        let mut kept = kept.with_disk(kept.backup());
+        kept.after_kill = true;
+        let life = Arc::<Life>::default();
+        // It mends as soon as it is open.
+        life.die_after(1_000_000);
+        let dev = kept.open_as(&life).await.unwrap();
+        life.die_after(n);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        done = !life.is_dead();
+        dev.killed().await;
+        let dev = kept.open().await.unwrap();
+        until(900, async || holds(&dev, &f.w, version)).await;
+        for i in 0..3 {
+            let there = at(&dev, &p, &format!("/{i}")).await;
+            let want = Some(("phone's".to_owned(), f.w.ns("alice"), 1));
+            assert_eq!(there, want, "after {n}");
+        }
+        dev.killed().await;
+        if done {
+            break;
+        }
+    }
+    assert!(done);
+
+    // Without a time.
+    let person = f.w.people.get_mut("alice").unwrap();
+    person.cuts.clear();
+    person.contexts.pop();
+    person.cuts.push(RevocationCut::new(gone.key.clone()));
+    person.publish();
+    let mut kept = kept.with_disk(kept.backup());
+    kept.after_kill = true;
+    let now = f.w.contexts(EVERYBODY);
+    kept.agent().contexts.send_replace(now);
+    let dev = kept.open().await.unwrap();
+    until(60, async || holds(&dev, &f.w, version)).await;
+    assert_eq!(at(&dev, &p, "/0").await, None);
+    assert_eq!(alerts(&dev), [What::Lost { key: gone.key }]);
+}
+
+async fn asks(d: &Dev, lost: Vec<LostKey>, new_enc: Option<Bytes>) -> Result<Ready, Refused> {
+    let (answer, answered) = oneshot::channel();
+    let ask = Event::Revoking {
+        lost,
+        new_enc,
+        answer,
+    };
+    says(d, ask).await;
+    answered.await.unwrap()
+}
+
+async fn says(d: &Dev, event: Event) {
+    let tx = d.kept.agent().events.lock().clone().unwrap();
+    tx.send(event).await.unwrap();
+}
+
+/// sr1: the owner's device makes the collections ready, then the revocation is signed with what
+/// it lists: every value stands at once everywhere, and the lists are made for the new key.
+#[tokio::test(start_paused = true)]
+async fn sr1_a_removal_is_made_ready_first() {
+    removal(false).await;
+}
+
+/// sr2: the same after it was given up once, and once the service was killed before it heard
+/// that: each time everything is as it was, and notices go out.
+#[tokio::test(start_paused = true)]
+async fn sr2_a_removal_given_up_leaves_nothing() {
+    removal(true).await;
+}
+
+async fn removal(given_up: bool) {
+    let mut f = four(Sharing::Shared).await;
+    let p = f.p.clone();
+    {
+        let all = f.all();
+        f.writes(&f.bob, "/turns", "bob 1", &all).await;
+        f.writes(&f.phone, "/turns", "phone 2", &all).await;
+        f.writes(&f.bob, "/turns", "bob 3", &all).await;
+        f.writes(&f.phone, "/last", "phone's", &all).await;
+    }
+    // The phone made the list there is.
+    f.phone.list(&p, &[f.w.ns("bob")]).await.unwrap();
+    let theirs = f.phone.lists(&p).await;
+    for d in [&f.laptop, &f.tablet, &f.bob] {
+        until(600, async || d.lists(&p).await == theirs).await;
+    }
+    f.writes(&f.bob, "/after", "under the phone's list", &f.all())
+        .await;
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    let old = {
+        let person = f.w.people.get_mut("alice").unwrap();
+        let old = person.enc_key();
+        person.change_key(2).await;
+        old
+    };
+    let cert = f.w.people["alice"].enc_cert();
+    for d in [&f.laptop, &f.tablet] {
+        d.kept.agent().gets_key(&f.w.people["alice"]);
+    }
+
+    if given_up {
+        gives_up(&mut f, &gone, &cert, &theirs).await;
+    }
+    let ready = asks(&f.laptop, vec![gone.clone()], Some(cert)).await;
+    let ready = ready.unwrap();
+    f.w.people.get_mut("alice").unwrap().revoked.push(old);
+    f.revokes(&[&gone], &ready.kept);
+    let version = f.w.people["alice"].contexts.len();
+    f._online.push(Box::new(f.w.publishes("alice").await));
+    says(&f.laptop, Event::Revoked(true)).await;
+    f.told(&[&f.laptop]);
+    until(5, async || holds(&f.laptop, &f.w, version)).await;
+    f.told(&[&f.tablet, &f.bob]);
+    let (alice, bob) = (f.w.ns("alice"), f.w.ns("bob"));
+    for d in [&f.laptop, &f.tablet, &f.bob] {
+        until(900, async || holds(d, &f.w, version)).await;
+        for (path, value, by) in [
+            ("/turns", "bob 3", &bob),
+            ("/last", "phone's", &alice),
+            ("/after", "under the phone's list", &bob),
+        ] {
+            let want = Some((value.to_owned(), by.clone(), 1));
+            until(900, async || at(d, &p, path).await == want).await;
+        }
+    }
+    until(300, async || {
+        put(&f.bob, &p, "/new", "goes on").await.is_ok()
+    })
+    .await;
+    until(600, async || at(&f.laptop, &p, "/new").await.is_some()).await;
+    until(600, async || at(&f.tablet, &p, "/new").await.is_some()).await;
+    let me = f.laptop.service.parts();
+    assert!(me.ds.get(&crate::store::record("revoking")).is_none());
+}
+
+async fn gives_up(f: &mut Four, gone: &LostKey, cert: &Bytes, theirs: &BTreeSet<Name>) {
+    let p = f.p.clone();
+    let ready = asks(&f.laptop, vec![gone.clone()], Some(cert.clone())).await;
+    assert!(!ready.unwrap().kept[0].exact.is_empty());
+    let for_the_new_key = f.laptop.lists(&p).await;
+    assert_ne!(for_the_new_key, *theirs);
+    says(&f.laptop, Event::Revoked(false)).await;
+    until(60, async || f.laptop.lists(&p).await != for_the_new_key).await;
+    let marks = f.laptop.service.parts();
+    until(60, async || {
+        let marks = marks.validator.suspect_marks().unwrap();
+        marks.suspects().is_empty()
+    })
+    .await;
+    put(&f.laptop, &p, "/more", "x").await.unwrap();
+
+    // Asked again, then the service is killed before it hears that it was given up.
+    let ready = asks(&f.laptop, vec![gone.clone()], Some(cert.clone())).await;
+    ready.unwrap();
+    let kept = f.laptop.kept.clone();
+    f.laptop.life.die_after(0);
+    let _ = f.laptop.service.close().await;
+    f.laptop = kept.open().await.unwrap();
+    until(60, async || {
+        let marks = f.laptop.service.parts().validator.suspect_marks().unwrap();
+        marks.suspects().is_empty()
+    })
+    .await;
+    // Notices go out.
+    f.writes(&f.laptop, "/told", "still", &[&f.tablet]).await;
+}
+
+/// V6, V9: more keys than one run takes; and a key that wrote is not ended.
+#[tokio::test(start_paused = true)]
+async fn sr5_too_many_at_once_and_a_key_that_wrote() {
+    let f = four(Sharing::Public).await;
+    put(&f.phone, &f.p, "/a", "x").await.unwrap();
+    until(600, async || at(&f.laptop, &f.p, "/a").await.is_some()).await;
+    let e = asks(&f.laptop, vec![lost(&f.phone, clock()); 17], None).await;
+    assert!(is(&e.unwrap_err(), NextStep::FixRequest, 203));
+    says(&f.laptop, Event::Revoked(false)).await;
+    let wrote = async |d: &Dev| {
+        let (answer, answered) = oneshot::channel();
+        let key = d.service.parts().me.key.clone();
+        says(&f.laptop, Event::Wrote { key, answer }).await;
+        answered.await.unwrap()
+    };
+    assert!(wrote(&f.phone).await);
+    assert!(!wrote(&f.tablet).await);
+}

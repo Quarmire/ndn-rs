@@ -124,12 +124,14 @@ pub trait Trust: Send + Sync {
 
 /// [`Trust`] over [`Validator::authenticate_durable`], with no fetcher: a missing
 /// certificate is `Unproven`. It records `pol`, `acl`, `key` and `cap` versions as stage
-/// 1c authority records (`Validator::record_verified`) when they pass.
+/// 1c authority records (`Validator::record_verified`) when they pass, and data versions
+/// among the data records if asked to ([`recording_data`](Self::recording_data)).
 pub struct ValidatorTrust {
     validator: Arc<Validator>,
     /// This device's own key Name (the key its `Objects` signs with).
     own: Name,
     clock: fn() -> u64,
+    records_data: bool,
     /// The key Name behind each digest step 2 passed: a marked key's certificate is never
     /// vouched for, so the cache does not find it by digest.
     keys: Mutex<HashMap<[u8; 32], Name>>,
@@ -142,8 +144,17 @@ impl ValidatorTrust {
             validator,
             own,
             clock,
+            records_data: false,
             keys: Mutex::default(),
         }
+    }
+
+    /// Record the data versions of watched persons too when they pass
+    /// (`Validator::record_data`): what a lost key signed before the loss is told from what it
+    /// signed afterwards, and [`Policy::torn`](crate::Policy::torn) finds it.
+    pub fn recording_data(mut self) -> Self {
+        self.records_data = true;
+        self
     }
 
     /// The signer of a Data that is not a version: the durable path only.
@@ -510,6 +521,8 @@ impl ValidatorTrust {
                 if let Err(e) = self.validator.record_verified(&safe) {
                     tracing::warn!(name = %name, why = %e.why, "authority record not written");
                 }
+            } else if self.records_data {
+                self.validator.record_data(&safe);
             }
             self.keys
                 .lock()

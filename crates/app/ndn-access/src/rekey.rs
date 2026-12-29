@@ -352,8 +352,9 @@ impl Access {
         Ok(out.into_iter().collect())
     }
 
-    /// Whether `acl`'s `A_READERS` records `new_own` as `O`'s key.
-    async fn wraps_own_to(&self, acl: &Name, new_own: &PersonEncKey) -> bool {
+    /// Whether `acl`'s `A_READERS` records `new_own` as `O`'s key: a list of a run that made it
+    /// ready for a revocation.
+    pub async fn wraps_own_to(&self, acl: &Name, new_own: &PersonEncKey) -> bool {
         let Ok(a) = ListName::parse(acl) else {
             return false;
         };

@@ -119,8 +119,29 @@ pub(crate) struct Syncs {
     durable: tokio::sync::Mutex<u64>,
 }
 
+/// A version to be signed.
+pub(crate) struct Writes<'a> {
+    pub(crate) kind: u64,
+    pub(crate) parents: Vec<VersionName>,
+    pub(crate) sealed: bool,
+    pub(crate) path: &'a Name,
+    pub(crate) value: &'a Bytes,
+}
+
+/// The parents of what goes on from `o`: its heads, the highest first.
+fn parents_of(o: Option<&Object>) -> Vec<VersionName> {
+    let heads = o.into_iter().flat_map(|o| o.stands.heads.iter());
+    heads.take(PARENTS_MAX).cloned().collect()
+}
+
+/// Whether `path` has a part under which only keys lie: the agent signs no such name.
+pub(crate) fn names_keys(path: &Name) -> bool {
+    let word = NameComponent::generic(Bytes::from_static(b"KEY"));
+    path.components().contains(&word)
+}
+
 /// Why something isn't written.
-enum Not {
+pub(crate) enum Not {
     /// For good, or until the caller asks again.
     Refused(Refused),
     /// What it needs may come: this is why, if it doesn't.
@@ -160,14 +181,13 @@ impl Parts {
         id: &[u8; 16],
         again: bool,
     ) -> Result<Option<VersionName>, Refused> {
-        let key_word = NameComponent::generic(Bytes::from_static(b"KEY"));
         let octets = path_len(path);
         if !(1..=PATH_MAX).contains(&octets) {
             return Err(refusal::bad_path(octets));
         }
-        // A plain value's path is in its name, and under `KEY` lie certificates: the agent signs
-        // no such name. It is the same for a sealed one, whatever the collection becomes later.
-        if path.components().contains(&key_word) {
+        // A plain value's path is in its name. It is the same for a sealed one, whatever the
+        // collection becomes later.
+        if names_keys(path) {
             return Err(refusal::key_in_path());
         }
         if value.len() as u64 > VALUE_MAX {
@@ -283,12 +303,18 @@ impl Parts {
         let mut drafts = Vec::new();
         let claim = self.claim(p).await?;
         let main = match main {
-            Some(o) if self.is_sealed(o)? == sealed => Some(o),
+            Some(o) if self.is_sealed(o.stands.version.name())? == sealed => Some(o),
             _ => None,
         };
         if main.is_some() || !removes {
-            let draft = self.draft(p, path, &head, &claim, main, sealed, value);
-            drafts.push(draft.await?);
+            let what = Writes {
+                kind: KIND_DATA_MIN,
+                parents: parents_of(main),
+                sealed,
+                path,
+                value,
+            };
+            drafts.push(self.draft(p, &head, &claim, what).await?);
         }
         // Each other object there is removed, or it would stand beside this one.
         let others = (there.iter())
@@ -296,9 +322,14 @@ impl Parts {
             .take(BATCH - 1);
         let nothing = Bytes::new();
         for o in others {
-            let kind = self.is_sealed(o)?;
-            let draft = self.draft(p, path, &head, &claim, Some(o), kind, &nothing);
-            drafts.push(draft.await?);
+            let what = Writes {
+                kind: KIND_DATA_MIN,
+                parents: parents_of(Some(o)),
+                sealed: self.is_sealed(o.stands.version.name())?,
+                path,
+                value: &nothing,
+            };
+            drafts.push(self.draft(p, &head, &claim, what).await?);
         }
 
         // It took a while: by now the owner may have let somebody go, whose list this must not
@@ -316,6 +347,16 @@ impl Parts {
             at_ms: (self.clock)(),
         };
         self.intents.keep(&self.ds, id, &intent);
+        let made = self.sign_all(p, drafts).await?;
+        Ok(made.into_iter().next())
+    }
+
+    /// Sign and store `drafts`, versions of `p`. They count here at once.
+    pub(crate) async fn sign_all(
+        &self,
+        p: &PolicyId,
+        drafts: Vec<Draft>,
+    ) -> Result<Vec<VersionName>, Refused> {
         let made = self.objects.put_many(drafts).await?;
         for v in &made {
             // The next write finds it, though nobody was told yet.
@@ -327,10 +368,10 @@ impl Parts {
             }
             self.places.changed(p, v.pid());
         }
-        Ok(made.into_iter().next())
+        Ok(made)
     }
 
-    async fn heads(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
+    pub(crate) async fn heads(&self, p: &PolicyId) -> Result<Vec<VersionName>, Refused> {
         let mut heads = self.policy.policy_heads(p).await?;
         heads.sort();
         Ok(heads)
@@ -338,7 +379,10 @@ impl Parts {
 
     /// The policy version to write under, and all that are in force, if this person may write in
     /// `p`: `AskOwner` 128 if not, `RetryLater` 128 while that isn't known.
-    async fn may_write(&self, p: &PolicyId) -> Result<(VersionName, Vec<VersionName>), Refused> {
+    pub(crate) async fn may_write(
+        &self,
+        p: &PolicyId,
+    ) -> Result<(VersionName, Vec<VersionName>), Refused> {
         // Of the rules alone: somebody let go can't open the list any more, and is to hear why.
         let writers = self.policy.members(p).await?.writers;
         if writers.is_empty() {
@@ -361,32 +405,28 @@ impl Parts {
         Err(refusal::on_hold())
     }
 
-    /// Whether the object is sealed, as its winning head says.
-    fn is_sealed(&self, o: &Object) -> Result<bool, Refused> {
-        let head = self.objects.store().fetch(o.stands.version.name())?;
-        let head = head.ok_or_else(|| {
-            refusal::store_failed(o.stands.version.name(), "it stands and isn't there")
-        })?;
+    /// Whether the version `v`, which stands, is sealed.
+    pub(crate) fn is_sealed(&self, v: &Name) -> Result<bool, Refused> {
+        let head = self.objects.store().fetch(v)?;
+        let head = head.ok_or_else(|| refusal::store_failed(v, "it stands and isn't there"))?;
         Ok(envelope(&head)?.acl.is_some())
     }
 
-    /// A version with `value` that goes on from `from`, or a new object at `path`.
-    #[allow(clippy::too_many_arguments)]
-    async fn draft(
+    /// The version `what`, of the object of its parents, else of a new one at its path.
+    pub(crate) async fn draft(
         &self,
         p: &PolicyId,
-        path: &Name,
         head: &VersionName,
         claim: &Claim,
-        from: Option<&Object>,
-        sealed: bool,
-        value: &Bytes,
+        what: Writes<'_>,
     ) -> Result<Draft, Not> {
-        let parents: Vec<VersionName> = (from.into_iter())
-            .flat_map(|o| o.stands.heads.iter())
-            .take(PARENTS_MAX)
-            .cloned()
-            .collect();
+        let Writes {
+            kind,
+            parents,
+            sealed,
+            path,
+            value,
+        } = what;
         let pid = p.pid.components();
         let plain = |rest: &Name| -> Result<Oid, Refused> {
             let (root, below) = pid
@@ -411,6 +451,13 @@ impl Parts {
                         self.notices.want(p, &want);
                         return Err(Not::Yet(refusal::key_not_here()));
                     }
+                    // The list came before this person's key to it.
+                    Err(e)
+                        if e.reason.next() == NextStep::AskOwner
+                            && self.notices.status(p).owed > 0 =>
+                    {
+                        return Err(Not::Yet(refusal::key_not_here()));
+                    }
                     // An owner's device mends its lists by itself.
                     Err(e) if p.owner == self.me.person && mends(&e) => return Err(Not::Yet(e)),
                     Err(e) => return Err(e.into()),
@@ -425,7 +472,7 @@ impl Parts {
         };
         Ok(Draft {
             oid: Some(oid),
-            kind: KIND_DATA_MIN,
+            kind,
             parents,
             policy: Some(head.clone()),
             claim: claim.clone(),
@@ -447,7 +494,7 @@ impl Parts {
     }
 
     /// Return once everything written so far is on the disk.
-    async fn synced(&self) -> Result<(), Refused> {
+    pub(crate) async fn synced(&self) -> Result<(), Refused> {
         let mine = self.syncs.asked.fetch_add(1, Ordering::SeqCst) + 1;
         let mut durable = self.syncs.durable.lock().await;
         if *durable < mine {

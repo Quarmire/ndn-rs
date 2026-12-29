@@ -25,7 +25,7 @@ use ndn_security::keeper::KeyStore;
 use ndn_security::self_certifying::{Genesis, self_certifying_name};
 use ndn_security::{
     Certificate, ContentKey, Ed25519Signer, EncKeys, FilePib, KeyRole, Keyring, RecipientKey,
-    SchemaRule, SignedTrustContext, TrustSchema, encode_cert_data, wrap_x25519,
+    RevocationCut, SchemaRule, SignedTrustContext, TrustSchema, encode_cert_data, wrap_x25519,
 };
 use ndn_signer::{BoxFuture, LocalSigner, PacketSigner, StreamLedger};
 use ndn_strategy::{ErasedStrategy, MulticastStrategy};
@@ -94,8 +94,12 @@ pub(crate) struct Person {
     enc: Key,
     enc_cert: Bytes,
     pub(crate) revoked: Vec<Name>,
+    /// Devices of theirs that the next versions revoke.
+    pub(crate) cuts: Vec<RevocationCut>,
     /// The next versions of the trust context list no encryption key.
     pub(crate) unlisted: bool,
+    /// The context names their laptop as the device that makes it.
+    pub(crate) rooted: bool,
     /// Every version of the trust context, oldest first.
     pub(crate) contexts: Vec<Bytes>,
 }
@@ -114,7 +118,9 @@ impl Person {
             enc,
             enc_cert,
             revoked: Vec::new(),
+            cuts: Vec::new(),
             unlisted: false,
+            rooted: false,
             contexts: Vec::new(),
         };
         p.publish();
@@ -156,11 +162,20 @@ impl Person {
         let mut ctx = SignedTrustContext::hierarchical(self.ns.clone())
             .with_version(self.contexts.len() as u64 + 1)
             .schema_authoritative();
+        if self.rooted {
+            let laptop = self.ns.clone().append("admin").append("laptop");
+            let laptop = laptop.append("KEY").append("1");
+            ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, laptop);
+        }
         if !self.unlisted {
             ctx = ctx.with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.name.clone());
         }
         for key in &self.revoked {
             ctx = ctx.with_revocation(key.clone());
+        }
+        for cut in &self.cuts {
+            let key = cut.key().clone();
+            ctx = ctx.with_revocation(key).with_revocation_cut(cut.clone());
         }
         assert!(ctx.add_anchor(self.anchor.clone()));
         ctx.set_schema(schema);
@@ -293,6 +308,7 @@ pub(crate) struct TestAgent {
     pub(crate) entries: Mutex<Vec<Entry>>,
     /// It has the person's keys and can't use them now.
     pub(crate) locked: AtomicBool,
+    pib: Arc<FilePib>,
     pub(crate) opens: Gate,
     pub(crate) signs: Arc<Gate>,
     /// How often it was asked for a content key.
@@ -537,6 +553,14 @@ impl Agent for TestAgent {
     }
 }
 
+impl TestAgent {
+    /// The person's encryption key as it is now is held on this device too.
+    pub(crate) fn gets_key(&self, person: &Person) {
+        let done = self.pib.store_secret(&person.enc.name, &person.enc.seed);
+        done.unwrap();
+    }
+}
+
 impl World {
     pub(crate) async fn new() -> World {
         let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
@@ -628,6 +652,7 @@ impl World {
         let pib = FilePib::create(dir.path().join("pib"), None, KeyStore::File).unwrap();
         pib.store_secret(&person.enc.name, &person.enc.seed)
             .unwrap();
+        let pib = Arc::new(pib);
         let keyring = Arc::new(Keyring::new());
         let first = Data::decode(person.contexts[0].clone()).unwrap();
         let genesis = Genesis::open_stored(&first).await.unwrap();
@@ -648,7 +673,7 @@ impl World {
             },
             engine: self.engine.clone(),
             held: HeldPersonKeys::new(
-                Arc::new(EncKeys::open(Arc::new(pib))),
+                Arc::new(EncKeys::open(Arc::clone(&pib) as _)),
                 keyring,
                 person.ns.clone(),
                 key.name.clone(),
@@ -669,6 +694,7 @@ impl World {
             no_links: AtomicU64::new(0),
             entries: Mutex::default(),
             locked: AtomicBool::new(false),
+            pib: Arc::clone(&pib),
             opens: Gate::default(),
             signs: Arc::default(),
             opened: AtomicU64::new(0),

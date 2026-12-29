@@ -3,8 +3,7 @@
 Status: normative; being built at refounding stage 7. What this text has is built: opening, the
 trust contexts of co-writers, one feed of changes, the alerts, following, joining, the duties of
 an owner's device, making collections, writing and reading in them, letting somebody go, fetching
-values, the data core of another program, and ending. What a revocation asks of the owner's
-devices comes with it. Crates
+values, removing one of the person's devices, the data core of another program, and ending. Crates
 `crates/app/ndn-data-service`, and `ndn-data-client` for the other programs, over `ndn-object`,
 `ndn-policy`, `ndn-access`, `ndn-notice`, `ndn-join` and `ndn-channel`; never on `ndn-heap`, `ndn-invite`, `ndn-namespace` or `ndn-agent`.
 
@@ -28,6 +27,9 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `instance` | 16 random octets, drawn once and synced before they are used: `Access`'s claims (signer.md) |
 | `heeded/<collection>/<person>` | §7: when that person's revocations count again, and the next wait, 8 octets each, in ms |
 | `making/<collection>` | §6b: this collection lacks its first list |
+| `own` | §7c: the own person's trust context as it was held last |
+| `revoking` | §7c: the keys an operation of the agent's is about to revoke, when each was lost, and the new encryption key's certificate |
+| `treated/<key>` | §7c: what the loss of this key tore is mended |
 | `put/<id>` | §6b: what a write was about to sign: the object, its parents, the value's SHA-256, when |
 
 Integers are big-endian. None of it leaves the device.
@@ -138,7 +140,8 @@ The service is the host of `Joins` (join.md §4):
   same collection again; for others than before: `FixRequest` 202. Whether the links can name one
   more is asked before anything is signed (`FixLocal` 193).
 - **M2** All but a public one get their list, naming the owner alone, before anybody is told of
-  them. `making` is on the disk before the first version of the rules is; a start and each round
+  them; the certificate of the own encryption key is fetched for it if it isn't here. `making` is
+  on the disk before the first version of the rules is; a start and each round
   give the list to those that lack it, and until then nothing is followed, listed or written.
 - **P1** A path has 1 to 255 octets, a value at most 64 MiB (`FixRequest` 128). No part of a path
   is `KEY`, in a sealed collection either (`FixRequest` 192): the agent signs no such name.
@@ -149,7 +152,8 @@ The service is the host of `Joins` (join.md §4):
   things would lie there. An empty value removes what stands; where nothing does, nothing is
   signed.
 - **P4** What sealing needs and lacks (`Sealed::Unproven`) is asked for and awaited, 10 s at most
-  (`RetryLater` 67). A stale list is refused `RetryLater` 66; on the owner's devices, that make it
+  (`RetryLater` 67), and so is this person's key to a list that came before it. A stale list is
+  refused `RetryLater` 66; on the owner's devices, that make it
   anew by themselves (§7), it is awaited like the rest. Right before a version is signed the rules
   must be those it was sealed under, else it is made anew: from the moment letting somebody go, or
   settling who is in, is answered, nothing is signed here that they could open.
@@ -217,6 +221,40 @@ notices fetch only those of policies and lists.
   given once until there is room; it is looked at again every 60 s. It says whose values take most
   of the room, and in which collection, so that they can be let go: there is no budget for one
   writer. What is written here and what somebody reads isn't held to it.
+
+## 7c. Removing one of the person's devices
+
+Once a device key is revoked nothing it signed counts, whatever a cut names. So what stands by it,
+or on it, is signed anew first by a device that stays ([policy.md](policy.md) §7b, `torn`), each
+thing as it stood when the device was lost. What this device first saw after that, or has no
+record of, is never signed anew.
+
+- **V Before the revocation is made here.** The agent's event `Revoking` names the keys, since
+  when each is lost, and the certificate of the encryption key that is listed instead. At most 16
+  keys (`FixRequest` 203). The service keeps that in `revoking`, synced, and holds its notices
+  back; waits 10 s at most for what is still missing of its own collections' rules; marks the
+  keys from the time of the loss; ratifies the rules of each own collection, signs the readers'
+  keys anew, and makes each list anew for the new key; signs anew what the loss tears, fetching a
+  value for 10 s at most. It answers with the full names the cut is to list, each with the key
+  that signed it, and with what the person should know. A refusal: nothing is to be signed.
+- `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
+  marks go. `Revoked(true)`: everything waits for the new trust context, which is then taken at
+  once. A service that finds `revoking` at its start settles it there and then: the keys are
+  revoked in the context held, or it is undone.
+- `Wrote`: whether anything kept here was signed with a key. It isn't to be ended then.
+- **B Before a revocation made elsewhere is taken.** A version of the own context that revokes a
+  device key not treated yet is held back from the service's keyring, also at a start. The keys
+  are marked from the time their cuts say; the rules of each own collection the cuts list no
+  checkpoint of are ratified; the n-th own device by name waits n × 30 s, and until what the
+  others wrote anew has come if the cuts list anything, 10 minutes at most; then it signs what is
+  left. Nothing is fetched. Then the keys are noted as `treated`, synced, and the version is
+  taken. Killed before, it does the rest at the next start.
+- A cut without a time: nothing is signed anew, and the alert `Lost` says so. It also says how
+  many things couldn't be. A try that fails is made again after 5 s, doubling to 600 s; after ten
+  the version is taken as it is.
+- *Left:* a device that isn't the person's root device keeps no bodies of the rules a marked key
+  signed ([policy.md](policy.md) A4), so what a removed device changed in the rules, and no
+  revocation run of the root device restated, isn't restated by B.
 
 ## 7b. Another program's data core
 
@@ -310,6 +348,7 @@ and let every other record pass.
 | `FixRequest` 200 | a name that is no collection's |
 | `FixRequest` 201 | a write asked for again with another value |
 | `FixRequest` 202 | a root used for a collection for others |
+| `FixRequest` 203 | more than 16 devices removed at once |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened, read or synced: where, and what to look at |
 | `FixLocal` 195 | the agent gives no trust context of its person, or no certificate of this device's key; restart it, else pair the device again |
@@ -345,6 +384,9 @@ and let every other record pass.
 | `sw6`, `sw7` | P4, P2, P7 |
 | `sw8` | M1, M2: killed at every write; one too many |
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
+| `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |
+| `sr5` | V: the most keys; `Wrote` |
+| `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
 | `cl3b` | K2: a revocation in a new trust context |

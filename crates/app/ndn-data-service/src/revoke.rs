@@ -1,0 +1,677 @@
+//! Removing a device of the person's (`docs/specs/data-service.md`, §7c): nothing it signed counts
+//! once its key is revoked, so what stands by it is signed anew by a device that stays, before
+//! the revocation is made here, or taken here when it was made elsewhere.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_channel::Core as _;
+use ndn_object::{Draft, VersionName};
+use ndn_packet::fields::{FieldError, Fields, write_name, write_number};
+use ndn_packet::{Data, Name, NameComponent};
+use ndn_policy::{Anew, PolicyId, Torn};
+use ndn_refusal::{NextStep, Refused};
+use ndn_security::person_enc::{KeyId, PersonEncKey};
+use ndn_security::{Certificate, RecordBound, SignedTrustContext};
+use ndn_tlv::TlvWriter;
+use parking_lot::Mutex;
+
+use crate::agent::{KeptOfKey, LostKey, Ready};
+use crate::contexts::Persons;
+use crate::refusal;
+use crate::service::Parts;
+use crate::store::{self, record};
+use crate::write::{Not, Writes, names_keys};
+
+/// The most keys revoked at once.
+const KEYS_MAX: usize = 16;
+/// How long a value of the lost device's is waited for before the revocation is made.
+const FETCH_WITHIN: Duration = Duration::from_secs(10);
+/// How long the own devices wait for each other, the n-th of them n times.
+const TURN: Duration = Duration::from_secs(30);
+/// How long is waited for what the device that made the revocation wrote anew.
+const COMES_WITHIN: Duration = Duration::from_secs(600);
+/// How long after a try that failed the next is made: at first, and at most; and after how many
+/// what can't be mended is given up.
+const PAUSE: Duration = Duration::from_secs(5);
+const PAUSE_MAX: Duration = Duration::from_secs(600);
+const TRIES: usize = 10;
+/// The versions, and the octets, signed together.
+const BATCH: usize = 64;
+const BATCH_OCTETS: usize = 16 << 20;
+
+const KEY: u64 = 0x81;
+const DIGEST: u64 = 0x83;
+const LOST_AT: u64 = 0x85;
+const NEW_ENC: u64 = 0x87;
+
+/// A revocation another program of the person's is making.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    lost: Vec<LostKey>,
+    new_enc: Option<Bytes>,
+}
+
+impl Run {
+    fn encode(&self) -> Bytes {
+        let mut w = TlvWriter::new();
+        for l in &self.lost {
+            write_name(&mut w, KEY, &l.key);
+            if let Some(digest) = &l.digest {
+                w.write_tlv(DIGEST, digest);
+            }
+            write_number(&mut w, LOST_AT, l.lost_at);
+        }
+        if let Some(cert) = &self.new_enc {
+            w.write_tlv(NEW_ENC, cert);
+        }
+        w.finish()
+    }
+
+    fn decode(kept: Bytes) -> Result<Run, FieldError> {
+        let mut f = Fields::read(kept)?;
+        let mut lost = Vec::new();
+        while let Some(key) = f.maybe(KEY) {
+            let mut one = Fields::read({
+                let mut w = TlvWriter::new();
+                w.write_tlv(KEY, &key);
+                w.finish()
+            })?;
+            let digest = f.maybe(DIGEST).and_then(|d| d[..].try_into().ok());
+            lost.push(LostKey {
+                key: one.name(KEY)?,
+                digest,
+                lost_at: f.number(LOST_AT)?,
+            });
+        }
+        let new_enc = f.maybe(NEW_ENC);
+        f.end(KEY..=NEW_ENC)?;
+        Ok(Run { lost, new_enc })
+    }
+
+    /// The one that was under way when the last run of the service ended.
+    pub(crate) fn left(ds: &Arc<dyn ndn_sync::DataStore>) -> Option<Run> {
+        let run = Run::decode(ds.get(&record("revoking"))?);
+        run.map_err(|e| tracing::warn!(%e, "a damaged record of a revocation is passed over"))
+            .ok()
+    }
+
+    pub(crate) fn keys(&self) -> Vec<Name> {
+        self.lost.iter().map(|l| l.key.clone()).collect()
+    }
+}
+
+/// The keys suspected, as the agent said last, and those marked here until they are revoked.
+pub(crate) struct Suspected {
+    pub(crate) said: Vec<(Name, u64)>,
+    here: BTreeMap<Name, u64>,
+}
+
+impl Suspected {
+    pub(crate) fn new(said: Vec<(Name, u64)>) -> Suspected {
+        Suspected {
+            said,
+            here: BTreeMap::new(),
+        }
+    }
+    fn all(&self) -> Vec<(Name, u64)> {
+        let mut all: BTreeMap<Name, u64> = self.here.clone();
+        for (key, since) in &self.said {
+            let at = all.entry(key.clone()).or_insert(*since);
+            *at = (*at).min(*since);
+        }
+        all.into_iter().collect()
+    }
+}
+
+/// What a revocation is made ready with.
+struct Losses {
+    lost: Vec<LostKey>,
+    /// Of each public key, by its digest: its name, and what of it counts.
+    by: BTreeMap<[u8; 32], (Name, RecordBound)>,
+}
+
+impl Losses {
+    fn bounds(&self) -> Vec<([u8; 32], RecordBound)> {
+        self.by.iter().map(|(k, (_, bound))| (*k, *bound)).collect()
+    }
+
+    fn digests(&self) -> BTreeSet<[u8; 32]> {
+        self.by.keys().copied().collect()
+    }
+}
+
+/// The encryption key that `cert` certifies.
+fn enc_key(cert: &Data) -> Option<PersonEncKey> {
+    let public = cert
+        .content()
+        .and_then(|c| ndn_security::spki::unwrap_x25519(c))?;
+    let read = Certificate::decode(cert).ok()?;
+    Some(PersonEncKey {
+        key: read.key_name(),
+        cert: (*cert.name).clone(),
+        public,
+        id: KeyId::of(&public),
+        not_after_ms: read.valid_until / 1_000_000,
+    })
+}
+
+impl Parts {
+    /// The marks in force are those the agent said and those made here.
+    pub(crate) fn mark_all(&self) -> Result<(), Refused> {
+        let all = self.suspected.lock().all();
+        let done = self.mark(&all);
+        // A mark ticks nowhere, and the programs' sessions tell at a tick.
+        self.feed.turn();
+        done
+    }
+
+    /// Nothing the keys of `lost` sign from now on counts, nor what this device first saw after
+    /// they were lost.
+    async fn mark_lost(&self, lost: Vec<LostKey>) -> Result<Losses, Refused> {
+        let now = (self.clock)();
+        let mut losses = Losses {
+            lost,
+            by: BTreeMap::new(),
+        };
+        {
+            let mut suspected = self.suspected.lock();
+            for l in &losses.lost {
+                let at = suspected.here.entry(l.key.clone()).or_insert(l.lost_at);
+                *at = (*at).min(l.lost_at).min(now);
+            }
+        }
+        self.mark_all()?;
+        self.policy.refresh().await?;
+        let signers: Vec<ndn_policy::Signer> = (self.policy.policies().iter())
+            .flat_map(|p| self.policy.signers(p))
+            .collect();
+        for l in &losses.lost {
+            let of = signers.iter().filter(|s| s.key == l.key);
+            let bound = RecordBound {
+                held_before_ms: Some(l.lost_at.min(now)),
+            };
+            for digest in of.map(|s| s.key_digest).chain(l.digest) {
+                losses.by.insert(digest, (l.key.clone(), bound));
+            }
+        }
+        Ok(losses)
+    }
+
+    fn unmark(&self, keys: &[Name]) -> Result<(), Refused> {
+        self.suspected.lock().here.retain(|k, _| !keys.contains(k));
+        self.mark_all()
+    }
+
+    fn own_policies(&self) -> Vec<PolicyId> {
+        let mut all = self.policy.policies();
+        all.retain(|p| p.owner == self.me.person);
+        all
+    }
+
+    /// Sign anew what stands in `p` by the keys `lost`, or on them. How many things can't be:
+    /// they aren't here whole within `fetch`, or this person may not write there any more.
+    async fn write_anew(
+        &self,
+        p: &PolicyId,
+        lost: &BTreeSet<[u8; 32]>,
+        fetch: Option<Duration>,
+    ) -> Result<usize, Refused> {
+        let place = self.places.of(p);
+        let _turn = place.turn.lock().await;
+        // Its rules may become other ones while it is sealed; then what is left to do is looked
+        // at again.
+        'again: loop {
+            let mut gone = 0;
+            let mut torn = self.policy.torn(p, lost).await?;
+            torn.retain(|t| t.anew().is_some());
+            if torn.is_empty() {
+                return Ok(0);
+            }
+            let (head, heads) = match self.may_write(p).await {
+                Ok(may) => may,
+                Err(e) if e.reason.next() == NextStep::AskOwner => return Ok(torn.len()),
+                Err(e) => return Err(e),
+            };
+            let claim = self.claim(p).await?;
+            let mut batch: Vec<Draft> = Vec::new();
+            let mut octets = 0;
+            for t in &torn {
+                let Some(anew) = t.anew() else { continue };
+                let Some((path, value)) = self.still_here(p, t, &anew, fetch).await else {
+                    gone += 1;
+                    continue;
+                };
+                let sealed = self.is_sealed(t.head.name())?;
+                let mut before: Option<VersionName> = None;
+                let rows = anew.rows.len();
+                for row in anew.rows {
+                    let parents = row.into_iter().filter_map(|q| q.or_else(|| before.clone()));
+                    let what = Writes {
+                        kind: anew.kind,
+                        parents: parents.collect(),
+                        sealed,
+                        path: &path,
+                        value: &value,
+                    };
+                    let draft = match self.draft(p, &head, &claim, what).await {
+                        Ok(draft) => draft,
+                        Err(Not::Refused(e) | Not::Yet(e)) => return Err(e),
+                        Err(Not::Moved) => continue 'again,
+                    };
+                    octets += value.len();
+                    batch.push(draft);
+                    // Each version of a row names the one before.
+                    if rows == 1 && batch.len() < BATCH && octets < BATCH_OCTETS {
+                        continue;
+                    }
+                    octets = 0;
+                    match self
+                        .sign_under(p, &heads, std::mem::take(&mut batch))
+                        .await?
+                    {
+                        Some(made) => before = made.into_iter().next_back(),
+                        None => continue 'again,
+                    }
+                }
+            }
+            if self.sign_under(p, &heads, batch).await?.is_none() {
+                continue;
+            }
+            return Ok(gone);
+        }
+    }
+
+    /// [`sign_all`](Self::sign_all), if the rules in force are still `heads`.
+    async fn sign_under(
+        &self,
+        p: &PolicyId,
+        heads: &[VersionName],
+        drafts: Vec<Draft>,
+    ) -> Result<Option<Vec<VersionName>>, Refused> {
+        let place = self.places.of(p);
+        let _signing = place.signing.lock().await;
+        if self.heads(p).await? != heads {
+            return Ok(None);
+        }
+        match drafts.is_empty() {
+            true => Ok(Some(Vec::new())),
+            false => self.sign_all(p, drafts).await.map(Some),
+        }
+    }
+
+    /// Where the object of `t` lies, and the value to write there, if both can be told.
+    async fn still_here(
+        &self,
+        p: &PolicyId,
+        t: &Torn,
+        anew: &Anew,
+        fetch: Option<Duration>,
+    ) -> Option<(Name, Bytes)> {
+        let core = self.feed.local();
+        let oid = t.head.pid();
+        let found = core.objects(p, Some(std::slice::from_ref(&oid))).await;
+        let object = found.ok()??.objects.into_iter().find(|o| o.oid == oid)?;
+        if names_keys(&object.path) {
+            return None;
+        }
+        let value = match fetch {
+            None => core.value(p, &anew.of, false).await,
+            Some(within) => {
+                let fetched = core.value(p, &anew.of, true);
+                tokio::time::timeout(within, fetched).await.ok()?
+            }
+        };
+        Some((object.path, value.ok()?))
+    }
+
+    // Before a revocation is made (V).
+
+    /// Make the collections ready for a revocation of `lost`. Whatever comes of it,
+    /// [`revoked`](Self::revoked) is to follow.
+    pub(crate) async fn revoking(
+        &self,
+        lost: Vec<LostKey>,
+        new_enc: Option<Bytes>,
+    ) -> Result<Ready, Refused> {
+        if lost.len() > KEYS_MAX {
+            return Err(refusal::too_many_keys(lost.len(), KEYS_MAX));
+        }
+        let _run = self.revokes.lock().await;
+        let run = Run { lost, new_enc };
+        self.ds.insert(record("revoking"), run.encode());
+        store::sync(&self.ds).await?;
+        self.persons.expects(&run.keys(), true);
+        self.notices.hold(true);
+        let ready = self.make_ready(&run).await;
+        self.notices.hold(false);
+        let own = self.own_policies();
+        let told = async {
+            for p in &own {
+                if let Err(e) = self.notices.announced(p).await {
+                    let why = &e.why;
+                    tracing::warn!(collection = %p.prefix(), %why, "the others aren't told yet");
+                }
+            }
+        };
+        let _ = tokio::time::timeout(FETCH_WITHIN, told).await;
+        ready
+    }
+
+    async fn make_ready(&self, run: &Run) -> Result<Ready, Refused> {
+        // Once the key is revoked nobody gives what it signed: what is still missing comes now
+        // or never.
+        let own = self.own_policies();
+        let mut ticks = self.ticks();
+        let whole = async {
+            while own.iter().any(|p| !self.policy.wanted(p).is_empty()) {
+                if ticks.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(FETCH_WITHIN, whole).await;
+        let losses = self.mark_lost(run.lost.clone()).await?;
+        let (bounds, digests) = (losses.bounds(), losses.digests());
+        let mut ready = Ready::default();
+        let mut tops = Vec::new();
+        for p in self.own_policies().iter().filter(|_| !bounds.is_empty()) {
+            let claim = self.claim(p).await?;
+            let made = self.policy.ratify(&claim, p, &bounds).await?;
+            for top in &made.checkpoints {
+                let copies = self.objects.store().copies(top.name())?;
+                let full = copies
+                    .first()
+                    .map(|d| top.name().clone().append_implicit_digest(*d));
+                tops.extend(full);
+            }
+        }
+        if !bounds.is_empty() {
+            self.access.reissue(&bounds).await?;
+        }
+        if let Some(wire) = &run.new_enc {
+            let unfit = || refusal::agent_unfit("the new encryption key's certificate is damaged");
+            let cert = Data::decode(wire.clone()).map_err(|_| unfit())?;
+            let key = enc_key(&cert).ok_or_else(unfit)?;
+            self.objects.store().insert(wire.clone())?;
+            let by: Vec<[u8; 32]> = digests.iter().copied().collect();
+            for changed in self.access.reversion(&key, &by).await? {
+                for (person, _) in changed.pending {
+                    ready.told.push(format!(
+                        "{person} reads the collections they are in again once a current key of \
+                         theirs is known here"
+                    ));
+                }
+            }
+        }
+        let mut gone = 0;
+        for p in self.policy.policies() {
+            gone += self.write_anew(&p, &digests, Some(FETCH_WITHIN)).await?;
+        }
+        if gone > 0 {
+            ready.told.push(format!(
+                "{gone} things the removed device wrote are not on this one, or can't be written \
+                 anew by you, and will be gone or show as they were before"
+            ));
+        }
+        let listed = self.access.readmits(&bounds, &tops)?;
+        self.synced().await?;
+        ready.kept = self.by_key(&losses, listed)?;
+        Ok(ready)
+    }
+
+    /// `listed`, each with the key that signed it; the others with the first.
+    fn by_key(&self, losses: &Losses, listed: Vec<Name>) -> Result<Vec<KeptOfKey>, Refused> {
+        let mut kept: BTreeMap<[u8; 32], KeptOfKey> = (losses.by.iter())
+            .map(|(digest, (key, _))| {
+                let of = KeptOfKey {
+                    key: key.clone(),
+                    digest: *digest,
+                    exact: Vec::new(),
+                };
+                (*digest, of)
+            })
+            .collect();
+        for full in listed {
+            let wire = self.objects.store().fetch(&full)?;
+            let signer = match wire {
+                Some(wire) => Some(ndn_object::envelope(&wire)?.signer),
+                None => None,
+            };
+            let at = signer.filter(|s| kept.contains_key(s));
+            let at = at.or_else(|| kept.keys().next().copied());
+            if let Some(of) = at.and_then(|at| kept.get_mut(&at)) {
+                of.exact.push(full);
+            }
+        }
+        Ok(kept.into_values().collect())
+    }
+
+    /// The revocation was `signed`, or won't be.
+    pub(crate) async fn revoked(&self, signed: bool) {
+        if Run::left(&self.ds).is_none() {
+            return;
+        }
+        let _run = self.revokes.lock().await;
+        let Some(run) = Run::left(&self.ds) else {
+            return;
+        };
+        // Once it is held here everything is in order, and until then it may still come.
+        if signed && !self.is_revoked(&run) {
+            return;
+        }
+        if let Err(e) = self.ends(&run).await {
+            tracing::warn!(why = %e.why, "a revocation's end is not in order; it is tried again at the next start");
+        }
+    }
+
+    fn is_revoked(&self, run: &Run) -> bool {
+        let held = self.validator.keyring().held(&self.me.person);
+        held.is_some_and(|c| run.lost.iter().all(|l| c.is_revoked(&l.key)))
+    }
+
+    /// The run `run` is over: its keys are revoked, or they won't be, and then the lists made for
+    /// it are made anew for the key that is listed.
+    async fn ends(&self, run: &Run) -> Result<(), Refused> {
+        let keys = run.keys();
+        if self.is_revoked(run) {
+            self.persons.treated(&keys).await?;
+        } else {
+            let cert = run.new_enc.clone().and_then(|w| Data::decode(w).ok());
+            if let Some(key) = cert.as_ref().and_then(enc_key) {
+                for p in self.own_policies() {
+                    self.list_back(&p, &key).await?;
+                }
+            }
+            self.persons.expects(&keys, false);
+        }
+        self.ds.remove(&record("revoking"));
+        store::sync(&self.ds).await?;
+        self.unmark(&keys)
+    }
+
+    async fn list_back(&self, p: &PolicyId, key: &PersonEncKey) -> Result<(), Refused> {
+        for head in self.policy.policy_heads(p).await? {
+            if let Some(list) = self.policy.acl_of(&head)
+                && self.access.wraps_own_to(&list, key).await
+            {
+                let readers = self.access.readers(p).await?.agreed;
+                self.access.change_list(p, readers).await?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// What an earlier run of the service left of a revocation: it is held by now, or it won't be
+    /// waited for.
+    pub(crate) async fn end_what_was_left(&self) {
+        let _run = self.revokes.lock().await;
+        if let Some(run) = Run::left(&self.ds)
+            && let Err(e) = self.ends(&run).await
+        {
+            tracing::warn!(why = %e.why, "a revocation that was given up is not undone yet");
+        }
+        self.notices.hold(false);
+    }
+
+    /// Whether anything kept here was signed with `key`.
+    pub(crate) fn wrote(&self, key: &Name) -> bool {
+        let all = self.policy.policies();
+        (all.iter()).any(|p| self.policy.signers(p).iter().any(|s| s.key == *key))
+    }
+
+    // Before a revocation made elsewhere is taken (B).
+
+    /// Mend what each revocation of an own device tears, before it is in force here, for ever.
+    pub(crate) async fn take_revocations(me: Weak<Parts>) {
+        loop {
+            let persons: Arc<Persons> = {
+                let Some(me) = me.upgrade() else { return };
+                me.mend().await;
+                Arc::clone(&me.persons)
+            };
+            persons.comes.notified().await;
+        }
+    }
+
+    async fn mend(&self) {
+        let (mut pause, mut tries) = (PAUSE, 0);
+        while let Some(ctx) = self.persons.held_back() {
+            tries += 1;
+            let mut done = self.mend_one(&ctx).await;
+            if done.is_err() && tries >= TRIES {
+                done = self.give_up(&ctx).await;
+            }
+            if let Err(e) = done {
+                tracing::warn!(why = %e.why, "what a removed device wrote is not written anew yet");
+                let stopping = self.stopping();
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    () = stopping.cancelled() => return,
+                }
+                pause = (pause * 2).min(PAUSE_MAX);
+            }
+        }
+    }
+
+    /// The revocation is taken, whatever it tears: a store or a collection that is broken holds
+    /// it up no longer.
+    async fn give_up(&self, ctx: &SignedTrustContext) -> Result<(), Refused> {
+        let keys = self.persons.untreated(ctx);
+        for key in keys.iter().filter(|k| self.wrote(k)) {
+            self.alerts.lost(key, None);
+        }
+        self.persons.treated(&keys).await?;
+        self.unmark(&keys)
+    }
+
+    async fn mend_one(&self, ctx: &SignedTrustContext) -> Result<(), Refused> {
+        let _run = self.revokes.lock().await;
+        let keys = self.persons.untreated(ctx);
+        let mut lost = Vec::new();
+        for key in &keys {
+            let cut = ctx.revocation_cut(key);
+            match cut.and_then(|c| c.lost_at()) {
+                Some(lost_at) => lost.push(LostKey {
+                    key: key.clone(),
+                    digest: cut.and_then(|c| c.key_digest().copied()),
+                    lost_at,
+                }),
+                None if self.wrote(key) => self.alerts.lost(key, None),
+                None => {}
+            }
+        }
+        if !lost.is_empty() {
+            let losses = self.mark_lost(lost).await?;
+            let listed = |p: &PolicyId| {
+                let pol = NameComponent::keyword(Bytes::from_static(b"pol"));
+                let at = p.owner.clone().append_component(pol);
+                let at = Name::from_components(
+                    at.components().iter().chain(p.pid.components()).cloned(),
+                );
+                let cuts = ctx.revocation_cuts().iter();
+                cuts.flat_map(|c| c.exact()).any(|n| n.has_prefix(&at))
+            };
+            let bounds = losses.bounds();
+            let mut any = false;
+            for p in self.own_policies() {
+                let signers = self.policy.signers(&p);
+                let theirs = signers
+                    .iter()
+                    .any(|s| losses.by.contains_key(&s.key_digest));
+                if theirs && !listed(&p) {
+                    let claim = self.claim(&p).await?;
+                    self.policy.ratify(&claim, &p, &bounds).await?;
+                    any = true;
+                }
+            }
+            if any {
+                self.access.reissue(&bounds).await?;
+            }
+            let digests = losses.digests();
+            self.wait_for_the_others(ctx, &losses).await;
+            let (mut gone, mut failed) = (0, None);
+            for p in self.policy.policies() {
+                match self.write_anew(&p, &digests, None).await {
+                    Ok(n) => gone += n,
+                    Err(e) => failed = Some(e),
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            self.synced().await?;
+            if gone > 0
+                && let Some(l) = losses.lost.first()
+            {
+                self.alerts.lost(&l.key, Some(gone));
+            }
+        }
+        self.persons.treated(&keys).await?;
+        self.unmark(&keys)
+    }
+
+    /// One device after the other, so that each thing is written anew once. Nothing goes wrong
+    /// if two do it at once.
+    async fn wait_for_the_others(&self, ctx: &SignedTrustContext, losses: &Losses) {
+        let mut devices = BTreeSet::from([self.me.device.clone()]);
+        for p in self.policy.policies() {
+            let own = self.policy.signers(&p).into_iter();
+            let own = own.filter(|s| s.person == self.me.person && !ctx.is_revoked(&s.key));
+            devices.extend(own.map(|s| s.device));
+        }
+        let before = devices.iter().take_while(|d| **d != self.me.device).count();
+        let stopping = self.stopping();
+        let turn = async {
+            tokio::time::sleep(TURN * u32::try_from(before).unwrap_or(u32::MAX)).await;
+            let cuts = ctx.revocation_cuts().iter();
+            let made_ready = cuts
+                .filter(|c| losses.lost.iter().any(|l| l.key == *c.key()))
+                .any(|c| !c.exact().is_empty());
+            if made_ready {
+                let mut ticks = self.ticks();
+                let comes = async {
+                    let owes = |p: &PolicyId| self.notices.status(p).owed > 0;
+                    while self.policy.policies().iter().any(owes) {
+                        if ticks.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(COMES_WITHIN, comes).await;
+            }
+        };
+        tokio::select! {
+            () = turn => {}
+            () = stopping.cancelled() => {}
+        }
+    }
+}
+
+/// Held while a revocation is made ready or mended.
+pub(crate) type Revokes = tokio::sync::Mutex<()>;
+/// For [`Parts`].
+pub(crate) type Marks = Mutex<Suspected>;

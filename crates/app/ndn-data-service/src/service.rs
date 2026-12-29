@@ -39,6 +39,7 @@ use crate::make::{LetGo, Lost, Members, Sharing, is_private};
 use crate::peer::Peer;
 use crate::places::Places;
 use crate::refusal;
+use crate::revoke::{self, Run};
 use crate::session::Budgets;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
@@ -109,6 +110,8 @@ pub(crate) struct Parts {
     pub(crate) ds: Arc<dyn DataStore>,
     pub(crate) validator: Arc<Validator>,
     marks: Arc<SuspectMarks>,
+    pub(crate) suspected: revoke::Marks,
+    pub(crate) revokes: revoke::Revokes,
     pub(crate) clock: fn() -> u64,
     pub(crate) persons: Arc<Persons>,
     /// The encryption keys of everybody whose context is held.
@@ -246,12 +249,14 @@ impl Service {
         let keyring = Arc::new(Keyring::new());
         let mut contexts = agent.contexts();
         let known = Arc::clone(&contexts.borrow_and_update());
+        let left = Run::left(&ds);
         let persons = Persons::open(
             Arc::clone(&keyring),
             Arc::clone(&ds),
             net.with_sources(Vec::new()),
             &known,
-            &me.person,
+            &me,
+            left.as_ref().map(Run::keys).unwrap_or_default(),
             stop.clone(),
         )
         .await?;
@@ -271,7 +276,8 @@ impl Service {
         validator
             .attach_suspect_marks(Arc::clone(&marks))
             .map_err(|_| refusal::agent_unfit("the validator has suspect marks already"))?;
-        mark(&validator, &marks, clock, &serving.marks)?;
+        let suspected = revoke::Suspected::new(serving.marks);
+        mark(&validator, &marks, clock, &suspected.said)?;
         // Before the policies are read: else what this device wrote waits for a certificate that
         // only the network could bring.
         for cert in own_chain(&me, &agent.chain().await?)? {
@@ -288,7 +294,8 @@ impl Service {
             own,
         )?;
         let objects = Arc::new(objects);
-        let trust = ValidatorTrust::new(Arc::clone(&validator), me.key.clone(), clock);
+        let trust =
+            ValidatorTrust::new(Arc::clone(&validator), me.key.clone(), clock).recording_data();
         let policy = Policy::open(
             Arc::clone(&objects),
             Arc::clone(&ds),
@@ -334,7 +341,7 @@ impl Service {
             me.device.clone(),
             ndn_notice::Config {
                 svs: of.svs,
-                hold: false,
+                hold: left.is_some(),
             },
         )
         .await?;
@@ -352,6 +359,8 @@ impl Service {
             intents: Intents::open(&ds),
             syncs: Syncs::default(),
             making: tokio::sync::Mutex::default(),
+            suspected: Mutex::new(suspected),
+            revokes: revoke::Revokes::default(),
             alerts: Alerts::new(me.clone()),
             disk: of.disk,
             crowd: of.crowd,
@@ -614,6 +623,10 @@ fn mark(
 }
 
 impl Parts {
+    pub(crate) fn mark(&self, now: &[(Name, u64)]) -> Result<(), Refused> {
+        mark(&self.validator, &self.marks, self.clock, now)
+    }
+
     /// Answer the network, follow what is held, and begin what runs.
     async fn begin(
         self: &Arc<Self>,
@@ -623,6 +636,7 @@ impl Parts {
     ) -> Result<(), Refused> {
         self.serve().await?;
         self.serve_lists().await;
+        self.end_what_was_left().await;
         self.follow_finished(self.policy.policies()).await;
         self.renew_anchor().await;
         let me = Arc::downgrade(self);
@@ -631,6 +645,7 @@ impl Parts {
         let _ = self.joins.set(joins);
         self.run(Self::tell_links(me.clone(), surface, changes));
         self.run(Self::fetch_values(me.clone(), self.feed.changes()));
+        self.run(Self::take_revocations(me.clone()));
         self.run(Arc::clone(&self.feed).run());
         self.run(Self::watch_changes(me.clone(), self.feed.ticks()));
         self.run(Self::watch_contexts(me.clone(), contexts));
@@ -950,6 +965,8 @@ impl Parts {
             let now = Arc::clone(&contexts.borrow_and_update());
             let Some(me) = me.upgrade() else { return };
             me.persons.told(&now).await;
+            // It may be the revocation that was made ready for.
+            me.revoked(true).await;
             me.renew_anchor().await;
         }
     }
@@ -964,10 +981,28 @@ impl Parts {
             let Some(me) = me.upgrade() else { return };
             let done = match event {
                 Some(Event::Marks(now)) => {
-                    let done = mark(&me.validator, &me.marks, me.clock, &now);
-                    // A mark ticks nowhere, and the programs' sessions tell at a tick.
-                    me.feed.turn();
-                    done
+                    me.suspected.lock().said = now;
+                    me.mark_all()
+                }
+                Some(Event::Revoking {
+                    lost,
+                    new_enc,
+                    answer,
+                }) => {
+                    let of = Arc::clone(&me);
+                    me.run(async move {
+                        let _ = answer.send(of.revoking(lost, new_enc).await);
+                    });
+                    Ok(())
+                }
+                Some(Event::Revoked(signed)) => {
+                    let of = Arc::clone(&me);
+                    me.run(async move { of.revoked(signed).await });
+                    Ok(())
+                }
+                Some(Event::Wrote { key, answer }) => {
+                    let _ = answer.send(me.wrote(&key));
+                    Ok(())
                 }
                 Some(Event::Chain) => {
                     let done = me.renewed().await;

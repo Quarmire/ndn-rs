@@ -123,6 +123,15 @@ pub(crate) fn made_otherwise() -> Refused {
     of(NextStep::FixRequest, 202, why.into())
 }
 
+/// `FixRequest` 203: too many keys revoked at once.
+pub(crate) fn too_many_keys(keys: usize, most: usize) -> Refused {
+    let why = format!(
+        "{keys} devices are to be removed at once, and the collections can be made ready for \
+         {most}; remove them in several goes"
+    );
+    of(NextStep::FixRequest, 203, why)
+}
+
 /// `RetryLater` 67, as the lists' own: a key is on its way.
 pub(crate) fn key_not_here() -> Refused {
     let why = "what is needed to seal this for the readers did not come in time; it is asked for \

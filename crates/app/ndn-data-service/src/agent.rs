@@ -52,6 +52,49 @@ pub enum Event {
         version: Name,
         answer: oneshot::Sender<Result<(), Refused>>,
     },
+    /// The person is about to revoke `lost`; nothing is signed before the answer, nor after a
+    /// refusal. `new_enc`: the certificate of the encryption key that is listed instead then.
+    Revoking {
+        lost: Vec<LostKey>,
+        new_enc: Option<Bytes>,
+        answer: oneshot::Sender<Result<Ready, Refused>>,
+    },
+    /// Whether that was signed: yes also when it isn't known whether it was taken. Told once
+    /// after each [`Revoking`](Self::Revoking), answered or not.
+    Revoked(bool),
+    /// Whether anything kept here was signed with `key`: it isn't to be ended then.
+    Wrote {
+        key: Name,
+        answer: oneshot::Sender<bool>,
+    },
+}
+
+/// A device key of the person's about to be revoked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostKey {
+    pub key: Name,
+    /// SHA-256 of the public key, if the agent knows it.
+    pub digest: Option<[u8; 32]>,
+    /// Since when nothing it signed is trusted (ms), as the revocation will say.
+    pub lost_at: u64,
+}
+
+/// What of a [`LostKey`]'s the revocation lists by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptOfKey {
+    pub key: Name,
+    /// SHA-256 of the public key that signed it.
+    pub digest: [u8; 32],
+    /// Full names of versions of the collections' rules and lists.
+    pub exact: Vec<Name>,
+}
+
+/// The collections are ready for a revocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ready {
+    pub kept: Vec<KeptOfKey>,
+    /// What the person should know before they say yes, a line each.
+    pub told: Vec<String>,
 }
 
 /// A program of the person on this device that may use the collections.

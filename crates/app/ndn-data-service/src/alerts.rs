@@ -23,6 +23,8 @@ pub enum What {
     Copied { device: Name },
     /// Somebody else's device signed what no honest device signs.
     Odd,
+    /// A device of the person's was removed, and something it wrote is lost.
+    Lost { key: Name },
     /// The disk has little room, and nothing long is fetched before somebody reads it. It is
     /// told no more once there is room.
     DiskLow,
@@ -139,6 +141,25 @@ impl Alerts {
         let mut st = self.st.lock();
         st.known.remove(&What::DiskLow);
         st.told.retain(|a| a.what != What::DiskLow);
+    }
+
+    /// `key` was revoked: how many things of its device are lost, or `None` when all that wasn't
+    /// written over is: nobody said since when it was lost, or writing it anew kept failing.
+    pub(crate) fn lost(&self, key: &Name, count: Option<usize>) {
+        let why = match count {
+            Some(n) => format!(
+                "of what your removed device {key} wrote in your collections, {n} things are not \
+                 here whole, or can't be written anew by you; they are lost, or an older version \
+                 of them shows"
+            ),
+            None => format!(
+                "nothing your removed device {key} wrote in your collections counts any more, \
+                 and it could not be written anew; look through them, and save again what is \
+                 missing"
+            ),
+        };
+        let what = What::Lost { key: key.clone() };
+        self.told(Alert { what, why });
     }
 
     fn odd(&self, found: impl std::fmt::Display) {

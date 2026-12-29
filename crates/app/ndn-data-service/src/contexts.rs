@@ -3,7 +3,7 @@
 //! first of whoever gave the notice, and kept as packets under
 //! `/localhost/ndn-data/context/<person>/<version>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -98,12 +98,37 @@ async fn take(
         .map_err(|e| e.to_string())
 }
 
+/// The device keys of `person` that `newer` revokes and `held` doesn't.
+fn newly_revoked(
+    person: &Name,
+    held: &SignedTrustContext,
+    newer: &SignedTrustContext,
+) -> Vec<Name> {
+    let keys = newer.revocations().iter().filter(|k| !held.is_revoked(k));
+    let of_device = |k: &&Name| ndn_cert::roles::parse_device_key(person, k).is_some();
+    keys.filter(of_device).cloned().collect()
+}
+
+/// `/localhost/ndn-data/treated/<key>`: what this key's loss tears here was mended.
+fn treated_at(key: &Name) -> Name {
+    record("treated").append_component(NameComponent::generic(key.encode_to_tlv()))
+}
+
 /// At least which version is wanted, and who may have it.
 type Wanted = (Option<u64>, Vec<Name>);
 
 /// The contexts of the persons this service meets.
 pub(crate) struct Persons {
     me: Weak<Persons>,
+    /// The own person, and this device's key.
+    own: Name,
+    key: Name,
+    /// The own keys whose loss is mended, or about to be by whoever revokes them.
+    treated: Mutex<BTreeSet<Name>>,
+    /// A version of the own context that revokes keys whose loss isn't mended yet.
+    back: Mutex<Option<(Arc<SignedTrustContext>, Bytes)>>,
+    /// There may be one.
+    pub(crate) comes: Notify,
     keyring: Arc<Keyring>,
     store: Arc<dyn DataStore>,
     net: Net,
@@ -123,17 +148,44 @@ pub(crate) struct Persons {
 
 impl Persons {
     /// The contexts kept in `store`, with what the agent keeps (`agents`). Refused without the
-    /// context of `me`.
+    /// context of `me`. `expected`: the own keys that are being revoked by an earlier run's
+    /// agent.
     pub(crate) async fn open(
         keyring: Arc<Keyring>,
         store: Arc<dyn DataStore>,
         net: Net,
         agents: &[Bytes],
-        me: &Name,
+        me: &crate::Me,
+        expected: Vec<Name>,
         stop: CancellationToken,
     ) -> Result<Arc<Persons>, Refused> {
+        let mut treated: BTreeSet<Name> = expected.into_iter().collect();
+        for (at, _) in store.scan_under(&record("treated"), 0) {
+            let key = at.components().last().map(|c| c.value.clone());
+            treated.extend(key.and_then(|k| Name::decode_from_tlv(k).ok()));
+        }
+        // As it was held last: what a newer one revokes is mended first.
+        if let Some(kept) = store.get(&record("own")) {
+            let of = |wires: &[Bytes]| by_person(wires).remove(&me.person).unwrap_or_default();
+            let mut versions = of(&[kept]);
+            if let Some(last) = versions.keys().next().copied() {
+                versions.extend(of(agents).into_iter().filter(|(v, _)| *v < last));
+                if let Err(why) = take(&keyring, &versions).await {
+                    tracing::warn!(
+                        why,
+                        "the own trust context as it was held last is not taken"
+                    );
+                }
+            }
+        }
+        let me_name = &me.person;
         let persons = Arc::new_cyclic(|weak| Persons {
             me: weak.clone(),
+            own: me.person.clone(),
+            key: me.key.clone(),
+            treated: Mutex::new(treated),
+            back: Mutex::default(),
+            comes: Notify::new(),
             keyring,
             store,
             net,
@@ -152,9 +204,9 @@ impl Persons {
                 tracing::warn!(%person, why, "a kept trust context is not taken; it is asked for again when it is needed");
             }
         }
-        if persons.keyring.held(me).is_none() {
+        if persons.keyring.held(me_name).is_none() {
             return Err(refusal::agent_unfit(format_args!(
-                "the agent gives no trust context of {me}, whose collections these are"
+                "the agent gives no trust context of {me_name}, whose collections these are"
             )));
         }
         Ok(persons)
@@ -175,11 +227,88 @@ impl Persons {
             })
             .collect();
         for (person, versions) in all {
-            if let Err(why) = take(&self.keyring, &versions).await {
+            let taken = match person == self.own {
+                true => self.take_own(versions).await,
+                false => take(&self.keyring, &versions).await,
+            };
+            if let Err(why) = taken {
                 tracing::warn!(%person, why, "a trust context of the agent's is not taken");
             }
         }
         self.moved.send_modify(|n| *n += 1);
+    }
+
+    /// Take the newest of the own versions, unless it revokes a key whose loss is to be mended
+    /// first ([`held_back`](Self::held_back)).
+    async fn take_own(
+        &self,
+        versions: BTreeMap<u64, (Arc<SignedTrustContext>, Data)>,
+    ) -> Result<(), String> {
+        let Some((_, (newest, data))) = versions.last_key_value() else {
+            return Ok(());
+        };
+        let (newest, wire) = (Arc::clone(newest), data.raw().clone());
+        if !self.untreated(&newest).is_empty() {
+            *self.back.lock() = Some((newest, wire));
+            self.comes.notify_one();
+            return Ok(());
+        }
+        take(&self.keyring, &versions).await?;
+        if self.keyring.held(&self.own).map(|c| c.version()) == Some(newest.version()) {
+            self.store.insert(record("own"), wire);
+        }
+        Ok(())
+    }
+
+    /// The device keys of this person that `newer` revokes, whose loss is to be mended before it
+    /// is taken: none of a device that is revoked itself.
+    pub(crate) fn untreated(&self, newer: &SignedTrustContext) -> Vec<Name> {
+        let Some(held) = self.keyring.held(&self.own) else {
+            return Vec::new();
+        };
+        if newer.version() <= held.version() || newer.is_revoked(&self.key) {
+            return Vec::new();
+        }
+        let treated = self.treated.lock();
+        let mut keys = newly_revoked(&self.own, &held, newer);
+        keys.retain(|k| !treated.contains(k));
+        keys
+    }
+
+    /// The own version that waits, if one does.
+    pub(crate) fn held_back(&self) -> Option<Arc<SignedTrustContext>> {
+        self.back.lock().as_ref().map(|(ctx, _)| Arc::clone(ctx))
+    }
+
+    /// `keys` are about to be revoked by somebody who has their loss mended first, or won't be.
+    pub(crate) fn expects(&self, keys: &[Name], on: bool) {
+        let mut treated = self.treated.lock();
+        for key in keys {
+            match on {
+                true => treated.insert(key.clone()),
+                false => self.store.get(&treated_at(key)).is_none() && treated.remove(key),
+            };
+        }
+    }
+
+    /// The loss of `keys` is mended, for good: what waited for that is taken.
+    pub(crate) async fn treated(&self, keys: &[Name]) -> Result<(), Refused> {
+        for key in keys {
+            self.store.insert(treated_at(key), Bytes::from_static(&[1]));
+        }
+        crate::store::sync(&self.store).await?;
+        self.expects(keys, true);
+        let waits = self.back.lock().take();
+        if let Some((_, wire)) = waits {
+            let first = self.firsts.lock().get(&self.own).cloned();
+            let wires: Vec<Bytes> = first.into_iter().chain([wire]).collect();
+            let versions = by_person(&wires).remove(&self.own).unwrap_or_default();
+            if let Err(why) = self.take_own(versions).await {
+                tracing::warn!(why, "the own trust context is not taken");
+            }
+            self.moved.send_modify(|n| *n += 1);
+        }
+        Ok(())
     }
 
     /// Ticks when another version of somebody's context may be held.

@@ -14,6 +14,7 @@ mod peer;
 mod places;
 mod refresh;
 mod refusal;
+mod revoke;
 mod service;
 mod session;
 mod store;
@@ -23,7 +24,7 @@ mod tests;
 mod values;
 mod write;
 
-pub use agent::{Agent, App, Event, Me, Serving};
+pub use agent::{Agent, App, Event, KeptOfKey, LostKey, Me, Ready, Serving};
 pub use alerts::{Alert, What};
 pub use duties::Split;
 pub use feed::{Changes, FeedCore};
