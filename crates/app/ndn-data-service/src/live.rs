@@ -71,15 +71,23 @@ impl Lives {
     }
 }
 
-/// How many octets the value of `v` has as it is kept, and whether it is sealed.
-pub(crate) fn size_of(objects: &Objects, v: &VersionName) -> Result<(u64, bool), Refused> {
-    let held = objects.store().fetch(v.name())?;
-    let held = held.map(|wire| ndn_object::envelope(&wire)).transpose()?;
-    let size = held.as_ref().map_or(0, |e| match (e.blob, &e.inline) {
+/// How many octets the value of `v` has, whether they are here or not, and whether it is sealed.
+/// `None` if the version itself isn't here.
+pub(crate) fn size_of(objects: &Objects, v: &VersionName) -> Result<Option<(u64, bool)>, Refused> {
+    let Some(wire) = objects.store().fetch(v.name())? else {
+        return Ok(None);
+    };
+    let held = ndn_object::envelope(&wire)?;
+    let size = match (held.blob, &held.inline) {
         (Some((size, _)), _) => size,
         (None, inline) => inline.as_ref().map_or(0, |v| v.len() as u64),
-    });
-    Ok((size, held.is_some_and(|e| e.acl.is_some())))
+    };
+    Ok(Some((size, held.acl.is_some())))
+}
+
+/// Whether the value of `v` is given by its version alone in a stream.
+fn is_long(objects: &Objects, v: &VersionName) -> Result<bool, Refused> {
+    Ok(size_of(objects, v)?.is_none_or(|(size, _)| size > KEPT_MAX))
 }
 
 /// The core of the service's own channels. A long value is not read for a stream: the app asks
@@ -142,9 +150,9 @@ impl Core for LiveCore {
         fetch: bool,
     ) -> CoreFuture<'a, Result<Bytes, Refused>> {
         Box::pin(async move {
-            match size_of(&self.objects, v)? {
-                (size, _) if size > KEPT_MAX => Ok(Bytes::new()),
-                _ => self.core.value(p, v, fetch).await,
+            match is_long(&self.objects, v)? {
+                true => Ok(Bytes::new()),
+                false => self.core.value(p, v, fetch).await,
             }
         })
     }
@@ -246,9 +254,8 @@ impl Parts {
                         && let Some(value) = &k.value
                         && let Some(v) = &k.version
                     {
-                        let long = size_of(&self.objects, v).is_ok_and(|(n, _)| n > KEPT_MAX);
                         room = program.spare(value.len() as u64);
-                        if long || room.is_none() {
+                        if room.is_none() || is_long(&self.objects, v).unwrap_or(true) {
                             k.value = None;
                         }
                     }

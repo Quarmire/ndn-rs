@@ -476,7 +476,9 @@ impl Session {
                 return Ok(());
             }
         };
-        self.out.answer(request, asked.by, answer);
+        // What is saved is saved, whatever the app may do by the time it hears so.
+        let by = if asked.saves { None } else { asked.by };
+        self.out.answer(request, by, answer);
         Ok(())
     }
 

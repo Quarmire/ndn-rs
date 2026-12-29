@@ -742,7 +742,8 @@ async fn cl6_a_right_that_ends_ends_what_runs() {
         let dev = host.dev();
         let budgets = &dev.service.parts().budgets;
         let program = budgets.program(of);
-        let all = budgets.take(&program, crate::service::APP_ROOM).await;
+        let half = || budgets.take(&program, crate::service::APP_ROOM / 2);
+        let all = (half().await, half().await);
         let e = theirs.members().await.unwrap_err();
         drop(all);
         e
@@ -1069,6 +1070,120 @@ async fn cl9_no_octets_hurt_the_service() {
         raw.socket.write_all(&record).await.unwrap();
     }
     assert_eq!(c.members().await.unwrap(), members);
+}
+
+/// cl6: what was saved is said to be, though the app may do nothing any more by the time it
+/// reads that.
+#[tokio::test(start_paused = true)]
+async fn cl6_what_is_saved_is_answered_as_saved() {
+    let w = World::new().await;
+    let host = alice(&w).await;
+    let own = program(&host).await;
+    let c = own.create(Sharing::Public).await.unwrap();
+    let long = put(&c, "/long", &"l".repeat(3 * MIB)).await;
+    let app = "org.one";
+    allow(&host, app, Some(Right::Write), c.name()).await;
+    let mut raw = Raw::new(&host, AppId::Restricted(app.into())).await;
+    let fills = raw
+        .sends(&Ask::Value {
+            of: id_of(&c),
+            version: long,
+            fetch: false,
+        })
+        .await;
+    let saves = raw
+        .sends(&Ask::Put {
+            of: id_of(&c),
+            path: n("/p"),
+            id: [1; 16],
+            again: false,
+            value: Load::Whole(text("x")),
+        })
+        .await;
+    until(5, async || read(&c, "/p").await.is_some()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    allow(&host, app, None, c.name()).await;
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        let r = raw.next().await.unwrap();
+        let begins = r.request == fills && r.typ == wire::DONE;
+        if matches!(r.typ, wire::DONE | wire::REFUSED) && !begins {
+            ends.push((r.request, r.typ));
+        }
+    }
+    ends.sort_unstable();
+    assert_eq!(ends, [(fills, wire::REFUSED), (saves, wire::DONE)]);
+}
+
+/// cl8, cl11: a value larger than half of an app's room comes, though a stream nobody reads has
+/// the rest; and an app that lets either lie keeps no other app's from coming.
+#[tokio::test(start_paused = true)]
+async fn cl11_a_long_value_comes_beside_a_stream() {
+    let w = World::new().await;
+    let mut kept = w.kept("alice", "admin/laptop", EVERYBODY).await;
+    kept.app_room = 8 * MIB as u64;
+    let host = Host::new(kept.open().await.unwrap());
+    let store = Arc::clone(&host.dev().service.parts().objects);
+    let cert = w.people["alice"].enc_cert();
+    store.store().insert(cert).unwrap();
+    let own = program(&host).await;
+    let c = own.create(Sharing::Shared).await.unwrap();
+    let long = put(&c, "/a", &"l".repeat(5 * MIB)).await;
+    for i in 10..30 {
+        put(&c, &format!("/b/{i}"), &"b".repeat(60 << 10)).await;
+    }
+    for app in ["org.bad", "org.one", "org.two"] {
+        allow(&host, app, Some(Right::Write), c.name()).await;
+    }
+    let two = sandboxed(&host, "org.two").await;
+    let two = two.open_collection(c.name()).await.unwrap();
+
+    let data = sandboxed(&host, "org.one").await;
+    let one = data.open_collection(c.name()).await.unwrap();
+    let mut items = one.get(Select::Prefix(Name::root())).await.unwrap();
+    for _ in 0..21 {
+        let (path, value) = next_kept(&mut items).await;
+        let size = if path == "/a" { 5 * MIB } else { 60 << 10 };
+        assert_eq!(value.unwrap().len(), size, "{path}");
+    }
+
+    let mut bad = Raw::new(&host, AppId::Restricted("org.bad".into())).await;
+    let p = id_of(&c);
+    let what = Select::Prefix(Name::root());
+    bad.asks(&Ask::Get {
+        of: p.clone(),
+        what,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let ask = Ask::Value {
+        of: p.clone(),
+        version: long,
+        fetch: false,
+    };
+    // It comes, and then nobody reads it.
+    bad.asks(&ask).await.unwrap();
+    let begun = tokio::time::Instant::now();
+    assert_eq!(read(&two, "/a").await.unwrap().len(), 5 * MIB);
+    assert!(begun.elapsed() < Duration::from_secs(12));
+
+    // Nor does a long one that is to be saved wait for ever in the place of the others.
+    let dev = host.dev();
+    let place = dev.service.parts().places.of(&p);
+    let turn = place.turn.lock().await;
+    let path = n("/c");
+    let saves = async {
+        let e = one.put(&path, Bytes::from(vec![1; 5 * MIB])).await;
+        assert!(is(&e.unwrap_err(), NextStep::RetryLater, 194));
+        drop(turn);
+    };
+    let reads = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(read(&two, "/a").await.unwrap().len(), 5 * MIB);
+    };
+    tokio::join!(saves, reads);
+    assert!(one.read(&path).await.unwrap().is_none());
 }
 
 /// cl8: one session has 64 streams, and one that ended by itself makes room for another.

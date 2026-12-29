@@ -2,6 +2,7 @@
 //! once the session has seen that it may ask.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use ndn_channel::{Core as _, Items};
@@ -23,6 +24,8 @@ use crate::service::Parts;
 
 /// What a request with octets weighs beside them.
 const ASKED: u64 = 4 << 10;
+/// How long one request has the place for large ones and moves nothing.
+const LARGE_WITHIN: Duration = Duration::from_secs(10);
 
 /// What came of a request.
 pub(crate) enum Came {
@@ -124,7 +127,17 @@ impl Asker {
                 let (who, of_all) = (self.who.clone(), Arc::clone(&parts));
                 // What came whole is saved, whoever waits for it.
                 let saving = parts.tasks.spawn(async move {
-                    let saved = of_all.put(&who, &of, &path, &value, &id, again).await;
+                    let place = of_all.places.of(&of);
+                    let turn = place.turn.lock();
+                    let turn = match room.is_large() {
+                        false => turn.await,
+                        // Others' large ones wait too, however many small ones are before it.
+                        true => tokio::time::timeout(LARGE_WITHIN, turn)
+                            .await
+                            .map_err(|_| refusal::no_room())?,
+                    };
+                    let put = of_all.put_in(turn, &who, &of, &path, &value, &id, again);
+                    let saved = put.await;
                     drop(room);
                     saved
                 });
@@ -250,11 +263,21 @@ impl Asker {
         v: &VersionName,
         fetch: bool,
     ) -> Result<(Bytes, Room), Refused> {
-        let (size, sealed) = size_of(&parts.objects, v)?;
+        // What isn't here comes first: it goes to the disk, however long that takes.
+        if fetch {
+            parts.objects.bring(v, &parts.notices.net(p)).await?;
+        }
+        let (size, sealed) = size_of(&parts.objects, v)?.unwrap_or_default();
         // Sealed and opened, both are there for a while.
         let most = size * (1 + u64::from(sealed));
         let mut room = parts.budgets.take(&self.program, most).await?;
-        let value = self.core.value(p, v, fetch).await?;
+        let value = self.core.value(p, v, fetch);
+        let value = match room.is_large() {
+            false => value.await?,
+            true => tokio::time::timeout(LARGE_WITHIN, value)
+                .await
+                .map_err(|_| refusal::no_room())??,
+        };
         room.shrink(value.len() as u64);
         Ok((value, room))
     }

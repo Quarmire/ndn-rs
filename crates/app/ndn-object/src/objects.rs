@@ -927,6 +927,28 @@ impl Objects {
         })
     }
 
+    /// Fetch from `net` what isn't here of `v` and the pieces of its value, a few at a time: the
+    /// value isn't joined, so however long it is it takes no room in memory. One that was
+    /// forgotten stays so.
+    pub async fn bring(&self, v: &VersionName, net: &Net) -> Result<(), Refused> {
+        if !matches!(self.version_copy(v)?, VersionCopy::Found(_)) {
+            self.fetch(net, v).await?;
+        }
+        if self.lacks(v)?.is_none() {
+            return Ok(());
+        }
+        let VersionCopy::Found(wire) = self.version_copy(v)? else {
+            return Err(refusal::incomplete(v.name()));
+        };
+        let data = admissible(&wire)?;
+        let o = decode_object(data.content().unwrap_or(&Bytes::new()))?;
+        let (Carried::Plain(body) | Carried::Sealed { body, .. }) = o.value;
+        match body {
+            Body::Inline(_) => Ok(()),
+            Body::Blob(blob) => self.assemble(net, &v.object_prefix(), &blob).await,
+        }
+    }
+
     /// How many octets the value of the held version `v` has, if it is in pieces and one of
     /// them isn't here; `None` for one that is whole, isn't held, or was forgotten. Which
     /// pieces there are is looked up, and none is read.

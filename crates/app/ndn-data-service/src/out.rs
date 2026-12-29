@@ -539,20 +539,23 @@ impl Out {
                 self.ready.notified().await;
                 continue;
             };
-            let mut left = &line.record[..];
-            while !left.is_empty() {
-                let some = to.write(left);
-                let holds = line.room.is_some() || self.st.lock().holds();
-                let n = match holds {
-                    true => tokio::time::timeout(READS_WITHIN, some)
-                        .await
-                        .map_err(|_| broken("it takes up room and reads nothing"))??,
-                    false => some.await?,
-                };
-                if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
+            // Each record has its time from when anything takes up room: an octet now and then
+            // is not reading.
+            let late = async {
+                loop {
+                    while line.room.is_none() && !self.st.lock().holds() {
+                        self.ready.notified().await;
+                    }
+                    tokio::time::sleep(READS_WITHIN).await;
+                    if line.room.is_some() || self.st.lock().holds() {
+                        return;
+                    }
                 }
-                left = &left[n..];
+            };
+            tokio::select! {
+                biased;
+                done = to.write_all(&line.record) => done?,
+                () = late => return Err(broken("it takes up room and reads nothing")),
             }
             if line.ends {
                 self.st.lock().answers -= 1;
@@ -584,6 +587,59 @@ mod tests {
         assert!(out.next().is_some_and(|line| !line.ends));
         out.told(&push).unwrap();
         assert!(out.told(&push).is_err());
+    }
+
+    /// cl8: whoever takes up room has 10 s for each record, also for one that was on its way
+    /// before, and an octet now and then doesn't help.
+    #[tokio::test(start_paused = true)]
+    async fn cl8_an_octet_now_and_then_is_not_reading() {
+        use tokio::io::AsyncReadExt;
+        let budgets = Budgets::new(1, 8 << 20);
+        let program = budgets.program(Of::App("a".into()));
+        let out = Out::default();
+        let (mut to, mut from) = tokio::io::duplex(16);
+        let digest = [0; 32];
+        out.told(&Push::Stands {
+            digest,
+            until: None,
+        })
+        .unwrap();
+        let answers = async {
+            // Nobody hurries who takes up nothing.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let room = budgets.take(&program, 1 << 20).await.unwrap();
+            let octets = [Bytes::from(vec![0; 1 << 20]), Bytes::new()];
+            let room = Some(room);
+            out.answer(1, None, Ok(Answer { octets, room }));
+        };
+        let begun = tokio::time::Instant::now();
+        let reads = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                from.read_u8().await.unwrap();
+            }
+        };
+        let ends = tokio::select! {
+            (ends, ()) = async { tokio::join!(out.write(&mut to), answers) } => ends,
+            () = reads => panic!(),
+        };
+        assert!(ends.is_err());
+        let after = begun.elapsed().as_secs();
+        assert!((69..=71).contains(&after), "{after} s");
+    }
+
+    /// cl8: what one that is gone left behind is still its own.
+    #[tokio::test]
+    async fn cl8_a_program_that_comes_again_has_the_room_it_left() {
+        let budgets = Budgets::new(1, 8 << 20);
+        let of = || Of::App("a".into());
+        let left = budgets.take(&budgets.program(of()), 3 << 20).await.unwrap();
+        assert_eq!(budgets.taken(&of()), 3 << 20);
+        let again = budgets.program(of());
+        assert_eq!(budgets.taken(&of()), 3 << 20);
+        drop(left);
+        assert_eq!(budgets.taken(&of()), 0);
+        drop(again);
     }
 
     fn message(seq: u64, octets: usize) -> Message {

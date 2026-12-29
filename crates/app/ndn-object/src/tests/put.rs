@@ -330,6 +330,31 @@ pub(crate) fn node() -> (Node, InProcFace) {
     )
 }
 
+/// P6: `bring` makes the value whole here, and then asks nobody for anything.
+#[tokio::test]
+async fn p6_the_pieces_are_brought_without_the_value() {
+    let ((_ts, s), (_tt, t)) = (test_store(), test_store());
+    let (a, b) = (alice(&s), alice(&t));
+    let p = a.put(pol_draft(&a, "p").await).await.unwrap();
+    let draft = data_draft(&a, "big", &p, vec![8; 100_000]).await;
+    let v = a.put(draft).await.unwrap();
+    let (node_b, face) = node();
+    let net = Net::new(node_b, Duration::from_secs(1));
+    let serves = tokio::spawn(async move {
+        while let Ok(i) = face.recv_bytes().await {
+            let name = (*Interest::decode(i).unwrap().name).clone();
+            let wire = s.ds().get(&name).or_else(|| s.fetch(&name).unwrap());
+            face.send_bytes(wire.unwrap()).await.unwrap();
+        }
+    });
+    b.bring(&v, &net).await.unwrap();
+    serves.abort();
+    assert_eq!(b.lacks(&v).unwrap(), None);
+    b.bring(&v, &net).await.unwrap();
+    let whole = Value::Plain(vec![8; 100_000].into());
+    assert_eq!(b.value(&v, None).await.unwrap(), whole);
+}
+
 #[tokio::test]
 async fn p6_damaged_piece_and_net_fetch() {
     let (ts, s) = test_store();

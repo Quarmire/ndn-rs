@@ -59,10 +59,13 @@ pub(crate) struct Budgets {
     of_app: u32,
 }
 
-/// The room of one program, over all its sessions.
+/// The room of one program, over all its sessions, and while anything of it is still there.
 pub(crate) struct Program {
     room: Arc<Semaphore>,
     units: u32,
+    /// How much of it one request waits for at most. Streams take none of that, so what is
+    /// asked for never waits for them.
+    asks: u32,
     waiting: AtomicUsize,
     sessions: Arc<Semaphore>,
     emits: Semaphore,
@@ -70,6 +73,7 @@ pub(crate) struct Program {
 
 /// Room taken, until this is dropped.
 pub(crate) struct Room {
+    of: Arc<Program>,
     units: OwnedSemaphorePermit,
     large: Option<OwnedSemaphorePermit>,
 }
@@ -139,13 +143,14 @@ impl Budgets {
         if let Some(known) = all.get(&of).and_then(Weak::upgrade) {
             return known;
         }
-        let (units, sessions) = match of {
-            Of::Process(_) => (self.of_program, SESSIONS_MAX),
-            Of::App(_) => (self.of_app, SESSIONS_OF_ONE),
+        let (units, asks, sessions) = match of {
+            Of::Process(_) => (self.of_program, self.of_program, SESSIONS_MAX),
+            Of::App(_) => (self.of_app, self.of_app.div_ceil(2), SESSIONS_OF_ONE),
         };
         let new = Arc::new(Program {
             room: Arc::new(Semaphore::new(units as usize)),
             units,
+            asks,
             waiting: AtomicUsize::new(0),
             sessions: Arc::new(Semaphore::new(sessions)),
             emits: Semaphore::new((EMITS_MAX / UNIT) as usize),
@@ -163,37 +168,46 @@ impl Budgets {
         })
     }
 
-    /// Room for `octets` of `of`, once there is some. What is larger than all of its room gets
-    /// in when nothing else of it is on the way, and nobody's else that is so large.
-    pub(crate) async fn take(&self, of: &Program, octets: u64) -> Result<Room, Refused> {
+    /// Room for `octets` of `of`, once there is some. What is larger than one request waits for
+    /// takes that much, and gets in when nobody's else that is so large is on its way.
+    pub(crate) async fn take(&self, of: &Arc<Program>, octets: u64) -> Result<Room, Refused> {
         let units = units(octets);
         let waits = Waits::new(&of.waiting)?;
         let ended = |_| refusal::ended();
-        let large = match units > of.units {
+        // Its own first: who holds the place for large ones waits for nothing of its own.
+        let own = Arc::clone(&of.room).acquire_many_owned(units.min(of.asks));
+        let own = own.await.map_err(ended)?;
+        let large = match units > of.asks {
             true => {
                 let one = Arc::clone(&self.large).acquire_owned().await;
                 Some(one.map_err(ended)?)
             }
             false => None,
         };
-        let units = Arc::clone(&of.room).acquire_many_owned(units.min(of.units));
-        let units = units.await.map_err(ended)?;
         drop(waits);
-        Ok(Room { units, large })
+        Ok(Room {
+            of: Arc::clone(of),
+            units: own,
+            large,
+        })
     }
 }
 
 impl Program {
-    /// Room for `octets` now, if there is, and half of all stays for what is asked for: so
-    /// streams nobody reads keep no answer from coming.
-    pub(crate) fn spare(&self, octets: u64) -> Option<Room> {
+    /// Room for `octets` now, if there is, beside what one request may wait for: so streams
+    /// nobody reads keep no answer from coming.
+    pub(crate) fn spare(self: &Arc<Self>, octets: u64) -> Option<Room> {
         let units = units(octets);
         let left = self.room.available_permits();
-        if left < units as usize + self.units as usize / 2 {
+        if left < units as usize + self.asks as usize {
             return None;
         }
         let units = Arc::clone(&self.room).try_acquire_many_owned(units).ok()?;
-        Some(Room { units, large: None })
+        Some(Room {
+            of: Arc::clone(self),
+            units,
+            large: None,
+        })
     }
 
     /// Return once messages of `octets` more may wait to be sent, until this is dropped.
@@ -207,6 +221,12 @@ impl Program {
 }
 
 impl Room {
+    /// Whether it is the one place for what is larger than a program's room: whoever has it goes
+    /// on, or gives it back.
+    pub(crate) fn is_large(&self) -> bool {
+        self.large.is_some()
+    }
+
     /// It is `octets` after all.
     pub(crate) fn shrink(&mut self, octets: u64) {
         drop(self.split(octets));
@@ -222,7 +242,11 @@ impl Room {
             return None;
         }
         let units = self.units.split(more)?;
-        Some(Room { units, large: None })
+        Some(Room {
+            of: Arc::clone(&self.of),
+            units,
+            large: None,
+        })
     }
 
     /// Both together.

@@ -18,6 +18,7 @@ use ndn_sync::DataStore;
 use ndn_tlv::{TlvWriter, varu64_size};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::MutexGuard;
 use tokio::time::Instant;
 
 use crate::agent::Right;
@@ -215,6 +216,23 @@ impl Parts {
         id: &[u8; 16],
         again: bool,
     ) -> Result<Option<VersionName>, Refused> {
+        let place = self.places.of(p);
+        let turn = place.turn.lock().await;
+        self.put_in(turn, who, p, path, value, id, again).await
+    }
+
+    /// As [`put`](Self::put), whose turn it is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn put_in(
+        &self,
+        turn: MutexGuard<'_, ()>,
+        who: &Caller,
+        p: &PolicyId,
+        path: &Name,
+        value: &Bytes,
+        id: &[u8; 16],
+        again: bool,
+    ) -> Result<Option<VersionName>, Refused> {
         let octets = path_len(path);
         if !(1..=PATH_MAX).contains(&octets) {
             return Err(refusal::bad_path(octets));
@@ -230,16 +248,14 @@ impl Parts {
         self.may(who, p, Right::Write)?;
         let asked = Asked { who, id };
         let place = self.places.of(p);
-        let written = {
-            let _turn = place.turn.lock().await;
-            match again {
-                true => match self.written(p, asked, value).await? {
-                    Some(v) => Some(v),
-                    None => self.write(p, &place, path, value, asked).await?,
-                },
-                false => self.write(p, &place, path, value, asked).await?,
-            }
+        let written = match again {
+            true => match self.written(p, asked, value).await? {
+                Some(v) => Some(v),
+                None => self.write(p, &place, path, value, asked).await?,
+            },
+            false => self.write(p, &place, path, value, asked).await?,
         };
+        drop(turn);
         if written.is_some() {
             self.synced().await?;
         }
