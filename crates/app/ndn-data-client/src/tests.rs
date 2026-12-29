@@ -425,6 +425,7 @@ fn every_answer_to_an_app_reads_as_it_was_written() {
     let split = Some(Split {
         everywhere: vec![n("/alice")],
         apart: vec![n("/bob")],
+        devices: vec![n("/alice/admin/laptop")],
     });
     let whole = wire::encode_split(split.as_ref());
     holds(&split, &whole, wire::decode_split);
@@ -759,7 +760,6 @@ async fn a_stream_gives_a_long_value_in_its_place() {
             match items.next().await.unwrap().unwrap() {
                 Got::Kept(k) => got.push((k.path.to_string(), k.value.unwrap().len())),
                 Got::Live(m) => got.push((m.path.to_string(), m.bytes.len())),
-                other => panic!("{other:?}"),
             }
         }
         let expected = [("/a", 3), ("/c", 3), ("/d", 1), ("/b", 3), ("/m", 200_000)];

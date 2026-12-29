@@ -157,10 +157,13 @@ The service is the host of `Joins` (join.md §4):
   most 8, the next one the rest. Other objects at that path are removed by the same write, or two
   things would lie there. An empty value removes what stands; where nothing does, nothing is
   signed.
-- **P4** What sealing needs and lacks (`Sealed::Unproven`) is asked for and awaited, 10 s at most
-  (`RetryLater` 67), and so is this person's key to a list that came before it. A stale list is
-  refused `RetryLater` 66; on the owner's devices, that make it
-  anew by themselves (§7), it is awaited like the rest. Right before a version is signed the rules
+- **P4** A save waits for no other person and not for the network. What sealing needs and lacks
+  (`Sealed::Unproven`), also this person's key to a list that came before it, is asked for and the
+  save refused at once, `RetryLater` 67. Lists that don't name the same people: 65. A stale list: 66,
+  with who took a key back. Each names who can help. **On an owner's device** the save makes a
+  stale list anew itself, and one list of several for the same people, whichever device signed the
+  last and however short ago (§7), by the trust contexts held; what is newer is asked for after
+  that. It waits 2 s for this at most. Right before a version is signed the rules
   must be those it was sealed under, else it is made anew: from the moment letting somebody go, or
   settling who is in, is answered, nothing is signed here that they could open.
 - **P5** The writes of one collection come one after the other, and each knows those before it.
@@ -192,7 +195,8 @@ The service is the host of `Joins` (join.md §4):
   reader who had no key has one now, and the key of nobody else it names is unknown (they would
   lose theirs); and when several current lists name the same people. The device that signed the
   current list (of several, that of the lowest-named head) does so at once, any other after 10
-  minutes if it is still to be done. Before it signs, it fetches the own context anew.
+  minutes if it is still to be done. Before it signs, it fetches the own context anew. A save
+  doesn't wait for that time (P4).
 - **One person** other than the owner makes the owner sign at most once an hour in one
   collection; each time after that the wait doubles, to a day. It begins anew after a quiet time
   as long as the next wait. When it ends is kept in the store (`heeded`), so a restart doesn't
@@ -200,8 +204,10 @@ The service is the host of `Joins` (join.md §4):
   made nobody seals (`RetryLater` 66). A try that fails is made again after 5 s, doubling to 10
   minutes.
 - **H9 A split.** Current lists that don't name the same people, those let go left out, are for a
-  person to settle: `splits()` names the collections, `split(p)` who is in everywhere and who only
-  somewhere, `settle(p, people)` makes the one list. Said twice it changes nothing. `FixRequest`
+  person to settle: `splits()` names the collections, `split(p)` who is in everywhere, who only
+  somewhere, and which of the owner's devices signed these lists: one that was stolen can cause a
+  split, and nobody but the owner's devices can. `settle(p, people)` makes the one list. Said
+  twice it changes nothing. `FixRequest`
   195 for somebody no list names, `RetryLater` 198 when it is settled otherwise.
 
 ## 7a. Values nobody asked for yet
@@ -410,7 +416,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 | 28 | let go | person, that version, what was agreed to: nothing, or what would be lost and how much |
 | 29 | invite | role, for how long (ms), whom it brings back: the code, its id, until when |
 | 30, 31 | codes; close code | this collection's; an id among them, else `FixRequest` 206 |
-| 32, 33 | split; settle | who is in everywhere and who apart, or none; who is in |
+| 32, 33 | split; settle | who is in everywhere, who apart and the devices that signed the lists, or none; who is in |
 | 34 | keep syncing | what is chosen: what holds |
 | 48 | emit | path, mode, message; only of an app in a sandbox |
 | 49 | get | a path, or everything below it: a stream of 68; only of an app in a sandbox |
@@ -551,6 +557,7 @@ to apps what they can and can't build on it.
 | `sw1`–`sw3`, `sw11` | P1, P3 |
 | `sw4`, `sw5` | P5, P6: the power goes; killed at every write, then asked again |
 | `sw6`, `sw7` | P4, P2, P7 |
+| `sw12` | P4: an owner saves at once under a stale list, on two devices, without a network |
 | `sw8` | M1, M2: killed at every write; one too many |
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |

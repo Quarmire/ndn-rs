@@ -433,10 +433,10 @@ async fn sw5_another_value_in_the_same_place_is_no_answer() {
     assert_eq!(read(&laptop, &p, "/a").await, Some(("mine".into(), 1)));
 }
 
-/// sw6: a value nobody may seal just now is refused with what helps; what the owner's device
-/// mends by itself is waited for.
+/// sw6: a value nobody may seal just now is refused at once, with what helps and who; only what
+/// the owner's device mends by itself is waited for.
 #[tokio::test(start_paused = true)]
-async fn sw6_sealing_waits_for_what_it_needs() {
+async fn sw6_sealing_waits_for_nobody_else() {
     let mut w = World::new().await;
     let (alice, bob, p) = shared(&w, Sharing::Shared).await;
     let online = w.publishes("carol").await;
@@ -476,6 +476,20 @@ async fn sw6_sealing_waits_for_what_it_needs() {
     let begun = tokio::time::Instant::now();
     let e = put(&bob, &p, "/b", "x").await.unwrap_err();
     assert!(is(&e, NextStep::RetryLater, 66), "{e}");
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    for who in ["carol", "alice"] {
+        assert!(e.why.contains(&w.ns(who).to_string()), "{e}");
+    }
+
+    // Another device of the owner's that never heard of Carol: only who may seal is asked.
+    let phone = w.device("alice", "admin/phone", &["alice"]).await;
+    let want = heads(&alice, &p).await;
+    let from = alice.device();
+    phone.service.follow(&p, &want, &from).await.unwrap();
+    until(60, async || !heads(&phone, &p).await.is_empty()).await;
+    let begun = tokio::time::Instant::now();
+    let e = put(&phone, &p, "/b", "x").await.unwrap_err();
+    assert!(is(&e, NextStep::RetryLater, 67), "{e}");
     assert!(begun.elapsed() < Duration::from_secs(1));
 
     // Somebody who is nobody here.

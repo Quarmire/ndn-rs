@@ -59,9 +59,8 @@ impl Select {
     }
 }
 
-/// What a stream gives.
+/// What a stream gives. Whoever hands it on names every kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Got {
     /// What stands at a path now.
     Kept(Kept),
@@ -109,9 +108,8 @@ pub struct Message {
     pub seq: u64,
 }
 
-/// What a stream says about what it gives.
+/// What a stream says about what it gives. Whoever hands it on names every kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Notice {
     /// This many messages were not given.
     Lagged {

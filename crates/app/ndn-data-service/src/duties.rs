@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use ndn_access::{KeyAnswer, Opening, REFRESH, Reader, lid_of};
 use ndn_data_client::Split;
-use ndn_object::Oid;
+use ndn_object::{Oid, VersionName};
 use ndn_packet::{Name, NameComponent};
-use ndn_policy::PolicyId;
+use ndn_policy::{PolicyId, Signer};
 use ndn_refusal::Refused;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -258,10 +258,28 @@ impl Parts {
     pub(crate) async fn split(&self, p: &PolicyId) -> Result<Option<Split>, Refused> {
         let lists = self.lists(p).await?;
         let names = |of: Vec<Reader>| of.into_iter().map(|r| r.person).collect();
-        Ok(match lists.apart.is_empty() {
-            true => None,
-            false => Some(Split::new(names(lists.everywhere), names(lists.apart))),
-        })
+        if lists.apart.is_empty() {
+            return Ok(None);
+        }
+        let heads = self.policy.policy_heads(p).await?;
+        let named: BTreeSet<Name> = heads.iter().filter_map(|v| self.policy.acl_of(v)).collect();
+        let signed = self.lists_signed(p);
+        let devices: BTreeSet<Name> = (signed.into_iter())
+            .filter(|(v, _)| named.contains(v.name()))
+            .map(|(_, signer)| signer.device)
+            .collect();
+        let (everywhere, apart) = (names(lists.everywhere), names(lists.apart));
+        let devices = devices.into_iter().collect();
+        Ok(Some(Split::new(everywhere, apart, devices)))
+    }
+
+    /// The versions of the list of `p` held here, and who signed each.
+    fn lists_signed(&self, p: &PolicyId) -> Vec<(VersionName, Signer)> {
+        let list = Oid {
+            root: lid_of(p),
+            readable: Vec::new(),
+        };
+        self.policy.versions(p, Some(&list.pid()))
     }
 
     /// `people`, and nobody else, are in `p` beside its writers: one list for all its lists.
@@ -285,14 +303,20 @@ impl Parts {
         {
             return Err(refusal::in_no_list(who));
         }
-        self.make_list(p, readers).await?;
+        self.make_list(p, readers, true).await?;
         self.signed_so_far(p).await;
         Ok(())
     }
 
     /// A list of `p` with these readers in place of all there are.
-    async fn make_list(&self, p: &PolicyId, readers: Vec<Reader>) -> Result<(), Refused> {
-        for r in &readers {
+    /// `fetches`: a key that isn't here is asked for first.
+    async fn make_list(
+        &self,
+        p: &PolicyId,
+        readers: Vec<Reader>,
+        fetches: bool,
+    ) -> Result<(), Refused> {
+        for r in readers.iter().filter(|_| fetches) {
             if !matches!(self.keys.current(&r.person).await, KeyAnswer::Key(_)) {
                 self.fetch_key(&r.person).await;
             }
@@ -344,11 +368,7 @@ impl Parts {
     async fn signed_list(&self, p: &PolicyId) -> Result<bool, Refused> {
         let mut heads = self.policy.policy_heads(p).await?;
         heads.sort();
-        let list = Oid {
-            root: lid_of(p),
-            readable: Vec::new(),
-        };
-        let signed = self.policy.versions(p, Some(&list.pid()));
+        let signed = self.lists_signed(p);
         let own = self.objects.key_digest();
         let of = heads.iter().find_map(|v| self.policy.acl_of(v));
         Ok(of.is_some_and(|a| (signed.iter()).any(|(v, s)| *v.name() == a && s.key_digest == own)))
@@ -357,16 +377,35 @@ impl Parts {
     /// Make the list of `p` anew with who is in it.
     async fn list_anew(&self, p: &PolicyId, by: &BTreeSet<Name>) -> Result<(), Refused> {
         self.refresh(&self.me.person).await?;
-        for person in by.iter().filter(|x| **x != self.me.person) {
-            if let Err(e) = self.refresh(person).await {
-                tracing::debug!(%person, why = %e.why, "not refreshed");
-            }
-        }
+        self.refresh_all(by).await;
         let lists = self.lists(p).await?;
         if !lists.apart.is_empty() {
             return Ok(());
         }
-        self.make_list(p, lists.everywhere).await
+        self.make_list(p, lists.everywhere, true).await
+    }
+
+    /// Make the list of `p` anew, for which a save waits: whoever's turn it is and however often
+    /// it was made, by the trust contexts held. What is newer is asked for after it.
+    pub(crate) async fn mend_list(self: Arc<Self>, p: &PolicyId) -> Result<(), Refused> {
+        let mut whom = self.wanting(p).await?.by;
+        let lists = self.lists(p).await?;
+        if !lists.apart.is_empty() {
+            return Err(refusal::lists_disagree(&p.owner, true));
+        }
+        self.make_list(p, lists.everywhere, false).await?;
+        whom.insert(self.me.person.clone());
+        let me = Arc::clone(&self);
+        self.run(async move { me.refresh_all(&whom).await });
+        Ok(())
+    }
+
+    async fn refresh_all(&self, whom: &BTreeSet<Name>) {
+        for person in whom {
+            if let Err(e) = self.refresh(person).await {
+                tracing::debug!(%person, why = %e.why, "not refreshed");
+            }
+        }
     }
 }
 

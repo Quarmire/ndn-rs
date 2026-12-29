@@ -20,7 +20,6 @@ use ndn_tlv::{TlvWriter, varu64_size};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::MutexGuard;
-use tokio::time::Instant;
 
 use crate::agent::Right;
 use crate::apps::Caller;
@@ -29,8 +28,8 @@ use crate::refusal;
 use crate::service::Parts;
 use crate::store::record;
 
-/// How long what a sealed value needs may take to come.
-const NEEDS_WITHIN: Duration = Duration::from_secs(10);
+/// How long an owner's device may take to make a list anew that a save waits for.
+const MENDS_WITHIN: Duration = Duration::from_secs(2);
 /// How long it is remembered what a `put` was about to write, of how many, and of how many of
 /// one app in a sandbox.
 const ASKED_AGAIN_MS: u64 = 600_000;
@@ -177,7 +176,7 @@ pub(crate) fn names_keys(path: &Name) -> bool {
 pub(crate) enum Not {
     /// For good, or until the caller asks again.
     Refused(Refused),
-    /// What it needs may come: this is why, if it doesn't.
+    /// This device makes the list anew by itself: this is why, if it doesn't.
     Yet(Refused),
     /// The collection's rules are other ones by now: it is to be made anew under those.
     Moved,
@@ -207,7 +206,7 @@ impl Parts {
     /// `id` tells this write from every other; `again`: it was asked for before and nobody heard
     /// the answer. The version, durable by then; `None` when there was nothing to remove.
     pub(crate) async fn put(
-        &self,
+        self: &Arc<Self>,
         who: &Caller,
         p: &PolicyId,
         path: &Name,
@@ -223,7 +222,7 @@ impl Parts {
     /// As [`put`](Self::put), whose turn it is.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn put_in(
-        &self,
+        self: &Arc<Self>,
         turn: MutexGuard<'_, ()>,
         who: &Caller,
         p: &PolicyId,
@@ -301,25 +300,30 @@ impl Parts {
     }
 
     async fn write(
-        &self,
+        self: &Arc<Self>,
         p: &PolicyId,
         place: &Place,
         path: &Name,
         value: &Bytes,
         asked: Asked<'_>,
     ) -> Result<Option<VersionName>, Refused> {
-        let until = Instant::now() + NEEDS_WITHIN;
-        let mut ticks = self.ticks();
+        let mut mended = false;
         loop {
-            ticks.borrow_and_update();
             let why = match self.try_write(p, place, path, value, asked).await {
                 Ok(written) => return Ok(written),
                 Err(Not::Moved) => continue,
                 Err(Not::Refused(e)) => return Err(e),
                 Err(Not::Yet(e)) => e,
             };
-            let moved = tokio::time::timeout_at(until, ticks.changed()).await;
-            if !matches!(moved, Ok(Ok(()))) {
+            if mended {
+                return Err(why);
+            }
+            mended = true;
+            // However long it takes, it is made to its end.
+            let (me, of) = (Arc::clone(self), p.clone());
+            let mends = self.tasks.spawn(async move { me.mend_list(&of).await });
+            let done = tokio::time::timeout(MENDS_WITHIN, mends).await;
+            if !matches!(done, Ok(Ok(Ok(())))) {
                 return Err(why);
             }
         }
@@ -457,7 +461,7 @@ impl Parts {
         }
         // Written now, it would be plain.
         if self.is_unfinished(p) {
-            return Err(refusal::key_not_here());
+            return Err(refusal::key_not_here(&p.owner));
         }
         let heads = self.heads(p).await?;
         for head in &heads {
@@ -516,18 +520,16 @@ impl Parts {
                     Ok(Sealed::Value(value)) => value,
                     Ok(Sealed::Unproven { want }) => {
                         self.notices.want(p, &want);
-                        return Err(Not::Yet(refusal::key_not_here()));
+                        return Err(refusal::key_not_here(&p.owner).into());
                     }
                     // The list came before this person's key to it.
                     Err(e)
                         if e.reason.next() == NextStep::AskOwner
                             && self.notices.status(p).owed > 0 =>
                     {
-                        return Err(Not::Yet(refusal::key_not_here()));
+                        return Err(refusal::key_not_here(&p.owner).into());
                     }
-                    // An owner's device mends its lists by itself.
-                    Err(e) if p.owner == self.me.person && mends(&e) => return Err(Not::Yet(e)),
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(self.not_under(p, e).await),
                 };
                 let sealed_path = self.access.seal_path(&value, root, path).await?;
                 let oid = Oid {
@@ -546,6 +548,29 @@ impl Parts {
             value,
             path,
         })
+    }
+
+    /// Why nothing is sealed under the list of `p`, in words that say who can help.
+    async fn not_under(&self, p: &PolicyId, e: Refused) -> Not {
+        let own = p.owner == self.me.person;
+        let is = |n| e.reason == Reason::new(NextStep::RetryLater, n);
+        if is(65) {
+            let why = refusal::lists_disagree(&p.owner, own);
+            // Who is in is for a person to say; several lists of the same people aren't.
+            return match own && matches!(self.split(p).await, Ok(None)) {
+                true => Not::Yet(why),
+                false => Not::Refused(why),
+            };
+        }
+        if is(66) {
+            let by = self.access.stale_by(p).await.unwrap_or_default();
+            let why = refusal::stale_list(&by, &p.owner);
+            return match own {
+                true => Not::Yet(why),
+                false => Not::Refused(why),
+            };
+        }
+        e.into()
     }
 
     /// This store's claim on the stream of `p`: one for each collection, the same in each run.
@@ -611,13 +636,6 @@ impl Parts {
             false => core.together(p, &live).await,
         }
     }
-}
-
-/// Whether the owner's own device ends this by making the list anew.
-fn mends(e: &Refused) -> bool {
-    [65, 66]
-        .map(|n| Reason::new(NextStep::RetryLater, n))
-        .contains(&e.reason)
 }
 
 /// The octets of the components of `path`, as the channels count them.

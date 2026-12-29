@@ -40,8 +40,9 @@ const AGAIN_MAX: Duration = Duration::from_secs(60);
 /// * **It goes on when the program that keeps the collections is started again**, however long
 ///   that takes. Then comes a [`Notice::Gap`]: messages sent meanwhile are lost, and nobody can
 ///   say whether there were any. What must arrive is to be saved, not sent. Of what is kept only
-///   that is given which stands otherwise than it was given before, also what stands nowhere any
-///   more; until all of it was looked through no message comes.
+///   that is given which stands otherwise than it was given before, and until all of it was
+///   looked through no message comes. Only that nothing stands at a path any more, though it
+///   isn't said who removed it, is told once that is sure, and messages may come before.
 /// * It ends only for good, after [`Notice::KeptEnded`], which says why.
 ///
 /// For each path something was given at it remembers the path and some 100 octets, until nothing
@@ -94,7 +95,6 @@ impl Source {
                     kept.value = kept.value.filter(|v| !is_left_out(v));
                     Item::Kept(kept)
                 }
-                Ok(other) => Item::from(other),
                 Err(notice) => Item::Notice(notice),
             })
         });
@@ -299,8 +299,10 @@ impl Resumes {
     fn came(&mut self, item: Option<Item>) {
         match item {
             None => self.broke(refusal::ended()),
-            Some(Item::Notice(ndn_channel::Notice::KeptEnded { why })) => self.broke(why),
-            Some(Item::Notice(notice)) => self.out.push_back(Err(notice.into())),
+            Some(Item::Notice(notice)) => match Notice::of(notice) {
+                Ok(notice) => self.out.push_back(Err(notice)),
+                Err(why) => self.broke(why),
+            },
             Some(Item::Live { mut message, load }) => {
                 if let Load::Whole(octets) = load {
                     message.bytes = octets;

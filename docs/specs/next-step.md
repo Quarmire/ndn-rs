@@ -221,6 +221,7 @@ impl Refused { pub fn next(&self) -> NextStep; }
 | `ndn-data-client` | `RetryLater` 195 | a code was made and couldn't be shown: close it, make another |
 | `ndn-data-service`, `ndn-data-client` | `RetryLater` 196 | whether a write was saved isn't known: read what stands, then decide |
 | `ndn-data-service` | `RetryLater` 197 | nobody gives a trust context as it is now |
+| `ndn-data-service` | `RetryLater` 65, 66, 67 | as `ndn-access`'s own, at a save, and who can help: the owner has to say who is in; a device of the owner's has to make a new list; a key hasn't come yet |
 | `ndn-data-service` | `RetryLater` 198 | a split was settled otherwise: look who is in |
 | `ndn-data-client`, `ndn-data-service` | `RetryLater` 134 | the connection to the program that keeps the collections ended: do the same again |
 | `ndn-data-client` | `RetryLater` 192 | the program that keeps the collections doesn't answer |

@@ -311,6 +311,7 @@ pub fn encode_split(s: Option<&Split>) -> Bytes {
         if let Some(s) = s {
             write_names(w, EVERYWHERE, &s.everywhere);
             write_names(w, APART, &s.apart);
+            write_names(w, DEVICE, &s.devices);
         }
     })
 }
@@ -323,6 +324,7 @@ pub fn decode_split(b: &Bytes) -> Result<Option<Split>, FieldError> {
         Ok(Some(Split {
             everywhere: f.names(EVERYWHERE)?,
             apart: f.names(APART)?,
+            devices: f.names(DEVICE)?,
         }))
     })
 }
@@ -380,8 +382,6 @@ impl From<Got> for Item {
                 Item::Live { message, load }
             }
             Got::Kept(kept) => Item::Kept(kept),
-            // Of a newer kind than this wire has.
-            _ => Item::Notice(Notice::Lagged { missed: 1 }),
         }
     }
 }
@@ -434,11 +434,6 @@ impl Item {
                 write_refused(w, why);
             }
             Item::Begun => write_small(w, KIND, 7),
-            // Of a newer kind than this wire has.
-            Item::Notice(_) => {
-                write_small(w, KIND, 3);
-                write_number(w, NUMBER, 0);
-            }
         })
     }
 

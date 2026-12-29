@@ -75,12 +75,19 @@ pub struct Split {
     pub everywhere: Vec<Name>,
     /// Whom only some name.
     pub apart: Vec<Name>,
+    /// The owner's devices whose lists these are. One the person doesn't have any more may have
+    /// been stolen: it is to be removed first.
+    pub devices: Vec<Name>,
 }
 
 impl Split {
     #[doc(hidden)]
-    pub fn new(everywhere: Vec<Name>, apart: Vec<Name>) -> Split {
-        Split { everywhere, apart }
+    pub fn new(everywhere: Vec<Name>, apart: Vec<Name>, devices: Vec<Name>) -> Split {
+        Split {
+            everywhere,
+            apart,
+            devices,
+        }
     }
 }
 
@@ -172,10 +179,11 @@ pub enum Cause {
     Closed,
 }
 
-impl From<ndn_channel::Notice> for Notice {
-    fn from(notice: ndn_channel::Notice) -> Notice {
+impl Notice {
+    /// What `notice` of one connection says; `Err`: that nothing more comes of it, and why.
+    pub(crate) fn of(notice: ndn_channel::Notice) -> Result<Notice, Refused> {
         use ndn_channel::Notice as Of;
-        match notice {
+        Ok(match notice {
             Of::Lagged { missed } => Notice::Lagged { missed },
             Of::Retracted {
                 device,
@@ -189,9 +197,8 @@ impl From<ndn_channel::Notice> for Notice {
                 to,
             },
             Of::SenderEnded { device, why } => Notice::SenderEnded { device, why },
-            // The end is told by the stream itself, and no other kind is known.
-            _ => Notice::Gap,
-        }
+            Of::KeptEnded { why } => return Err(why),
+        })
     }
 }
 

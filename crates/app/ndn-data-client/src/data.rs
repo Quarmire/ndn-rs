@@ -454,10 +454,12 @@ impl Collection {
     /// was saved once, also when the program that keeps the collections ended meanwhile. If that
     /// can't be told, it is refused `RetryLater` 196: read what stands, then decide.
     ///
-    /// It needs nobody else, but for this: what goes into a shared collection is sealed for its
-    /// readers, and while the key of one of them isn't known here yet, as right after somebody
-    /// joined, it waits for that up to 10 s and is then refused, `RetryLater`. In a public
-    /// collection, and in a private one, it never does.
+    /// It waits for nobody else and not for the network. What goes into a shared collection is
+    /// sealed for its readers, and where that can't be done now it is refused at once,
+    /// `RetryLater`, naming who can help: 65, the owner's devices disagree about who is in, and
+    /// the owner has to decide; 66, somebody took a key back, and a device of the owner's has to
+    /// make a new list first (on the owner's own device that is done meanwhile, within 2 s); 67,
+    /// the key hasn't come yet, as right after joining. Keep the text and save it again later.
     ///
     /// # Errors
     ///

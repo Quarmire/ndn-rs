@@ -1,6 +1,7 @@
 //! The reasons the service refuses with (`docs/specs/data-service.md`, Reasons; 192–223 in each
 //! class). Each says why and what to do.
 
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::path::Path;
 
@@ -136,10 +137,37 @@ pub(crate) fn too_many_keys(keys: usize, most: usize) -> Refused {
 }
 
 /// `RetryLater` 67, as the lists' own: a key is on its way.
-pub(crate) fn key_not_here() -> Refused {
-    let why = "what is needed to seal this for the readers did not come in time; it is asked for \
-               still, so try again soon";
-    of(NextStep::RetryLater, 67, why.into())
+pub(crate) fn key_not_here(owner: &Name) -> Refused {
+    let why = format!(
+        "what is needed to seal this for the readers has not come yet; it comes from a device of \
+         {owner} and is asked for, so try again soon"
+    );
+    of(NextStep::RetryLater, 67, why)
+}
+
+/// `RetryLater` 65, as the lists' own: the owner's devices name different people.
+pub(crate) fn lists_disagree(owner: &Name, own: bool) -> Refused {
+    let why = match own {
+        true => "your devices disagree about who is in this collection; say in Identity who is, \
+                 then try again"
+            .into(),
+        false => format!(
+            "the devices of {owner} disagree about who is in this collection, and {owner} has to \
+             decide; try again then"
+        ),
+    };
+    of(NextStep::RetryLater, 65, why)
+}
+
+/// `RetryLater` 66, as the lists' own: a key the list was made with was taken back.
+pub(crate) fn stale_list(by: &BTreeSet<Name>, owner: &Name) -> Refused {
+    let by: Vec<String> = by.iter().map(Name::to_string).collect();
+    let why = format!(
+        "{} took a key back, and a device of {owner} has to make a new list of readers before \
+         anything is sealed; try again once one is on",
+        by.join(" and ")
+    );
+    of(NextStep::RetryLater, 66, why)
 }
 
 /// `AskOwner` 194: only the owner says who is in.

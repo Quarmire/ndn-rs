@@ -12,6 +12,7 @@ use ndn_refusal::{NextStep, Refused};
 use ndn_security::{FOLLOWED_GROUPS_MAX, FOLLOWED_OCTETS_MAX};
 use ndn_surface::{Entry, Surfaced as _};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::Event;
 
@@ -563,6 +564,66 @@ async fn sd4_one_device_makes_a_stale_list_anew() {
     until(120, async || phone.lists(&p).await != second).await;
 }
 
+/// sw12: the owner saves within 2 s on whichever device, without a network, however often a reader
+/// took keys back and whichever device made the last list. Until somebody saves nothing is made
+/// before its time; made on two devices at once it becomes one.
+#[tokio::test(start_paused = true)]
+async fn sw12_an_owner_saves_though_the_list_is_stale() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "admin/phone", EVERYBODY).await;
+    let p = laptop.create("notes", &[]).await.unwrap();
+    let online = w.publishes("bob").await;
+    let bob = w.ns("bob");
+    for d in [&laptop, &phone] {
+        d.service.parts().refresh(&bob).await.unwrap();
+    }
+    laptop.list(&p, std::slice::from_ref(&bob)).await.unwrap();
+    follows(&phone, &p, &laptop).await;
+    let first = laptop.lists(&p).await;
+    drop(online);
+    changes_key(&mut w, "bob", 2, true, &[&laptop, &phone]).await;
+    let online = w.publishes("bob").await;
+    until(60, async || laptop.lists(&p).await != first).await;
+    let second = laptop.lists(&p).await;
+    until(60, async || phone.lists(&p).await == second).await;
+    phone.service.parts().refresh(&w.ns("alice")).await.unwrap();
+    drop(online);
+
+    changes_key(&mut w, "bob", 3, true, &[&laptop, &phone]).await;
+    for d in [&laptop, &phone] {
+        d.kept.agent().offline.store(true, Ordering::SeqCst);
+    }
+    tokio::time::sleep(minutes(5)).await;
+    for d in [&laptop, &phone] {
+        assert_eq!(d.lists(&p).await, second, "before its time");
+        assert!(d.service.parts().access.stale(&p).await.unwrap());
+    }
+    let path: Name = "/a".parse().unwrap();
+    let value = bytes::Bytes::from_static(b"x");
+    let saves = async |d: &Dev, id: u8| {
+        let begun = Instant::now();
+        let saved = d.service.put(&p, &path, &value, &[id; 16], false).await;
+        assert!(saved.unwrap().is_some());
+        assert!(begun.elapsed() <= Duration::from_secs(2));
+    };
+    tokio::join!(saves(&laptop, 1), saves(&phone, 2));
+    for d in [&laptop, &phone] {
+        d.kept.agent().offline.store(false, Ordering::SeqCst);
+        assert_ne!(d.lists(&p).await, second);
+    }
+    until(20 * 60, async || {
+        let (a, b) = (laptop.lists(&p).await, phone.lists(&p).await);
+        a.len() == 1 && a == b
+    })
+    .await;
+    for d in [&laptop, &phone] {
+        let access = &d.service.parts().access;
+        assert!(!access.stale(&p).await.unwrap());
+        assert_eq!(access.agreed(&p).await.unwrap().len(), 1);
+    }
+}
+
 /// sd5: a reader who revokes again and again makes the owner sign at most once an hour, then
 /// ever more rarely. Until then nobody seals under the stale list.
 #[tokio::test(start_paused = true)]
@@ -682,6 +743,16 @@ async fn sd6_a_split_is_settled_once() {
         })
         .await;
     }
+    let split = laptop.service.split(&p).await.unwrap().unwrap();
+    let mut devices = all.map(Dev::device).to_vec();
+    devices.sort_unstable();
+    assert_eq!(split.devices, devices);
+    let begun = Instant::now();
+    let path: Name = "/a".parse().unwrap();
+    let value = bytes::Bytes::from_static(b"x");
+    let e = laptop.service.put(&p, &path, &value, &[1; 16], false).await;
+    assert!(is(&e.unwrap_err(), NextStep::RetryLater, 65));
+    assert!(begun.elapsed() < Duration::from_secs(1), "at once");
     let e = phone.service.settle(&p, &[w.ns("alice").append("x")]).await;
     assert!(is(&e.unwrap_err(), NextStep::FixRequest, 195));
     phone.service.settle(&p, &with(&carol)).await.unwrap();
