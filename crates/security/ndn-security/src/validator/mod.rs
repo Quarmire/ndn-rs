@@ -124,6 +124,12 @@ pub struct Validator {
     /// refused at once instead of waiting for a fetch whose answer this
     /// validator already refused.
     pub(super) refused_certs: DashMap<Name, (Certificate, u64)>,
+    /// Certificates a walk dropped because they were revoked, or their
+    /// issuer, after one had vouched for them, by the key each certifies.
+    /// Each answers for its key while the fetcher knows that no other is to
+    /// be had, so that what the key signed is refused as revoked, not left
+    /// waiting; until a walk vouches for another certificate of the key.
+    pub(super) outlived_certs: DashMap<Name, Certificate>,
     /// Certificate signatures a walk verified, by their whole input
     /// ([`SigMemo`]).
     pub(super) verified_sigs: SigMemo,
@@ -251,6 +257,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            outlived_certs: DashMap::new(),
             verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
@@ -288,6 +295,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            outlived_certs: DashMap::new(),
             verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
@@ -320,6 +328,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: false,
             refused_certs: DashMap::new(),
+            outlived_certs: DashMap::new(),
             verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }
@@ -361,6 +370,7 @@ impl Validator {
             require_anchor: true,
             refuse_without_anchors: self.refuse_without_anchors,
             refused_certs: DashMap::new(),
+            outlived_certs: DashMap::new(),
             verified_sigs: SigMemo::default(),
             suspects: std::sync::OnceLock::new(),
         }

@@ -143,7 +143,8 @@ type Taken = Vec<(Certificate, bool)>;
 /// ([`CertFetcher::retry_after`](crate::CertFetcher::retry_after)).
 const REFUSED_CERT_TTL: Duration = Duration::from_secs(8);
 /// Bound on [`Validator::refused_certs`]; past it, expired entries are
-/// swept, and a new refusal is not remembered while none has expired.
+/// swept, and a new refusal is not remembered while none has expired. The
+/// bound on [`Validator::outlived_certs`] too: past it, none is added.
 const REFUSED_CERTS_MAX: usize = 256;
 
 impl Validator {
@@ -701,7 +702,8 @@ impl Validator {
         // name. Those held of its key are all no better ([`Self::held`] takes
         // the best). If a walk vouched for this one while its issuer was in
         // force, it goes, or nobody would ask for the one that replaces it:
-        // another one is looked for, as when none is held. Only by the
+        // another one is looked for, as when none is held. When none is to be
+        // had, it is the answer still ([`Self::outlived_certs`]). Only by the
         // context its name is judged by: the cache is shared, and another
         // person's context takes nobody's certificate out of it. One the
         // network served is remembered as refused, so that the next packet
@@ -713,7 +715,13 @@ impl Validator {
                 let cert: Option<&Certificate> = $cert;
                 let cert = cert
                     .filter(|c| self.cert_fetcher.get().is_some() && self.governs(&ctx, &c.name));
-                match cert.filter(|c| self.cert_cache.drop_walked(c)) {
+                let dropped = cert.filter(|c| self.cert_cache.drop_walked(c));
+                if let Some(cert) = dropped
+                    && self.outlived_certs.len() < REFUSED_CERTS_MAX
+                {
+                    (self.outlived_certs).insert(cert.key_name(), cert.clone());
+                }
+                match dropped {
                     Some(cert) if !fetch => {
                         fail!(WalkOutcome::Pending(Arc::new(cert.key_name())))
                     }
@@ -947,21 +955,25 @@ impl Validator {
                 _ => None,
             };
             let resolved = cached.or_else(|| own.map(|c| (c, Source::Uncached, Sig::Unchecked)));
+            let refused = || {
+                self.refused_signer(
+                    &current_key_name,
+                    current_signed_region,
+                    current_sig_value,
+                    current_sig_type,
+                    durable,
+                )
+            };
             let (cert, source, sig) = match resolved {
                 Some(resolved) => resolved,
-                None => match self
-                    .refused_signer(
-                        &current_key_name,
-                        current_signed_region,
-                        current_sig_value,
-                        current_sig_type,
-                        durable,
-                    )
-                    .await
-                {
+                None => match refused().await {
                     Some(c) => (c, Source::Uncached, Sig::Verified),
                     None => match self.resolve_uncached(&current_key_name, fetch).await {
                         Some((c, source)) => (c, source, Sig::Unchecked),
+                        // Only now it is known that none is to be had.
+                        None if fetch && let Some(c) = refused().await => {
+                            (c, Source::Uncached, Sig::Verified)
+                        }
                         // Nothing can fetch the certificate that might authorize the
                         // packet: it is refused as before, not left pending forever.
                         // (A cache-only walk reports it missing, for its caller to fetch.)
@@ -1176,6 +1188,9 @@ impl Validator {
             for (cert, _) in &taken[from..] {
                 if self.governs(ctx, &cert.name) {
                     self.cert_cache.admit(cert);
+                    if !self.outlived_certs.is_empty() {
+                        self.outlived_certs.remove(&cert.key_name());
+                    }
                     // A context adopted meanwhile found nothing to take back yet.
                     if !self.governs(ctx, &cert.name) {
                         self.cert_cache.unvouch_walked(&cert.name);
@@ -1487,17 +1502,24 @@ impl Validator {
         !self.cert_cache.all(name).is_empty() || self.refused_cert(name, true).is_some()
     }
 
-    /// The refused certificate answering for `name`, while it does. A live
-    /// walk (`durable` unset) takes it only while it is valid now.
+    /// The refused certificate answering for `name`, while it does; else the
+    /// outlived one, once no other is to be had. A live walk (`durable` unset)
+    /// takes either only while it is valid now.
     fn refused_cert(&self, name: &Name, durable: bool) -> Option<Certificate> {
-        if self.refused_certs.is_empty() {
+        if self.refused_certs.is_empty() && self.outlived_certs.is_empty() {
             return None;
         }
-        let entry = self.refused_certs.get(&key_name_of(name))?;
-        let (cert, until) = entry.value();
+        let key = key_name_of(name);
         let now = now_ns();
-        (now < *until && (durable || cert.is_valid_at(now)) && cert.name.has_prefix(name))
-            .then(|| cert.clone())
+        let answers = |c: &Certificate| (durable || c.is_valid_at(now)) && c.name.has_prefix(name);
+        if let Some(entry) = self.refused_certs.get(&key)
+            && now < entry.1
+            && answers(&entry.0)
+        {
+            return Some(entry.0.clone());
+        }
+        let outlived = self.outlived_certs.get(&key).filter(|c| answers(c))?;
+        (self.fetch_failed(&key) || self.fetch_failed(name)).then(|| outlived.clone())
     }
 
     /// The refused certificate answering for `key`, if it verifies the
@@ -1753,9 +1775,10 @@ impl Validator {
     /// knows, and a walk may refuse it before it checks its signature: that
     /// says nothing, and neither does a signature that does not verify. A
     /// genuine one does ([`Self::is_genuine`]), and a self-signed one its own
-    /// key signed. So does one of a revoked issuer of which nothing is held:
-    /// after a compromise nobody serves the CA's certificate any more, and
-    /// what it certified is refused as revoked, not left waiting.
+    /// key signed. So does one of a revoked issuer of which no genuine
+    /// certificate is held: after a compromise nobody serves the CA's any
+    /// more, or the root that signed it is no anchor any more, and what that
+    /// CA certified is refused as revoked, not left waiting.
     fn answers_for_its_key(&self, cert: &Certificate, why: &TrustError) -> bool {
         let signed_by_itself = || {
             let (Some(region), Some(sig)) = (&cert.signed_region, &cert.sig_value) else {
@@ -1767,7 +1790,9 @@ impl Validator {
         let issuer_unknown = || {
             let ctx = self.keyring.context_for(&cert.name);
             cert.issuer.as_ref().is_some_and(|issuer| {
-                ctx.anchor_for(issuer).is_none() && self.cert_cache.all(issuer).is_empty()
+                let held = self.cert_cache.all_with_kind(issuer);
+                ctx.anchor_for(issuer).is_none()
+                    && !(held.iter()).any(|(c, vouched)| *vouched || self.is_authentic(&ctx, c))
             })
         };
         match why {
@@ -4199,6 +4224,57 @@ mod tests {
             }
         }
 
+        /// No certificate is to be had any more: once that is known the old one's refusal is the
+        /// answer, and stays it, however often it is asked for again.
+        #[tokio::test]
+        async fn with_none_to_be_had_the_refusal_is_the_outlived_ones() {
+            for durable in [false, true] {
+                let (bob, new) = paired_again(PAST, LATER).await;
+                let v = &bob.validator;
+                v.cert_cache().remove(&n(PHONE));
+                v.cert_cache().admit(&decoded(&bob.leaf));
+                let backoff = std::time::Duration::from_millis(50);
+                let fetcher = crate::CertFetcher::new(
+                    v.cert_cache_arc(),
+                    Arc::new(|_| Box::pin(async { Err(crate::FetchMiss::Absent) })),
+                    std::time::Duration::from_secs(1),
+                );
+                let fetcher = Arc::new(fetcher.with_negative_ttl(backoff));
+                assert!(v.set_cert_fetcher(Arc::clone(&fetcher)).is_ok());
+                let data = signed(log_name("notes", 2), b"v", &bob.phone);
+                for round in 0..3 {
+                    // A forwarder parks it, asks, and judges it again.
+                    let (result, missing) = match durable {
+                        true => v.validate_durable_cached(&data).await,
+                        false => v.validate_chain_cached(&data).await,
+                    };
+                    assert!(matches!(result, ValidationResult::Pending), "{result:?}");
+                    let missing = missing.unwrap();
+                    assert!(!v.can_resolve_durable(&missing) && !v.can_resolve(&missing));
+                    assert!(fetcher.fetch(&missing).await.is_err());
+                    assert!(v.can_resolve_durable(&missing) && v.can_resolve(&missing));
+                    for (how, result) in judged(&bob, &data).await {
+                        assert_eq!(
+                            revoked_key(&result),
+                            Some(n(CA)),
+                            "{round}, {how}: {result:?}"
+                        );
+                    }
+                    tokio::time::sleep(backoff * 2).await;
+                    let result = match durable {
+                        true => v.validate_durable(&data).await,
+                        false => v.validate_chain(&data).await,
+                    };
+                    assert_eq!(revoked_key(&result), Some(n(CA)), "{round}: {result:?}");
+                    tokio::time::sleep(backoff * 2).await;
+                }
+                v.cert_cache().insert_unverified(decoded(&new));
+                for (how, result) in judged(&bob, &data).await {
+                    assert!(valid(&result), "{how}: {result:?}");
+                }
+            }
+        }
+
         /// Anybody can make up a certificate in the revoked CA's name, for a public key he knows,
         /// with a signature that holds under nothing. It is refused, and that is all: nothing is
         /// remembered for the key, so the next packet gets the good one at once. The CA's own
@@ -4249,6 +4325,30 @@ mod tests {
                 judge(&packet(&bob.leaf)).await;
                 assert!(v.can_resolve_durable(&n(PHONE)));
             }
+        }
+
+        /// After a recovery that replaced the root too, the old CA's certificate may still be held
+        /// and proves nothing: the root that signed it is no anchor any more. What that CA
+        /// certified is refused as revoked, and what it signed as well, not as something to ask
+        /// for again.
+        #[tokio::test]
+        async fn under_a_revoked_ca_of_a_root_no_longer_in_force_data_is_revoked() {
+            let bob = bob(u64::MAX, (PAST, u64::MAX), false, |c| {
+                c.with_revocation(n(CA))
+            })
+            .await;
+            let v = &bob.validator;
+            v.cert_cache().remove(&n(CA));
+            let old_root = signer("/home/bob/KEY/old", 91);
+            let held = cert(&signer(CA, 71), &old_root, "old", PAST, u64::MAX).await;
+            v.cert_cache().insert_unverified(decoded(&held));
+            let leaf = Data::decode(bob.leaf.clone()).unwrap();
+            let (result, _) = v.validate_durable_cached(&leaf).await;
+            assert_eq!(revoked_key(&result), Some(n(CA)), "{result:?}");
+            assert!(v.can_resolve_durable(&n(PHONE)));
+            let data = signed(log_name("notes", 2), b"v", &bob.phone);
+            let (result, _) = v.validate_durable_cached(&data).await;
+            assert_eq!(revoked_key(&result), Some(n(CA)), "{result:?}");
         }
 
         /// Nor does a certificate a stranger signed, or one made up as the key's own.

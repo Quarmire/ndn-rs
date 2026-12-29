@@ -123,7 +123,11 @@ impl Node {
                         )
                     };
                     async move {
-                        let _ = responder.respond_bytes(wire).await;
+                        // Cleared: it has none.
+                        let _ = match wire.is_empty() {
+                            true => responder.nack(ndn_packet::NackReason::NoRoute).await,
+                            false => responder.respond_bytes(wire).await,
+                        };
                     }
                 })
                 .await;
@@ -177,6 +181,33 @@ async fn the_first_data_waits_for_the_new_certificate_and_is_delivered() {
     assert_eq!(node.asked(), 2);
     node.photo().await.unwrap();
     assert_eq!(node.asked(), 2);
+}
+
+/// After a compromise nobody gives the old certificate any more, and the phone has no other: its
+/// Data is refused as revoked, for good, and not as something to ask for again. Once it paired
+/// again it is believed.
+#[tokio::test]
+async fn with_no_certificate_to_be_had_it_is_revoked_for_good() {
+    let mut node = Node::start().await;
+    node.photo().await.unwrap();
+
+    node.recovered();
+    node.phones.lock().unwrap().clear();
+    for _ in 0..3 {
+        let refused = node.photo().await.unwrap_err();
+        let revoked = ndn_packet::Refusal::Revoked;
+        assert!(
+            matches!(&refused, ndn_app::AppError::Refused { reason } if *reason == revoked),
+            "{refused:?}"
+        );
+    }
+
+    node.paired_again();
+    let since = Instant::now();
+    while node.photo().await.is_err() {
+        assert!(since.elapsed() < Duration::from_secs(30), "still refused");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Until the phone paired again only the old certificate is to be had: its Data is refused, at
