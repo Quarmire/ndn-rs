@@ -170,7 +170,11 @@ async fn web_wire_status_general_returns_dataset() {
 /// the web client's bare-Interest path.
 #[tokio::test]
 async fn web_wire_faces_list_returns_dataset() {
-    let (_engine, _shutdown, handle, cancel) = setup().await;
+    let (engine, _shutdown, handle, cancel) = setup().await;
+    for state in engine.face_states().iter() {
+        let lost = &state.counters.in_drops;
+        lost.store(7, std::sync::atomic::Ordering::Relaxed);
+    }
 
     let interest = build_mgmt_interest(b"faces", b"list", None);
     handle.send(interest).await.expect("send Interest");
@@ -180,7 +184,10 @@ async fn web_wire_faces_list_returns_dataset() {
     let content = data.content().cloned().unwrap_or_default();
     // Dataset replies are concatenated FaceStatus TLVs — at least the
     // test face itself should appear, so the content is non-empty.
-    assert!(!content.is_empty(), "faces/list dataset must be non-empty");
+    let faces = ndn_mgmt_wire::nfd_dataset::FaceStatus::decode_all(&content);
+    assert!(!faces.is_empty(), "faces/list dataset must be non-empty");
+    // What was lost because as many packets waited as may is told by face.
+    assert!(faces.iter().all(|f| f.n_in_drops == Some(7)));
 
     cancel.cancel();
 }

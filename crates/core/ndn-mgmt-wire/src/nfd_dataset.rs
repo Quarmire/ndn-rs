@@ -41,7 +41,7 @@ mod tlv {
     pub const N_UNSATISFIED_INTERESTS: u64 = 0x9a;
 
     // ndn-rs-specific FaceStatus extensions in project-private
-    // 0xDA..=0xEA. NFD clients ignore unknown non-critical codes, so
+    // 0xDA..=0xEE. NFD clients ignore unknown non-critical codes, so
     // these are additive on the wire.
     pub const N_LP_ACKS_RECEIVED: u64 = 0xda;
     pub const N_LP_RESENT_PACKETS: u64 = 0xdb;
@@ -78,6 +78,9 @@ mod tlv {
     /// it, so the sender sees only a later batch and condemns everything
     /// below it.
     pub const N_LP_ACKS_SENT: u64 = 0xec;
+    /// Packets of the face lost before they were forwarded: as many waited
+    /// as may, and it had the most.
+    pub const N_IN_DROPS: u64 = 0xee;
 
     pub const ENTRY: u64 = 0x80;
     pub const NEXT_HOP_RECORD: u64 = 0x81;
@@ -212,6 +215,9 @@ pub struct FaceStatus {
     pub n_reasm_fragments_rejected: Option<u64>,
     /// Partial groups evicted under memory pressure.
     pub n_reasm_groups_evicted: Option<u64>,
+    /// Packets of this face lost before they were forwarded: as many waited
+    /// as may, and it had the most.
+    pub n_in_drops: Option<u64>,
 }
 
 impl FaceStatus {
@@ -304,6 +310,9 @@ impl FaceStatus {
             if let Some(v) = self.n_reasm_groups_evicted {
                 write_non_neg_int(w, tlv::N_REASM_GROUPS_EVICTED, v);
             }
+            if let Some(v) = self.n_in_drops {
+                write_non_neg_int(w, tlv::N_IN_DROPS, v);
+            }
         });
         w.finish()
     }
@@ -356,6 +365,7 @@ impl FaceStatus {
         let mut n_lp_acks_sent = None;
         let mut n_reasm_fragments_rejected = None;
         let mut n_reasm_groups_evicted = None;
+        let mut n_in_drops = None;
 
         while !inner.is_empty() {
             let (t, v) = inner.read_tlv().ok()?;
@@ -416,6 +426,7 @@ impl FaceStatus {
                     n_reasm_fragments_rejected = read_non_neg_int(&v)
                 }
                 tlv::N_REASM_GROUPS_EVICTED => n_reasm_groups_evicted = read_non_neg_int(&v),
+                tlv::N_IN_DROPS => n_in_drops = read_non_neg_int(&v),
                 _ => {}
             }
         }
@@ -459,6 +470,7 @@ impl FaceStatus {
             n_lp_acks_sent,
             n_reasm_fragments_rejected,
             n_reasm_groups_evicted,
+            n_in_drops,
         })
     }
 
@@ -995,6 +1007,7 @@ mod tests {
             n_lp_acks_sent: Some(12),
             n_reasm_fragments_rejected: Some(21),
             n_reasm_groups_evicted: Some(22),
+            n_in_drops: Some(23),
         };
         let encoded = fs.encode();
         let mut buf = encoded.as_ref();
@@ -1016,6 +1029,7 @@ mod tests {
         assert_eq!(decoded.n_lp_unacked_evictions, Some(20));
         assert_eq!(decoded.n_reasm_fragments_rejected, Some(21));
         assert_eq!(decoded.n_reasm_groups_evicted, Some(22));
+        assert_eq!(decoded.n_in_drops, Some(23));
         assert_eq!(decoded.face_id, 42);
         assert_eq!(decoded.flags, 0b110);
     }

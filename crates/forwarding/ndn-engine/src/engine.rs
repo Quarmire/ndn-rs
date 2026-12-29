@@ -65,8 +65,8 @@ pub struct FaceCounters {
     pub out_bytes: AtomicU64,
     /// Packets dropped because the outbound queue was full.
     pub out_drops: AtomicU64,
-    /// Inbound packets dropped because the forwarding pipeline's channel was
-    /// full. The counterpart to `out_drops`, which existed while this did
+    /// Inbound packets dropped because as many waited to be forwarded as may,
+    /// and this face had the most. The counterpart to `out_drops`, which existed while this did
     /// not: a saturated pipeline silently discarded received packets behind
     /// nothing but a debug log, so the loss was indistinguishable from radio
     /// loss. NFD has no analogue because it forwards inline with no inbound

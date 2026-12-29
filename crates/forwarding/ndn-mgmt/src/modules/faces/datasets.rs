@@ -165,6 +165,7 @@ pub(super) fn faces_list_dataset(engine: &ForwarderEngine) -> bytes::Bytes {
             n_lp_acks_sent,
             n_reasm_fragments_rejected,
             n_reasm_groups_evicted,
+            n_in_drops: (state.as_ref()).map(|s| s.counters.in_drops.load(Ordering::Relaxed)),
         };
         buf.extend_from_slice(&fs.encode());
     }
