@@ -2406,6 +2406,24 @@ impl Policy {
         self.st().vers.get(v.name()).and_then(|x| x.acl.clone())
     }
 
+    /// Those of the held `pol` versions `of` that none of the others was made over.
+    pub fn newest(&self, of: &BTreeSet<VersionName>) -> Vec<VersionName> {
+        let st = self.st();
+        let parents = |n: &Name| {
+            let held = st.vers.get(n);
+            held.map_or(&[][..], |v| &v.parents)
+        };
+        let mut below: HashSet<&Name> = HashSet::new();
+        let mut walk: Vec<&Name> = of.iter().flat_map(|v| parents(v.name())).collect();
+        while let Some(n) = walk.pop() {
+            if below.insert(n) {
+                walk.extend(parents(n));
+            }
+        }
+        let on_top = of.iter().filter(|v| !below.contains(v.name()));
+        on_top.cloned().collect()
+    }
+
     /// Bring the authority of `p` up to date (A5): re-run step 2 for the versions of each
     /// key whose trust generation moved, then recompute what moved. With nothing moved this
     /// costs O(signing keys of `p`), whatever the number of its versions.

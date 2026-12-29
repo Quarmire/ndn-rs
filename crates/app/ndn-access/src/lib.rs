@@ -33,6 +33,7 @@ pub use keys::{KeyAnswer, PersonKeys, Reader, ValidatorPersonKeys};
 pub use lists::REFRESH;
 pub use lists::{Admission, Admitted, Changed, LetGo, Readers};
 pub use opener::{HeldPersonKeys, LocalOpener, PersonOpen};
+pub use refusal::LEFT_OUT;
 pub use rekey::Reissued;
 pub use seal::{Opened, Placed, Sealed};
 pub use wire::{

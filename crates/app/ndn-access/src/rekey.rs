@@ -311,13 +311,14 @@ impl Access {
 
     /// The lists of `heads` (`tops`) and of RK3's sources under them: a checkpoint (a
     /// version carrying `P_CHECKPOINT`) is walked down to the versions it restates, so a
-    /// source a merged checkpoint does not restate still counts (L5's intersection).
+    /// source a merged checkpoint does not restate still counts (L5's intersection). One that
+    /// another was made over doesn't: whom the later one names was let in after it.
     async fn source_lists(
         &self,
         heads: &[(VersionName, PolicyBody)],
         tops: &[Name],
     ) -> Result<Vec<Name>, Refused> {
-        let mut out: BTreeSet<Name> = tops.iter().cloned().collect();
+        let mut sources: BTreeSet<VersionName> = BTreeSet::new();
         let mut queue: Vec<VersionName> = heads
             .iter()
             .filter(|(_, b)| !b.checkpoints.is_empty())
@@ -335,20 +336,18 @@ impl Access {
                 let Ok(q) = VersionName::parse(parent) else {
                     continue;
                 };
-                // A source a revoked key signed is a tombstone by now: its P_ACL stays.
-                if let Some(acl) = self.policy.acl_of(&q) {
-                    out.insert(acl);
-                }
-                if self
-                    .policy
-                    .body(&q)
-                    .await
-                    .is_ok_and(|b| !b.checkpoints.is_empty())
-                {
+                // A checkpoint is made over what it restates, and names one list of it.
+                let body = self.policy.body(&q).await;
+                if body.is_ok_and(|b| !b.checkpoints.is_empty()) {
                     queue.push(q);
+                } else {
+                    sources.insert(q);
                 }
             }
         }
+        let mut out: BTreeSet<Name> = tops.iter().cloned().collect();
+        // A source a revoked key signed is a tombstone by now: its P_ACL stays.
+        out.extend((self.policy.newest(&sources).iter()).filter_map(|q| self.policy.acl_of(q)));
         Ok(out.into_iter().collect())
     }
 

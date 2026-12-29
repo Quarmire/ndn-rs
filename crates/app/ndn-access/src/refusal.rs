@@ -335,12 +335,15 @@ pub(crate) fn not_refreshed(person: &ndn_packet::Name) -> Refused {
     )
 }
 
-/// `AskOwner` 67: a reader only some of the merged lists carry; the person confirms them
+/// Why somebody isn't in a new list whom only some of the lists before it had let in.
+pub const LEFT_OUT: Reason = Reason::new(NextStep::AskOwner, 67);
+
+/// [`LEFT_OUT`]: a reader only some of the merged lists carry; the person confirms them
 /// by listing them in the next `change_list` (L5, RK5).
 pub(crate) fn confirm(person: &ndn_packet::Name) -> Refused {
     refused(
-        NextStep::AskOwner,
-        67,
+        LEFT_OUT.next(),
+        LEFT_OUT.n(),
         format!(
             "confirm: {person} was added by only some of the merged lists, so it is not \
              listed; list it in change_list to add it"

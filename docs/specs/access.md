@@ -233,8 +233,10 @@ RK3 `ratify` every owned policy (checkpoints follow P1, P2); **RK4 `reissue(revo
 re-signs every key packet a run key signed before its bound, at the same prefix with its
 `WRAPPED` unchanged, naming an in-force head signed outside the run (no unwrap, no CK);
 post-bound ones are `not_adopted`; **RK5 `reversion(E′, revoking)`**: per owned policy with a
-list, one new list version `A′` with L5's readers over the lists of the heads and their held
-parents (one-sided additions returned as "confirm", `AskOwner` 67), a fresh CK and tag key,
+list, one new list version `A′` with L5's readers over the lists of the heads and, under a
+checkpoint, of what it restates, but for a source another one was made over (`Policy::newest`):
+whom the later one names was let in after it (one-sided additions returned as "confirm",
+`AskOwner` 67), a fresh CK and tag key,
 `O`'s packet wrapped to `E′` and never to a key in `revoking`, superseding every list the heads
 name (past 8, through link versions with only `O`'s packet), then policy changes until every
 head names `A′`; `FixRequest` 70 when `E′` is the key listed now or one being revoked; a source
