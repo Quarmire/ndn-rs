@@ -315,6 +315,10 @@ impl ApprovalRecord {
         self.state == ApprovalState::Pending
     }
 
+    fn is_denied(&self) -> bool {
+        matches!(self.state, ApprovalState::Denied { .. })
+    }
+
     /// Until when (Unix s) the requester's link to the CA's device is kept for this request
     /// (ndn-link §8.1): `None` unless a pairing code made it; pending, until its deadline (the
     /// code's `U`); decided, [`DECIDED_LINK_SECS`] past the decision's recorded time, and no
@@ -716,7 +720,11 @@ impl ApprovalStore {
 
     /// The record a poll for `key_name` (with `public_key`) is about:
     /// `resume` names the request it continues; without it, the key's
-    /// current record, or a new one. `invite` runs only for a new one,
+    /// current record, or a new one. A denied record gives way to a new one
+    /// when `invite` answers with a claim, and goes once that one is saved;
+    /// else it stays the answer, whatever `invite` refused. So an admin is
+    /// asked about a denied key again only for an invite made for it, once
+    /// for each. `invite` runs only for a new one,
     /// before the pending caps (so a request carrying a live invite is
     /// counted against the share kept for invited requests): `Ok(None)`
     /// when no invite is needed, `Ok(Some(claim))` when one is, and the
@@ -732,7 +740,7 @@ impl ApprovalStore {
         resume: Option<&str>,
         link_fingerprint: Option<String>,
         endpoints: impl FnOnce() -> Result<Vec<SocketAddr>, crate::node_endpoints::Refused>,
-        invite: impl FnOnce() -> Result<Option<InviteClaim<'r>>, String>,
+        invite: impl Fn() -> Result<Option<InviteClaim<'r>>, String>,
     ) -> Result<ApprovalRecord, OpenRefusal> {
         self.prune();
         let now = self.now();
@@ -758,15 +766,25 @@ impl ApprovalStore {
             }
             return Ok(record);
         }
+        // More than one only when the CA stopped after it saved a new request and before the
+        // denied one it replaces was gone: the new one counts.
         let current = records
             .values()
-            .find(|r| r.key_name == key_uri && r.public_key_sha256 == digest)
+            .filter(|r| r.key_name == key_uri && r.public_key_sha256 == digest)
+            .min_by_key(|r| (r.is_denied(), std::cmp::Reverse(r.created_secs)))
             .cloned();
+        let mut claim = None;
         if let Some(record) = current {
-            if !(record.is_pending() && now > record.expires_secs) {
+            if record.is_denied() {
+                claim = invite().ok().flatten();
+                if claim.is_none() {
+                    return Ok(record);
+                }
+            } else if record.is_pending() && now > record.expires_secs {
+                self.forget(&mut records, &record.request_id);
+            } else {
                 return Ok(record);
             }
-            self.forget(&mut records, &record.request_id);
         }
         let live: Vec<&ApprovalRecord> = records
             .values()
@@ -782,7 +800,10 @@ impl ApprovalStore {
             )));
         }
         let endpoints = endpoints().map_err(OpenRefusal::Endpoints)?;
-        let claim = invite().map_err(OpenRefusal::Refused)?;
+        let claim = match claim {
+            Some(claim) => Some(claim),
+            None => invite().map_err(OpenRefusal::Refused)?,
+        };
         if live.len() >= MAX_PENDING {
             return Err(OpenRefusal::Refused(format!(
                 "this CA already holds {MAX_PENDING} requests waiting for an admin's decision; \
@@ -860,6 +881,18 @@ impl ApprovalStore {
         {
             self.forget(&mut records, &request_id);
             return Err(OpenRefusal::Refused(why));
+        }
+        let denied: Vec<String> = records
+            .values()
+            .filter(|r| {
+                r.is_denied()
+                    && r.key_name == record.key_name
+                    && r.public_key_sha256 == record.public_key_sha256
+            })
+            .map(|r| r.request_id.clone())
+            .collect();
+        for id in denied {
+            self.forget(&mut records, &id);
         }
         records.insert(request_id, record.clone());
         drop(records);

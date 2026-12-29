@@ -173,7 +173,9 @@ offline still learns the outcome.
 | 504 | CA unreachable | the node needs a link and route for `/<ns>` toward the CA; the device keeps asking |
 
 A denial reaches the device with the admin's reason; `enroll --status` shows
-it. Expiry says to ask again.
+it. Expiry says to ask again. A denied key can ask again at once with a new
+invite or pairing code; without one the CA repeats the denial for
+`approval_request_ttl_days`.
 
 ## Wire
 

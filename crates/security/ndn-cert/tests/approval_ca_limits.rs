@@ -3,7 +3,9 @@
 //! one pending request, pending requests are capped, and a request the CA
 //! could not save does not spend its one-time invite.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -217,6 +219,152 @@ async fn an_invite_opens_a_request_only_under_its_own_role() {
         .await,
     );
     assert!(!tokens.is_live("member-invite"));
+}
+
+/// Approval records in memory, which outlive an [`ApprovalStore`]; saving and removing them can
+/// be made to fail.
+#[derive(Default)]
+struct Shelf {
+    records: Mutex<HashMap<String, ApprovalRecord>>,
+    full: AtomicBool,
+    keeps_removed: AtomicBool,
+}
+
+impl CaStore for Shelf {
+    fn load(&self) -> Result<CaSnapshot, CertError> {
+        Ok(CaSnapshot::default())
+    }
+    fn record_issued(&self, _: &str, _: &[u8]) -> Result<(), CertError> {
+        Ok(())
+    }
+    fn record_revoked(&self, _: &str) -> Result<(), CertError> {
+        Ok(())
+    }
+    fn approval_records(&self) -> Result<Vec<ApprovalRecord>, CertError> {
+        Ok(self.records.lock().unwrap().values().cloned().collect())
+    }
+    fn record_approval(&self, record: &ApprovalRecord) -> Result<(), CertError> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(CertError::Storage("disk full".into()));
+        }
+        let id = record.request_id.clone();
+        self.records.lock().unwrap().insert(id, record.clone());
+        Ok(())
+    }
+    fn remove_approval(&self, id: &str) -> Result<(), CertError> {
+        if self.keeps_removed.load(Ordering::Relaxed) {
+            return Err(CertError::Storage("the CA stopped here".into()));
+        }
+        self.records.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
+
+/// A CA over `shelf` whose members need one of `tokens`.
+fn member_ca(shelf: &Arc<Shelf>, tokens: &TokenStore) -> (ApprovalStore, DeviceApprovalChallenge) {
+    let shelf = Arc::clone(shelf) as Arc<dyn CaStore>;
+    let store = ApprovalStore::with_store(ns(), Some(ns()), TTL, shelf).unwrap();
+    let ch = DeviceApprovalChallenge::new(store.clone()).requiring_invite(
+        ns(),
+        vec![Role::Member, Role::Node],
+        tokens.clone(),
+    );
+    (store, ch)
+}
+
+fn invite_for(tokens: &TokenStore, token: &str, role: &str) {
+    let scope = format!("/home/bob/{role}").parse().unwrap();
+    tokens.add_scoped(token, None, Some(scope)).unwrap();
+}
+
+fn deny(store: &ApprovalStore, id: &str) {
+    let no = Decision::Deny {
+        reason: "not mine".into(),
+    };
+    store.decide_locally(id, no, "test").unwrap();
+}
+
+const PHONE: &str = "/home/bob/member/phone/KEY/k";
+
+/// A denied key asks again with a live invite, one request per invite; without one the "no"
+/// stands, in the same words whatever was wrong with the invite.
+#[tokio::test]
+async fn a_no_gives_way_to_a_live_invite_only() {
+    let tokens = TokenStore::new();
+    for token in ["first", "second", "withdrawn"] {
+        invite_for(&tokens, token, "member");
+    }
+    invite_for(&tokens, "for-a-node", "node");
+    let withdrawn = tokens.get("withdrawn").unwrap().id;
+    tokens.withdraw(&withdrawn).unwrap();
+    let (store, ch) = member_ca(&Arc::default(), &tokens);
+    let old = pending_id(&ask(&ch, PHONE, b"pk", token_params("first")).await);
+    deny(&store, &old);
+
+    let no = denied(ask(&ch, PHONE, b"pk", Default::default()).await);
+    assert!(no.contains("not mine"), "{no}");
+    for token in ["first", "withdrawn", "unknown", "for-a-node"] {
+        let again = denied(ask(&ch, PHONE, b"pk", token_params(token)).await);
+        assert_eq!(again, no, "with the invite {token:?}");
+    }
+    let mut resumed = token_params("second");
+    resumed.insert("request".into(), old.clone().into());
+    assert_eq!(denied(ask(&ch, PHONE, b"pk", resumed).await), no);
+    assert!(tokens.is_live("for-a-node") && tokens.is_live("second"));
+    assert_eq!(store.records().len(), 1);
+
+    let new = pending_id(&ask(&ch, PHONE, b"pk", token_params("second")).await);
+    assert_ne!(new, old);
+    assert!(!tokens.is_live("second"));
+    let kept: Vec<_> = store.records().into_iter().map(|r| r.request_id).collect();
+    assert_eq!(kept, [new.as_str()], "the old request is gone");
+    assert_eq!(
+        pending_id(&ask(&ch, PHONE, b"pk", token_params("second")).await),
+        new
+    );
+    deny(&store, &new);
+    denied(ask(&ch, PHONE, b"pk", token_params("second")).await);
+    assert!(store.pending().is_empty(), "one invite, one request");
+}
+
+/// The "no" goes only once the new request is saved. A CA that stopped between the two finds
+/// both, and the new one counts.
+#[tokio::test]
+async fn a_no_goes_once_the_new_request_is_saved() {
+    let tokens = TokenStore::new();
+    let shelf: Arc<Shelf> = Arc::default();
+    let (store, ch) = member_ca(&shelf, &tokens);
+    // Several keys, for the two records of a key are found in any order.
+    let phones: Vec<String> = (0..8)
+        .map(|d| format!("/home/bob/member/phone{d}/KEY/k"))
+        .collect();
+    let mut asked = Vec::new();
+    for (d, key) in phones.iter().enumerate() {
+        let (first, second) = (format!("first-{d}"), format!("second-{d}"));
+        invite_for(&tokens, &first, "member");
+        invite_for(&tokens, &second, "member");
+        let old = pending_id(&ask(&ch, key, b"pk", token_params(&first)).await);
+        deny(&store, &old);
+
+        shelf.full.store(true, Ordering::Relaxed);
+        denied(ask(&ch, key, b"pk", token_params(&second)).await);
+        assert!(!store.get(&old).unwrap().is_pending());
+        assert!(tokens.is_live(&second));
+        shelf.full.store(false, Ordering::Relaxed);
+
+        shelf.keeps_removed.store(true, Ordering::Relaxed);
+        asked.push(pending_id(
+            &ask(&ch, key, b"pk", token_params(&second)).await,
+        ));
+        shelf.keeps_removed.store(false, Ordering::Relaxed);
+    }
+
+    let (store, ch) = member_ca(&shelf, &tokens);
+    assert_eq!(store.records().len(), 2 * phones.len());
+    for (key, new) in phones.iter().zip(&asked) {
+        let found = pending_id(&ask(&ch, key, b"pk", Default::default()).await);
+        assert_eq!(&found, new);
+    }
 }
 
 /// The request records which invite it redeemed and the device name the

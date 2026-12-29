@@ -404,8 +404,20 @@ The CA chooses the record as follows:
    record, or the record is pending past its expiry, the reply is status 4,
    code 8.
 2. Without `request`, it uses the record for the same key name and the same
-   public-key digest, whatever its state. If that record is pending past
-   its expiry, the CA removes it and continues with step 3.
+   public-key digest. Two of them are not used:
+   - one pending past its expiry: the CA removes it and continues with
+     step 3;
+   - a **denied** one when the request brings a live invite its role needs
+     (§5.1, under the invite's scope): the CA continues with step 3, and
+     MUST remove the denied record only once the new one is saved. The CA
+     checks the invite first. If it is missing, unknown, redeemed,
+     withdrawn, expired or out of scope, the denied record is the answer,
+     in the same words as without an invite, and nothing is spent. So an
+     admin is asked again about a denied key only for an invite made for
+     that, once for each.
+
+   If a CA finds both a denied record and a later one of the same key (it
+   stopped between saving and removing), the later one counts.
 3. Otherwise it opens a new record (§6.3).
 
 A namespace CA refuses, before any record, a key not shaped
