@@ -664,6 +664,64 @@ mod tests {
         reading.abort();
     }
 
+    /// A forwarder built before the grants says nothing to the hello. The first frame it sends (a
+    /// reader's `Keep`, which a sender waits for) shows it: the stream goes to it unheld, as it did,
+    /// and what it sends past the grant is dropped. One that grants does so before its first frame.
+    #[tokio::test]
+    async fn a_forwarder_built_before_the_grants_is_sent_the_stream() {
+        use crate::side_header::{SideHeader, SideKind, UpOp, UpRecord};
+        use crate::side_stream::{LANE_FRAMES, put_grant, put_record};
+        use tokio::io::AsyncWriteExt;
+        let head = SideHeader::new(SideClass::Stream, SideKind::Data, 7).unwrap();
+        let mut frame = head.encode().to_vec();
+        frame.resize(50, 0);
+        let frame = Bytes::from(frame);
+        let op = UpOp::Keep;
+        let keep = Bytes::copy_from_slice(&UpRecord { id: 7, op }.encode());
+        for grants in [false, true] {
+            let (near, mut far) = tokio::io::duplex(1 << 20);
+            let (r, w) = tokio::io::split(near);
+            let (app, pump) =
+                StreamFace::new(FaceId(1), FaceKind::Unix, None, None, r, w, SideTlvCodec)
+                    .with_side_lane();
+            tokio::spawn(pump.run());
+            app.open_side();
+            let mut said = bytes::BytesMut::new();
+            if grants {
+                put_grant(&mut said, crate::side_stream::STREAM_WINDOW);
+            }
+            put_record(&mut said, &keep, None);
+            far.write_all(&said).await.unwrap();
+            assert_eq!(app.recv_inbound().await.unwrap().wire, keep);
+
+            let sends = async {
+                for _ in 0..3 * LANE_FRAMES {
+                    let sent = Transport::send_side(&app, frame.clone(), SideClass::Stream);
+                    sent.await.unwrap();
+                }
+            };
+            let mut all = vec![0; 13 + 3 * LANE_FRAMES * (13 + frame.len())];
+            let reads = far.read_exact(&mut all);
+            let both = async { tokio::join!(sends, reads).1.map(drop) };
+            let within = std::time::Duration::from_secs(1);
+            let went = tokio::time::timeout(within, both).await;
+            assert_eq!(went.is_ok(), !grants, "grants: {grants}");
+            if grants {
+                continue;
+            }
+            // More than there is room for: it is not closed for it.
+            said.clear();
+            for _ in 0..LANE_FRAMES + 100 {
+                put_record(&mut said, &frame, None);
+            }
+            put_record(&mut said, &keep, None);
+            far.write_all(&said).await.unwrap();
+            assert_eq!(app.recv_inbound().await.unwrap().wire, keep);
+            let here = std::iter::from_fn(|| app.try_recv_stream()).count();
+            assert_eq!(here, LANE_FRAMES);
+        }
+    }
+
     /// A record from a peer that never said it reads them closes the face with the reason: an
     /// app that predates the record sends none, so this is a peer out of step.
     #[tokio::test]

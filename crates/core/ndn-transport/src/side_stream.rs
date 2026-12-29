@@ -37,7 +37,8 @@
 //! back: one that is less than the last changes nothing. A peer that grants more than it takes holds
 //! what it is sent, or leaves it in the socket; one that grants nothing is sent nothing. A program
 //! built before the grants says `u64::MAX` in its hello and knows of none: it is sent everything, and
-//! what it sends past its grant is dropped.
+//! what it sends past its grant is dropped. A forwarder built before them does not answer the hello
+//! at all: its first frame that comes before any grant shows it, and it is treated the same.
 //!
 //! A face's side frames go through a bounded `SideLane` written by a [`SidePump`] the owner of the
 //! face runs as a task (this crate spawns nothing): `send_side` waits for room in it,
@@ -239,6 +240,8 @@ struct LaneState {
     /// How much of the stream was written, and the peer has room for in all.
     sent: u64,
     limit: u64,
+    /// The peer granted something, or it is known that it knows of no grants.
+    heard: bool,
     closed: bool,
 }
 
@@ -438,6 +441,7 @@ impl SideLane {
     pub(crate) fn may_send(&self, limit: u64) {
         let mut state = self.lock();
         state.limit = state.limit.max(limit);
+        state.heard = true;
         drop(state);
         self.open_here();
     }
@@ -462,10 +466,20 @@ impl SideLane {
     /// given back, for the reader of everything. With no room granted for it it is an error, or
     /// dropped if the peer knows of no grants.
     pub(crate) fn keep(&self, inbound: Inbound) -> std::io::Result<Option<Inbound>> {
+        if inbound.wire.first() != Some(&SIDE_MARKER) {
+            return Ok(Some(inbound));
+        }
+        let mut state = self.lock();
+        if !state.heard {
+            // Whoever knows of grants says one before its first frame.
+            (state.heard, state.limit) = (true, u64::MAX);
+            self.wake.notify_one();
+        }
+        let knows_grants = state.limit != u64::MAX;
+        drop(state);
         if !of_stream(&inbound.wire) {
             return Ok(Some(inbound));
         }
-        let knows_grants = self.lock().limit != u64::MAX;
         let mut arrived = self.arrived();
         let came = arrived.came + cost(&inbound.wire);
         if came > arrived.granted {
@@ -806,7 +820,7 @@ mod tests {
             })
         };
         let granted = || lane.grant_due.swap(0, Ordering::AcqRel);
-        lane.open_here();
+        lane.may_send(STREAM_WINDOW);
         assert_eq!(granted(), STREAM_WINDOW);
         for n in 1..=512 {
             assert!(came().unwrap().is_none());
