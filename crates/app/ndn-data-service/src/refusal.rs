@@ -86,28 +86,37 @@ pub(crate) fn recovering() -> Refused {
 fn day(ms: u64) -> String {
     let at = ndn_security::iso8601::format_iso_basic(ms.saturating_mul(1_000_000));
     let digits = |r: std::ops::Range<usize>| String::from_utf8_lossy(&at[r]).into_owned();
-    format!("{}-{}-{}", digits(0..4), digits(4..6), digits(6..8))
+    format!("{}-{}-{} (UTC)", digits(0..4), digits(4..6), digits(6..8))
+}
+
+/// What of a device whose key is revoked is on no other one. Without the moment it was lost
+/// nothing it signed is written anew.
+fn only_here(since: Option<u64>) -> String {
+    match since {
+        Some(ms) => format!("What you saved here since {}", day(ms)),
+        None => "What you saved here".to_owned(),
+    }
 }
 
 /// `FixLocal` 202: this device's key is revoked. `since`: when the device was lost, if that was
 /// said.
 pub(crate) fn removed(since: Option<u64>) -> Refused {
-    let since = since.map_or("it was removed".to_owned(), day);
     let why = format!(
         "this device was removed from your devices, so nobody would take what is saved here. Pair \
-         it again with one of them. What you saved here since {since} isn't on your other devices \
-         either: save it again after pairing"
+         it again with one of them. {} isn't on your other devices either: save it again after \
+         pairing",
+        only_here(since)
     );
     of(NextStep::FixLocal, 202, why)
 }
 
 /// `FixLocal` 202: the same, by a recovery on another device that began at `since`.
 pub(crate) fn recovered_elsewhere(since: Option<u64>) -> Refused {
-    let since = since.map_or("then".to_owned(), day);
     let why = format!(
         "your identity was recovered on another device, so nobody would take what is saved here. \
-         Pair this device with that one again. What you saved here since {since} isn't on your \
-         other devices yet: look whether it is there after pairing, and save it again if not"
+         Pair this device with that one again. {} isn't on your other devices yet: look whether \
+         it is there after pairing, and save it again if not",
+        only_here(since)
     );
     of(NextStep::FixLocal, 202, why)
 }
