@@ -182,6 +182,7 @@ impl FaceLifecycleContext for EngineDiscoveryContext {
         inner.fib.remove_face(face_id);
         inner.face_table.remove(face_id);
         inner.side.remove_face(face_id);
+        inner.ask_again_after(face_id);
     }
 }
 

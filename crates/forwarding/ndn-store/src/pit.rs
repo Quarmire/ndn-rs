@@ -256,12 +256,31 @@ pub struct PitEntry {
     /// strategies that forward immediately.
     pub forward_cancelled: bool,
     /// Set when an out-record was pruned because its upstream face was torn
-    /// down (F15 B2). An Interest repeated into such an entry with no
-    /// out-record left, and a persistent subscription re-expressed into it,
-    /// re-forwards (re-establishes the upstream leg) instead of aggregate-
-    /// suppressing; a subscription's re-forward clears it. Distinguishes a
-    /// *lost* upstream leg from one that simply hasn't forwarded yet.
-    pub upstream_lost: bool,
+    /// down (F15 B2), until the Interest is sent again. An Interest repeated
+    /// into such an entry with no out-record left, and a persistent
+    /// subscription re-expressed into it, re-forwards (re-establishes the
+    /// upstream leg) instead of aggregate-suppressing. Distinguishes a
+    /// *lost* upstream leg from one that simply hasn't forwarded yet. It is
+    /// the face lost last.
+    pub upstream_lost: Option<u64>,
+    /// Its Interest was sent to a face named by the asker or by a reverse
+    /// route, not by the FIB: it is for that face, and once that is gone no
+    /// other is asked in its place.
+    pub pinned: bool,
+}
+
+/// What [`Pit::remove_face`] did.
+#[derive(Debug, Default)]
+pub struct FaceRemoved {
+    /// Entries dropped: nobody else waited on them.
+    pub dropped: usize,
+    /// Entries somebody still waits on that were sent to this face and to no
+    /// other that is left: nobody can answer them until they are sent again.
+    /// Told again if the face is removed again and they were not sent since
+    /// (it ended before another was there to be asked).
+    /// Not among them are persistent subscriptions, which their subscriber
+    /// re-expresses, and [pinned](PitEntry::pinned) ones.
+    pub stranded: Vec<PitToken>,
 }
 
 /// The instant, in nanoseconds, `ms` milliseconds after `now_ns`. Saturates:
@@ -285,7 +304,8 @@ impl PitEntry {
             expires_at: deadline_after_ms(now, lifetime_ms),
             persistent: None,
             forward_cancelled: false,
-            upstream_lost: false,
+            upstream_lost: None,
+            pinned: false,
         }
     }
 
@@ -402,6 +422,7 @@ impl PitEntry {
     /// retransmitting flow, `tried_faces` reported duplicates, and there was no
     /// single "last renewed" time per upstream for suppression to read.
     pub fn add_out_record(&mut self, face_id: u64, nonce: u32, sent_at: u64) {
+        self.upstream_lost = None;
         match self.out_records.iter_mut().find(|r| r.face_id == face_id) {
             Some(existing) => {
                 existing.last_nonce = nonce;
@@ -496,6 +517,22 @@ impl PitEntry {
 
     pub fn in_record_faces(&self) -> impl Iterator<Item = u64> + '_ {
         self.in_records.iter().map(|r| r.face_id)
+    }
+
+    /// Take out the records of a face that is gone. Whether that leaves the
+    /// entry [stranded](FaceRemoved::stranded).
+    fn prune_face(&mut self, face_id: u64) -> bool {
+        self.in_records.retain(|r| r.face_id != face_id);
+        let sent_to = self.out_records.len();
+        self.out_records.retain(|r| r.face_id != face_id);
+        if self.out_records.len() != sent_to {
+            self.upstream_lost = Some(face_id);
+        }
+        self.upstream_lost == Some(face_id)
+            && self.out_records.is_empty()
+            && !self.in_records.is_empty()
+            && !self.pinned
+            && !self.is_persistent()
     }
 }
 
@@ -1037,7 +1074,7 @@ impl Pit {
     /// persistent entry look "already forwarded", so a re-expressed
     /// subscription would aggregate-suppress instead of re-establishing the
     /// upstream leg. Pruning it lets the re-express re-forward.
-    pub fn remove_face(&self, face_id: u64) -> usize {
+    pub fn remove_face(&self, face_id: u64) -> FaceRemoved {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut to_remove = Vec::new();
@@ -1045,7 +1082,8 @@ impl Pit {
 
             for entry in self.entries.iter() {
                 let any_in = entry.in_records.iter().any(|r| r.face_id == face_id);
-                let any_out = entry.out_records.iter().any(|r| r.face_id == face_id);
+                let any_out = entry.upstream_lost == Some(face_id)
+                    || entry.out_records.iter().any(|r| r.face_id == face_id);
 
                 if any_in {
                     self.park_dying_records(entry.value(), face_id);
@@ -1059,26 +1097,21 @@ impl Pit {
                 }
             }
 
-            let removed = to_remove.len();
-
             for token in &to_remove {
                 if let Some((_, entry)) = self.entries.remove(token) {
                     self.notify_remove(&entry);
                 }
             }
 
-            for token in &to_prune {
-                if let Some(mut entry) = self.entries.get_mut(token) {
-                    let lost_upstream = entry.out_records.iter().any(|r| r.face_id == face_id);
-                    entry.in_records.retain(|r| r.face_id != face_id);
-                    entry.out_records.retain(|r| r.face_id != face_id);
-                    if lost_upstream {
-                        entry.upstream_lost = true;
-                    }
-                }
+            to_prune.retain(|token| {
+                self.entries
+                    .get_mut(token)
+                    .is_some_and(|mut e| e.prune_face(face_id))
+            });
+            FaceRemoved {
+                dropped: to_remove.len(),
+                stranded: to_prune,
             }
-
-            removed
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1088,7 +1121,8 @@ impl Pit {
 
             for (token, entry) in entries.iter() {
                 let any_in = entry.in_records.iter().any(|r| r.face_id == face_id);
-                let any_out = entry.out_records.iter().any(|r| r.face_id == face_id);
+                let any_out = entry.upstream_lost == Some(face_id)
+                    || entry.out_records.iter().any(|r| r.face_id == face_id);
 
                 if any_in {
                     self.park_dying_records(entry, face_id);
@@ -1102,26 +1136,21 @@ impl Pit {
                 }
             }
 
-            let removed = to_remove.len();
-
             for token in &to_remove {
                 if let Some(entry) = entries.remove(token) {
                     self.notify_remove(&entry);
                 }
             }
 
-            for token in &to_prune {
-                if let Some(entry) = entries.get_mut(token) {
-                    let lost_upstream = entry.out_records.iter().any(|r| r.face_id == face_id);
-                    entry.in_records.retain(|r| r.face_id != face_id);
-                    entry.out_records.retain(|r| r.face_id != face_id);
-                    if lost_upstream {
-                        entry.upstream_lost = true;
-                    }
-                }
+            to_prune.retain(|token| {
+                entries
+                    .get_mut(token)
+                    .is_some_and(|e| e.prune_face(face_id))
+            });
+            FaceRemoved {
+                dropped: to_remove.len(),
+                stranded: to_prune,
             }
-
-            removed
         }
     }
 
@@ -1365,7 +1394,7 @@ mod tests {
         assert_eq!(pit.len(), 3);
 
         let removed = pit.remove_face(1);
-        assert_eq!(removed, 1);
+        assert_eq!(removed.dropped, 1);
         assert_eq!(pit.len(), 2);
 
         pit.with_entry(&token2, |entry2| {

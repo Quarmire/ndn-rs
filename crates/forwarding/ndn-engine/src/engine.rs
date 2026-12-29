@@ -405,6 +405,17 @@ pub struct ForwarderEngine {
     pub(crate) inner: Arc<EngineInner>,
 }
 
+impl EngineInner {
+    /// The face `face_id` and its routes are gone: what waits on it alone is asked of others. Its
+    /// reader does the same as it ends, but a face whose connection ended before it was removed
+    /// was sent Interests until its routes went, and there may have been nobody else then.
+    pub(crate) fn ask_again_after(&self, face_id: FaceId) {
+        if let Some(inbox) = self.inbox.get() {
+            inbox.ask_again(self.pit.remove_face(face_id.0).stranded, face_id);
+        }
+    }
+}
+
 impl ForwarderEngine {
     /// Unix timestamp, in milliseconds, when this engine handle was built.
     pub fn start_timestamp_ms(&self) -> u64 {
@@ -681,6 +692,7 @@ impl ForwarderEngine {
         // or has its sink removed by the call below.
         self.inner.face_table.remove(face_id);
         self.inner.side.remove_face(face_id);
+        self.inner.ask_again_after(face_id);
         // A ring is its registrant's: the faces of the rings it leaves go with it.
         for ring in self.inner.side.take_orphan_rings() {
             self.remove_face(ring);

@@ -442,10 +442,11 @@ pub(crate) async fn run_face_reader(
         }
     }
 
-    let pit_removed = pit.remove_face(face_id.0);
-    if pit_removed > 0 {
-        debug!(target: t::FWD_PIT, face=%face_id, count=pit_removed, "PIT entries drained for closed face");
+    let removed = pit.remove_face(face_id.0);
+    if removed.dropped > 0 {
+        debug!(target: t::FWD_PIT, face=%face_id, count=removed.dropped, "PIT entries drained for closed face");
     }
+    inbox.ask_again(removed.stranded, face_id);
 
     match kind {
         // The engine's own internal faces live as long as the engine.
@@ -464,7 +465,6 @@ pub(crate) async fn run_face_reader(
             side.remove_face(face_id);
             debug!(target: t::FACE_SYSTEM, face=%face_id, "app face stopped sending: its routes removed");
             if errored {
-                drop(inbox);
                 drop(face);
                 tokio::select! {
                     biased;
@@ -483,7 +483,7 @@ pub(crate) async fn run_face_reader(
             fib.remove_face(face_id);
             face_table.remove(face_id);
             side.remove_face(face_id);
-            pit.remove_face(face_id.0);
+            inbox.ask_again(pit.remove_face(face_id.0).stranded, face_id);
             debug!(target: t::FACE_SYSTEM, face=%face_id, "app face removed");
         }
         _ => match persistency {
@@ -525,6 +525,8 @@ pub(crate) async fn run_face_reader(
                 fib.remove_face(face_id);
                 face_table.remove(face_id);
                 side.remove_face(face_id);
+                // What was sent to it while its routes were still there.
+                inbox.ask_again(pit.remove_face(face_id.0).stranded, face_id);
                 debug!(target: t::FACE_SYSTEM, face=%face_id, "on-demand face removed from table (FIB routes cleaned)");
             }
         },

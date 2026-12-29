@@ -239,6 +239,11 @@ impl StrategyStage {
     }
 }
 
+/// Tag on an Interest sent again because the face it had been sent to, this
+/// one, is gone: it is no choice of the strategy's, though its routes may
+/// still be there.
+pub(crate) struct LostUpstreamTag(pub(crate) ndn_transport::FaceId);
+
 impl StrategyStage {
     /// Record that this Interest is forwarded to `faces` by a path that does
     /// not go through the strategy's `Forward` (a `NextHopFaceId` pin, a
@@ -252,6 +257,7 @@ impl StrategyStage {
         let Some(nonce) = i.nonce() else { return };
         let answering = self.answering_only(faces.iter().copied().collect());
         self.pit.with_entry_mut(&token, |entry| {
+            entry.pinned = true;
             for face in faces {
                 if answering.contains(face) {
                     entry.add_ask(face.0, ctx.face_id.0, nonce, ctx.arrival);
@@ -330,11 +336,13 @@ impl StrategyStage {
             trace!(target: t::FWD_FIB, face=%ctx.face_id, name=%name, matched=false, "fib lookup: no entry");
         }
 
+        let lost = ctx.tags.get::<LostUpstreamTag>().map(|l| l.0);
         let strategy_fib: Option<ndn_strategy::FibEntry> =
             fib_entry_ref.map(|e| ndn_strategy::FibEntry {
                 nexthops: e
                     .nexthops
                     .iter()
+                    .filter(|nh| Some(nh.face_id) != lost)
                     .map(|nh| ndn_strategy::FibNexthop {
                         face_id: nh.face_id,
                         cost: nh.cost,
@@ -480,7 +488,7 @@ impl StrategyStage {
                     .face_table
                     .face_ids()
                     .into_iter()
-                    .filter(|f| *f != ctx.face_id)
+                    .filter(|f| *f != ctx.face_id && Some(*f) != lost)
                     .collect();
                 Some(ForwardingAction::Forward(faces))
             }
@@ -680,6 +688,10 @@ impl StrategyStage {
                     let face_table = Arc::clone(&self.face_table);
                     let raw_bytes = ctx.raw_bytes.clone();
                     let pit_token = ctx.pit_token;
+                    // It is on its way: a repeat until then joins it.
+                    if let Some(token) = pit_token {
+                        pit.with_entry_mut(&token, |e| e.upstream_lost = None);
+                    }
                     let sent_nonce = match &ctx.packet {
                         DecodedPacket::Interest(i) => i.nonce(),
                         _ => None,

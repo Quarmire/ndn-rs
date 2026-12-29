@@ -69,7 +69,7 @@ pub(super) fn write_name(w: &mut TlvWriter, name: &Name) {
 /// sequence (nonces that a stranger could predict would let it forge a
 /// duplicate-nonce Nack, and the jitter of Congestion retries derives from
 /// the nonce).
-pub(crate) fn next_nonce() -> u32 {
+pub fn next_nonce() -> u32 {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     nonce_at(nonce_base(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }

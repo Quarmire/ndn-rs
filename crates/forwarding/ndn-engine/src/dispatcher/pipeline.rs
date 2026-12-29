@@ -18,6 +18,7 @@ use ndn_packet::Name;
 use ndn_store::PitToken;
 use ndn_transport::{FaceId, FaceScope, FaceTrust};
 
+use super::inbox::Work;
 use super::{InboundPacket, Inbox, PacketDispatcher};
 
 /// How final a Nack reason is, least first: what is told when every upstream of an Interest has
@@ -58,8 +59,8 @@ impl PacketDispatcher {
                     None => break,
                 },
             };
-            for packet in batch.drain(..) {
-                self.process_or_lose(packet).await;
+            for work in batch.drain(..) {
+                self.process_or_lose(work).await;
             }
             if more {
                 // The faces' senders have their turn while packets wait here, or a burst would fill
@@ -70,11 +71,19 @@ impl PacketDispatcher {
         inbox.close();
     }
 
-    /// Process `packet`. If that panics it is lost, and the worker goes on.
-    async fn process_or_lose(&self, packet: InboundPacket) {
-        let face_id = packet.face_id;
+    /// Do `work`. If that panics its packet is lost, and the worker goes on.
+    async fn process_or_lose(&self, work: Work) {
+        let face_id = match &work {
+            Work::Packet(packet) => packet.face_id,
+            Work::AskAgain { lost, .. } => *lost,
+        };
         let name = OnceLock::new();
-        let mut work = pin!(self.process_packet(packet, &name));
+        let mut work = pin!(async {
+            match work {
+                Work::Packet(packet) => self.process_packet(packet, &name).await,
+                Work::AskAgain { entry, lost } => self.ask_again(entry, lost).await,
+            }
+        });
         let panicked =
             poll_fn(
                 |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {

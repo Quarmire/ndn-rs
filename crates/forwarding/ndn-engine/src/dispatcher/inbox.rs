@@ -3,11 +3,15 @@
 //! The faces take **turns**: whoever sends much waits behind what he sent, and nobody else does. When
 //! as many wait as may, the face with the most loses its newest, so one that floods loses its own
 //! packets and never another's. One face alone may use all the room.
+//!
+//! What a gone face leaves unanswered waits here too, to be asked of another, and takes its turns
+//! as one face does.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
+use ndn_store::PitToken;
 use ndn_transport::FaceId;
 use tokio::sync::Notify;
 use tracing::debug;
@@ -22,6 +26,17 @@ const TURN: usize = 8;
 /// Empty queues kept to be used again, so that a packet that finds nothing waiting allocates none.
 const SPARE: usize = 16;
 
+/// What there is to do for the forwarder.
+pub(crate) enum Work {
+    /// A packet to forward.
+    Packet(InboundPacket),
+    /// The PIT entry `entry` was sent to the face `lost` alone, which is gone: to be sent again.
+    AskAgain { entry: PitToken, lost: FaceId },
+}
+
+/// Whose turn it is in [`Waiting::turns`] when it is that of [`Waiting::stranded`].
+const STRANDED: FaceId = FaceId::INVALID;
+
 pub(crate) struct Inbox {
     st: Mutex<Waiting>,
     /// The most packets that wait, of all faces.
@@ -34,7 +49,10 @@ pub(crate) struct Inbox {
 struct Waiting {
     /// The packets of each face that has any.
     of: HashMap<FaceId, VecDeque<InboundPacket>>,
-    /// Those faces, the next one first.
+    /// PIT entries to be sent again, each with the face it had been sent to. No more than the PIT
+    /// has, and nothing but their keys.
+    stranded: VecDeque<(PitToken, FaceId)>,
+    /// Those faces, the next one first; and [`STRANDED`] while `stranded` has any.
     turns: VecDeque<FaceId>,
     /// All packets.
     len: usize,
@@ -104,9 +122,26 @@ impl Inbox {
         }
     }
 
-    /// Wait for packets and take at most `max` into `batch`, by turns. Whether more wait; `None`:
+    /// The PIT entries `entries`, sent to the face `lost` alone, wait to be sent again.
+    pub(crate) fn ask_again(&self, entries: Vec<PitToken>, lost: FaceId) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        if st.closed {
+            return;
+        }
+        if st.stranded.is_empty() {
+            st.turns.push_back(STRANDED);
+        }
+        st.stranded.extend(entries.into_iter().map(|e| (e, lost)));
+        drop(st);
+        self.came.notify_one();
+    }
+
+    /// Wait for work and take at most `max` into `batch`, by turns. Whether more waits; `None`:
     /// nothing is forwarded any more.
-    pub(crate) async fn take(&self, batch: &mut Vec<InboundPacket>, max: usize) -> Option<bool> {
+    pub(crate) async fn take(&self, batch: &mut Vec<Work>, max: usize) -> Option<bool> {
         loop {
             {
                 let mut st = self.st.lock().unwrap();
@@ -114,7 +149,7 @@ impl Inbox {
                     return None;
                 }
                 st.take(batch, max);
-                let more = st.len > 0;
+                let more = !st.turns.is_empty();
                 drop(st);
                 if !batch.is_empty() {
                     if more {
@@ -188,13 +223,10 @@ impl Waiting {
         }
     }
 
-    fn take(&mut self, batch: &mut Vec<InboundPacket>, max: usize) {
+    fn take(&mut self, batch: &mut Vec<Work>, max: usize) {
         while batch.len() < max
             && let Some(face) = self.turns.pop_front()
         {
-            let Some(queue) = self.of.get_mut(&face) else {
-                continue;
-            };
             let room = max - batch.len();
             // Who is alone gives way to nobody.
             let turn = if self.turns.is_empty() {
@@ -202,8 +234,22 @@ impl Waiting {
             } else {
                 TURN.min(room)
             };
+            if face == STRANDED {
+                let n = turn.min(self.stranded.len());
+                let entries = self.stranded.drain(..n);
+                batch.extend(entries.map(|(entry, lost)| Work::AskAgain { entry, lost }));
+                if self.stranded.is_empty() {
+                    self.stranded = VecDeque::new();
+                } else {
+                    self.turns.push_back(face);
+                }
+                continue;
+            }
+            let Some(queue) = self.of.get_mut(&face) else {
+                continue;
+            };
             let n = turn.min(queue.len());
-            batch.extend(queue.drain(..n));
+            batch.extend(queue.drain(..n).map(Work::Packet));
             self.len -= n;
             if queue.is_empty() {
                 if let Some(queue) = self.of.remove(&face)
@@ -234,11 +280,30 @@ mod tests {
         }
     }
 
-    /// The face and number of what is taken, at most `max`.
+    /// The face and number of what is taken, at most `max`; of a PIT entry its key.
     async fn taken(inbox: &Inbox, max: usize) -> Vec<(u64, u64)> {
         let mut batch = Vec::new();
         inbox.take(&mut batch, max).await;
-        batch.iter().map(|p| (p.face_id.0, p.arrival)).collect()
+        let which = |w: &Work| match w {
+            Work::Packet(p) => (p.face_id.0, p.arrival),
+            Work::AskAgain { entry, .. } => (STRANDED.0, entry.0),
+        };
+        batch.iter().map(which).collect()
+    }
+
+    #[tokio::test]
+    async fn what_a_gone_face_left_takes_turns_with_the_faces_and_no_room_of_theirs() {
+        let inbox = Inbox::new(10);
+        inbox.ask_again((0..100).map(PitToken).collect(), FaceId(7));
+        for n in 0..10 {
+            assert_eq!(inbox.put(packet(1, n)), Put::Waits);
+        }
+        let first = taken(&inbox, 2 * TURN).await;
+        let of = |who: &[(u64, u64)], f: u64| who.iter().filter(|(x, _)| *x == f).count();
+        assert_eq!(of(&first, 1), TURN, "{first:?}");
+        let rest = taken(&inbox, 200).await;
+        assert_eq!(of(&first, STRANDED.0) + of(&rest, STRANDED.0), 100);
+        assert_eq!(of(&rest, 1), 10 - TURN);
     }
 
     #[tokio::test]

@@ -1,0 +1,123 @@
+//! An Interest whose only upstream is gone is sent again, to whoever else its name is routed to.
+//!
+//! Its downstreams are not told that the upstream went (no Nack): to them `NoRoute` is an answer,
+//! "it is not to be had there". A query ends with it, a certificate counts as absent for a while,
+//! and a group's Sync Interest is not repeated for it, where the same thing asked a moment later,
+//! or over the link that took the lost one's place, is answered. With nobody else to ask the
+//! Interest stays pending, as NFD leaves it, and leaves with the next repeat of it
+//! ([`PitEntry::upstream_lost`]).
+//!
+//! [`PitEntry::upstream_lost`]: ndn_store::PitEntry::upstream_lost
+
+use smallvec::SmallVec;
+use tracing::debug;
+
+use ndn_packet::Interest;
+use ndn_store::{InRecord, PitToken};
+use ndn_transport::FaceId;
+
+use super::PacketDispatcher;
+use crate::observability::targets as t;
+use crate::pipeline::{Action, DecodedPacket, PacketContext};
+use crate::stages::pit::OwnAskTag;
+use crate::stages::strategy::LostUpstreamTag;
+
+impl PacketDispatcher {
+    /// Send the Interest of the PIT entry `token` again, which had gone to the face `lost` alone.
+    /// The strategy decides as for an Interest that comes in now, without that face, whose routes
+    /// may outlive it.
+    pub(super) async fn ask_again(&self, token: PitToken, lost: FaceId) {
+        let pit = &self.strategy.pit;
+        let waiting = pit.with_entry(&token, |e| {
+            // Not if a repeat of it went out meanwhile.
+            let lost = e.upstream_lost.is_some() && e.out_records.is_empty();
+            lost.then(|| (e.name.clone(), e.in_records.clone()))
+        });
+        let Some((name, waiting)) = waiting.flatten() else {
+            return;
+        };
+        let Some(fib) = self.strategy.fib.lpm(&name) else {
+            return;
+        };
+        let mut others = fib
+            .nexthops
+            .iter()
+            .map(|n| n.face_id)
+            .filter(|f| *f != lost);
+        if others.clone().next().is_none() {
+            return;
+        }
+        let answers_own = |f: FaceId| {
+            let face = self.face_table.get(f);
+            face.is_some_and(|f| f.receives_answer_tokens())
+        };
+        // Who is asked now may have had the Interest from the lost face, and would take its nonce
+        // on another for a loop. A program that answers each asker on its own knows an asker by
+        // the nonce, and had it from nobody else.
+        let same_nonce = others.any(answers_own);
+
+        let now = self.strategy.runtime.unix_nanos();
+        // The newest first: it lives longest. The next one if the strategy sends nothing for it,
+        // whose own face may be the only one left to ask.
+        for r in waiting.iter().rev().filter(|r| r.expires_at > now) {
+            let from = FaceId(r.face_id);
+            let sent = pit.with_entry(&token, |e| {
+                let to = e.out_records.iter().map(|o| FaceId(o.face_id));
+                e.upstream_lost
+                    .is_none()
+                    .then(|| to.collect::<SmallVec<[FaceId; 4]>>())
+            });
+            let answerers = match sent {
+                None => return,
+                Some(None) => None,
+                Some(Some(mut to)) => {
+                    // Sent: the others wait for that one, except at a program that answers each
+                    // on its own.
+                    to.retain(|f| answers_own(*f));
+                    if to.is_empty() {
+                        return;
+                    }
+                    if !self.is_local_face(from) {
+                        continue;
+                    }
+                    Some(to)
+                }
+            };
+            let nonce = if same_nonce {
+                r.nonce
+            } else {
+                let fresh = ndn_packet::encode::next_nonce();
+                pit.with_entry_mut(&token, |e| e.nonces_seen.push(fresh));
+                fresh
+            };
+            let Some(mut ctx) = rebuilt(r, &name, nonce, now) else {
+                return;
+            };
+            ctx.pit_token = Some(token);
+            ctx.tags.insert(LostUpstreamTag(lost));
+            if let Some(answerers) = answerers {
+                ctx.tags.insert(OwnAskTag {
+                    answerers,
+                    retransmission: false,
+                });
+            }
+            // Anything else the strategy says is no send, and nobody is told.
+            if let action @ Action::Send(..) = self.strategy.process(ctx).await {
+                debug!(target: t::FWD_STRATEGY, face=%from, %name, %lost, "asked again: the face it had been sent to is gone");
+                self.dispatch_action(action).await;
+            }
+        }
+    }
+}
+
+/// The Interest of the in-record `r` of the entry `name`, with `nonce`, for the time it has left.
+fn rebuilt(r: &InRecord, name: &ndn_packet::Name, nonce: u32, now: u64) -> Option<PacketContext> {
+    let left = (r.expires_at - now).div_ceil(1_000_000);
+    let parameters = r.parameters.as_ref();
+    let wire = ndn_packet::Nack::pending_interest_wire(name, &r.selector, nonce, left, parameters);
+    let interest = Interest::decode(wire.clone()).ok()?;
+    let mut ctx = PacketContext::new(wire, FaceId(r.face_id), now);
+    ctx.name = Some(interest.name.clone());
+    ctx.packet = DecodedPacket::Interest(Box::new(interest));
+    Some(ctx)
+}

@@ -46,7 +46,7 @@ pub use fjall_cs::FjallCs;
 pub use lru_cs::LruCs;
 pub use observable_cs::{CsEvent, CsObserver, ObservableCs};
 pub use pit::{
-    InRecord, NackedAsk, NameHashes, OutRecord, PersistentState, Pit, PitEntry,
+    FaceRemoved, InRecord, NackedAsk, NameHashes, OutRecord, PersistentState, Pit, PitEntry,
     PitKeyDiscriminator, PitToken, deadline_after_ms,
 };
 pub use sharded_cs::ShardedCs;
