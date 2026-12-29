@@ -572,6 +572,32 @@ mod tests {
         assert!(state.served_cert_under(&tablet.key_name()).is_none());
     }
 
+    /// A key the namespace's trust context revokes gets no certificate, also
+    /// when an earlier CA certified it: a recovery makes a new one, which has
+    /// issued nothing yet. Nobody is asked to approve it.
+    #[tokio::test]
+    async fn a_revoked_key_of_an_earlier_ca_is_not_certified() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = ca_with_store(dir.path()).await;
+        let old = n("/home/bob/member/laptop/KEY/l");
+        let asks = |key: Name| async move {
+            let signer = ndn_security::Ed25519Signer::from_seed(&[9; 32], key.clone());
+            let mut session = crate::EnrollmentSession::new(key, Arc::new(signer), 86_400);
+            session.new_request_body().await.unwrap()
+        };
+        let body = asks(old.clone()).await;
+        state.handle_new(&body).await.unwrap();
+        let ctx = SignedTrustContext::hierarchical(n("/home/bob"))
+            .with_version(2)
+            .with_revocation(old.clone())
+            .with_revocation_cut(ndn_security::RevocationCut::new(old));
+        state.follow_context(&ctx).unwrap();
+        let refused = state.handle_new(&body).await.unwrap_err();
+        assert!(refused.to_string().contains("make a new key"), "{refused}");
+        let new = asks(n("/home/bob/member/laptop/KEY/m")).await;
+        state.handle_new(&new).await.unwrap();
+    }
+
     /// A signer names its key as a KeyLocator may: the key, a certificate of
     /// it, or a certificate without its version. Revoked under one, it is
     /// revoked under each.

@@ -165,6 +165,9 @@ pub struct CaState {
     /// revoked here for everything else (never certified or renewed again,
     /// its device name free).
     cut_keys: DashSet<String>,
+    /// Every key a followed trust context revokes (canonical URIs), whichever
+    /// CA certified it: never certified here.
+    void_keys: DashSet<String>,
     /// Issued cert wire bytes, served on the cert-fetch Interest — and the
     /// certificates of earlier CAs of this CA's identity that a renewal's
     /// chain went through ([`accept_earlier_ca_certificates`](Self::accept_earlier_ca_certificates)).
@@ -205,6 +208,7 @@ impl CaState {
             revoked: DashSet::new(),
             revoked_keys: DashSet::new(),
             cut_keys: DashSet::new(),
+            void_keys: DashSet::new(),
             served_certs: DashMap::new(),
             store: None,
             issuing: tokio::sync::Mutex::new(()),
@@ -824,6 +828,8 @@ impl CaState {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny(reason) => return Err(CertError::PolicyDenied(reason)),
         }
+        // Before anybody is asked to approve it.
+        self.may_certify(&key_name.to_string())?;
 
         if self.pending.len() >= MAX_PENDING_SESSIONS {
             return Err(CertError::PolicyDenied(format!(
@@ -1392,6 +1398,18 @@ impl CaState {
         outcome
     }
 
+    /// A key with a revoked certificate, or that the namespace's trust
+    /// context revokes, is never certified again.
+    fn may_certify(&self, key: &str) -> Result<(), CertError> {
+        if self.is_revoked(key) || self.void_keys.contains(key) {
+            return Err(CertError::PolicyDenied(format!(
+                "key {key} is revoked, and a revoked key gets no certificate: make a new key on \
+                 that device, then ask again"
+            )));
+        }
+        Ok(())
+    }
+
     /// Follow `ctx`, a version of a trust context the device running this
     /// CA holds now: when this is the CA of its namespace (identity
     /// `<ns>/CA`), revoke here every certificate it issued that `ctx`
@@ -1414,6 +1432,8 @@ impl CaState {
         }
         let mut followed = CaRevocation::default();
         for revoked in ctx.revocations() {
+            let key = ndn_security::cert_name::key_name_of(revoked);
+            self.void_keys.insert(key.to_string());
             let out = self.revoke_issued_under(revoked);
             followed.revoked.extend(out.revoked);
             if followed.not_persisted.is_none() {
@@ -1591,13 +1611,7 @@ impl CaState {
             .decode(&req.public_key)
             .map_err(|_| CertError::InvalidRequest("invalid public key base64".to_string()))?;
 
-        // A key with a revoked certificate is never certified again.
-        if self.is_revoked(&req.name) {
-            return Err(CertError::PolicyDenied(format!(
-                "key {} has a revoked certificate",
-                req.name
-            )));
-        }
+        self.may_certify(&req.name)?;
 
         let ca_key_name = self.signing_key_name().ok_or_else(|| {
             CertError::InvalidRequest("CA has no signing key configured".to_string())
