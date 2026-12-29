@@ -12,6 +12,7 @@ use super::heads;
 use super::revoke::{Four, alerts, at, four, put};
 use super::world::{Dev, clock, hours_pass, until};
 use crate::Sharing;
+use crate::make::id_of;
 
 const EVERYBODY: &[&str] = &["alice", "bob"];
 
@@ -19,6 +20,11 @@ const EVERYBODY: &[&str] = &["alice", "bob"];
 /// Bob's phone and it hold the trust context made in the recovery, her phone is off.
 async fn recovered(sharing: Sharing) -> (Four, Dev) {
     let mut f = four(sharing).await;
+    let taxes = f.phone.service.create([5; 16], Sharing::Private).await;
+    put(&f.phone, &taxes.unwrap(), "/a", "hers").await.unwrap();
+    // The laptop had time to enter what it made.
+    let lists = || f.phone.service.parts().reasons.lists(&f.p);
+    until(120, async || lists()).await;
     f.tablet.service.close().await.unwrap();
     let all = [&f.laptop, &f.phone, &f.bob];
     f.writes(&f.laptop, "/laptop", "laptop's", &all).await;
@@ -87,6 +93,10 @@ async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
             assert_eq!(writers(d, &p).await.len(), all.len(), "{sharing:?}");
             assert!(alerts(d).is_empty(), "{:?}", alerts(d));
         }
+        // What she made on her phone alone is on the new computer too.
+        let taxes = id_of(&alice, [5; 16], Sharing::Private);
+        let stands = Some(("hers".to_owned(), alice.clone(), 1));
+        until(1_800, async || at(&new, &taxes, "/a").await == stands).await;
         let everybody = [&f.phone, &f.bob, &new];
         f.writes(&f.bob, "/bob", "bob goes on", &everybody).await;
         f.writes(&new, "/new", "the new one's", &everybody).await;

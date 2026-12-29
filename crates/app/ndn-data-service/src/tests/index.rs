@@ -8,9 +8,11 @@ use bytes::Bytes;
 use ndn_join::Offer;
 use ndn_object::ObjectRoot;
 use ndn_packet::Name;
+use ndn_packet::fields::write_name;
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::{FOLLOWED_GROUPS_MAX, RevocationCut};
+use ndn_tlv::TlvWriter;
 use sha2::{Digest, Sha256};
 
 use super::heads;
@@ -32,10 +34,25 @@ fn has(d: &Dev) -> BTreeSet<PolicyId> {
     all.filter(|c| c.waiting.is_none()).map(|c| c.id).collect()
 }
 
-fn path_of(p: &PolicyId) -> Name {
-    let digest = Sha256::digest(p.prefix().encode_to_tlv());
+fn path_of(p: &PolicyId, device: &Name) -> Name {
+    let mut digest = Sha256::new();
+    digest.update(p.prefix().encode_to_tlv());
+    digest.update(device.encode_to_tlv());
+    let digest = digest.finalize();
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     Name::root().append(hex)
+}
+
+/// The value that enters `p`, by a device that made or joined it.
+fn entry(p: &PolicyId) -> Bytes {
+    let mut w = TlvWriter::new();
+    write_name(&mut w, 0x81, &p.prefix());
+    w.finish()
+}
+
+/// `d` enters `p`, as if it had made or joined it.
+async fn enters(d: &Dev, p: &PolicyId) {
+    writes(d, &path_of(p, &d.device()), entry(p)).await;
 }
 
 /// Write `value` at `path` of the list, as only a device of alice's can.
@@ -203,9 +220,8 @@ async fn sx4_without_the_key_no_list_is_made() {
     until(600, async || made() && lists(&d, &p).await).await;
 }
 
-/// sx5, sx6: a stolen tablet writes something else where a collection is entered, removes another
-/// entry, and enters one of its own at a wrong place. What was entered stays so, also for a new
-/// device, and what lies at a wrong place is followed by nobody.
+/// sx5, sx6: a stolen tablet writes something else where a collection is entered, and removes
+/// another entry. What was entered stays so, also for a new device.
 #[tokio::test(start_paused = true)]
 async fn sx5_sx6_what_was_entered_stays_so() {
     let w = World::new().await;
@@ -221,28 +237,27 @@ async fn sx5_sx6_what_was_entered_stays_so() {
             until(120, async || lists(d, p).await).await;
         }
     }
-    let stranger = PolicyId {
-        owner: w.ns("bob"),
-        pid: Name::root().append([9; 16]),
+    let device = laptop.device();
+    let kept = async |p| {
+        laptop
+            .service
+            .read(&index_of(&laptop), &path_of(p, &device))
+            .await
     };
-    let its = stranger.prefix().encode_to_tlv();
-    let wrong = |d: &Dev| {
-        let kept = d.service.parts().kept();
-        kept.contains(&stranger)
-    };
+    for p in &all {
+        assert_eq!(kept(p).await.unwrap().unwrap().value, Some(entry(p)));
+    }
     // The honest devices are off meanwhile, and have nothing to say to it later.
     let laptop = laptop.killed().await;
-    writes(&tablet, &path_of(&all[0]), its.clone()).await;
-    writes(&tablet, &path_of(&all[1]), Bytes::new()).await;
-    writes(&tablet, &"/elsewhere".parse().unwrap(), its).await;
-    assert!(!wrong(&tablet));
+    let nothing = Bytes::from_static(b"nothing");
+    writes(&tablet, &path_of(&all[0], &device), nothing).await;
+    writes(&tablet, &path_of(&all[1], &device), Bytes::new()).await;
 
     let laptop = laptop.open().await.unwrap();
     for d in [&laptop, &tablet] {
         for p in &all {
             until(600, async || lists(d, p).await).await;
         }
-        assert!(!wrong(d));
     }
     tablet.killed().await;
     let phone = w.device("alice", "member/phone", EVERYBODY).await;
@@ -296,8 +311,7 @@ async fn a_stolen_device_lists(made_here: bool) {
     for id in ["a", "b"] {
         let p = carol.create(id, &[w.ns("alice")]).await.unwrap();
         carol.put(&p, "/a", &[], &"x".repeat(3_000)).await.unwrap();
-        let name = p.prefix().encode_to_tlv();
-        writes(&tablet, &path_of(&p), name).await;
+        enters(&tablet, &p).await;
         hers.push(p);
     }
     for d in [&laptop, &phone] {
@@ -395,8 +409,7 @@ async fn sx8_what_a_stolen_device_made_is_left() {
     hours_pass(1);
     let theirs = tablet.create("late", &[]).await.unwrap();
     tablet.put(&theirs, "/a", &[], "x").await.unwrap();
-    let name = theirs.prefix().encode_to_tlv();
-    writes(&tablet, &path_of(&theirs), name).await;
+    enters(&tablet, &theirs).await;
     until(600, async || at(&laptop, &theirs, "/a").await.is_some()).await;
     let parts = laptop.service.parts();
     parts.refresh(&w.ns("alice")).await.unwrap();
@@ -414,6 +427,81 @@ async fn sx8_what_a_stolen_device_made_is_left() {
     let laptop = laptop.killed().await.open().await.unwrap();
     tokio::time::sleep(Duration::from_secs(700)).await;
     assert_eq!(has(&laptop), honest);
+}
+
+/// sx9: a device paired after a removal, with the person's new key alone, sees also what a device
+/// that is off had entered before. That another device wrote it again doesn't vouch for it: what
+/// the tablet entered after it was lost goes from both, and what it made before stays.
+#[tokio::test(start_paused = true)]
+async fn sx9_a_device_paired_later_sees_what_was_entered_before() {
+    const ALL: &[&str] = &["alice", "carol"];
+    let mut w = World::new().await;
+    let alice = w.people.get_mut("alice").unwrap();
+    let laptop = alice.ns.clone().append("admin").append("laptop");
+    alice.rooted = Some(laptop.append("KEY").append("1"));
+    alice.publish();
+    let laptop = w.device("alice", "admin/laptop", ALL).await;
+    let phone = w.device("alice", "member/phone", ALL).await;
+    let tablet = w.device("alice", "member/tablet", ALL).await;
+    let carol = w.device("carol", "member/phone", ALL).await;
+    let taxes = tablet.service.create([1; 16], Sharing::Private).await;
+    let taxes = taxes.unwrap();
+    until(600, async || has(&laptop).contains(&taxes)).await;
+    let parts = laptop.service.parts();
+    parts.refresh(&w.ns("alice")).await.unwrap();
+    hours_pass(1);
+    let lost_at = clock();
+    hours_pass(1);
+    let hers = carol.create("a", &[w.ns("alice")]).await.unwrap();
+    enters(&tablet, &hers).await;
+    let both: BTreeSet<PolicyId> = [taxes.clone(), hers].into();
+    until(600, async || has(&laptop) == both).await;
+    let cut = |d: &Dev, at| {
+        let mut cut = RevocationCut::new(d.service.parts().me.key.clone());
+        cut.set_lost_at(at);
+        cut
+    };
+    let (mut first, second) = (cut(&phone, clock()), cut(&tablet, lost_at));
+    let lost = LostKey {
+        key: phone.service.parts().me.key.clone(),
+        digest: None,
+        lost_at: clock(),
+    };
+    phone.killed().await;
+    tablet.killed().await;
+
+    let person = w.people.get_mut("alice").unwrap();
+    let old = person.enc_key();
+    person.change_key(2).await;
+    let certificate = person.enc_cert();
+    laptop.kept.agent().gets_key(&w.people["alice"]);
+    let ready = asks(&laptop, vec![lost], Some(certificate)).await.unwrap();
+    for kept in ready.kept {
+        first.set_key_digest(kept.digest);
+    }
+    let person = w.people.get_mut("alice").unwrap();
+    person.revoked.push(old);
+    person.cuts.push(first);
+    person.publish();
+    says(&laptop, Event::Revoked(true)).await;
+    laptop.kept.agent().contexts.send_replace(w.contexts(ALL));
+    let new = w.device("alice", "member/new", ALL).await;
+    until(3_600, async || has(&new) == both).await;
+
+    let person = w.people.get_mut("alice").unwrap();
+    person.cuts.push(second);
+    person.publish();
+    let honest: BTreeSet<PolicyId> = [taxes].into();
+    for d in [&laptop, &new] {
+        d.kept.agent().contexts.send_replace(w.contexts(ALL));
+    }
+    for d in [&laptop, &new] {
+        until(3_600, async || has(d) == honest).await;
+    }
+    tokio::time::sleep(Duration::from_secs(4_000)).await;
+    assert_eq!(has(&laptop), honest);
+    let last = w.device("alice", "member/last", ALL).await;
+    until(3_600, async || has(&last) == honest).await;
 }
 
 /// What the agent didn't carry when it was found is followed at a later round.
@@ -462,8 +550,7 @@ async fn sx5_so_many_names_are_taken_and_no_more() {
             owner: w.ns("carol"),
             pid: Name::root().append((i as u128).to_be_bytes()),
         };
-        let value = other.prefix().encode_to_tlv();
-        writes(&tablet, &path_of(&other), value).await;
+        enters(&tablet, &other).await;
     }
     let full = || {
         laptop.service.parts().kept().len() == 2 * FOLLOWED_GROUPS_MAX
@@ -544,8 +631,8 @@ async fn nobody_else_reads_the_list() {
     };
     let may = async || his.service.parts().access.agreed(&index).await.is_ok();
     until(120, may).await;
-    let (path, its) = (path_of(&stranger).to_string(), stranger.prefix());
-    let v = his.seal(&index, &path, its.encode_to_tlv()).await;
+    let path = path_of(&stranger, &his.device()).to_string();
+    let v = his.seal(&index, &path, entry(&stranger)).await;
     let there = || laptop.service.parts().policy.known(&v);
     until(120, async || there()).await;
     tokio::time::sleep(Duration::from_secs(10)).await;

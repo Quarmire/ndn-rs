@@ -513,15 +513,24 @@ TLV ‖ `ndn-data/index/1`)[..16].
   has something to enter, and finds none within 10 s, makes it. Lists that were made apart are one
   policy with several heads, and become one list by itself (H8), at once where something is to be
   entered. A device without the person's encryption key makes none until it has it (X5).
-- **X2 An entry** is a value at the path `<32 hex digits>`, the first 16 octets of SHA-256 of the
-  collection's Name TLV; the value is that Name TLV. It counts only at its own path, only as this
-  person's, and each version there that counts does so by itself, whatever was written over it or
-  removed it: nobody takes an entry away. **A device enters only what it made or joined itself.**
+- **X2 An entry** is a value at the path `<32 hex digits>`, the first 16 octets of
+  SHA-256(collection's Name TLV ‖ entering device's Name TLV): `COLLECTION` 0x81, that Name; then
+  `FROM` 0x83, the Name of a version of the list, at most 32 times. It counts only as this
+  person's, and only while every version in `FROM` does. Each version that counts does so by
+  itself, whatever was written over it or removed it: nobody takes an entry away. **A device
+  enters only what it made or joined itself, with no `FROM`.**
   That it holds a collection, or that its rules name the person, says nothing: a stolen device may
   have entered it, joined it by a code, or be the reason why this one changed its rules. What it
   made it knows by the first version of the rules, what it joined by the join it wrote down. It
   compares that with the list at each change, so a crash loses nothing; one entry is written again
   after 60 s, doubling to an hour.
+- **Written again** is an entry of which none is sealed for the list of readers in force: a device
+  paired after the person's key changed could never open it. Who made or joined the collection
+  does so at once; 60 s later any other device that can still read an entry, which it names in
+  `FROM`, after those that one rests on. If it wrote that one itself, it names only the latter. So
+  what a stolen device entered isn't vouched for by whoever writes it again: it goes with its
+  removal all the same. *Left:* if no device that could read it is on again, a later one doesn't
+  see the collection.
 - **Kept** is a collection as long as there is a reason: an entry that counts, or this device made
   it, joined it, or was asked for it in this run. When there is none any more, it is left: nothing
   of it is followed, fetched or carried, and its people aren't asked after; what is stored stays.

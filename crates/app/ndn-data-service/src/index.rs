@@ -7,16 +7,18 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_access::{Opened, Placed};
+use ndn_access::Opened;
 use ndn_cert::{Role, roles};
 use ndn_channel::Core as _;
 use ndn_data_client::Sharing;
 use ndn_notice::Changed;
 use ndn_object::{ObjectRoot, VersionName, envelope};
 use ndn_packet::Name;
+use ndn_packet::fields::{Fields, write_name, write_names};
 use ndn_policy::{PolicyId, Verdict};
 use ndn_refusal::Refused;
 use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_tlv::TlvWriter;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -48,10 +50,14 @@ pub(crate) fn is_index(p: &PolicyId) -> bool {
     first.is_some_and(|c| c.value[..] == root_of(&p.owner).0)
 }
 
-/// Where the collection with the Name TLV `name` is entered.
-fn path_of(name: &[u8]) -> Name {
+/// Where `device` enters `p`: each at a path of its own, so that what one entered is mended like
+/// anything else it wrote once it is removed, whatever others enter.
+fn path_of(p: &PolicyId, device: &Name) -> Name {
     use std::fmt::Write as _;
-    let digest = Sha256::digest(name);
+    let mut digest = Sha256::new();
+    digest.update(p.prefix().encode_to_tlv());
+    digest.update(device.encode_to_tlv());
+    let digest = digest.finalize();
     let hex = digest[..16].iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
@@ -59,12 +65,55 @@ fn path_of(name: &[u8]) -> Name {
     Name::root().append(hex)
 }
 
-/// The collection that `value` at `path` enters: none, if it belongs elsewhere.
-fn entered(path: &Name, value: &Bytes) -> Option<PolicyId> {
-    let name = Name::decode_from_tlv(value.clone()).ok()?;
-    let is = name.encode_to_tlv() == *value && path_of(value) == *path;
-    let p = PolicyId::of_prefix(&name).filter(|_| is)?;
-    (!is_index(&p)).then_some(p)
+const COLLECTION: u64 = 0x81;
+const FROM: u64 = 0x83;
+/// So many entries one may rest on: more than the person has devices.
+const FROM_MAX: usize = 32;
+
+/// What a value in the list says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    p: PolicyId,
+    /// The versions this device found it by, each resting on the ones before; none, if it made or
+    /// joined the collection. The entry counts only while all of them do: writing again what
+    /// another device entered doesn't vouch for it.
+    from: Vec<Name>,
+}
+
+impl Entry {
+    fn encode(&self) -> Bytes {
+        let mut w = TlvWriter::new();
+        write_name(&mut w, COLLECTION, &self.p.prefix());
+        write_names(&mut w, FROM, &self.from);
+        w.finish()
+    }
+
+    /// `None` for what is no entry.
+    fn decode(value: Bytes) -> Option<Entry> {
+        let mut f = Fields::read(value).ok()?;
+        let p = PolicyId::of_prefix(&f.name(COLLECTION).ok()?)?;
+        let from: Vec<Name> = f.names(FROM).ok()?;
+        f.end(COLLECTION..=FROM).ok()?;
+        let is = !is_index(&p) && from.len() <= FROM_MAX;
+        is.then_some(Entry { p, from })
+    }
+}
+
+/// A version of the list that was opened: that never changes, only whether it counts.
+struct Read {
+    entry: Option<Entry>,
+    /// The list of readers it is sealed for.
+    acl: Option<Name>,
+}
+
+/// How a collection is entered.
+#[derive(Clone, Debug, Default)]
+struct Stands {
+    /// Some entry is sealed for everybody who can read the list now: also a device that was
+    /// paired after the person's key changed.
+    open: bool,
+    /// What it is entered from when this device writes it again: the shortest way it knows.
+    from: Option<Vec<Name>>,
 }
 
 fn sooner(a: Option<Instant>, b: Instant) -> Option<Instant> {
@@ -79,9 +128,9 @@ pub(crate) struct Reasons {
     /// Asked for on this device in this run, whether anybody let the person in or not.
     asked: Mutex<BTreeSet<PolicyId>>,
     /// Named by the person's list, as far as that can be read.
-    listed: Mutex<Option<BTreeSet<PolicyId>>>,
-    /// What each version in the list enters: that never changes, only whether it counts.
-    read: Mutex<HashMap<Name, Option<PolicyId>>>,
+    listed: Mutex<Option<BTreeMap<PolicyId, Stands>>>,
+    /// Every version of the list that was opened.
+    read: Mutex<HashMap<Name, Read>>,
 }
 
 impl Reasons {
@@ -95,10 +144,15 @@ impl Reasons {
 
     /// Those only the person's list names, not this device.
     pub(crate) fn only_listed(&self) -> BTreeSet<PolicyId> {
-        let mut all = self.listed.lock().clone().unwrap_or_default();
+        let mut all = self.listed();
         let (made, asked) = (self.made.lock(), self.asked.lock());
         all.retain(|p| !made.contains(p) && !asked.contains(p));
         all
+    }
+
+    fn listed(&self) -> BTreeSet<PolicyId> {
+        let listed = self.listed.lock();
+        listed.iter().flat_map(|all| all.keys()).cloned().collect()
     }
 
     #[cfg(test)]
@@ -106,7 +160,7 @@ impl Reasons {
         self.listed
             .lock()
             .as_ref()
-            .is_some_and(|all| all.contains(p))
+            .is_some_and(|all| all.contains_key(p))
     }
 }
 
@@ -209,7 +263,7 @@ impl Parts {
         let of = |all: &Mutex<BTreeSet<PolicyId>>| all.lock().contains(p);
         let listed = self.reasons.listed.lock();
         is_index(p)
-            || listed.as_ref().is_none_or(|all| all.contains(p))
+            || listed.as_ref().is_none_or(|all| all.contains_key(p))
             || of(&self.reasons.made)
             || of(&self.reasons.asked)
             || joined.contains(p)
@@ -241,17 +295,20 @@ impl Parts {
         out.into_iter().map(|(_, p)| p).collect()
     }
 
-    /// The collections entered in `index`: by any version there that counts and belongs where it
-    /// lies, whatever was written over it or removed it. So nobody takes one away, and what a
-    /// stolen device entered goes when what it signed counts no more.
-    async fn entries(&self, index: &PolicyId) -> Result<BTreeSet<PolicyId>, Refused> {
-        if self.policy.policy_heads(index).await?.is_empty() {
+    /// The collections entered in `index`: by any version there that counts, whatever was written
+    /// over it or removed it. So nobody takes one away, and what a stolen device entered goes when
+    /// what it signed counts no more.
+    async fn entries(&self, index: &PolicyId) -> Result<BTreeMap<PolicyId, Stands>, Refused> {
+        let heads = self.policy.policy_heads(index).await?;
+        if heads.is_empty() {
             return Err(refusal::on_hold());
         }
+        let now: BTreeSet<Name> = heads.iter().filter_map(|h| self.policy.acl_of(h)).collect();
         // If the list opens, whatever of it doesn't now never will here.
         self.access.agreed(index).await?;
-        let mut all = BTreeSet::new();
-        for (v, _) in self.policy.versions(index, None) {
+        // Whether each that counts is this device's own.
+        let mut count = BTreeMap::new();
+        for (v, signer) in self.policy.versions(index, None) {
             // However they came into the rules, nobody else's counts.
             if v.keyword() != b"obj"
                 || v.writer() != self.me.person
@@ -259,32 +316,51 @@ impl Parts {
             {
                 continue;
             }
-            let known = self.reasons.read.lock().get(v.name()).cloned();
-            let enters = match known {
-                Some(enters) => enters,
-                None => {
-                    let Some(enters) = self.reads(&v).await else {
-                        continue;
-                    };
-                    let mut read = self.reasons.read.lock();
-                    read.insert(v.name().clone(), enters.clone());
-                    enters
-                }
+            if !self.reasons.read.lock().contains_key(v.name())
+                && let Some(read) = self.reads(&v).await
+            {
+                self.reasons.read.lock().insert(v.name().clone(), read);
+            }
+            let own = signer.key_digest == self.objects.key_digest();
+            count.insert(v.name().clone(), own);
+        }
+        let read = self.reasons.read.lock();
+        let mut all: BTreeMap<PolicyId, Stands> = BTreeMap::new();
+        for (v, own) in &count {
+            let Some(Read {
+                entry: Some(entry),
+                acl,
+            }) = read.get(v)
+            else {
+                continue;
             };
-            all.extend(enters);
+            if !entry.from.iter().all(|v| count.contains_key(v)) {
+                continue;
+            }
+            let stands = all.entry(entry.p.clone()).or_default();
+            stands.open |= acl.as_ref().is_some_and(|acl| now.contains(acl));
+            let mut from = entry.from.clone();
+            // What this device wrote it need not find again.
+            if !own {
+                from.push(v.clone());
+            }
+            if stands.from.as_ref().is_none_or(|f| from.len() < f.len()) {
+                stands.from = Some(from);
+            }
         }
         Ok(all)
     }
 
-    /// What the version `v` of the list enters, if it can be opened.
-    async fn reads(&self, v: &VersionName) -> Option<Option<PolicyId>> {
-        let at = self.access.open_path(std::slice::from_ref(v)).await.pop()?;
-        let (Ok(Placed::At(path)), Ok(Opened::Value(value))) =
-            (at, self.access.open_value(v).await)
-        else {
+    /// The version `v` of the list, if it can be opened.
+    async fn reads(&self, v: &VersionName) -> Option<Read> {
+        let Ok(Opened::Value(value)) = self.access.open_value(v).await else {
             return None;
         };
-        Some(entered(&path, &value))
+        let wire = self.objects.store().fetch(v.name()).ok()??;
+        Some(Read {
+            entry: Entry::decode(value),
+            acl: envelope(&wire).ok()?.acl,
+        })
     }
 
     /// The collections of others the list names, if it can be read.
@@ -292,9 +368,9 @@ impl Parts {
         let Some(index) = self.index() else {
             return BTreeSet::new();
         };
-        let mut all = self.entries(&index).await.unwrap_or_default();
-        all.retain(|p| p.owner != self.me.person);
-        all
+        let all = self.entries(&index).await.unwrap_or_default();
+        let all = all.into_keys();
+        all.filter(|p| p.owner != self.me.person).collect()
     }
 
     /// Read the list, if it is here and can be: what isn't wanted any more is known then.
@@ -321,13 +397,13 @@ impl Parts {
         tags.is_ok_and(|tags| !tags.is_empty())
     }
 
-    async fn enter(self: &Arc<Self>, index: &PolicyId, p: &PolicyId) -> Result<(), Refused> {
-        let name = p.prefix().encode_to_tlv();
+    async fn enter(self: &Arc<Self>, index: &PolicyId, entry: &Entry) -> Result<(), Refused> {
         let mut id = [0; 16];
         getrandom::getrandom(&mut id)
             .map_err(|e| refusal::store_failed("the system's random source failed", e))?;
-        let (who, path) = (&Caller::Service, path_of(&name));
-        self.put(who, index, &path, &name, &id, false).await?;
+        let (who, path) = (&Caller::Service, path_of(&entry.p, &self.me.device));
+        self.put(who, index, &path, &entry.encode(), &id, false)
+            .await?;
         Ok(())
     }
 }
@@ -379,14 +455,32 @@ impl Keeping {
         let now = Instant::now();
         let mut next = None;
         let mut missing = Vec::new();
-        let listed = me.reasons.listed.lock().clone().unwrap_or_default();
+        let mut shut = me.reasons.listed.lock().clone().unwrap_or_default();
+        let mut wanted: Vec<Entry> = Vec::new();
         for p in mine {
-            if listed.contains(&p) {
+            if shut.remove(&p).is_none_or(|stands| !stands.open) {
+                wanted.push(Entry { p, from: vec![] });
+            }
+        }
+        shut.retain(|_, stands| !stands.open);
+        // The others stay in the list as long as they can be read, which a device paired later
+        // can't do.
+        for (p, stands) in shut {
+            let from = stands.from.unwrap_or_default();
+            if from.len() > FROM_MAX {
                 continue;
             }
-            match self.again.get(&p).filter(|a| now < a.next) {
+            // Another's device is let do it first.
+            if !from.is_empty() {
+                let pace = || Pace::first(AGAIN).later(AGAIN_MAX);
+                self.again.entry(p.clone()).or_insert_with(pace);
+            }
+            wanted.push(Entry { p, from });
+        }
+        for entry in wanted {
+            match self.again.get(&entry.p).filter(|a| now < a.next) {
                 Some(again) => next = sooner(next, again.next),
-                None => missing.push(p),
+                None => missing.push(entry),
             }
         }
         if missing.is_empty() {
@@ -399,13 +493,13 @@ impl Keeping {
         {
             return self.failed("the list of collections isn't mended", &e.why);
         }
-        for p in missing {
-            if let Err(e) = me.enter(index, &p).await {
+        for entry in missing {
+            if let Err(e) = me.enter(index, &entry).await {
                 return self.failed("a collection isn't entered", &e.why);
             }
-            let pace = self.again.get(&p).copied();
+            let pace = self.again.get(&entry.p).copied();
             let pace = pace.unwrap_or(Pace::first(AGAIN)).later(AGAIN_MAX);
-            self.again.insert(p, pace);
+            self.again.insert(entry.p, pace);
         }
         self.tried = None;
         // It is read again once it ticks.
@@ -421,7 +515,7 @@ impl Keeping {
         }
         me.read_index().await?;
         let left = me.leave_unwanted().await?;
-        let entered = me.reasons.listed.lock().clone().unwrap_or_default();
+        let entered = me.reasons.listed();
         me.follow_new(&entered).await;
         if left {
             // Others may have waited for the places.

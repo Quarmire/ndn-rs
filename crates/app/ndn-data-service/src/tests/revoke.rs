@@ -614,7 +614,9 @@ async fn a_removed_device_made_it(with_key: bool) {
     until(1_800, async || new.service.collections().iter().any(there)).await;
     let stands = Some(("phone's".to_owned(), f.w.ns("alice"), 1));
     until(1_800, async || at(&new, &made, "/a").await == stands).await;
-    assert!(new.service.collections().iter().any(|c| c.id == f.p));
+    // Only the laptop had entered this one.
+    let shared = |c: &crate::Collection| c.id == f.p && c.waiting.is_none();
+    until(1_800, async || new.service.collections().iter().any(shared)).await;
 }
 
 /// Nothing stays owed on a device that has everything: one that was told of the rules by another,
