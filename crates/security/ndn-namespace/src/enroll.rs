@@ -857,8 +857,10 @@ pub async fn enroll_by_approval(
 /// ([`KeyVault::activate`]). The device's other identities stay as they
 /// were; only a device without a default identity records this one as its
 /// default — its node identity. The host is told
-/// ([`Participant::events`]: `enrolled`, with `request`, the request for an
-/// admin's approval it waited for). `spent`: what getting the certificate
+/// ([`Participant::events`]: `enrolled`, with the `request` for an
+/// admin's approval it waited for, which says `issued` by then: whoever hears
+/// of the enrollment reads the requests, and is told nothing more of this
+/// one). `spent`: what getting the certificate
 /// used up, for the refusal when keeping it fails (the key is then
 /// deleted).
 #[allow(clippy::too_many_arguments)]
@@ -870,7 +872,7 @@ pub async fn install(
     issued: &IssuedCertificate,
     enrolling: Enrolling,
     spent: Spent,
-    request: Option<&str>,
+    request: Option<(&RequestStore, &mut OutgoingRequest)>,
 ) -> Result<EnrolledInfo, TrustRefusal> {
     let Enrolling {
         namespace,
@@ -954,6 +956,13 @@ pub async fn install(
         }
         vault.activate(&identity, key, signer, first_identity)
     };
+    let request = request.map(|(store, request)| {
+        request.state = OutgoingState::Issued {
+            certificate: issued.cert.name.to_string(),
+        };
+        crate::approval_wait::record(store, request);
+        request.request_id.as_str()
+    });
     crate::membership::enrolled(p, &namespace, key, issued.cert.valid_until, request);
     // The other certificates the device holds in the namespace, judged
     // against the context held now: the one checked before asking, or the

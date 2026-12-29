@@ -668,13 +668,18 @@ impl Device {
     /// Enroll with `link`; the outcome (an admin's request waits for an
     /// approval: [`enroll_admin`](Self::enroll_admin)).
     async fn enroll(&self, link: String) -> ndn_cert::report::EnrollOutcome {
+        self.enroll_with(link, false).await
+    }
+
+    /// [`enroll`](Self::enroll); with `force`, though it holds a certificate.
+    async fn enroll_with(&self, link: String, force: bool) -> ndn_cert::report::EnrollOutcome {
         ndn_namespace::enroll::enroll(
             &self.p,
             &self.vault,
             ndn_cert::report::EnrollRequest {
                 link_uri: link,
                 identity: self.identity.clone(),
-                force: false,
+                force,
             },
         )
         .await
@@ -689,6 +694,11 @@ impl Device {
         else {
             return;
         };
+        self.approved(root, pending).await;
+    }
+
+    /// The root's local operator approves the request the device waits with.
+    async fn approved(&self, root: &Root, pending: ndn_cert::report::PendingEnrollInfo) {
         root.host
             .approvals()
             .expect("admins by approval")
@@ -872,6 +882,55 @@ async fn p2_e5_a_member_holds_the_key_from_its_pairing_grant() {
         directory
             .iter()
             .any(|(device, _)| device.has_prefix(&phone.identity))
+    );
+    root.stop().await;
+}
+
+/// Whoever hears that a device enrolled on an admin's approval reads its requests, and no event
+/// follows: the request says issued by then. Read at the event itself, while the device, which
+/// holds another certificate here, still checks the trust context over the network.
+#[tokio::test]
+async fn an_approved_request_says_issued_when_the_enrollment_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let mut tab = Device::new(&root.engine, "/home/bob/member/tab", false).await;
+    tab.enroll(root.invite("member")).await;
+    tab.identity = n("/home/bob/admin/tab");
+    join(
+        &tab.p.engine().clone(),
+        &[],
+        &root.engine,
+        &[tab.identity.clone()],
+    );
+
+    let mut events = tab.p.events();
+    let store = tab.vault.request_store().unwrap();
+    let heard = tokio::spawn(async move {
+        loop {
+            use ndn_cert::report::{MembershipChange, TrustEvent};
+            if let TrustEvent::MembershipChanged(m) = events.recv().await.unwrap()
+                && m.change == MembershipChange::Enrolled
+            {
+                return (m.request, store.list().unwrap().pop().unwrap());
+            }
+        }
+    });
+    let ndn_cert::report::EnrollOutcome::Pending(pending) =
+        tab.enroll_with(root.invite("admin"), true).await
+    else {
+        panic!("an admin waits for an approval");
+    };
+    tab.approved(&root, pending).await;
+    let (told, request) = tokio::time::timeout(Duration::from_secs(5), heard)
+        .await
+        .expect("the enrollment is told")
+        .unwrap();
+    assert_eq!(told.as_ref(), Some(&request.request_id));
+    assert!(
+        matches!(request.state, ndn_cert::OutgoingState::Issued { .. }),
+        "{:?}",
+        request.state
     );
     root.stop().await;
 }

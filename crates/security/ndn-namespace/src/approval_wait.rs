@@ -469,7 +469,7 @@ async fn issue(
                 adopted_context: None,
                 context_check: None,
             };
-            request.state = match install(
+            match install(
                 p,
                 vault,
                 &key,
@@ -477,7 +477,7 @@ async fn issue(
                 &issued,
                 enrolling,
                 Spent::Approval,
-                Some(&id),
+                Some((store, &mut request)),
             )
             .await
             {
@@ -489,13 +489,10 @@ async fn issue(
                         signing_now = info.signing_now,
                         "an admin approved the request: enrolled"
                     );
-                    OutgoingState::Issued {
-                        certificate: info.certificate,
-                    }
                 }
                 Err(e) => {
                     tracing::error!(target: "security", request = %id, error = %e.reason, "approved, but the certificate was not kept");
-                    OutgoingState::Failed {
+                    request.state = OutgoingState::Failed {
                         reason: detail(
                             detail_code::REQUEST_ENDED,
                             e.params
@@ -503,10 +500,10 @@ async fn issue(
                                 .map(|(k, v)| (k.as_str(), v.clone()))
                                 .chain([("cause", e.code.clone()), ("error", e.reason.clone())]),
                         ),
-                    }
+                    };
+                    record(store, &request);
                 }
-            };
-            record(store, &request);
+            }
             Issue::Ended(Box::new(request))
         }
         Err(e) if !e.is_final() => Issue::Retry(e.to_string()),
@@ -530,7 +527,7 @@ async fn issue(
 
 /// Save `request`'s new state (a failure is logged: the record stays as it
 /// was, and is waited on again later).
-fn record(store: &RequestStore, request: &OutgoingRequest) {
+pub(crate) fn record(store: &RequestStore, request: &OutgoingRequest) {
     if let Err(e) = store.save(request) {
         tracing::error!(
             target: "security",
