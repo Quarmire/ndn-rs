@@ -65,8 +65,9 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(20);
 pub struct Config {
     /// The person's own directory for this, made when it isn't there.
     pub dir: PathBuf,
-    /// How many octets of the disk stay free of what nobody asked for; `None`: the larger of
-    /// 2 GiB and a twentieth of the disk. What is written or read here is not held to it.
+    /// How many octets of the disk stay free of what nobody asked for; `None`: a twentieth of the
+    /// disk, but at least 2 GiB and at most 10. What is written or read here is not held to it,
+    /// except what a program in a sandbox writes.
     pub keep_free: Option<u64>,
     /// This computer has a battery: [`Service::run`] then ends once no program uses it, unless
     /// the person chose otherwise.

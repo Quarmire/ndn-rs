@@ -34,7 +34,7 @@ const BREATH: usize = 64;
 pub(crate) struct Disk {
     /// How many octets are free, and how many there are.
     pub(crate) measure: Box<dyn Fn() -> std::io::Result<(u64, u64)> + Send + Sync>,
-    /// How many stay free; `None`: the larger of 2 GiB and a twentieth.
+    /// How many stay free; `None`: a twentieth, but at least 2 GiB and at most 10.
     pub(crate) keep_free: Option<u64>,
 }
 
@@ -45,7 +45,9 @@ impl Disk {
             tracing::warn!(%e, "how much of the disk is free cannot be told");
             None
         })?;
-        let keep = self.keep_free.unwrap_or((2 << 30).max(all / 20));
+        let keep = self
+            .keep_free
+            .unwrap_or((all / 20).clamp(2 << 30, 10 << 30));
         match free.checked_sub(more).is_some_and(|left| left >= keep) {
             true => Ok(()),
             false => Err(Some(free)),
@@ -345,6 +347,21 @@ mod tests {
     use ndn_packet::NameComponent;
 
     use super::*;
+
+    /// A twentieth of the disk stays free, but on a small one 2 GiB and on a large one no more
+    /// than 10.
+    #[test]
+    fn what_stays_free_of_a_disk() {
+        const GIB: u64 = 1 << 30;
+        for (all, keep) in [(16, 2), (100, 5), (3_600, 10)] {
+            let with = |free: u64| Disk {
+                measure: Box::new(move || Ok((free, all * GIB))),
+                keep_free: None,
+            };
+            assert_eq!(with(keep * GIB + 1).room(1), Ok(()), "{all} GiB");
+            assert_eq!(with(keep * GIB).room(1), Err(Some(keep * GIB)), "{all} GiB");
+        }
+    }
 
     /// A collection many write in has every second turn beside one of a single writer's, and in
     /// it each of them has theirs.

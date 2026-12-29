@@ -229,11 +229,12 @@ notices fetch only those of policies and lists.
   at each change, so a restart loses nothing and no new notice is needed.
 - A sealed value is stored as it comes; nothing is opened for this. A value a person forgot here
   isn't fetched again.
-- **The disk.** While less would be free than `Config::keep_free`, or the larger of 2 GiB and a
-  twentieth of the disk, or while that can't be told, none is fetched, and the alert `DiskLow` is
+- **The disk.** While less would be free than `Config::keep_free`, or a twentieth of the disk (at
+  least 2 GiB, at most 10), or while that can't be told, none is fetched, and the alert `DiskLow` is
   given once until there is room; it is looked at again every 60 s. It says whose values take most
   of the room, and in which collection, so that they can be let go: there is no budget for one
-  writer. What is written here and what somebody reads isn't held to it.
+  writer. What somebody reads isn't held to it, nor what is written here, except by a program in a
+  sandbox (§7d).
 
 ## 7c. Removing one of the person's devices
 
