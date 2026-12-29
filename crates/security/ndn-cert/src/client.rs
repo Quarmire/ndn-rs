@@ -345,6 +345,15 @@ impl EnrollmentSession {
 /// impl's choice; report failures as [`CertError::Transport`].
 pub trait CaExchange {
     fn express(&mut self, interest: Bytes) -> impl Future<Output = Result<Data, CertError>> + Send;
+
+    /// After a NEW or CHALLENGE that got no answer ([`CertError::Transport`]):
+    /// whether it is asked again, once the pause this makes is over. It is
+    /// signed anew then, since a forwarder refuses a signature it has seen as a
+    /// replay, and carries the same parameters, to which the CA gives the
+    /// answer it gave before. By default nothing is asked again.
+    fn ask_again(&mut self) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
 }
 
 /// What the challenge responder sees before each CHALLENGE round of [`enroll`].
@@ -466,9 +475,7 @@ where
 
     let new_body = session.new_request_body().await?;
     let new_name = ca_prefix.clone().append("CA").append("NEW");
-    let new_data = exchange
-        .express(session.signed_interest(new_name, new_body).await?)
-        .await?;
+    let new_data = session.ask(exchange, new_name, new_body).await?;
     session.handle_new_response(response_content(&new_data, "NEW")?)?;
 
     if !session
@@ -506,13 +513,7 @@ where
             return Ok((session, false));
         };
         let body = session.challenge_request_body(challenge_type, params)?;
-        let data = exchange
-            .express(
-                session
-                    .signed_interest(challenge_name.clone(), body)
-                    .await?,
-            )
-            .await?;
+        let data = session.ask(exchange, challenge_name.clone(), body).await?;
         session.handle_challenge_response(response_content(&data, "CHALLENGE")?)?;
 
         if session.is_complete() {
@@ -681,10 +682,21 @@ where
 }
 
 impl EnrollmentSession {
-    /// A command Interest for `name` carrying `body` as ApplicationParameters,
-    /// signed by the session's key.
-    async fn signed_interest(&self, name: Name, body: Vec<u8>) -> Result<Bytes, CertError> {
-        signed_command(name, body, &self.signer, &self.name).await
+    /// The answer to a command Interest for `name` carrying `body` as
+    /// ApplicationParameters, signed by the session's key: asked again as long
+    /// as `exchange` says so ([`CaExchange::ask_again`]).
+    async fn ask<E>(&self, exchange: &mut E, name: Name, body: Vec<u8>) -> Result<Data, CertError>
+    where
+        E: CaExchange + ?Sized,
+    {
+        loop {
+            let interest =
+                signed_command(name.clone(), body.clone(), &self.signer, &self.name).await?;
+            match exchange.express(interest).await {
+                Err(CertError::Transport(_)) if exchange.ask_again().await => {}
+                got => return got,
+            }
+        }
     }
 }
 

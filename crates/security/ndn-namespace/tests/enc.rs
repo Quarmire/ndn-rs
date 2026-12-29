@@ -886,6 +886,67 @@ async fn p2_e5_a_member_holds_the_key_from_its_pairing_grant() {
     root.stop().await;
 }
 
+/// The way to the CA is gone for 2 s just as a device enrolls (its Hub makes a link again), and
+/// the CA's answer that spends the invite is lost too: the device asks again and is enrolled, by
+/// the one invite and with one certificate.
+#[tokio::test]
+async fn an_enrollment_outlasts_a_way_that_is_gone_for_a_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", false).await;
+    drop_upstream(phone.p.engine());
+
+    let up = |engine: &ForwarderEngine| {
+        let id = engine.faces().alloc_id();
+        let (face, handle) = InProcFace::new(id, 256);
+        engine.add_face(face, CancellationToken::new());
+        (id, handle)
+    };
+    let (way, near) = up(phone.p.engine());
+    let (_, far) = up(&root.engine);
+    phone.p.engine().fib().add_nexthop(&ns(), way, 0);
+    let device = phone.p.engine().clone();
+    let lost = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lost);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(pkt) = near.recv() => { let _ = far.send(pkt).await; }
+                Some(pkt) = far.recv() => {
+                    let answered = Data::decode(pkt.clone()).map(|d| d.name.to_string());
+                    let answered = answered.unwrap_or_default();
+                    let first = |step: &str| {
+                        answered.contains(step) && !seen.lock().contains(&step.to_owned())
+                    };
+                    if first("/CA/NEW") {
+                        seen.lock().push("/CA/NEW".into());
+                        device.fib().remove_nexthop(&ns(), way);
+                        let device = device.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            device.fib().add_nexthop(&ns(), way, 0);
+                        });
+                    } else if first("/CA/CHALLENGE") {
+                        seen.lock().push("/CA/CHALLENGE".into());
+                        continue;
+                    }
+                    let _ = near.send(pkt).await;
+                }
+                else => return,
+            }
+        }
+    });
+
+    let outcome = phone.enroll(root.invite("member")).await;
+    assert!(
+        matches!(outcome, ndn_cert::report::EnrollOutcome::Enrolled(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(*lost.lock(), ["/CA/NEW", "/CA/CHALLENGE"]);
+    root.stop().await;
+}
+
 /// Whoever hears that a device enrolled on an admin's approval reads its requests, and no event
 /// follows: the request says issued by then. Read at the event itself, while the device, which
 /// holds another certificate here, still checks the trust context over the network.

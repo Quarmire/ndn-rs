@@ -147,6 +147,11 @@ pub struct CaState {
     config: CaConfig,
     manager: Arc<SecurityManager>,
     pending: DashMap<String, PendingRequest>,
+    /// The last CHALLENGE of each session that was answered: the digest of its
+    /// body, the answer, and until when it is kept. A requester whom the answer
+    /// didn't reach asks the same again and is given the same: nothing is done
+    /// twice, no token is redeemed twice.
+    answered: DashMap<String, ([u8; 32], Vec<u8>, u64)>,
     /// Revoked certificate names (canonical URIs) — and, for a certificate
     /// named after its key by an earlier release, that key name.
     revoked: DashSet<String>,
@@ -196,6 +201,7 @@ impl CaState {
             config,
             manager,
             pending: DashMap::new(),
+            answered: DashMap::new(),
             revoked: DashSet::new(),
             revoked_keys: DashSet::new(),
             cut_keys: DashSet::new(),
@@ -283,6 +289,7 @@ impl CaState {
     pub fn cleanup_expired(&self) {
         let now = now_secs();
         self.pending.retain(|_, v| v.expires_at >= now);
+        self.answered.retain(|_, (_, _, until)| *until >= now);
     }
 
     /// Whether `cert_name` (a certificate or key name, or a certificate name
@@ -921,6 +928,28 @@ impl CaState {
     }
 
     async fn challenge(
+        &self,
+        request_id: &str,
+        body: &[u8],
+        interest: Option<&ndn_packet::Interest>,
+    ) -> Result<Vec<u8>, CertError> {
+        let asked: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(body).into();
+        if let Some(last) = self.answered.get(request_id)
+            && last.0 == asked
+        {
+            return Ok(last.1.clone());
+        }
+        let answer = self.answer_challenge(request_id, body, interest).await?;
+        // Past the bound a requester that asks again is refused, as before.
+        if self.answered.len() < MAX_PENDING_SESSIONS || self.answered.contains_key(request_id) {
+            let until = now_secs() + NEW_TO_CHALLENGE_SECS;
+            self.answered
+                .insert(request_id.to_owned(), (asked, answer.clone(), until));
+        }
+        Ok(answer)
+    }
+
+    async fn answer_challenge(
         &self,
         request_id: &str,
         body: &[u8],

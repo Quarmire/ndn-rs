@@ -2,7 +2,7 @@
 //! the engine-bound onboarding calls ([`crate::adopt`], [`crate::invite`])
 //! use, so their Interests are forwarded by the engine's FIB like any app's.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ndn_app::{AppError, Consumer, EngineAppExt, FaceId, ForwarderEngine};
@@ -38,6 +38,16 @@ const REEXPRESS_GAP: Duration = Duration::from_secs(1);
 /// expression inside it.
 const REEXPRESS_MIN_LEFT: Duration = Duration::from_millis(250);
 
+/// How long an enrollment goes on asking, over all its exchanges together,
+/// where there is no route or no answer ([`EngineExchange::asking`]): links
+/// are made again just as a device is paired, and for that moment nothing
+/// leads to the CA.
+pub(crate) const ASKING_FOR: Duration = Duration::from_secs(20);
+
+/// The pause before an enrollment asks again: doubling from the first to the
+/// last.
+const ASKING_PAUSES: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(2)];
+
 /// The consumer face lives as long as this value (its face is torn down on
 /// drop).
 pub(crate) struct EngineExchange {
@@ -46,6 +56,11 @@ pub(crate) struct EngineExchange {
     /// How many times a plain fetch is asked ([`Self::fetching`]); 1 for an
     /// exchange that may carry commands.
     tries: u32,
+    /// What is left of [`ASKING_FOR`]; zero for an exchange that asks once.
+    asking: Duration,
+    /// When the last Interest was asked, and the pause before the next.
+    asked: Instant,
+    pause: Duration,
 }
 
 impl EngineExchange {
@@ -57,6 +72,22 @@ impl EngineExchange {
             consumer: engine.app_consumer(cancel.clone()),
             _face: cancel.drop_guard(),
             tries: 1,
+            asking: Duration::ZERO,
+            asked: Instant::now(),
+            pause: ASKING_PAUSES[0],
+        }
+    }
+
+    /// An exchange for an enrollment. What gets no route or no answer is asked
+    /// again after a short pause, for [`ASKING_FOR`] in all: a plain Interest
+    /// here, a NEW or CHALLENGE by who signs it ([`CaExchange::ask_again`]). A
+    /// NEW asked twice opens a session more at the CA, which lapses; a
+    /// CHALLENGE asked twice is given the answer the CA gave it before, so an
+    /// invite is redeemed once.
+    pub(crate) fn asking(engine: &ForwarderEngine) -> Self {
+        Self {
+            asking: ASKING_FOR,
+            ..Self::new(engine)
         }
     }
 
@@ -86,6 +117,9 @@ impl EngineExchange {
             consumer: engine.consumer_past(own, cancel.clone()),
             _face: cancel.drop_guard(),
             tries: FETCH_TRIES,
+            asking: Duration::ZERO,
+            asked: Instant::now(),
+            pause: ASKING_PAUSES[0],
         }
     }
 }
@@ -123,8 +157,9 @@ impl CaExchange for EngineExchange {
     /// is answered late on purpose. A [`fetching`](EngineExchange::fetching)
     /// exchange expresses a plain Interest again inside its lifetime and
     /// asks again while nothing answers or what answers is a copy that does
-    /// not verify, within its bounds.
-    async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+    /// not verify, within its bounds. An [`asking`](EngineExchange::asking)
+    /// exchange asks a plain Interest again that gets no route or no answer.
+    async fn express(&mut self, mut interest: Bytes) -> Result<Data, CertError> {
         let decoded = Interest::decode(interest.clone()).ok();
         let name = decoded
             .as_ref()
@@ -142,6 +177,7 @@ impl CaExchange for EngineExchange {
         let (mut tried, mut unanswered) = (0, 0);
         loop {
             tried += 1;
+            self.asked = Instant::now();
             let got = match again {
                 Some(i) => self
                     .consumer
@@ -156,7 +192,10 @@ impl CaExchange for EngineExchange {
                 None => self.consumer.fetch_wire(interest.clone(), timeout).await,
             };
             match got {
-                Ok(data) => return Ok(data),
+                Ok(data) => {
+                    self.pause = ASKING_PAUSES[0];
+                    return Ok(data);
+                }
                 Err(AppError::Timeout)
                     if again.is_some() && tried < self.tries && unanswered + 1 < NO_ANSWER_ASKS =>
                 {
@@ -165,6 +204,13 @@ impl CaExchange for EngineExchange {
                 Err(AppError::Refused {
                     reason: Refusal::BadSignature,
                 }) if again.is_some() && tried < self.tries => {}
+                Err(AppError::Timeout | AppError::Nacked { .. })
+                    if decoded.as_ref().is_some_and(plain) && self.ask_again().await =>
+                {
+                    if let Some(i) = &decoded {
+                        interest = asked_again(i).build();
+                    }
+                }
                 Err(e) => {
                     return Err(match e {
                         AppError::Refused { reason } => CertError::Refused { name, reason },
@@ -196,6 +242,20 @@ impl CaExchange for EngineExchange {
                 }
             }
         }
+    }
+
+    async fn ask_again(&mut self) -> bool {
+        if self.asking.is_zero() {
+            return false;
+        }
+        if self.asking == ASKING_FOR {
+            tracing::info!(target: "security", "no way to the CA or no answer from it yet; still asking");
+        }
+        let pause = self.pause;
+        self.asking = self.asking.saturating_sub(self.asked.elapsed() + pause);
+        self.pause = (pause * 2).min(ASKING_PAUSES[1]);
+        tokio::time::sleep(pause).await;
+        true
     }
 }
 

@@ -2024,7 +2024,7 @@ pub enum ApprovalEnrollError {
     Expired(String),
     #[error(
         "could not reach the CA {ca_prefix}/CA ({detail}): this device needs a face and a route \
-         for {ca_prefix} toward a forwarder that serves it; it keeps asking"
+         for {ca_prefix} toward a forwarder that serves it"
     )]
     CaUnreachable { ca_prefix: String, detail: String },
     #[error(

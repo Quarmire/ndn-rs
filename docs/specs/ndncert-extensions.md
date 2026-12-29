@@ -124,7 +124,15 @@ path is local to the CA and has no wire format.
    `min(requested, policy, max_validity)`.
 5. A CA keeps a session from NEW for 60 s. After a CHALLENGE that answers
    status 2, it keeps the session for the RemainingTime it advertised. At
-   every NEW it drops expired sessions.
+   every NEW it drops expired sessions. A requester whom an answer didn't
+   reach may ask again with the same ApplicationParameters, signed anew: a
+   forwarder refuses a signature it has seen as a replay. To the last
+   CHALLENGE of a session that it answered, compared by its
+   ApplicationParameters, the CA gives the same answer again for 60 s and
+   does nothing anew: no token is redeemed and no certificate issued twice.
+   A NEW repeated opens a session of its own, and the other lapses. The
+   ndn-rs requester asks again, after pauses of 0.25 s to 2 s, where it gets
+   no route or no answer, for 20 s over all exchanges of an enrollment.
 6. A CA built on ndn-rs signs every NEW, CHALLENGE, STATUS, PENDING and
    APPROVAL answer with its CA key, failure answers (§3.5) included. The
    KeyLocator is the CA certificate name, and the answer has no
