@@ -9,6 +9,10 @@ license.workspace = true
 [package.metadata.scope]
 classification = "spec"
 
+[features]
+# A service over any store and clock, and what it is made of (`kit`), for simulated networks.
+test-kit = []
+
 [dependencies]
 ndn-policy    = { path = "../ndn-policy" }
 ndn-access    = { path = "../ndn-access" }

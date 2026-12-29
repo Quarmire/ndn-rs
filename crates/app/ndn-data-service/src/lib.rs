@@ -12,6 +12,8 @@ mod duties;
 mod feed;
 mod host;
 mod keys;
+#[cfg(feature = "test-kit")]
+pub mod kit;
 mod live;
 mod make;
 mod out;
