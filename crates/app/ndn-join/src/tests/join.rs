@@ -718,11 +718,12 @@ async fn while_missing(w: &World, who: (&str, &str), made: &Code, names: &str) -
 
 #[tokio::test(start_paused = true)]
 async fn jj6_it_returns_only_when_one_can_write() {
-    // The policy version; the key packet; a co-reader's context.
+    // What is lost: the policy version; the key packet; nothing, and the context of a reader he
+    // never met hides: that holds up neither the join nor what he writes.
     for (what, says) in [
-        ("/alice/32=pol", "the policy version"),
-        ("/alice/32=key", "key packet"),
-        ("carol", &n("/carol").to_string()),
+        ("/alice/32=pol", Some("the policy version")),
+        ("/alice/32=key", Some("key packet")),
+        ("/carol", None),
     ] {
         let w = World::new().await;
         let laptop = w.device("alice", "laptop").await;
@@ -731,11 +732,18 @@ async fn jj6_it_returns_only_when_one_can_write() {
         laptop.objects.store().insert(cert).unwrap();
         let p = laptop.sealed("photos", &[n("/carol")]).await;
         let made = code(&laptop, &p).await;
-        match what {
-            "carol" => w.hub.hide(&n("/carol")),
-            prefix => w.hub.lose(&n(prefix)),
-        }
-        let phone = while_missing(&w, ("bob", "phone"), &made, says).await;
+        let phone = match says {
+            Some(says) => {
+                w.hub.lose(&n(what));
+                while_missing(&w, ("bob", "phone"), &made, says).await
+            }
+            None => {
+                w.hub.hide(&n(what));
+                let phone = w.device("bob", "phone").await;
+                phone.joins.join(&made.text).await.unwrap();
+                phone
+            }
+        };
         phone.write(&p, "hello").await.unwrap();
     }
 }
