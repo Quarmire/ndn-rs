@@ -727,7 +727,8 @@ impl Pit {
     /// Before the entry at `token` is used at `now_ns`: one that expired is
     /// absent, whether or not the expiry task came by (its timer stands still
     /// while the device sleeps, the deadlines do not). It is taken out here,
-    /// and the task is woken to do the rest as for any other.
+    /// and the task is woken to do the rest as for any other; a lookup that
+    /// finds none expired wakes nobody.
     pub fn lapse(&self, token: &PitToken, now_ns: u64) {
         if self.next_expiry() > now_ns {
             return;
@@ -739,8 +740,8 @@ impl Pit {
             drop(lapsed);
             // After the push: a drain in between left `next_expiry` past it.
             self.note_expiry(at);
+            self.expiry_moved.notify_one();
         }
-        self.expiry_moved.notify_one();
     }
 
     pub fn insert(&self, token: PitToken, entry: PitEntry) {

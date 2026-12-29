@@ -118,8 +118,9 @@ pub async fn run_expiry_task(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            // An entry expiring sooner came in: sleep until it instead.
-            _ = pit.expiry_moved() => continue,
+            // An entry expiring sooner came in: sleep until it instead, once what is due is done.
+            // Notices may come faster than a timer ends, so none of them skips it.
+            _ = pit.expiry_moved() => {}
             _ = sleep_or_never(&*runtime, wait) => {}
         }
         let now = runtime.unix_nanos();
@@ -424,6 +425,95 @@ mod tests {
             .await
             .expect("expiry task did not stop after cancellation")
             .expect("task panicked");
+    }
+
+    /// Interests come and expire at several thousand a second and each lookup finds one expired: the
+    /// task clears them meanwhile, those the lookups took out among them, and counts each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steady_lookups_do_not_keep_the_task_from_expiring() {
+        use ndn_packet::{Name, Selector};
+        use ndn_store::{PitEntry, PitToken};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        const FACE: FaceId = FaceId(7);
+        let pit = Arc::new(Pit::new());
+        let dead = Arc::new(DeadNonceList::default());
+        let cancel = CancellationToken::new();
+        let runtime = ndn_runtime::default_runtime();
+        let face_states = Arc::new(DashMap::<FaceId, FaceState>::new());
+        let (send, _receive) = tokio::sync::mpsc::channel(1);
+        let now = runtime.unix_nanos();
+        let state = FaceState::new(cancel.clone(), FacePersistency::Permanent, send, now);
+        face_states.insert(FACE, state);
+        let task = tokio::spawn(run_expiry_task(
+            Arc::clone(&pit),
+            Some(Arc::clone(&dead)),
+            Arc::clone(&face_states),
+            cancel.clone(),
+            Arc::clone(&runtime),
+        ));
+        let (made, stop) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // Two, so that one that is off its core leaves no gap the task could use.
+        let load = [0u32, 1].map(|part| {
+            let (pit, runtime) = (Arc::clone(&pit), Arc::clone(&runtime));
+            let (made, stop) = (Arc::clone(&made), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut tokens = std::collections::VecDeque::new();
+                for i in (part..).step_by(2) {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let name: Name = format!("/steady/{i}").parse().unwrap();
+                    let token = PitToken::from_interest(&name);
+                    let now = runtime.unix_nanos();
+                    let mut entry = PitEntry::new(Arc::new(name), now, 10);
+                    let expires_at = entry.expires_at;
+                    entry.add_in_record(FACE.0, i, expires_at, None, Selector::default());
+                    pit.insert(token, entry);
+                    made.fetch_add(1, Ordering::Relaxed);
+                    tokens.push_back((token, expires_at));
+                    while tokens.front().is_some_and(|(_, at)| *at <= now) {
+                        let (old, _) = tokens.pop_front().unwrap();
+                        pit.lapse(&old, now);
+                    }
+                    // Several thousand a second each, with no pause a timer could end in.
+                    while runtime.unix_nanos() < now + 200_000 {
+                        pit.lapse(&token, now);
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        });
+        let counted = || {
+            let state = face_states.get(&FACE).unwrap();
+            state
+                .counters
+                .in_unsatisfied_interests
+                .load(Ordering::Relaxed)
+        };
+        let mut most = 0;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            most = most.max(made.load(Ordering::Relaxed).saturating_sub(counted()));
+        }
+        let all = made.load(Ordering::Relaxed);
+        assert!(all > 2000, "too little load: {all}");
+        assert!(
+            most < all / 10,
+            "of {all} Interests in a second {most} waited at once to be expired, each due in 10 ms"
+        );
+        assert!(!dead.is_empty(), "no nonce of theirs is known");
+        stop.store(true, Ordering::Relaxed);
+        for load in load {
+            load.join().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(counted(), made.load(Ordering::Relaxed), "one was lost");
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     /// The task sleeps until the soonest deadline the PIT holds: an entry inserted while it
