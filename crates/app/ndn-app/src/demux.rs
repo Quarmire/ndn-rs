@@ -47,6 +47,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -333,7 +334,20 @@ impl DemuxConnection {
             let serves = Arc::clone(&serves);
             let pending = Arc::clone(&pending);
             crate::rt::spawn(async move {
-                while let Some((pkt, lp)) = inner.recv_with_meta().await {
+                loop {
+                    let got = {
+                        let mut packet = std::pin::pin!(inner.recv_with_meta());
+                        let mut unused = std::pin::pin!(fb_tx.closed());
+                        std::future::poll_fn(|cx| match unused.as_mut().poll(cx) {
+                            // No `DemuxConnection` is left. This task's share of the connection
+                            // goes too, so that it closes and the forwarder sends nothing more
+                            // to it.
+                            Poll::Ready(()) => Poll::Ready(None),
+                            Poll::Pending => packet.as_mut().poll(cx),
+                        })
+                        .await
+                    };
+                    let Some((pkt, lp)) = got else { break };
                     // Serve Interest → its handler; else the streams awaiting
                     // the Interest it answers; else the fallback recv queue.
                     if let Some((interest, wire)) = inbound_interest(&pkt)
@@ -521,6 +535,38 @@ impl Drop for ServeGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection over which nothing comes.
+    struct Silent;
+
+    #[async_trait]
+    impl Connection for Silent {
+        async fn send(&self, _: Bytes) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn recv(&self) -> Option<Bytes> {
+            std::future::pending().await
+        }
+        async fn register_prefix(&self, _: &Name) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    /// Once nobody uses it the connection is let go, though nothing ever came over it.
+    #[tokio::test]
+    async fn the_connection_closes_with_its_last_user() {
+        let silent = Arc::new(Silent);
+        let kept = Arc::downgrade(&silent);
+        let demux = DemuxConnection::new(silent);
+        let replies = demux.replies();
+        tokio::task::yield_now().await;
+        assert!(kept.upgrade().is_some());
+        drop((demux, replies));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(kept.upgrade().is_none());
+    }
 
     /// A connection whose fetches only time out keeps no more abandoned
     /// Interests than one lifetime's worth: expired ones go when the next
