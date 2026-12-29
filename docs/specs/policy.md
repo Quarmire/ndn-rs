@@ -387,8 +387,9 @@ in-force heads (step 4), so a revoked key's policy version neither grants nor st
 `Policy::heads(p, oid) -> Heads { winner, all, missing_parents, omitted }` (`#[non_exhaustive]`),
 with `oid` = `ObjectRoot` ‖ readable components.
 
-- **H1** `valid` = held versions of the oid whose verdict is `Valid` and whose `Pv` is in force
-  in `p` (D3.8: a stranger's look-alike policy never adds to or hides `p`'s heads); one per Name,
+- **H1** `valid` = held versions of the oid under `p` whose verdict is `Valid`, also those whose
+  `Pv` a key signed that was revoked since (D3.10); a stranger's look-alike policy is another `p`
+  (D3.8) and never adds to or hides `p`'s heads; one per Name,
   ranked by the highest signed-region digest of its copies. `heads` = `valid` minus every Name
   an `O_PARENT` of a valid version names. Only valid edges count; withdrawal restores parents.
 - **H2 Order** (heap §10.1): rank = (signed-region SHA-256, device name in NDN canonical order,

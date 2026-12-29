@@ -263,12 +263,8 @@ pub(crate) fn note(st: &mut State, name: &Name, verdict: &Verdict) {
         return;
     }
     let Some(p) = v.policy_id() else { return };
-    let in_force = v
-        .policy
-        .as_ref()
-        .is_some_and(|pv| st.auth.get(&p).is_some_and(|a| a.inforce.contains(pv)));
     let key = (p, v.v.pid());
-    if matches!(verdict, Verdict::Valid) && in_force {
+    if matches!(verdict, Verdict::Valid) {
         let digest = v.copies.iter().map(|c| c.1).max().unwrap_or_default();
         #[cfg(test)]
         let digest = if st.tie { [0; 32] } else { digest };
