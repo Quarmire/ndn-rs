@@ -121,7 +121,8 @@ In this order; from step 3 on one ask at a time, whatever its code (the **turn**
    left without a key, whom the next ask gives one. A removal by any head, mergeable or not,
    is looked for once more: `AskInviter` 165.
 10. **Use**, synced after the version it rests on; the link is granted; what the links carry
-    (§6) is drawn again with this person in it; the answer.
+    (§6) is drawn again with this person in it, and the links have it (`Host::links_told`, at
+    most 10 s: an answer isn't kept back for them longer); the answer.
 
 An inviter MUST NOT answer anything as done before its record is synced. It waits at most 10 s
 for the host, and for one signature, and 30 s for an admission; giving up on one is safe, and the
@@ -158,7 +159,8 @@ closed begins nothing.
   into it before ends.
   The same code again starts here and asks nobody, unless the policy held
   here removes this person: then the record is dropped, and a code asks anew.
-- **IJ9** `join` returns once it is true and what this device's links carry (§6) says so too, or
+- **IJ9** `join` returns once it is true and what this device's links carry (§6) says so too,
+  those of another process included (`Host::links_told`), or
   after 60 s with `RetryLater` 163 naming what is
   missing. To write: the heads count this person as a writer, and with a list a value seals here
   and now. To read: the list opens and names this person. The collection stays followed either

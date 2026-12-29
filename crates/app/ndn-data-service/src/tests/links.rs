@@ -8,6 +8,7 @@ use std::time::Duration;
 use ndn_app::{EngineAppExt as _, Node};
 use ndn_join::Offer;
 use ndn_object::{Store, held_answer};
+use ndn_packet::NameComponent;
 use ndn_policy::PolicyId;
 use ndn_surface::Surfaced as _;
 use ndn_sync::MemoryStore;
@@ -28,6 +29,31 @@ async fn joined(w: &World) -> (Dev, Dev, PolicyId) {
     until(30, async || table.peer_may_ask(&p.prefix(), &head)).await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     (alice, bob, p)
+}
+
+/// Whoever joined is known to the links of their own device by then, and to the inviter's.
+#[tokio::test(start_paused = true)]
+async fn whoever_joined_is_known_to_the_links_at_once() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", &["alice"]).await;
+    let bob = w.device("bob", "member/phone", &["bob"]).await;
+    let p = alice.create("notes", &[]).await.unwrap();
+    let code = alice.service.invite(&p, Offer::default()).await.unwrap();
+    let agent = bob.kept.agent();
+    let on = agent.links.holds_the_next();
+    let mut join = std::pin::pin!(bob.service.join(&code.text));
+    let early = tokio::time::timeout(Duration::from_secs(20), &mut join).await;
+    assert!(early.is_err(), "in before the links knew");
+    assert!(agent.links.holds());
+    on.notify_one();
+    join.await.unwrap();
+    let word = |w: &'static [u8]| NameComponent::keyword(w.into());
+    let context = w.ns("bob").append_component(word(b"trust-context"));
+    let newest = context.append_component(word(b"metadata"));
+    for d in [&bob, &alice] {
+        let table = &d.kept.agent().table;
+        assert!(table.peer_may_ask(&p.prefix(), &newest));
+    }
 }
 
 /// A value written while a body is on its way is told of after it, whether the links took that

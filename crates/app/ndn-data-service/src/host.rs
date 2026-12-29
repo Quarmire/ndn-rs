@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use ndn_refusal::Refused;
 use ndn_signer::BoxFuture;
 use ndn_surface::{Departure, Entry, Grant, LinkChange, Surfaced, encode};
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::feed::Changes;
 use crate::refusal;
@@ -41,6 +42,9 @@ pub(crate) struct Hosted {
     /// For the links, not told yet.
     entries: Mutex<Vec<Entry>>,
     entered: Notify,
+    /// How often somebody waited for the links to be told, and up to which of them they were.
+    waits: AtomicU64,
+    told: watch::Sender<u64>,
     /// The inviters whose way is to be ended, and held while the agent does so.
     released: Mutex<Vec<Name>>,
     releasing: tokio::sync::Mutex<()>,
@@ -50,6 +54,13 @@ impl Hosted {
     fn enter(&self, entry: Entry) {
         self.entries.lock().push(entry);
         self.entered.notify_one();
+    }
+
+    /// Ends once the links took all there is to tell them now.
+    async fn links_told(&self) {
+        let mine = self.waits.fetch_add(1, Ordering::SeqCst) + 1;
+        self.entered.notify_one();
+        let _ = self.told.subscribe().wait_for(|n| *n >= mine).await;
     }
 }
 
@@ -77,6 +88,8 @@ impl Parts {
         loop {
             {
                 let Some(me) = me.upgrade() else { return };
+                // Read before what is told: who waits from now on is told of at the next look.
+                let waits = me.hosted.waits.load(Ordering::SeqCst);
                 views.borrow_and_update();
                 ticks.borrow_and_update();
                 let entries = std::mem::take(&mut *me.hosted.entries.lock());
@@ -98,6 +111,7 @@ impl Parts {
                 }
                 let Some(e) = refused else {
                     pause = PAUSE;
+                    me.hosted.told.send_replace(waits);
                     // What the links did not let through until now is asked for again.
                     if (told.iter()).any(|c| matches!(c, LinkChange::Collection(_))) {
                         me.notices.ways_changed();
@@ -298,5 +312,13 @@ impl Host for Hosting {
 
     fn departure(&self, d: &Departure) {
         self.enter(Entry::Departure(d.clone()));
+    }
+
+    fn links_told(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(parts) = self.0.upgrade() {
+                parts.hosted.links_told().await;
+            }
+        })
     }
 }

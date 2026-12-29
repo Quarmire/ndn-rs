@@ -150,6 +150,12 @@ pub trait Host: Send + Sync {
     fn revoke_grant(&self, key: &[u8; 32], folder: &Name);
     /// Comes just before the `revoke_grant` of the same key.
     fn departure(&self, d: &Departure);
+    /// Ends once the links go by all that [`Joins::surface`] says and that was granted by the
+    /// time of the call. Links that ask the surface itself do at once; a host that tells others
+    /// (`ndn_join::Telling`) MUST wait until they took it.
+    fn links_told(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// How long the parts of an invitation and a join may take.

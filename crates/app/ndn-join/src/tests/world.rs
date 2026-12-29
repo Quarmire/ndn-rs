@@ -339,6 +339,8 @@ pub(crate) struct Told {
     pub(crate) signs: Option<u32>,
     /// `refresh` never answers.
     pub(crate) refresh_hangs: bool,
+    /// The links are told nothing until this is cleared.
+    pub(crate) links_wait: bool,
 }
 
 /// A signer that waits, as a real one does.
@@ -548,6 +550,14 @@ impl Host for TestHost {
             notices.join(p).await?;
             notices.want_from(p, want, by);
             Ok(())
+        })
+    }
+
+    fn links_told(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            while self.told.lock().links_wait {
+                sleep(Duration::from_millis(10)).await;
+            }
         })
     }
 

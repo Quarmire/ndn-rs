@@ -436,7 +436,11 @@ impl Inner {
             }
             let Some(mut missing) = self.look_at(&rec).await else {
                 // What its links carry is told by another look, which may not have seen this yet.
-                if rt::timeout(left(until), self.settle()).await.is_err() {
+                let known = async {
+                    self.settle().await;
+                    self.parts.host.links_told().await;
+                };
+                if rt::timeout(left(until), known).await.is_err() {
                     return Err(refusal::slow("this device's service", self.cfg.ready));
                 }
                 return Ok(joined(&rec));

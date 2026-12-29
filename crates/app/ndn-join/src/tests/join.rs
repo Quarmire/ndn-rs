@@ -103,6 +103,43 @@ async fn jj9_the_links_know_whoever_joined_at_once() {
     }
 }
 
+/// Links in another process hear of it later than this one knows: nobody is in before they do,
+/// at either end. Links that never do hold up the inviter's answer for a while, and the join as
+/// long as it waits for anything.
+#[tokio::test(start_paused = true)]
+async fn jj9_links_told_by_another_task_know_whoever_joined_too() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let phone = w.device("bob", "phone").await;
+    let made = laptop.joins.invite(&p, read()).await.unwrap();
+    let mut join = pin!(phone.joins.join(&made.text));
+    let soon = Duration::from_secs(5);
+    laptop.told(|t| t.links_wait = true);
+    assert!(tokio::time::timeout(soon, &mut join).await.is_err());
+    assert_eq!(
+        records(&phone),
+        0,
+        "answered before the inviter's links knew"
+    );
+    phone.told(|t| t.links_wait = true);
+    laptop.told(|t| t.links_wait = false);
+    assert!(tokio::time::timeout(soon, &mut join).await.is_err());
+    assert_eq!(records(&phone), 1);
+    phone.told(|t| t.links_wait = false);
+    join.await.unwrap();
+
+    let carol = w.device("carol", "d").await;
+    for d in [&laptop, &carol] {
+        d.told(|t| t.links_wait = true);
+    }
+    let made = laptop.joins.invite(&p, read()).await.unwrap();
+    let e = carol.joins.join(&made.text).await.unwrap_err();
+    assert_eq!(e.reason.next(), ndn_refusal::NextStep::RetryLater, "{e:?}");
+    assert_eq!(records(&carol), 1, "the inviter answered all the same");
+    carol.told(|t| t.links_wait = false);
+    carol.joins.join(&made.text).await.unwrap();
+}
+
 /// Bob joined sealed and plain collections, to write and to read, and each can do what his role
 /// says the moment `join` returns.
 #[tokio::test(start_paused = true)]

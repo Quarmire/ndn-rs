@@ -410,6 +410,10 @@ impl Inner {
             Ok(version) => {
                 // The links here know of them before they do.
                 self.settle().await;
+                let told = self.parts.host.links_told();
+                if rt::timeout(rt::ANSWERS_WITHIN, told).await.is_err() {
+                    tracing::warn!("a person is let in before this device's links know of it");
+                }
                 let wire = match Shown::new(&self.parts).await {
                     Ok(s) => {
                         self.let_in_answer(&keys, &i.name, &s, rec.role, version)
