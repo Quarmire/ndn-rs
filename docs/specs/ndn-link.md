@@ -869,16 +869,19 @@ ndn-rs `ndn-invite` (`grants_tests`, `mirror_tests`, `surface_tests` in `crates/
 
 A device whose collections are policies ([join.md](join.md)) gives its links what those let them carry in the place of the invitations: `LinkHints::serve_collections`, of an `ndn_surface::Surfaced`. That is the `ndn_join::Surface` of its codes and joins or, where they run in another process, a `Table` told by them ([join.md](join.md) §6a). Their grants, revocations and departures go to `LinkHints::collection_entry`. Sections 8.6–8.8 hold, with these differences. The folder of a collection is `/<O>/32=pol/<pid>`; an entry for a `/<O>/32=data/…` folder is judged as before.
 
-1. **The surface.** It is the device's introduction surface and its departure sink. The surface is asked at every packet for what holds then, also over links made before it was set.
+1. **The surface.** It is the device's introduction surface and, for collections, its departure sink. What the invitations served before it stay in force for the departures of `/<O>/32=data/…` folders, on both sides: the record crosses and is taken (§8.8). The surface is asked at every packet for what holds then, also over links made before it was set.
 2. **Four questions in the place of one.** What a grant's link carries is `grant_carries(folder, name)`, the key and trust-context names of the granted person, and the names under the peer's device, with no sync group of the person's. Of that, the peer may **ask** only for what `peer_may_ask(folder, name)` allows, and for names under its own devices. Data and announces are **taken** from it only under its own devices and where `peer_may_answer(folder, person, name)` allows. A departure's names cross as in §8.8. What is not allowed is answered at the link, by the same Nack whatever the reason.
    This holds at both ends. The joiner's link is one it dialled by the code (§13.3) or dials again from its memory (§17C), which no grant admitted. A link to another person's device that this one dialled is judged by the entries of that key **from its first packet**, and again at each:
 
    | The key has here | The link carries |
    |---|---|
-   | no entry | only the names of that device itself, under which the ask goes, and no channel frames |
+   | no entry | only the names of that device itself, under which the ask goes, and this device's seal key, `<device>/32=seal`, for a join of an old folder; no channel frames |
    | an entry for a collection | as above |
-   | entries for `/<O>/32=data/…` folders alone | everything, also while collections are served |
-   | both | as for the collection, and the folders' names (§8.7 rule 5, by the last surface of invitations that was served), and this device's own live channels, `<device>/32=chan/…` |
+   | an entry for a `/<O>/32=data/…` folder with `O` among the entry's namespaces, and none for a collection | everything, also while collections are served |
+   | such a folder beside a collection | as for the collection, and the folders' names (§8.7 rule 5, by the last surface of invitations that was served), and this device's own live channels, `<device>/32=chan/…` |
+   | a folder this device lent that person, and none of the above | the first row, and that folder's names |
+
+   Whoever still has this person in a folder of theirs so may ask for everything here by name, this person's plain (unsealed) collections too, until the old folders go: accepted.
 
    So an inviter who keeps saying "later", a join that fails, and a device that let this person go read nothing, and an entry that ends takes what it gave from the next packet on. The first row holds where a surface of collections is served or expected (`Introductions::narrows_dialled`, `LinkHints::expect_joins`); a device that serves invitations alone carries everything there too. A configured peer's link is never narrowed.
 
