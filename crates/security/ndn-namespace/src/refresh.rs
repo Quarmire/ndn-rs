@@ -98,7 +98,7 @@ pub async fn refresh_contexts(
     namespace: Option<Name>,
 ) -> Result<Vec<ContextRefreshInfo>, TrustRefusal> {
     let _first = p.turns.first().await;
-    look(p, namespace).await
+    look(p, namespace, None).await
 }
 
 /// [`refresh_contexts`] nobody asked for: it waits while somebody's operation
@@ -109,12 +109,14 @@ pub async fn refresh_when_free(
     p: &Participant,
     namespace: Option<Name>,
 ) -> Result<Vec<ContextRefreshInfo>, TrustRefusal> {
-    p.turns.when_free(|| look(p, namespace.clone())).await
+    p.turns.when_free(|| look(p, namespace.clone(), None)).await
 }
 
+/// `over`: only over these links, those of them that are still there.
 async fn look(
     p: &Participant,
     namespace: Option<Name>,
+    over: Option<&HashSet<FaceId>>,
 ) -> Result<Vec<ContextRefreshInfo>, TrustRefusal> {
     let held = p.keyring().contexts();
     let targets = match namespace {
@@ -131,14 +133,73 @@ async fn look(
     // version a revocation or hand-over adopts meanwhile is never skipped.
     let mut results = Vec::with_capacity(targets.len());
     for ctx in targets {
-        results.push(refresh_one(p, &ctx).await);
+        results.push(refresh_one(p, &ctx, over).await);
     }
     Ok(results)
 }
 
+/// The links asked for one namespace in one look, at most.
+const LINKS_ASKED: usize = 8;
+
+/// The faces that lead to others who may have the trust context of
+/// `namespace`, the cheapest first: by its own route, or by one for the names
+/// of trust contexts alone.
+fn ways(p: &Participant, namespace: &Name) -> Vec<FaceId> {
+    let own = p.publisher().map(|publisher| publisher.face());
+    let mut hops: Vec<(u32, FaceId)> = [namespace.clone(), ndn_cert::rdr_prefix(namespace)]
+        .iter()
+        .filter_map(|name| p.engine().fib().lpm(name))
+        .flat_map(|e| {
+            e.nexthops
+                .iter()
+                .map(|h| (h.cost, h.face_id))
+                .collect::<Vec<_>>()
+        })
+        .filter(|(cost, _)| *cost < crate::publish::HELD_ROUTE_COST)
+        .filter(|(_, face)| Some(*face) != own && p.engine().faces().get(*face).is_some())
+        .collect();
+    hops.sort_unstable_by_key(|(cost, face)| (*cost, face.0));
+    let mut seen = HashSet::new();
+    (hops.into_iter())
+        .map(|(_, face)| face)
+        .filter(|face| seen.insert(*face))
+        .collect()
+}
+
+/// Of what two links came to, what is told: a version taken, then that a newer
+/// one is known, then the version held.
+fn better(a: ContextRefreshInfo, b: ContextRefreshInfo) -> ContextRefreshInfo {
+    let rank = |i: &ContextRefreshInfo| match i.state {
+        RefreshState::Updated => 0,
+        RefreshState::Behind => 1,
+        RefreshState::Source | RefreshState::Current => 2,
+        RefreshState::UpstreamOlder => 3,
+        RefreshState::Failed => 4,
+        RefreshState::Unreachable => 5,
+    };
+    if a.state == RefreshState::Updated && b.state == RefreshState::Updated {
+        // One after the other: the second goes on from the first.
+        let revoked = a.revoked.into_iter().chain(b.revoked).collect();
+        return ContextRefreshInfo { revoked, ..b };
+    }
+    match rank(&b) < rank(&a) {
+        true => b,
+        false => a,
+    }
+}
+
 /// [`refresh_contexts`] of one held context: what became of it, and the
 /// version kept when a newer one was adopted.
-async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefreshInfo {
+///
+/// Where several links lead to the namespace, each is asked by itself, and the
+/// highest version counts. Which is the newest is signed by nobody, so a
+/// removed device could say for all of them that there is nothing newer; and a
+/// silent one would end a search by exact name that another would answer.
+async fn refresh_one(
+    p: &Participant,
+    held: &SignedTrustContext,
+    over: Option<&HashSet<FaceId>>,
+) -> ContextRefreshInfo {
     let namespace = held.namespace().clone();
     let held_version = p.keyring().version_of(&namespace).unwrap_or(held.version());
     let info = |state, version, revoked: Vec<String>, detail: Detail| ContextRefreshInfo {
@@ -169,18 +230,69 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
     }
 
     let own = p.publisher().map(|publisher| publisher.face());
-    let result =
-        ndn_identity::refresh_context_via_engine(p.engine(), p.keyring(), &namespace, own).await;
+    let (engine, keyring) = (p.engine(), p.keyring());
+    let mut links = ways(p, &namespace);
+    if let Some(over) = over {
+        links.retain(|link| over.contains(link));
+    } else if links.len() < 2 {
+        links.clear();
+    }
+    let mut told: Option<ContextRefreshInfo> = None;
+    for link in links.into_iter().take(LINKS_ASKED) {
+        let asked =
+            ndn_identity::refresh_context_over_link(engine, keyring, &namespace, own, link).await;
+        let one = outcome(p, &namespace, held_version, asked);
+        tracing::debug!(
+            target: "security", %namespace, %link, state = ?one.state, version = one.version,
+            "a link was asked for a newer trust context"
+        );
+        told = Some(match told {
+            Some(before) => better(before, one),
+            None => one,
+        });
+    }
+    let told = match told {
+        Some(told) => told,
+        None => {
+            let asked =
+                ndn_identity::refresh_context_via_engine(engine, keyring, &namespace, own).await;
+            outcome(p, &namespace, held_version, asked)
+        }
+    };
+    if told.state == RefreshState::Unreachable {
+        tracing::warn!(
+            target: "security", %namespace, error = %told.detail.text,
+            "trust-context refresh failed"
+        );
+    }
+    told
+}
 
+/// What `result`, of asking for a version of `namespace` newer than the held
+/// `held_version`, comes to. A version adopted is kept.
+fn outcome(
+    p: &Participant,
+    namespace: &Name,
+    held_version: u64,
+    result: Result<ContextRefresh, ndn_cert::RefreshError>,
+) -> ContextRefreshInfo {
+    let info = |state, version, revoked: Vec<String>, detail: Detail| ContextRefreshInfo {
+        namespace: namespace.to_string(),
+        state,
+        held_version,
+        version,
+        revoked,
+        detail,
+    };
     // A version this device knows exists (a member of its sync group served
     // its signed Data and it passed the continuity rule, see `crate::sync`)
     // and does not hold: an answer naming an older one is stale, not
     // current. A sequence number announced in the group proves nothing and
     // never counts.
     let known_newer = |answered: u64| {
-        let held = p.keyring().version_of(&namespace).unwrap_or(held_version);
+        let held = p.keyring().version_of(namespace).unwrap_or(held_version);
         p.sync()
-            .and_then(|s| s.verified(&namespace))
+            .and_then(|s| s.verified(namespace))
             .filter(|(verified, _)| *verified > held && *verified > answered)
     };
     let behind = |answered: u64, (verified, by): (u64, Name)| {
@@ -296,16 +408,16 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
             info(RefreshState::Updated, version, revoked, detail)
         }
         Err(e) => {
-            tracing::warn!(
-                target: "security",
-                namespace = %namespace,
-                error = %e,
-                "trust-context refresh failed"
-            );
             let state = match e {
                 ndn_cert::RefreshError::NoAnswer { .. } => RefreshState::Unreachable,
                 _ => RefreshState::Failed,
             };
+            // That nobody answered is told once every link was asked.
+            if state == RefreshState::Failed {
+                tracing::warn!(
+                    target: "security", %namespace, error = %e, "trust-context refresh failed"
+                );
+            }
             let code = match state {
                 RefreshState::Unreachable => detail_code::REFRESH_UNREACHABLE,
                 _ => detail_code::REFRESH_FAILED,
@@ -595,11 +707,11 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
 /// first check runs as soon as the routes of the namespaces this device
 /// fetches have their faces ([`faces_up`]), so a device that starts, or comes
 /// back after being off, catches up at once rather than a period later. One
-/// namespace is checked between them once its route has a face it hadn't: whom
-/// that reaches may hold what nobody before did, as a relay the versions of a
-/// recovery. Not twice within `ROUTE_PAUSE`. Each gives way to what somebody asks
-/// for here ([`refresh_when_free`]). A check in flight at the cancel ends there; an
-/// adoption is never cut short.
+/// namespace is checked between them once its route has a face it hadn't, over
+/// that one alone: whom it reaches may hold what nobody before did, as a relay
+/// the versions of a recovery. Not twice within `ROUTE_PAUSE` for faces of one
+/// address. Each gives way to what somebody asks for here ([`refresh_when_free`]).
+/// A check in flight at the cancel ends there; an adoption is never cut short.
 pub fn spawn_periodic(
     p: Arc<Participant>,
     period: Duration,
@@ -640,9 +752,14 @@ pub fn spawn_periodic(
                 if due.is_none() {
                     break;
                 }
-                for namespace in routes.take_due() {
+                for (namespace, links) in routes.take_due() {
+                    let there = ways(&p, &namespace);
+                    if !links.iter().any(|link| there.contains(link)) {
+                        continue;
+                    }
                     // One forgotten meanwhile isn't held any more.
-                    let looked = refresh_when_free(&p, Some(namespace));
+                    let looked =
+                        (p.turns).when_free(|| look(&p, Some(namespace.clone()), Some(&links)));
                     if cancel.run_until_cancelled(looked).await.is_none() {
                         return;
                     }
@@ -653,57 +770,68 @@ pub fn spawn_periodic(
 }
 
 /// How long after a check for a new face the next such check of the same
-/// namespace waits: whoever dials again and again brings a face each time.
+/// namespace waits for a face of the same address: whoever dials again and
+/// again brings a face each time, and holds up nobody else by it.
 const ROUTE_PAUSE: Duration = Duration::from_secs(15);
 
-/// The faces each fetched namespace is routed over, as last seen, and which
-/// namespaces got one since.
+/// A namespace, and where the other end of a face is.
+type Way = (Name, String);
+
+/// The faces each fetched namespace is routed over, as last seen, and which it
+/// got since.
 #[derive(Default)]
 struct Routes {
     seen: HashMap<Name, HashSet<FaceId>>,
     /// To check, and when.
-    waiting: HashMap<Name, tokio::time::Instant>,
-    checked: HashMap<Name, tokio::time::Instant>,
+    waiting: HashMap<Way, (tokio::time::Instant, HashSet<FaceId>)>,
+    checked: HashMap<Way, tokio::time::Instant>,
 }
 
 impl Routes {
     /// Take what the FIB has now. A namespace seen for the first time was just
     /// checked, or adopted.
     fn look(&mut self, p: &Participant) {
+        let now = tokio::time::Instant::now();
         let fetched = fetched_namespaces(p);
         self.seen.retain(|ns, _| fetched.contains(ns));
-        self.checked.retain(|ns, _| fetched.contains(ns));
+        self.checked.retain(|_, at| *at + ROUTE_PAUSE > now);
         for ns in fetched {
-            let entry = p.engine().fib().lpm(&ns);
-            let faces: HashSet<FaceId> = (entry.iter())
-                .flat_map(|e| &e.nexthops)
-                .filter(|hop| hop.cost < crate::publish::HELD_ROUTE_COST)
-                .map(|hop| hop.face_id)
-                .collect();
-            let had = self.seen.insert(ns.clone(), faces.clone());
-            if had.is_some_and(|had| !faces.is_subset(&had)) && !self.waiting.contains_key(&ns) {
-                let now = tokio::time::Instant::now();
-                let at = self.checked.get(&ns).map_or(now, |at| *at + ROUTE_PAUSE);
-                self.waiting.insert(ns, at.max(now));
+            let faces: HashSet<FaceId> = ways(p, &ns).into_iter().collect();
+            let Some(had) = self.seen.insert(ns.clone(), faces.clone()) else {
+                continue;
+            };
+            for face in faces.difference(&had) {
+                let way = (ns.clone(), address(p, *face));
+                let at = self.checked.get(&way).map_or(now, |at| *at + ROUTE_PAUSE);
+                let (_, faces) = self.waiting.entry(way).or_insert((at, HashSet::new()));
+                faces.insert(*face);
             }
         }
     }
 
     fn due(&self) -> Option<tokio::time::Instant> {
-        self.waiting.values().min().copied()
+        self.waiting.values().map(|(at, _)| *at).min()
     }
 
-    fn take_due(&mut self) -> Vec<Name> {
+    /// What is due now, with the faces to ask over.
+    fn take_due(&mut self) -> Vec<(Name, HashSet<FaceId>)> {
         let now = tokio::time::Instant::now();
-        let due: Vec<Name> = (self.waiting.iter())
-            .filter(|(_, at)| **at <= now)
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        for ns in &due {
-            self.waiting.remove(ns);
-            self.checked.insert(ns.clone(), now);
-        }
-        due
+        let due = self.waiting.extract_if(|_, (at, _)| *at <= now);
+        due.map(|((ns, of), (_, faces))| {
+            self.checked.insert((ns.clone(), of), now);
+            (ns, faces)
+        })
+        .collect()
+    }
+}
+
+/// Where the other end of `face` is, without its port; the face itself where it
+/// doesn't say.
+fn address(p: &Participant, face: FaceId) -> String {
+    let uri = p.engine().faces().get(face).and_then(|f| f.remote_uri());
+    match uri {
+        Some(uri) => (uri.rsplit_once(':')).map_or(uri.clone(), |(host, _)| host.to_string()),
+        None => face.to_string(),
     }
 }
 
@@ -919,7 +1047,6 @@ mod tests {
     #[tokio::test]
     async fn the_first_periodic_check_runs_once_the_namespace_route_has_its_face() {
         use ndn_engine::{EngineBuilder, EngineConfig};
-        use ndn_face::local::InProcFace;
         use ndn_security::{Keyring, SecurityManager};
 
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1006,8 +1133,7 @@ mod tests {
             Some(1),
             "checked before the face was up"
         );
-        let (face, _handle) = InProcFace::new(late, 16);
-        engine.add_face(face, cancel.child_token());
+        one_more_way(&engine, &ns, (late, 10), Says::Nothing, Vec::new());
         let adopted = tokio::time::timeout(Duration::from_secs(3), async {
             while admin.keyring().version_of(&ns) != Some(2) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1023,18 +1149,137 @@ mod tests {
         serving.publish(&v3.context, &v3.data);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(admin.keyring().version_of(&ns), Some(2));
-        let (face, _another) = InProcFace::new(engine.faces().alloc_id(), 16);
-        let another = ndn_transport::Transport::id(&face);
-        engine.add_face(face, cancel.child_token());
-        engine.fib().add_nexthop(&ns, another, 20);
-        let adopted = tokio::time::timeout(Duration::from_secs(3), async {
-            while admin.keyring().version_of(&ns) != Some(3) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
-        assert!(adopted.await.is_ok(), "no check once there was another way");
+        let new = |cost| (engine.faces().alloc_id(), cost);
+        one_more_way(&engine, &ns, new(20), Says::Newest, vec![copy(&v3.data)]);
+        let has = async |version| {
+            let adopted = tokio::time::timeout(Duration::from_secs(3), async {
+                while admin.keyring().version_of(&ns) != Some(version) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            assert!(adopted.await.is_ok(), "no check once there was another way");
+        };
+        has(3).await;
+        // Whoever came just before doesn't hold up the next.
+        let revoked: [Name; 1] = ["/home/bob/member/tablet/KEY/1".parse().unwrap()];
+        let v4 = ndn_cert::bump_context_revoking(root.as_ref(), &v3.data, &revoked, &[], None);
+        let v4 = v4.await.unwrap().unwrap();
+        one_more_way(&engine, &ns, new(30), Says::Newest, vec![copy(&v4.data)]);
+        has(4).await;
         cancel.cancel();
         shutdown.shutdown().await;
+    }
+
+    /// What one that has versions says to who asks for the newest's name.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Says {
+        Newest,
+        /// Nacks that, as over a link for the news alone.
+        Nothing,
+        /// And answers no name of a version it hasn't.
+        Silent,
+    }
+
+    /// One more way to `ns`, to somebody who has `versions`, oldest first.
+    fn one_more_way(
+        engine: &ForwarderEngine,
+        ns: &Name,
+        (id, cost): (FaceId, u32),
+        says: Says,
+        versions: Vec<ndn_packet::Data>,
+    ) {
+        use ndn_packet::encode::DataBuilder;
+        let (face, handle) = ndn_face::local::InProcFace::new(id, 64);
+        engine.add_face(face, CancellationToken::new());
+        engine.fib().add_nexthop(ns, id, cost);
+        let newest = ndn_cert::rdr_metadata_name(ns);
+        let pointer = versions.last().map(|v| {
+            DataBuilder::new(
+                newest.clone().append_version(1).append_segment(0),
+                &v.name.encode_to_tlv(),
+            )
+            .sign_digest_sha256()
+        });
+        let versions = Arc::new(versions);
+        let producer = ndn_app::Producer::from_handle(handle, ns.clone());
+        tokio::spawn(async move {
+            let kept = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let _ = producer
+                .serve(move |interest, responder| {
+                    let answer = match *interest.name == newest {
+                        true => pointer.clone().filter(|_| says == Says::Newest),
+                        false => (versions.iter())
+                            .find(|v| *v.name == *interest.name)
+                            .map(|v| v.raw().clone()),
+                    };
+                    let silent = says == Says::Silent && *interest.name != newest;
+                    let kept = Arc::clone(&kept);
+                    async move {
+                        match answer {
+                            Some(wire) => {
+                                let _ = responder.respond_bytes(wire).await;
+                            }
+                            None if silent => kept.lock().push(responder),
+                            None => {
+                                let _ = responder.nack(ndn_packet::NackReason::NoRoute).await;
+                            }
+                        }
+                    }
+                })
+                .await;
+        });
+    }
+
+    /// A stranger on the cheapest way says there is nothing newer, or nothing at all: whoever has
+    /// the newest is asked too.
+    #[tokio::test]
+    async fn each_link_is_asked_by_itself() {
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_security::{Keyring, SecurityManager};
+
+        for (stranger, honest) in [(Says::Newest, Says::Newest), (Says::Silent, Says::Nothing)] {
+            let (root_dev, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let ns: Name = "/home/bob".parse().unwrap();
+            let file = ndn_security::keeper::KeyStore::File;
+            let pib = FilePib::create(root_dev.path(), None, file).unwrap();
+            let kind = ndn_cert::NewRootStore::File;
+            let init = ndn_cert::init_namespace_in_pib(&pib, &ns, "desk", false, &kind)
+                .await
+                .unwrap();
+            let root = RootStore::open_for(&pib, &ns).unwrap().unwrap();
+            let root = root.signer(None).await.unwrap();
+            let v1 = init.init.context_data;
+            let revoked: [Name; 1] = ["/home/bob/member/tablet/KEY/1".parse().unwrap()];
+            let v2 = ndn_cert::bump_context_revoking(root.as_ref(), &v1, &revoked, &[], None);
+            let v2 = v2.await.unwrap().unwrap().data;
+            let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+                .security_profile(ndn_security::SecurityProfile::Default)
+                .security(Arc::new(SecurityManager::new()))
+                .build()
+                .await
+                .unwrap();
+            let new = |cost| (engine.faces().alloc_id(), cost);
+            one_more_way(&engine, &ns, new(0), stranger, vec![copy(&v1)]);
+            one_more_way(&engine, &ns, new(10), honest, vec![copy(&v1), v2]);
+            let keyring = Arc::new(Keyring::new());
+            let held = ndn_cert::open_signed_context(&v1).unwrap().0;
+            keyring.adopt(Arc::new(held)).unwrap();
+            let p = Participant::new(ParticipantParts {
+                engine,
+                keyring,
+                store: Arc::new(crate::PibContextStore::new(device.path())),
+                publisher: None,
+                own_certs: None,
+                sync: None,
+                cas: Vec::new(),
+                words: Default::default(),
+            });
+            let told = refresh_contexts(&p, None).await.unwrap().remove(0);
+            assert_eq!(told.state, RefreshState::Updated, "{:?}", told.detail);
+            assert_eq!((told.held_version, told.version), (1, 2));
+            assert_eq!(p.keyring().version_of(&ns), Some(2));
+            shutdown.shutdown().await;
+        }
     }
 
     /// A look nobody asked for holds nobody up: nobody answers it for a version, which is when it

@@ -61,6 +61,8 @@ pub(crate) struct EngineExchange {
     /// When the last Interest was asked, and the pause before the next.
     asked: Instant,
     pause: Duration,
+    /// The face plain Interests go out of, whatever the routes say.
+    link: Option<FaceId>,
 }
 
 impl EngineExchange {
@@ -75,6 +77,7 @@ impl EngineExchange {
             asking: Duration::ZERO,
             asked: Instant::now(),
             pause: ASKING_PAUSES[0],
+            link: None,
         }
     }
 
@@ -120,6 +123,30 @@ impl EngineExchange {
             asking: Duration::ZERO,
             asked: Instant::now(),
             pause: ASKING_PAUSES[0],
+            link: None,
+        }
+    }
+
+    /// [`fetching_past`](Self::fetching_past) `own` from whoever is behind the
+    /// face `link` alone.
+    pub(crate) fn fetching_over(
+        engine: &ForwarderEngine,
+        own: Option<FaceId>,
+        link: FaceId,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        let face = engine.app_face(cancel.clone());
+        engine.set_asks_past(face.id, own);
+        // Else the forwarder ignores which face it names.
+        engine.set_local_fields(face.id, true);
+        Self {
+            consumer: Consumer::new(face.connection),
+            _face: cancel.drop_guard(),
+            tries: FETCH_TRIES,
+            asking: Duration::ZERO,
+            asked: Instant::now(),
+            pause: ASKING_PAUSES[0],
+            link: Some(link),
         }
     }
 }
@@ -174,6 +201,7 @@ impl CaExchange for EngineExchange {
         // Only a fetching exchange asks a plain Interest again, each time
         // with a new nonce.
         let again = decoded.as_ref().filter(|i| self.tries > 1 && plain(i));
+        let link = self.link;
         let (mut tried, mut unanswered) = (0, 0);
         loop {
             tried += 1;
@@ -182,7 +210,10 @@ impl CaExchange for EngineExchange {
                 Some(i) => self
                     .consumer
                     .fetch_reexpressing(
-                        || asked_again(i),
+                        || match link {
+                            Some(face) => asked_again(i).pin_face(face.0),
+                            None => asked_again(i),
+                        },
                         timeout,
                         REEXPRESS_MIN_LEFT,
                         std::iter::repeat(REEXPRESS_GAP),

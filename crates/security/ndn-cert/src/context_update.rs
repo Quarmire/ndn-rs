@@ -2137,6 +2137,21 @@ pub async fn refresh_context<E>(
 where
     E: CaExchange + Send + ?Sized,
 {
+    refresh_context_within(keyring, forwarder, exchange, namespace, NEWEST_WAITS).await
+}
+
+/// [`refresh_context`], waiting for the newest version's name for `newest` at
+/// most: where the one asked is one of several.
+pub async fn refresh_context_within<E>(
+    keyring: &Keyring,
+    forwarder: Option<&Validator>,
+    exchange: &mut E,
+    namespace: &Name,
+    newest: std::time::Duration,
+) -> Result<ContextRefresh, RefreshError>
+where
+    E: CaExchange + Send + ?Sized,
+{
     let held = keyring
         .contexts()
         .into_iter()
@@ -2154,13 +2169,13 @@ where
     };
 
     let asked = fetch_context_pointer(exchange, namespace);
-    let pointer = match tokio::time::timeout(NEWEST_WAITS, asked).await {
+    let pointer = match tokio::time::timeout(newest, asked).await {
         Ok(pointer) => pointer,
         Err(_) => Err(FetchContextError::Transport {
             name: crate::onboarding::rdr_metadata_name(namespace).to_string(),
             source: CertError::Transport(format!(
                 "nobody answered within {} s",
-                NEWEST_WAITS.as_secs_f32()
+                newest.as_secs_f32()
             )),
         }),
     };

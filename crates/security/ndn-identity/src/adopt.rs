@@ -88,6 +88,25 @@ pub async fn refresh_context_via_engine(
     ndn_cert::refresh_context(keyring, validator.as_deref(), &mut exchange, namespace).await
 }
 
+/// How long one link of several is waited on for the newest version's name.
+const LINK_WAITS: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// [`refresh_context_via_engine`], asking whoever is behind the face `link` and
+/// nobody else, whatever the routes say: nobody signs which version is the
+/// newest, so what one of several says counts for that one alone.
+pub async fn refresh_context_over_link(
+    engine: &ForwarderEngine,
+    keyring: &Keyring,
+    namespace: &Name,
+    own: Option<FaceId>,
+    link: FaceId,
+) -> Result<ContextRefresh, RefreshError> {
+    let validator = engine.validator();
+    let mut exchange = EngineExchange::fetching_over(engine, own, link);
+    let (validator, exchange) = (validator.as_deref(), &mut exchange);
+    ndn_cert::refresh_context_within(keyring, validator, exchange, namespace, LINK_WAITS).await
+}
+
 /// Confirm by name, through `engine`, every version a node took offline
 /// from an introduction's lineage (`taken`, version 1 first;
 /// [`ndn_cert::confirm_lineage`]): `Ok` when the namespace serves the same

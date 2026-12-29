@@ -2814,10 +2814,19 @@ seconds; the default is **300**, and `0` means never. The first check runs
 as soon as every fetched namespace's FIB route has a nexthop face, or after
 `min(period, 30 s)`.
 
+**Several ways.** Where more than one link leads to a namespace, or to
+`/<ns>/32=trust-context`, a refresh asks each by itself (the next-hop field, not
+the routes), the cheapest first and at most 8, and the highest version counts.
+Which one is the newest is signed by nobody: one link whose other end has a
+removed device's key would else say for all of them that there is nothing newer,
+and a silent one would end the search by exact name (§5.4). One link's word for
+the newest is waited for 4 s then. The outcome told is the best of them.
+
 **A new way (`spawn_periodic`).** Once the FIB route of a fetched namespace
-has a nexthop face it did not have, that namespace is checked at once, but not
-twice within `ROUTE_PAUSE` (15 s) for that reason: who dials again and again
-brings a new face each time. Whom the face reaches may hold what nobody
+has a nexthop face it did not have, that namespace is checked at once over that
+face alone, but not twice within `ROUTE_PAUSE` (15 s) over faces of one address:
+who dials again and again brings a new face each time, and must hold up nobody
+else. Whom the face reaches may hold what nobody
 reachable did before. So a device behind a relay that itself just learned of a
 recovery does not wait for the next period.
 
