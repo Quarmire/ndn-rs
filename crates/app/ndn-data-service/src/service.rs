@@ -895,15 +895,32 @@ impl Parts {
 
     /// Everybody in `p` but this person: whose names the forwarder must let through.
     pub(crate) async fn people(&self, p: &PolicyId) -> BTreeSet<Name> {
-        let mut all = BTreeSet::from([p.owner.clone()]);
+        let mut all = self.listed(p).await;
         all.extend(self.policy.signers(p).into_iter().map(|s| s.person));
+        all.remove(&self.me.person);
+        all
+    }
+
+    /// The prefixes of the collections kept here that `person` is in.
+    async fn that_list(&self, person: &Name) -> Vec<Name> {
+        let mut of = Vec::new();
+        for p in self.policy.policies() {
+            if self.listed(&p).await.contains(person) {
+                of.push(p.prefix());
+            }
+        }
+        of
+    }
+
+    /// The owner of `p`, who may write in it, and who may read it.
+    async fn listed(&self, p: &PolicyId) -> BTreeSet<Name> {
+        let mut all = BTreeSet::from([p.owner.clone()]);
         if let Ok(m) = self.policy.members(p).await {
             all.extend(m.writers);
         }
         if let Ok(readers) = self.access.agreed(p).await {
             all.extend(readers);
         }
-        all.remove(&self.me.person);
         all
     }
 
@@ -1002,6 +1019,13 @@ impl Parts {
                 }
                 Some(Event::Wrote { key, answer }) => {
                     let _ = answer.send(me.wrote(&key));
+                    Ok(())
+                }
+                Some(Event::Lists { person, answer }) => {
+                    let of = Arc::clone(&me);
+                    me.run(async move {
+                        let _ = answer.send(of.that_list(&person).await);
+                    });
                     Ok(())
                 }
                 Some(Event::Chain) => {

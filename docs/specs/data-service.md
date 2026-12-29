@@ -242,6 +242,8 @@ record of, is never signed anew.
   once. A service that finds `revoking` at its start settles it there and then: the keys are
   revoked in the context held, or it is undone.
 - `Wrote`: whether anything kept here was signed with a key. It isn't to be ended then.
+- `Lists`: the collections kept here, also those that wait, that a person owns, writes in or
+  reads. Their trust context isn't to be forgotten while there are any.
 - **B Before a revocation made elsewhere is taken.** A version of the own context that revokes a
   device key not treated yet is held back from the service's keyring, also at a start. The keys
   are marked from the time their cuts say; the rules of each own collection the cuts list no

@@ -144,6 +144,28 @@ fn alerts(d: &Dev) -> Vec<What> {
     told.into_iter().map(|a| a.what).collect()
 }
 
+/// SB9: who owns a collection, writes in it or reads it is named with it, on every device that
+/// keeps it; nobody else is.
+#[tokio::test(start_paused = true)]
+async fn lists_names_who_is_in_a_collection() {
+    let f = four(Sharing::Shared).await;
+    let own = f.laptop.service.create([2; 16], Sharing::Private).await;
+    let own = own.unwrap().prefix();
+    let lists = async |d: &Dev, who: &str| {
+        let (answer, answered) = oneshot::channel();
+        let person = f.w.ns(who);
+        says(d, Event::Lists { person, answer }).await;
+        answered.await.unwrap()
+    };
+    assert_eq!(lists(&f.laptop, "bob").await, [f.p.prefix()]);
+    assert_eq!(lists(&f.bob, "alice").await, [f.p.prefix()]);
+    assert!(lists(&f.laptop, "carol").await.is_empty());
+    assert!(lists(&f.laptop, "alice").await.contains(&own));
+    let (laptop, bob) = (&f.laptop.service, f.w.ns("bob"));
+    laptop.let_go(&f.p, &bob, None, None).await.unwrap();
+    assert!(lists(&f.laptop, "bob").await.is_empty());
+}
+
 /// sr6: a revocation made without this service's help. What the removed phone wrote stands on
 /// every device, as alice's; what bob wrote over it stays bob's and older values don't come
 /// back; what it removed stays removed; and each thing was written anew once.

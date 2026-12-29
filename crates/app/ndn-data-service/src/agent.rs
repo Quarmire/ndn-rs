@@ -67,6 +67,12 @@ pub enum Event {
         key: Name,
         answer: oneshot::Sender<bool>,
     },
+    /// Which of the collections kept here `person` owns, may write in or may read, also those
+    /// that wait: their prefixes. Their trust context isn't to be forgotten while there are any.
+    Lists {
+        person: Name,
+        answer: oneshot::Sender<Vec<Name>>,
+    },
 }
 
 /// A device key of the person's about to be revoked.
