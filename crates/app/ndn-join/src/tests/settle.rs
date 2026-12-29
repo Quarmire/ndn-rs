@@ -797,29 +797,48 @@ async fn one_again(all: &[&Dev], p: &PolicyId, who: &[Name]) {
 
 #[tokio::test(start_paused = true)]
 async fn js5_apart_and_both_hear_as_it_comes() {
-    two_apart(false, false, 1).await;
+    two_apart(false, false, First::Nobody, 1).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn js5_apart_and_the_one_with_the_lowest_head_hears_first() {
-    two_apart(true, false, 1).await;
+    two_apart(true, false, First::Nobody, 1).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn js5_apart_and_the_other_hears_first() {
-    two_apart(false, true, 1).await;
+    two_apart(false, true, First::Owners, 1).await;
+}
+
+/// The other has merged, and the one with the lowest head has the other's head before it has the
+/// merge, as when whoever was let in there tells first how far they know it. So it merges as
+/// well, at once, and the two are merged again.
+#[tokio::test(start_paused = true)]
+async fn js5_apart_and_the_other_s_merge_is_heard_late() {
+    two_apart(false, true, First::Heads, 3).await;
 }
 
 /// Neither hears what the other made of it, so the split is there again one step on.
 #[tokio::test(start_paused = true)]
 async fn js5_apart_and_both_merge_at_once() {
-    two_apart(true, true, 3).await;
+    two_apart(true, true, First::Nobody, 3).await;
+}
+
+/// What comes before the rest once both let somebody in.
+#[derive(Clone, Copy)]
+enum First {
+    /// Nothing.
+    Nobody,
+    /// The laptop and the tablet are online before whom they let in.
+    Owners,
+    /// The other's merge doesn't come until the one with the lowest head has merged.
+    Heads,
 }
 
 /// The laptop let Bob in while the tablet let Carol in. The one whose head has the lowest name
 /// and the other, as said here, hear of the other's before anyone is online again. `merges`
 /// versions make it one.
-async fn two_apart(lowest_hears: bool, other_hears: bool, merges: usize) {
+async fn two_apart(lowest_hears: bool, other_hears: bool, first: First, merges: usize) {
     let w = World::new().await;
     let (laptop, p) = w.alice().await;
     let tablet = follower(&w, "tablet", &laptop, &p).await;
@@ -867,8 +886,30 @@ async fn two_apart(lowest_hears: bool, other_hears: bool, merges: usize) {
     }
 
     let all = [&laptop, &tablet, &joined[0], &joined[1]];
+    let both = [n("/bob"), n("/carol")];
+    match first {
+        First::Nobody => {}
+        First::Owners => {
+            all[..2].iter().for_each(|d| w.hub.online(&d.name(), true));
+            one_again(&all[..2], &p, &both).await;
+        }
+        First::Heads => {
+            let (lowest, other) = match is_lowest {
+                true => (&laptop, &tablet),
+                false => (&tablet, &laptop),
+            };
+            let merge = other.heads(&p).await.remove(0);
+            w.hub.lose(merge.name());
+            all.iter().for_each(|d| w.hub.online(&d.name(), true));
+            until("merged too", Duration::from_secs(60), async || {
+                pols(lowest, &p) == base + 3
+            })
+            .await;
+            w.hub.find_all();
+        }
+    }
     all.iter().for_each(|d| w.hub.online(&d.name(), true));
-    one_again(&all, &p, &[n("/bob"), n("/carol")]).await;
+    one_again(&all, &p, &both).await;
     for (d, id) in [(&joined[0], "b"), (&joined[1], "c")] {
         until("both write", Duration::from_secs(60), async || {
             d.write(&p, id).await.is_ok()
