@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_join::Offer;
-use ndn_object::ObjectRoot;
+use ndn_object::{ObjectRoot, VersionName};
 use ndn_packet::Name;
 use ndn_packet::fields::write_name;
 use ndn_policy::PolicyId;
@@ -318,7 +318,7 @@ async fn a_stolen_device_lists(made_here: bool) {
         until(600, async || has(d).len() == 5).await;
         until(600, async || at(d, &hers[2], "/a").await.is_some()).await;
         // Also one that this device changed or wrote in is no more alice's for that.
-        put(d, &hers[1], "/b", "mine").await.unwrap();
+        until(600, async || put(d, &hers[1], "/b", "mine").await.is_ok()).await;
     }
     // One value the laptop can't take yet.
     laptop.kept.leaves(0);
@@ -384,6 +384,95 @@ async fn a_stolen_device_lists(made_here: bool) {
     until(600, async || at(&laptop, &notebook, "/new").await.is_some()).await;
     tokio::time::sleep(Duration::from_secs(1_300)).await;
     assert_eq!(has(&laptop), honest);
+}
+
+/// sx10: what was fetched unasked of a collection goes once it is left, so that what this person's
+/// own devices wrote has room again; what was read here or this person wrote stays. Joined later
+/// after all, it is fetched again.
+#[tokio::test(start_paused = true)]
+async fn sx10_what_nobody_asked_for_is_forgotten_with_its_collection() {
+    const ALL: &[&str] = &["alice", "carol"];
+    const MIB: usize = 1 << 20;
+    let mut w = World::new().await;
+    let _online = (w.publishes("alice").await, w.publishes("carol").await);
+    let laptop = w.device("alice", "admin/laptop", ALL).await;
+    let phone = w.device("alice", "member/phone", ALL).await;
+    let tablet = w.device("alice", "member/tablet", ALL).await;
+    let own = laptop.service.create([1; 16], Sharing::Private).await;
+    let own = own.unwrap();
+    until(600, async || has(&phone).contains(&own)).await;
+    hours_pass(1);
+    let mut cut = RevocationCut::new(tablet.service.parts().me.key.clone());
+    cut.set_lost_at(clock());
+    hours_pass(1);
+    let carol = w.device("carol", "member/phone", ALL).await;
+    let hers = carol.service.create([2; 16], Sharing::Shared).await;
+    let hers = hers.unwrap();
+    let invites = async || carol.service.invite(&hers, Offer::default()).await.unwrap();
+    let code = invites().await;
+    tablet.service.join(&code.text).await.unwrap();
+    until(600, async || has(&laptop).contains(&hers)).await;
+    let film = saves(&carol, &hers, "/film", &long(MIB, 'a')).await;
+    let seen = saves(&carol, &hers, "/seen", &long(MIB, 'b')).await;
+    let theirs = saves(&phone, &own, "/theirs", &long(MIB, 'e')).await;
+    let refreshed = async || laptop.service.parts().refresh(&w.ns("carol")).await.is_ok();
+    until(120, refreshed).await;
+    until(120, async || {
+        put(&laptop, &hers, "/mine", &long(MIB, 'c')).await.is_ok()
+    })
+    .await;
+    for v in [&film, &seen, &theirs] {
+        until(600, async || whole(&laptop, v)).await;
+    }
+    assert!(at(&laptop, &hers, "/seen").await.is_some());
+    laptop.kept.leaves(MIB as u64 / 2);
+    let more = saves(&phone, &own, "/more", &long(MIB, 'd')).await;
+    until(120, async || here(&laptop, &more)).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(!whole(&laptop, &more));
+
+    let person = w.people.get_mut("alice").unwrap();
+    person.cuts.push(cut);
+    person.publish();
+    tablet.killed().await;
+    laptop.kept.agent().contexts.send_replace(w.contexts(ALL));
+    until(1_800, async || !has(&laptop).contains(&hers)).await;
+    until(120, async || whole(&laptop, &more)).await;
+    assert!(!offline(&laptop, &film).await);
+    assert!(offline(&laptop, &seen).await && offline(&laptop, &theirs).await);
+    let mine = laptop
+        .service
+        .parts()
+        .policy
+        .held_data(&hers)
+        .await
+        .unwrap();
+    let mine = mine.iter().find(|v| v.writer() == w.ns("alice"));
+    assert!(offline(&laptop, mine.unwrap()).await);
+    // The rules are here, so that it is known should it come again.
+    assert!(laptop.service.parts().policy.policies().contains(&hers));
+
+    laptop.kept.leaves(50 << 30);
+    phone.killed().await;
+    let laptop = laptop.killed().await.open().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(offline(&laptop, &theirs).await && !offline(&laptop, &film).await);
+    let code = invites().await;
+    laptop.service.join(&code.text).await.unwrap();
+    until(600, async || offline(&laptop, &film).await).await;
+}
+
+/// Whether the value of `v` can be read on `d` with nobody else there.
+async fn offline(d: &Dev, v: &VersionName) -> bool {
+    let objects = &d.service.parts().objects;
+    objects.value(v, None).await.is_ok()
+}
+
+/// The version in which `d` saves `value` at `path` of `p`.
+async fn saves(d: &Dev, p: &PolicyId, path: &str, value: &str) -> VersionName {
+    put(d, p, path, value).await.unwrap();
+    let kept = d.service.read(p, &path.parse().unwrap()).await;
+    kept.unwrap().unwrap().version.unwrap()
 }
 
 /// Collections in alice's own name that a stolen tablet made after it was lost: that the laptop

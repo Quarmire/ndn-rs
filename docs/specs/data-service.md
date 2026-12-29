@@ -247,6 +247,11 @@ notices fetch only those of policies and lists.
   at each change, so a restart loses nothing and no new notice is needed.
 - A sealed value is stored as it comes; nothing is opened for this. A value a person forgot here
   isn't fetched again.
+- **H12** What was fetched so and nobody read since is forgotten once its collection is left
+  (§7e): the store keeps which that is in `unasked/<collection>/<version>`. What this person
+  wrote or read here stays, and every version, with the rules and lists. So what a stolen device
+  listed fills the disk no longer than until its removal. If the collection is kept again, those
+  values are fetched again.
 - **The disk.** While less would be free than `Config::keep_free`, or a twentieth of the disk (at
   least 2 GiB, at most 10), or while that can't be told, none is fetched, and the alert `DiskLow` is
   given once until there is room; it is looked at again every 60 s. It says whose values take most
@@ -533,7 +538,8 @@ TLV ‖ `ndn-data/index/1`)[..16].
   see the collection.
 - **Kept** is a collection as long as there is a reason: an entry that counts, or this device made
   it, joined it, or was asked for it in this run. When there is none any more, it is left: nothing
-  of it is followed, fetched or carried, and its people aren't asked after; what is stored stays.
+  of it is followed, fetched or carried, its people aren't asked after, and of what is stored the
+  values nobody asked for go (H12).
   So what a stolen device entered goes with its removal: an entry a lost key signed counts no more,
   and the others sign anew only those they first saw before it was lost (§7c). How many collections
   of others are left by that the person is told: `collections-left`, or the alert `Lost`.
@@ -554,8 +560,10 @@ TLV ‖ `ndn-data/index/1`)[..16].
   rules ever came here is no more than a name: it takes a place only while nothing else needs it,
   and waits once something this device holds, makes or joins does. *Left:* until its removal a
   stolen admin or member device can fill the free places and the disk down to what stays free, so
-  that what the person makes on another device appears here late; what it entered before it was
-  lost stays. It learns the names of all the person's collections, which it could open anyway.
+  that what the person makes on another device appears here late, and a collection joined on
+  another device may wait for a place after a restart; both come by themselves after the removal.
+  What it entered before it was lost stays. It learns the names of all the person's collections,
+  which it could open anyway.
 - **Removing a device** (§7c) treats the list as any other own collection: what the device
   entered before it was lost is signed anew.
 

@@ -14,6 +14,8 @@ use ndn_refusal::Refused;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
+use crate::unasked::Unasked;
+
 /// A reader's own queue of changes. At first everything has changed.
 pub struct Changes {
     queue: Arc<Mutex<Queue>>,
@@ -35,14 +37,16 @@ impl Changes {
 /// Gives each change to every reader.
 pub(crate) struct Feed {
     core: Arc<LocalCore>,
+    unasked: Unasked,
     readers: Mutex<Vec<Weak<Mutex<Queue>>>>,
     ticks: watch::Sender<u64>,
 }
 
 impl Feed {
-    pub(crate) fn new(core: Arc<LocalCore>) -> Arc<Feed> {
+    pub(crate) fn new(core: Arc<LocalCore>, unasked: Unasked) -> Arc<Feed> {
         Arc::new(Feed {
             core,
+            unasked,
             readers: Mutex::default(),
             ticks: watch::Sender::new(0),
         })
@@ -70,6 +74,7 @@ impl Feed {
     pub(crate) fn core(&self) -> Arc<FeedCore> {
         Arc::new(FeedCore {
             core: Arc::clone(&self.core),
+            unasked: self.unasked.clone(),
             changes: self.changes(),
         })
     }
@@ -106,6 +111,7 @@ impl Feed {
 /// of changes, which is its own.
 pub struct FeedCore {
     core: Arc<LocalCore>,
+    unasked: Unasked,
     changes: Changes,
 }
 
@@ -161,6 +167,10 @@ impl Core for FeedCore {
         v: &'a VersionName,
         fetch: bool,
     ) -> CoreFuture<'a, Result<Bytes, Refused>> {
-        self.core.value(p, v, fetch)
+        Box::pin(async move {
+            let value = self.core.value(p, v, fetch).await?;
+            self.unasked.read(p, v);
+            Ok(value)
+        })
     }
 }

@@ -89,6 +89,10 @@ struct Values {
     last_of: HashMap<(PolicyId, Name), u64>,
     /// The disk had no room, and a person was told.
     low: bool,
+    /// The collections kept, when what nobody asked for was last forgotten of the others.
+    kept: Option<HashSet<PolicyId>>,
+    /// Something came of one that had been left meanwhile.
+    late: bool,
 }
 
 /// What comes of looking for something to fetch.
@@ -117,6 +121,7 @@ impl Parts {
                 let Some(me) = me.upgrade() else { return };
                 ticks.borrow_and_update();
                 values.see(&me, changes.take()).await;
+                values.forget(&me).await;
                 let begun = values.begin(&me, &mut fetches);
                 if let Some(free) = begun.low {
                     let most = me.most_values().await;
@@ -174,6 +179,46 @@ impl Parts {
 }
 
 impl Values {
+    /// Forget what was fetched of the collections that were left: it may be a thief's, and
+    /// takes the room of what the person has.
+    async fn forget(&mut self, me: &Parts) {
+        let kept: HashSet<PolicyId> = me.kept().into_iter().collect();
+        if !std::mem::take(&mut self.late) && self.kept.as_ref() == Some(&kept) {
+            return;
+        }
+        self.owed.retain(|(p, _), _| kept.contains(p));
+        let store = me.objects.store();
+        for p in me.policy.policies() {
+            if !kept.contains(&p) {
+                me.unasked.forget(&p, &me.me.person, store).await;
+            }
+        }
+        // What came back, and whose changes were passed over meanwhile.
+        if let Some(before) = self.kept.replace(kept.clone()) {
+            for p in kept.difference(&before) {
+                self.look_at_all(me, p).await;
+            }
+        }
+    }
+
+    /// What of `p` stands and isn't here.
+    async fn look_at_all(&mut self, me: &Parts, p: &PolicyId) {
+        self.owed.retain(|(q, _), _| q != p);
+        let held = me.policy.held_data(p).await.unwrap_or_default();
+        let oids: HashSet<Name> = held.iter().map(VersionName::pid).collect();
+        let these = oids.into_iter().map(|oid| (p.clone(), oid));
+        self.look_at(me, these).await;
+    }
+
+    async fn look_at(&mut self, me: &Parts, these: impl IntoIterator<Item = At>) {
+        for (i, at) in these.into_iter().enumerate() {
+            self.look(me, at).await;
+            if i % BREATH == BREATH - 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// Look at what changed.
     async fn see(&mut self, me: &Parts, changed: Changed) {
         let (mut whole, mut these) = (HashSet::new(), Vec::new());
@@ -198,18 +243,10 @@ impl Values {
             }
         }
         these.retain(|(p, _)| !whole.contains(p));
-        for p in whole {
-            self.owed.retain(|(q, _), _| *q != p);
-            let held = me.policy.held_data(&p).await.unwrap_or_default();
-            let oids: HashSet<Name> = held.iter().map(VersionName::pid).collect();
-            these.extend(oids.into_iter().map(|oid| (p.clone(), oid)));
+        for p in &whole {
+            self.look_at_all(me, p).await;
         }
-        for (i, at) in these.into_iter().enumerate() {
-            self.look(me, at).await;
-            if i % BREATH == BREATH - 1 {
-                tokio::task::yield_now().await;
-            }
-        }
+        self.look_at(me, these).await;
     }
 
     /// What of the object `at` stands and isn't here.
@@ -234,7 +271,14 @@ impl Values {
                 now.insert(v, owed);
                 continue;
             }
-            match me.objects.lacks(&v) {
+            let mut lacks = me.objects.lacks(&v);
+            if matches!(lacks, Ok(None)) && me.unasked.is_forgotten(&at.0, &v) {
+                let wire = me.objects.store().fetch(v.name());
+                lacks = wire
+                    .and_then(|w| w.map(|w| envelope(&w)).transpose())
+                    .map(|e| e.and_then(|e| e.blob).map(|(size, _)| size));
+            }
+            match lacks {
                 Ok(Some(size)) if size <= BY_ITSELF_MAX => {
                     self.came += 1;
                     let owed = Owed {
@@ -294,8 +338,6 @@ impl Values {
         let now = Instant::now();
         let mut begun = Begun::default();
         let mut waits = false;
-        let kept: HashSet<PolicyId> = me.kept().into_iter().collect();
-        self.owed.retain(|(p, _), _| kept.contains(p));
         while self.running.len() < AT_ONCE
             && let Some((at, v, size)) = self.next(now)
         {
@@ -311,6 +353,7 @@ impl Values {
                 me.alerts.disk_has_room();
             }
             self.takes(&at, &v, size);
+            me.unasked.fetches(&at.0, &v);
             let beneath = self.owed[&at].get(&v).is_some_and(|o| o.beneath);
             let policy = beneath.then(|| Arc::clone(&me.policy));
             let (objects, net) = (Arc::clone(&me.objects), me.notices.net(&at.0));
@@ -341,6 +384,7 @@ impl Values {
 
     fn done(&mut self, (at, v, got): Fetched) {
         self.running.remove(&v);
+        self.late |= (self.kept.as_ref()).is_some_and(|kept| !kept.contains(&at.0));
         let Some(of) = self.owed.get_mut(&at) else {
             return;
         };

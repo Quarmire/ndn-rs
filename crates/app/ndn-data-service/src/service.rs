@@ -52,6 +52,7 @@ use crate::run::KeepsSyncing;
 use crate::session::Comes;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
+use crate::unasked::Unasked;
 use crate::values::Disk;
 use crate::write::{Intents, Syncs};
 
@@ -185,6 +186,7 @@ pub(crate) struct Parts {
     followed: Mutex<BTreeMap<PolicyId, Option<Refused>>>,
     /// Why each is.
     pub(crate) reasons: Reasons,
+    pub(crate) unasked: Unasked,
     /// What the agent carries, held while that and the followed collections change.
     pub(crate) carried: tokio::sync::Mutex<(BTreeSet<Name>, BTreeSet<Name>)>,
     /// The prefixes of lists answered for.
@@ -436,7 +438,8 @@ impl Service {
             Arc::clone(&validator),
             me.key.clone(),
         );
-        let feed = Feed::new(core);
+        let unasked = Unasked(Arc::clone(&ds));
+        let feed = Feed::new(core, unasked.clone());
         let parts = Arc::new(Parts {
             places: Places::new(Arc::clone(feed.local()), feed.changes()),
             intents: Intents::open(&ds),
@@ -474,6 +477,7 @@ impl Service {
             feed,
             followed: Mutex::default(),
             reasons: Reasons::default(),
+            unasked,
             carried: tokio::sync::Mutex::default(),
             serving: Mutex::default(),
             guards: Mutex::default(),
@@ -1029,6 +1033,8 @@ impl Parts {
             }
         }
         self.carry_people().await;
+        // What was fetched of them goes.
+        self.feed.turn();
         Ok(true)
     }
 

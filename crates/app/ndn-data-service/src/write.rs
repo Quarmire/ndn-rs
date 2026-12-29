@@ -606,6 +606,7 @@ impl Parts {
             return Ok(None);
         };
         let value = self.feed.local().value(p, &stands.version, true).await?;
+        self.unasked.read(p, &stands.version);
         Ok(Some(Kept {
             path: path.clone(),
             value: Some(value),
