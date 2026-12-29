@@ -21,7 +21,7 @@ pub struct Telling {
     /// Whether anything was told that still counts.
     begun: bool,
     collections: BTreeMap<Name, Arc<Collection>>,
-    /// The marks told of each folder with a grant.
+    /// The marks told of each folder somebody else is in.
     known: BTreeMap<Name, BTreeSet<Mark>>,
     /// Of these, the versions that weren't held then: that of a value they name wasn't told.
     bare: BTreeSet<Mark>,
@@ -89,14 +89,15 @@ impl Telling {
                 out.push(LinkChange::Collection((**c).clone()));
             }
             // Nobody can ask before they are let in.
-            if self.grants.keys().any(|(_, f)| f == folder) {
+            let shared = c.persons().any(|x| *x != inner.person);
+            if shared || self.grants.keys().any(|(_, f)| f == folder) {
                 let marks = self.marks(&inner, folder, p, changed);
                 if !marks.is_empty() {
                     let folder = folder.clone();
                     out.push(LinkChange::Known { folder, marks });
                 }
             } else {
-                // The table drops them too, and what changes until the next grant isn't looked at.
+                // The table drops them too, and what changes until somebody is let in isn't looked at.
                 self.known.remove(folder);
             }
         }

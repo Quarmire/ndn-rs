@@ -230,13 +230,19 @@ The names under the peer's own device are the link layer's to add.
   name. A device of `O`'s: what the table carries, but nothing under the person of this device.
   From any peer, the unsigned pointer to a context's newest version (`32=trust-context/
   32=metadata`) only of its own person. A reader so answers nothing of the collection.
+- **Whose link.** Any admin's or member's device of a person links for what the person **shares**
+  with this device's (`Surfaced::shared_with`): each collection both are in, as writers or readers
+  the list names, if one of the two owns it. Of the owner's collections and those joined here the
+  codes and joins know that; those joined on another device of this person's the host names
+  (`Joins::index_says`), without any the person left. While no version of such a one is held, its
+  owner and this person count as in it, so that its rules can come over the owner's links too.
 - **Routes** ([ndn-link.md](ndn-link.md) §8.7), beside a grant link's own. To whoever was let in:
-  `/<O>/32=sync`, `/<P>/32=enc/KEY`, and of a writer `/<P>/32=obj`. To the inviter: `/<O>`,
+  `/<O>/32=sync`, `/<P>/32=enc/KEY`, and of a writer `/<P>/32=obj`. To the owner's devices: `/<O>`,
   `/<O>/32=acl/<lid>`, `/<O>/32=key/<lid>`, `/<O>/32=sync`, and `/<X>` of each other writer and, for
   a joiner who writes, each other reader. To each other device of the owner's: `/<W>` of every
-  other writer of any collection of theirs. `X` and `W` only if they are held here or named by their
+  other writer of any collection of theirs, and what goes to the owners of those joined. `X` and `W` only if they are held here or named by their
   own key, and lie neither above nor below this device's person or one held. Once a head removes
-  this person, the inviter's link keeps only the paths to `O`'s names.
+  this person, the links to the owner's devices keep only the paths to `O`'s names.
 - **Transit.** `Host::carry` names, of all persons of all collections here, those named by their own
   key: a name like `/` in a policy would cover everybody's. It is empty once the joins are closed.
 - **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
@@ -263,7 +269,7 @@ are one body of changes, applied together; a look sees all of a body or none.
 | `0x93` collection | `0xB1` folder, `0xBF`, `0xC1`, `0xC3` the prefixes of its list, key packets and group, `0xC5` each writer, `0xC7` each person removed, `0xC9` each reader, `0xB7` if this person writes, `0xCB` and `0xB3` the inviting device and its key's digest, if any |
 | `0x95` gone | `0xB1` folder |
 | `0x97` known | `0xB1` folder, `0xCD` marks of 16 octets each |
-| `0x99` routes | `0xCF` for each collection joined (`0xB3` the inviting device's key digest, `0xD1` owner, `0xD3` each name of the owner's, `0xB5` each other person), `0xC5` each writer for the person's own devices |
+| `0x99` routes | `0xCF` for each collection joined (`0xB3` the inviting device's key digest, zeros if another device joined, `0xD1` owner, `0xD3` each name of the owner's, `0xB5` each other person), `0xC5` each writer for the person's own devices |
 | `0x9B` open until | `0xBD` ms since the Unix epoch: strangers are taken until then |
 | `0x9D` grant | `0xB3` key digest, `0xB5` person, `0xB1` folder, `0xB7` if they write |
 | `0x9F` revoke | `0xB3` key digest, `0xB1` folder |
@@ -276,7 +282,7 @@ group lie under one owner.
 - **SL1** Each command has the number of the last one plus 1; only a reset may begin anew, with any
   number. A gap, a command out of shape (`FixRequest` 224, 225; `Upgrade` 224) and the end of
   whoever tells the table (`Table::end`) MUST leave a table that carries nothing, for strangers,
-  members and those let go, until a reset. The links' own grants and paths stay meanwhile, so that
+  members and those let go, until a reset. The links' own grants and paths, and who shares what, stay meanwhile, so that
   nobody is cut off for a restart.
 - **SL2** What a body gives the links' own entries is returned to be applied in order. At a reset
   the grants not told again are revoked, after those that are. So one let go while nobody told the
@@ -284,12 +290,12 @@ group lie under one owner.
 - **SL3** A peer may ask for a value only if its **mark** was told *for that folder*: the first 16
   octets of a version's `VersionDigest`, or of the SHA-256 of a payload in pieces, whose pieces it
   then may ask for. It stands for `Policy::is_of`. Told late, a value is refused and asked again;
-  never one that isn't the collection's. Marks are told while the collection has a grant, stay when
+  never one that isn't the collection's. Marks are told while somebody else is in it, stay when
   its members change, and go with it.
 - **SL3a** `ndn_join::Telling` finds what to tell: everything once, behind a reset, then only what
   changed. If a command is refused or isn't answered, everything is told again, with the
   departures whose time isn't over: the reset takes those from the table too. A collection that
-  gets its first grant is told with all its marks. Now and then the host MUST have everything
+  somebody else comes into is told with all its marks. Now and then the host MUST have everything
   compared with what was told (`Changed::All`), so that a change it missed isn't missing for good.
 - **SL4** Another's name with a known mark would need a second preimage of 128 bits, and what the
   peer would get is a packet it names in full.
@@ -348,8 +354,9 @@ join is mended by joining again.
   it. Until then nobody seals and no code lets anybody in. A split in which nobody this device
   let in has a part is left alone too.
 - **Ri5** The code names one address or one relay. If that changes, the code is dead.
-- **Ri6** Only the device that typed the code links with the inviter, and only with the device
-  that made it.
+- **Ri6** A device its person removed may link for what they share until this device hears of it or
+  its certificate lapses ([ndn-link.md](ndn-link.md) §8.10 rule 7). It gets nothing there that it
+  couldn't get by that person's other devices.
 - **Ri7** A value sealed by a member who hadn't heard of the joiner yet uses the list before
   them; it opens after the next `wrap_pending`.
 - **Ri8** Each admission makes a list version and one key packet per reader.

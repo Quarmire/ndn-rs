@@ -297,6 +297,8 @@ struct Inner {
     joined: Mutex<BTreeMap<PolicyId, HeldJoin>>,
     /// Those of them by which nothing goes ([`Joins::rests`]).
     resting: Mutex<BTreeSet<PolicyId>>,
+    /// Collections of others this person is in, as their index says.
+    elsewhere: Mutex<BTreeSet<PolicyId>>,
     /// One ask, one closing, one adoption at a time: what one of them read is still so when it
     /// writes, and no two persons are taken in without knowing of each other.
     turn: tokio::sync::Mutex<()>,
@@ -314,6 +316,8 @@ struct Inner {
     stop: CancellationToken,
     /// What the filters of the links read, at each packet.
     views: ArcSwap<Views>,
+    /// What `views` come to.
+    shares: ArcSwap<ndn_surface::Shares>,
     routes: ArcSwap<Routes>,
     /// Ticks when either changed, or a code.
     view_changes: watch::Sender<u64>,
@@ -358,12 +362,14 @@ impl Joins {
             taking: Mutex::default(),
             reaching: Mutex::default(),
             resting: Mutex::default(),
+            elsewhere: Mutex::default(),
             settled: Mutex::default(),
             settling: tokio::sync::Mutex::default(),
             busy: tokio::sync::RwLock::default(),
             wake: Arc::default(),
             stop: CancellationToken::new(),
             views: ArcSwap::default(),
+            shares: ArcSwap::default(),
             routes: ArcSwap::default(),
             view_changes: watch::channel(0).0,
             me: Weak::clone(me),
@@ -469,6 +475,13 @@ impl Joins {
     /// but until this is said anew without them no link goes by them.
     pub async fn rests(&self, all: BTreeSet<PolicyId>) {
         self.inner.rests(all).await;
+    }
+
+    /// `all` are collections of other people that this person is in, whichever device of theirs
+    /// joined them, in the place of the last set: the links lay their paths and let the owner's
+    /// devices in for them as for one joined here. None the person left belongs in it.
+    pub fn index_says(&self, all: BTreeSet<PolicyId>) {
+        self.inner.index_says(all);
     }
 
     /// Stop answering and settling, once what is under way has ended.

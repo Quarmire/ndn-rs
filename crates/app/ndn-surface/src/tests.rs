@@ -448,6 +448,52 @@ async fn ta3_strangers_and_departures_end_by_the_clock() {
     );
 }
 
+/// The devices of whoever shares a collection with this person may link for it, if one of the two owns it.
+#[test]
+fn wy4_a_person_shares_what_one_of_the_two_owns() {
+    let mut t = Told::full();
+    let of = |t: &Told, x: &str| -> Vec<(Name, bool)> {
+        let all = t.table.shared_with(&n(x));
+        all.iter().map(|s| (s.folder.clone(), s.writes)).collect()
+    };
+    assert_eq!(of(&t, "/bob"), [(folder("photos"), true)]);
+    assert_eq!(of(&t, "/carol"), [(folder("photos"), false)]);
+    for x in ["/dave", "/erin", PERSON, "/"] {
+        assert_eq!(of(&t, x), [], "{x}");
+    }
+    // Erin's, which this person joined with Bob: her devices, and not Bob's.
+    let erins = |readers: &[&str], removed: &[&str]| Collection {
+        folder: n("/erin/32=pol/trip"),
+        owner: n("/erin"),
+        list: n("/erin/32=acl/trip"),
+        keys: n("/erin/32=key/trip"),
+        group: n("/erin/32=sync/trip"),
+        writers: set(&["/erin", "/bob"]),
+        removed: set(removed),
+        readers: set(readers),
+        write: false,
+        inviter: None,
+    };
+    let bobs = t.table.shared_with(&n("/bob"));
+    t.tell(&[LinkChange::Collection(erins(&[PERSON], &[]))])
+        .unwrap();
+    assert_eq!(of(&t, "/erin"), [(n("/erin/32=pol/trip"), true)]);
+    let again = t.table.shared_with(&n("/bob"));
+    assert!(std::sync::Arc::ptr_eq(&bobs, &again), "nothing new of his");
+    // While this person isn't in, or was let go, she shares nothing.
+    for (readers, removed) in [(&[][..], &[][..]), (&[PERSON], &[PERSON])] {
+        t.tell(&[LinkChange::Collection(erins(readers, removed))])
+            .unwrap();
+        assert_eq!(of(&t, "/erin"), []);
+    }
+
+    // Nobody is cut off while the table is told anew; then only what is told counts.
+    t.table.end();
+    assert_eq!(of(&t, "/bob").len(), 1);
+    t.tell(&[LinkChange::Reset]).unwrap();
+    assert_eq!(of(&t, "/bob"), []);
+}
+
 /// 100,000 values: one more is told by itself, and a look takes no longer.
 #[test]
 fn ta4_many_values_without_a_scan() {

@@ -128,6 +128,7 @@ impl Inner {
                 .collect()
         };
         let mut all: BTreeSet<PolicyId> = codes.keys().chain(joined.keys()).cloned().collect();
+        all.extend(self.elsewhere.lock().iter().cloned());
         all.extend((self.parts.policy.policies().into_iter()).filter(|p| p.owner == self.person));
         let before = self.views.load_full();
         let mut views = Views::new();
@@ -147,6 +148,16 @@ impl Inner {
             // end of the hold comes.
             let view = view.or_else(|| {
                 (rec.is_some() || !used.is_empty()).then(|| Arc::new(self.recorded(&p, &used, rec)))
+            });
+            // Of one joined on another device the index says that its owner and this person are.
+            let view = view.or_else(|| {
+                self.elsewhere.lock().contains(&p).then(|| {
+                    Arc::new(Collection {
+                        writers: [p.owner.clone()].into(),
+                        readers: [self.person.clone()].into(),
+                        ..collection_of(&p)
+                    })
+                })
             });
             views.extend(view.map(|v| (folder, (p, v))));
         }
@@ -175,6 +186,9 @@ impl Inner {
         if !same || !held {
             let routes = self.routes_of(&views);
             let rerouted = **self.routes.load() != routes;
+            let of = views.values().map(|(_, c)| &**c);
+            let shares = ndn_surface::shares(of, &self.person, &self.shares.load());
+            self.shares.store(Arc::new(shares));
             self.views.store(Arc::new(views));
             self.routes.store(Arc::new(routes));
             if !same || rerouted {
@@ -436,6 +450,14 @@ impl Inner {
             }
         }
         self.wake.notify_one();
+    }
+
+    pub(crate) fn index_says(&self, mut all: BTreeSet<PolicyId>) {
+        all.retain(|p| p.owner != self.person);
+        let before = std::mem::replace(&mut *self.elsewhere.lock(), all.clone());
+        if before != all {
+            self.wake.notify_one();
+        }
     }
 
     /// A split of `p` in which somebody this device let in has a part, or a list that names them

@@ -14,7 +14,8 @@ use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use ndn_surface::{
-    Collection, InviterRoutes, Routes, Row, Surfaced, Taking, bare, departure_carries, is_ask,
+    Collection, InviterRoutes, Routes, Row, Shared, Surfaced, Taking, bare, departure_carries,
+    is_ask,
 };
 
 use crate::credentials::routable;
@@ -91,7 +92,7 @@ impl Surface {
         let p = v
             .as_ref()
             .map(PolicyId::of)
-            .filter(|p| p.prefix() == *folder && i.joined.lock().contains_key(p));
+            .filter(|p| p.prefix() == *folder && i.is_in_others(p));
         let (Some(v), Some(p)) = (v.filter(|v| v.keyword() == b"pol"), p) else {
             return Err(refusal::bad_offer(format_args!(
                 "{version} is no policy version of a collection joined here; pay it no heed"
@@ -166,6 +167,12 @@ impl Surfaced for Surface {
         views.get(folder).map(|(_, c)| (**c).clone())
     }
 
+    fn shared_with(&self, person: &Name) -> Arc<[Shared]> {
+        let i = self.inner.upgrade();
+        let of = i.and_then(|i| i.shares.load().get(person).cloned());
+        of.unwrap_or_default()
+    }
+
     fn routes(&self) -> Routes {
         let i = self.inner.upgrade();
         i.map(|i| Routes::clone(&i.routes.load()))
@@ -192,6 +199,12 @@ impl Surfaced for Surface {
 }
 
 impl Inner {
+    /// Whether `p` is somebody else's that this person is in, by a join here or on another
+    /// device.
+    fn is_in_others(&self, p: &PolicyId) -> bool {
+        self.joined.lock().contains_key(p) || self.elsewhere.lock().contains(p)
+    }
+
     /// The SHA-256 of the payload of `version`, if it is held and in pieces.
     pub(crate) fn payload_of(&self, version: &Name) -> Option<[u8; 32]> {
         let held = self.parts.objects.store().fetch(version).ok().flatten()?;
@@ -212,7 +225,7 @@ impl Inner {
             let mut persons = others(&c.writers, &c.owner);
             if c.owner == self.person {
                 own.append(&mut persons);
-            } else if let Some((_, inviter)) = c.inviter {
+            } else {
                 if c.removed.contains(&self.person) {
                     // Whoever let this person go learns nothing of what they ask others for.
                     persons.clear();
@@ -220,7 +233,7 @@ impl Inner {
                     persons.append(&mut others(&c.readers, &c.owner));
                 }
                 out.joined.push(InviterRoutes {
-                    inviter,
+                    inviter: c.inviter.as_ref().map_or([0; 32], |(_, key)| *key),
                     owner: c.owner.clone(),
                     owned: c.owned(),
                     persons: persons.into_iter().collect(),

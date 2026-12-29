@@ -18,7 +18,9 @@ use tokio::sync::watch;
 
 use crate::rows::{Mark, Row, departure_carries, is_ask, mark_of};
 use crate::wire::{self, RESET};
-use crate::{Collection, Entry, LinkChange, Routes, Surfaced, Taking, refusal};
+use crate::{
+    Collection, Entry, LinkChange, Routes, Shared, Shares, Surfaced, Taking, refusal, shares,
+};
 
 /// The most octets of changes applied together.
 const BODY_MAX: usize = 16 << 20;
@@ -42,6 +44,8 @@ pub struct Table {
 #[derive(Clone, Default)]
 struct Now {
     collections: BTreeMap<Name, Held>,
+    /// What `collections` come to.
+    shares: Arc<Shares>,
     routes: Arc<Routes>,
     open_until: u64,
     /// By version: its payload, and until when.
@@ -102,8 +106,11 @@ impl Table {
     fn close(&self, told: &mut Told) {
         told.next = None;
         told.part.clear();
+        let before = self.now.load();
+        // Who may link stays with the links' own entries.
         self.now.store(Arc::new(Now {
-            routes: Arc::clone(&self.now.load().routes),
+            routes: Arc::clone(&before.routes),
+            shares: Arc::clone(&before.shares),
             ..Now::default()
         }));
         self.tick();
@@ -148,6 +155,7 @@ impl Table {
         let mut known = Vec::new();
         let mut entries = Vec::new();
         let mut moved = resets;
+        let mut others = resets;
         for change in changes.into_iter().skip(usize::from(resets)) {
             match change {
                 LinkChange::Reset => {
@@ -161,11 +169,11 @@ impl Table {
                         of: Arc::new(c),
                     };
                     of.insert(held.of.folder.clone(), held);
-                    moved = true;
+                    (moved, others) = (true, true);
                 }
                 LinkChange::Gone(folder) => {
                     now.to_mut().collections.remove(&folder);
-                    moved = true;
+                    (moved, others) = (true, true);
                 }
                 LinkChange::Known { folder, marks } => {
                     let of = now.collections.get(&folder);
@@ -193,7 +201,11 @@ impl Table {
         for (of, marks) in known {
             of.write().extend(marks);
         }
-        if let Cow::Owned(now) = now {
+        if let Cow::Owned(mut now) = now {
+            if others {
+                let of = now.collections.values().map(|h| &*h.of);
+                now.shares = Arc::new(shares(of, &self.person, &before.shares));
+            }
             self.now.store(Arc::new(now));
         }
         let mut stale = match resets {
@@ -267,6 +279,15 @@ impl Surfaced for Table {
     fn collection(&self, folder: &Name) -> Option<Collection> {
         let now = self.now.load();
         now.collections.get(folder).map(|h| (*h.of).clone())
+    }
+
+    fn shared_with(&self, person: &Name) -> Arc<[Shared]> {
+        self.now
+            .load()
+            .shares
+            .get(person)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn routes(&self) -> Routes {

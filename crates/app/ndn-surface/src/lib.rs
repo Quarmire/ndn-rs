@@ -9,8 +9,9 @@ mod rows;
 mod table;
 mod wire;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use ndn_packet::Name;
 use ndn_refusal::Refused;
@@ -44,11 +45,58 @@ pub struct Collection {
     pub inviter: Option<(Name, [u8; 32])>,
 }
 
+/// A collection a person shares with this device's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared {
+    pub folder: Name,
+    /// Whether that person writes in it.
+    pub writes: bool,
+}
+
+/// By person, what they share with this device's.
+pub type Shares = BTreeMap<Name, Arc<[Shared]>>;
+
+/// What others share with `me`, by `of`: every collection both are in, if one of the two owns
+/// it. Members of somebody else's share nothing by it. What is as `before` stays the same
+/// allocation, by which the links see that nothing changed.
+pub fn shares<'a>(
+    of: impl IntoIterator<Item = &'a Collection>,
+    me: &Name,
+    before: &Shares,
+) -> Shares {
+    let mut out: BTreeMap<Name, Vec<Shared>> = BTreeMap::new();
+    for c in of {
+        let is_in = |x: &Name| {
+            let named = *x == c.owner || c.writers.contains(x) || c.readers.contains(x);
+            named && !c.removed.contains(x)
+        };
+        if !is_in(me) {
+            continue;
+        }
+        let others: BTreeSet<&Name> = match *me == c.owner {
+            true => c.writers.iter().chain(&c.readers).collect(),
+            false => [&c.owner].into(),
+        };
+        for x in others.into_iter().filter(|x| *x != me && is_in(x)) {
+            out.entry(x.clone()).or_default().push(Shared {
+                folder: c.folder.clone(),
+                writes: *x == c.owner || c.writers.contains(x),
+            });
+        }
+    }
+    out.into_iter()
+        .map(|(x, of)| {
+            let same = before.get(&x).filter(|b| ***b == *of).cloned();
+            (x, same.unwrap_or_else(|| of.into()))
+        })
+        .collect()
+}
+
 /// The paths laid for the collections beside a grant's own. A path and never a right: each
 /// link's filter decides what crosses it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Routes {
-    /// Over the link to the device that let this one in.
+    /// Over the links to the owner's devices.
     pub joined: Vec<InviterRoutes>,
     /// Over the link to each other device of this person: the other writers of all their
     /// collections, whichever device let them in, in name order.
@@ -58,7 +106,8 @@ pub struct Routes {
 /// The paths of one collection joined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviterRoutes {
-    /// The digest of the inviting device's key.
+    /// The digest of the inviting device's key; zeros for a collection another device of this
+    /// person joined.
     pub inviter: [u8; 32],
     pub owner: Name,
     /// The owner, and what lies under them that this device answers for too: a shorter path is
@@ -171,6 +220,10 @@ pub trait Surfaced: Send + Sync {
 
     /// The collection of `folder`.
     fn collection(&self, folder: &Name) -> Option<Collection>;
+
+    /// What `person` shares with this device's ([`shares`]): their devices may link for it,
+    /// whichever of them was let in by a code. The same allocation until it changes.
+    fn shared_with(&self, person: &Name) -> Arc<[Shared]>;
 
     /// The paths to lay now; [`changes`](Self::changes) ticks when they change.
     fn routes(&self) -> Routes;
