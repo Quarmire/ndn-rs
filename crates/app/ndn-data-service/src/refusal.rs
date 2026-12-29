@@ -76,6 +76,25 @@ pub(crate) fn not_on_disk(full: bool) -> Refused {
     of(NextStep::FixLocal, 194, why.into())
 }
 
+/// As [`not_on_disk`], for the program that runs the service itself: nothing else starts it again.
+pub(crate) fn not_on_disk_within(full: bool) -> Refused {
+    let why = if full {
+        "the disk is full, and what was to be saved last is not saved; make room on the disk, \
+         open your collections again in this app, then save again"
+    } else {
+        "the disk could not be written to, and what was to be saved last is not saved; open your \
+         collections again in this app, then save again. If that stays so, check that the disk is \
+         not full or read-only and that the directory of your collections belongs to you"
+    };
+    of(NextStep::FixLocal, 194, why.into())
+}
+
+/// `FixRequest` 207, as the client's own: the program closed the service it runs.
+pub(crate) fn closed_within() -> Refused {
+    let why = "this person's collections were closed in this app; open them again to go on";
+    of(NextStep::FixRequest, 207, why.into())
+}
+
 /// `FixLocal` 195: the agent gives something the collections can't be kept with.
 pub(crate) fn agent_unfit(why: impl Display) -> Refused {
     let what = "restart the agent; if that does not help, pair this device again";

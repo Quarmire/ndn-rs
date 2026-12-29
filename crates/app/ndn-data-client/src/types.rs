@@ -175,7 +175,8 @@ pub enum Cause {
     NotAllowed,
     /// The collection isn't kept on this device any more.
     Gone,
-    /// This program closed its [`Data`](crate::Data).
+    /// This program closed its [`Data`](crate::Data), or keeps the collections itself and does so
+    /// no more: `why` says it.
     Closed,
 }
 

@@ -169,7 +169,7 @@ pub(crate) struct Parts {
     pub(crate) splits: Splits,
     pub(crate) feed: Arc<Feed>,
     pub(crate) alerts: Alerts,
-    pub(crate) disk: Disk,
+    pub(crate) disk: Arc<Disk>,
     pub(crate) budgets: Budgets,
     pub(crate) apps: Apps,
     pub(crate) lives: Lives,
@@ -448,7 +448,7 @@ impl Service {
             suspected: Mutex::new(suspected),
             revokes: revoke::Revokes::default(),
             alerts: Alerts::new(me.clone()),
-            disk: of.disk,
+            disk: Arc::new(of.disk),
             crowd: of.crowd,
             budgets: Budgets::new(of.room, of.app_room),
             lives: Lives::default(),
@@ -686,7 +686,13 @@ impl Service {
 
     /// The collections for this program itself, as every other program has them.
     pub async fn data(&self, o: Options) -> Result<ndn_data_client::Data, Refused> {
-        let within = Within(Arc::downgrade(&self.parts), Arc::clone(&self.parts.agent));
+        let within = Within {
+            parts: Arc::downgrade(&self.parts),
+            agent: Arc::clone(&self.parts.agent),
+            disk: Arc::clone(&self.parts.disk),
+            store_failed: self.parts.store_failed.clone(),
+            stop: self.parts.stopping(),
+        };
         ndn_data_client::Data::open(Arc::new(within), o).await
     }
 
@@ -738,7 +744,13 @@ fn mark(
 }
 
 /// How this program reaches the service in it: as the others do, but for the socket.
-struct Within(Weak<Parts>, Arc<dyn Agent>);
+struct Within {
+    parts: Weak<Parts>,
+    agent: Arc<dyn Agent>,
+    disk: Arc<Disk>,
+    store_failed: CancellationToken,
+    stop: CancellationToken,
+}
 
 /// The octets on the way within one process.
 const WITHIN: usize = 256 * 1024;
@@ -746,8 +758,10 @@ const WITHIN: usize = 256 * 1024;
 impl Session for Within {
     fn connect(&self) -> Connecting<'_> {
         Box::pin(async {
-            let parts = self.0.upgrade().filter(|p| !p.stop.is_cancelled());
-            let parts = parts.ok_or_else(refusal::ended)?;
+            if let Some(why) = self.over() {
+                return Err(why);
+            }
+            let parts = self.parts.upgrade().ok_or_else(refusal::closed_within)?;
             let (ours, theirs) = tokio::io::duplex(WITHIN);
             let comes = Comes::Known(std::process::id(), Caller::Person);
             parts.run(Arc::clone(&parts).attend_to(theirs, comes));
@@ -756,13 +770,20 @@ impl Session for Within {
     }
 
     fn live(&self) -> BoxFuture<'_, Result<LiveParts, Refused>> {
-        Box::pin(async { Ok((self.1.connection().await?, self.1.signer())) })
+        Box::pin(async { Ok((self.agent.connection().await?, self.agent.signer())) })
+    }
+
+    fn over(&self) -> Option<Refused> {
+        if self.store_failed.is_cancelled() {
+            return Some(refusal::not_on_disk_within(self.disk.is_full()));
+        }
+        let ends = self.stop.is_cancelled();
+        ends.then(refusal::closed_within)
     }
 
     fn clock(&self) -> fn() -> u64 {
-        self.0
-            .upgrade()
-            .map_or(SuspectMarks::wall_clock_ms, |p| p.clock)
+        let parts = self.parts.upgrade();
+        parts.map_or(SuspectMarks::wall_clock_ms, |p| p.clock)
     }
 }
 

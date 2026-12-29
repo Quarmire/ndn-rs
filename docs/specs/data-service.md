@@ -604,6 +604,11 @@ TLV ‖ `ndn-data/index/1`)[..16].
   `close`; nothing was answered with yes that isn't durable. Whoever runs the service starts it
   again, with a pause that grows, and the new one reads what is on the disk. The library connects
   to it by itself.
+- **T7** In the service's own program (`Service::data`) nothing starts it again. Once it ends, what
+  is asked there is refused, and every stream ends (`KeptEnded`, `Closed`), with the reason:
+  `FixLocal` 194 when the store failed, `FixRequest` 207 when it was closed or its agent ended. The
+  program opens the collections again. What was asked when the connection ended, and may have
+  been done, is still told as not known (`RetryLater` 134, 196).
 
 ## 9. Reasons
 
@@ -637,7 +642,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `FixRequest` 204 | a value of no octets saved; remove it instead |
 | `FixRequest` 205 | live data by the service, for a program that has channels of its own |
 | `FixRequest` 206 | no such code for this collection |
-| `FixRequest` 207 | the program closed its session, and its streams end |
+| `FixRequest` 207 | the program closed its session, or the service it runs itself (T7), and its streams end |
 | `FixRequest` 208 | one's own collection can't be left |
 | `FixLocal` 193 | this device follows 256 collections, or their names are too long together, or too many people are in them; leave one, or use another device |
 | `FixLocal` 194 | the store can't be opened or read: where, and what to look at. Or it can't be synced (T6): make room on the disk, then save again |

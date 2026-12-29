@@ -59,6 +59,13 @@ pub trait Session: Send + Sync {
         Box::pin(async { Err(refusal::no_live()) })
     }
 
+    /// Why the collections are kept here no more, once nothing will keep them again by itself:
+    /// what is asked then is refused with this, and streams end. Never for a program that runs
+    /// apart, which may be started again.
+    fn over(&self) -> Option<Refused> {
+        None
+    }
+
     /// The time in ms since 1970, where the system has another clock than its own.
     fn clock(&self) -> fn() -> u64 {
         now_ms
@@ -179,8 +186,21 @@ fn has_ended(e: &Refused) -> bool {
 }
 
 impl Shared {
+    pub(crate) fn over(&self) -> Option<Refused> {
+        self.session.over()
+    }
+
+    /// `e`, in the words of the end if it says the same.
+    fn told(&self, e: Refused) -> Refused {
+        let same = self.over().filter(|why| why.reason == e.reason);
+        same.unwrap_or(e)
+    }
+
     /// The connection there is, or a new one.
     async fn conn(&self) -> Result<Arc<Conn>, Refused> {
+        if let Some(why) = self.over() {
+            return Err(why);
+        }
         let tries = self.tries.load(Ordering::SeqCst);
         let mut held = self.held.lock().await;
         if let Some(conn) = &held.conn
@@ -280,7 +300,7 @@ impl Shared {
             let conn = self.conn().await?;
             match conn.core.link.ask(ask, None, &decode).await {
                 Err(Fail::Ended { .. }) => {}
-                done => return Ok(done?),
+                done => return done.map_err(|e| self.told(e.into())),
             }
         }
         Err(refusal::no_service("it ended twice while it was asked"))
@@ -315,7 +335,7 @@ impl Shared {
             match conn.core.link.ask(&ask, octets, wire::decode_saved).await {
                 Err(Fail::Ended { .. }) if again => break,
                 Err(Fail::Ended { heard }) => again = heard,
-                done => return Ok(done?),
+                done => return done.map_err(|e| self.told(e.into())),
             }
         }
         match again {

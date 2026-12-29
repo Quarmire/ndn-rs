@@ -1796,6 +1796,59 @@ async fn a_full_disk_costs_one_save_and_no_more() {
     assert!(second.service.ended().now_or_never().is_none());
 }
 
+/// In the service's own program nothing starts it again: once it has ended, whatever is asked and
+/// every stream ends with the reason why, in words that hold there.
+#[tokio::test(start_paused = true)]
+async fn within_one_program_the_end_is_the_end() {
+    for fails in [true, false] {
+        let w = World::new().await;
+        let dev = w.device("alice", "admin/laptop", EVERYBODY).await;
+        let data = dev.service.data(Options::default()).await.unwrap();
+        let c = data.create(Sharing::Private).await.unwrap();
+        put(&c, "/a", "one").await;
+        let mut items = c.get(Select::Prefix(Name::root())).await.unwrap();
+        assert!(matches!(next(&mut items).await, Ok(Got::Kept(_))));
+        let why = |e: &Refused| match fails {
+            true => {
+                assert!(is(e, NextStep::FixLocal, 194), "{e}");
+                assert!(e.why.contains("open your collections again"), "{e}");
+                assert!(!e.why.contains("by itself"), "{e}");
+            }
+            false => {
+                assert!(is(e, NextStep::FixRequest, 207), "{e}");
+                assert!(e.why.contains("were closed"), "{e}");
+            }
+        };
+        match fails {
+            true => {
+                dev.life.fail_sync(true);
+                why(&c.put(&n("/a"), text("two")).await.unwrap_err());
+                dev.service.ended().await;
+            }
+            false => dev.service.close().await.unwrap(),
+        }
+        let last = next(&mut items).await;
+        let Err(Notice::KeptEnded {
+            cause: Cause::Closed,
+            why: last,
+        }) = last
+        else {
+            panic!("{last:?}");
+        };
+        why(&last);
+        assert!(items.next().await.is_none());
+        why(&c.read(&n("/a")).await.unwrap_err());
+        why(&c.put(&n("/a"), text("three")).await.unwrap_err());
+        let again = c.get(Select::Prefix(Name::root())).await;
+        why(&again.map(|_| ()).unwrap_err());
+        why(&data.collections().await.unwrap_err());
+        let more = dev.service.data(Options::default()).await;
+        why(&more.map(|_| ()).unwrap_err());
+        drop(dev);
+        why(&data.collections().await.unwrap_err());
+    }
+}
+
 /// The program that runs the service ends with the reason, and doesn't begin while the disk
 /// can't be written to.
 #[tokio::test(start_paused = true)]

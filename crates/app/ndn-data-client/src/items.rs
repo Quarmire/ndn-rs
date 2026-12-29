@@ -272,6 +272,12 @@ impl Resumes {
         self.late.clear();
         self.from = None;
         let closed = self.shared.closed.is_cancelled();
+        if let Some(why) = self.shared.over().filter(|_| !closed) {
+            let cause = Cause::Closed;
+            self.told.clear();
+            self.out.push_back(Err(Notice::KeptEnded { cause, why }));
+            return;
+        }
         if closed || for_good(&why).is_some() {
             let (cause, why) = match for_good(&why) {
                 Some(cause) if !closed => (cause, why),
