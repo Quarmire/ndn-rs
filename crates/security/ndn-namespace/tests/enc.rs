@@ -2928,16 +2928,21 @@ async fn kit_then_loss(kind: Kind, format: KitFormat, reach: HubReach) -> KitThe
         "the hub took the kit's version"
     );
     if let Some((nacker, heard)) = heard {
-        // Its follow asked for the person key's grant set (and, reaching
-        // only the contexts, the escrow key's certificate), its last
-        // fetches (each Nacked): it is over. Then the Hub reaches the root
-        // again.
+        // Its follow asked for the person key's newest grant set, then for
+        // the one the version names, by its exact name (and, reaching only
+        // the contexts, for the escrow key's certificate): each Nacked, and
+        // no set is asked for after. Then the Hub reaches the root again.
         let escrow = made_kit.escrow.clone().expect("escrow listed");
+        let ctx = hub_p.keyring().held(&ns()).unwrap();
+        let named = ctx
+            .keys_with_role(KeyRole::GRANT_SET)
+            .next()
+            .expect("the kit's version names a grant set");
         until(
             "the hub's follow asked for the grant set and escrow certificate",
             || {
                 let heard = heard.lock();
-                heard.iter().any(|n| n.has_prefix(&set))
+                heard.contains(named)
                     && (reach == HubReach::StaleSet || heard.iter().any(|n| n.has_prefix(&escrow)))
             },
         )

@@ -362,6 +362,7 @@ fn call_value(name: &str) -> Vec<u8> {
 /// 25 patterns at each of two steps: 625 readings of a name of two
 /// components, each signed by the start node.
 fn wide_model() -> LvsModel {
+    count_warnings();
     let id = |i: usize| tlv(tn::NODE_ID, &(i as u16).to_be_bytes());
     let edge = |dest: usize| {
         let option = tlv(tn::CONSTRAINT, &tlv(tn::CONS_OPTION, &call_value("$n")));
@@ -388,8 +389,21 @@ fn wide_model() -> LvsModel {
     LvsModel::decode(&out).unwrap()
 }
 
-/// Counts the warnings of target `ndn_security::lvs`.
-struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+thread_local! {
+    /// The warnings of target `ndn_security::lvs` this test's thread gave.
+    static WARNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Install [`Warnings`] for every thread. [`wide_model`] does, so no test
+/// runs a check out of budget before: the first warning given on a thread
+/// without a subscriber would turn that warning off for all.
+fn count_warnings() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| tracing::subscriber::set_global_default(Warnings).unwrap());
+}
+
+/// Counts the warnings of target `ndn_security::lvs` in [`WARNED`].
+struct Warnings;
 
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
@@ -401,7 +415,7 @@ impl tracing::Subscriber for Warnings {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WARNED.set(WARNED.get() + 1);
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -411,22 +425,20 @@ impl tracing::Subscriber for Warnings {
 /// once for a model, since crafted names could repeat it at will.
 #[test]
 fn an_exhausted_budget_is_warned_of_once() {
-    let warned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = || warned.load(std::sync::atomic::Ordering::Relaxed);
     let mut fns = UserFnRegistry::new();
     fns.register(
         "$n",
         Arc::new(|_: &NameComponent, _: &[NameComponent]| true),
     );
-    tracing::subscriber::with_default(Warnings(Arc::clone(&warned)), || {
-        let wide = wide_model();
-        assert!(!wide.check_with(&n("/a"), &n("/a"), &fns));
-        assert_eq!(count(), 0, "a plain refusal");
-        for _ in 0..3 {
-            assert!(!wide.check_with(&n("/a/b"), &n("/a/b"), &fns));
-        }
-        assert_eq!(count(), 1);
-    });
+    let wide = wide_model();
+    // With one test thread, another test's warnings may be counted already.
+    let before = WARNED.get();
+    assert!(!wide.check_with(&n("/a"), &n("/a"), &fns));
+    assert_eq!(WARNED.get(), before, "a plain refusal");
+    for _ in 0..3 {
+        assert!(!wide.check_with(&n("/a/b"), &n("/a/b"), &fns));
+    }
+    assert_eq!(WARNED.get(), before + 1);
 }
 
 /// The binary format demands a tree (`binary-format.rst`, "Sanity Check").
