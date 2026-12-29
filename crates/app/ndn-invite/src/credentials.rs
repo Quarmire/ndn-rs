@@ -167,30 +167,52 @@ impl Opened {
         .then_some(key)
     }
 
-    /// The certificates on the chain from `key` to the context's anchor, as a chain
-    /// walk picks them, named under `ns`: what a validator adopting the context
-    /// takes of these credentials, and nothing else they carry (a certificate on
-    /// no chain, of another party's key, would only shadow that party's in the
-    /// cache).
-    pub(crate) fn chain(&self, key: &Name, ns: &Name) -> Vec<Certificate> {
-        let mut out = Vec::new();
-        let mut at = key.clone();
-        for _ in 0..=CHAIN_MAX {
-            if self.ctx.anchor_for(&at).is_some() {
-                break;
-            }
-            let Some(cert) = self.validator.cert_cache().get_valid(&at) else {
+    /// Give `node`, which holds this namespace, the certificates from the signer of `signed` up
+    /// to its anchor, and no other that was shown: each checked by the next, by what `node`
+    /// holds, and named under the namespace. They are kept as fetched ones are, so they replace
+    /// none that is vouched for and go once they are outlived; `node` vouches for them by
+    /// judging `signed` itself, so a link of that key finds them at once.
+    pub(crate) async fn keep_chain(&self, node: &Validator, signed: &Data) {
+        let mut wire: Data;
+        let mut at = signed;
+        for _ in 0..CHAIN_MAX {
+            let Some((key, _)) = self.signer_held(node.keyring(), at).await else {
                 break;
             };
-            let Some(issuer) = cert.issuer.as_deref().cloned() else {
+            let mut next = None;
+            for cert in self.certs.all(&key) {
+                let shown = cert.data_wire().and_then(|w| Data::decode(w).ok());
+                let verifies = at.sig_info().is_some_and(|info| {
+                    let by = &cert.public_key;
+                    let how = verify_public_key_signature(
+                        info.sig_type,
+                        at.signed_region(),
+                        at.sig_value(),
+                        by,
+                    );
+                    matches!(how, Ok(VerifyOutcome::Valid))
+                });
+                // One the key made for itself vouches for nothing, though its chain verifies it.
+                let by_another = (cert.issuer.as_deref()).is_some_and(|i| key_name_of(i) != key);
+                if let Some(shown) = shown
+                    && verifies
+                    && by_another
+                    && cert.is_valid_now()
+                    && cert.key_name().has_prefix(self.ctx.namespace())
+                    && self.signer_held(node.keyring(), &shown).await.is_some()
+                {
+                    node.cert_cache().insert_unverified(cert);
+                    next = Some(shown);
+                    break;
+                }
+            }
+            let Some(cert) = next else {
                 break;
             };
-            if cert.key_name().has_prefix(ns) {
-                out.push(cert);
-            }
-            at = issuer;
+            wire = cert;
+            at = &wire;
         }
-        out
+        let _ = node.validate_chain_cached(signed).await;
     }
 
     /// Whether what `keyring` now holds of this context's namespace vouches for

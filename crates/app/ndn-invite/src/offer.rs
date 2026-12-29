@@ -774,9 +774,7 @@ impl Inner {
             self.release(&id).await;
             return Some(refuse(by, IntroRefusal::Conflict));
         }
-        for c in opened.chain(&by.0, &theirs) {
-            self.node.validator().cert_cache().insert(c);
-        }
+        opened.keep_chain(self.node.validator(), proof).await;
         let admitted = match self.admit_joiner(&ob.space, ob.role, &theirs).await {
             Ok(admitted) => admitted,
             Err(e) => {

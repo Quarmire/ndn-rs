@@ -25,6 +25,66 @@ fn judged(device: &Device, ns: &str, fp: &[u8; 32]) -> Option<String> {
     overlap(&inner.node, &inner.policy, &n(ns), fp)
 }
 
+/// What a party's credentials give this device's cache: the certificate that verified its
+/// signature, vouched for once kept, so a link of its key finds it, and no other certificate of
+/// that key that was shown beside it.
+#[tokio::test]
+async fn a_partys_certificates_are_kept_as_fetched_ones_are() {
+    let bob = Person::new("/bob/team");
+    let phone = Setup::new(&bob, "/bob/team/phone").start().await;
+    let carol = Person::new("/carol/team");
+    phone
+        .validator
+        .adopt_context(Arc::clone(&carol.ctx))
+        .unwrap();
+    let laptop = ndn_security::Ed25519Signer::from_seed(&[61; 32], n("/carol/team/laptop/KEY/k"));
+    let genuine = carol
+        .certify(
+            &n("/carol/team/laptop/KEY/k"),
+            &ndn_security::Signer::public_key(&laptop).unwrap(),
+        )
+        .await;
+    let made = ndn_security::encode_cert_data(
+        &n("/carol/team/laptop/KEY/k/self/v=99999999999999"),
+        &ndn_security::Signer::public_key(&laptop).unwrap(),
+        &laptop,
+        1,
+        u64::MAX,
+    )
+    .await
+    .unwrap();
+    let expired = ndn_security::encode_cert_data(
+        &n("/carol/team/laptop/KEY/k/NA/v=1"),
+        &ndn_security::Signer::public_key(&laptop).unwrap(),
+        carol.root.as_ref(),
+        1,
+        2,
+    )
+    .await
+    .unwrap();
+    let shown = [
+        carol.signed.clone(),
+        expired,
+        made.clone(),
+        genuine.data_wire().unwrap(),
+    ];
+    let theirs = crate::credentials::open_credentials(&shown).await.unwrap();
+    let signed = ndn_packet::encode::DataBuilder::new(n("/carol/team/laptop/ask"), b"x").sign_sync(
+        ndn_packet::SignatureType::SignatureEd25519,
+        Some(&n("/carol/team/laptop/KEY/k")),
+        |region| ndn_security::Signer::sign_sync(&laptop, region).unwrap(),
+    );
+    let signed = ndn_packet::Data::decode(signed).unwrap();
+    theirs.keep_chain(&phone.validator, &signed).await;
+
+    let certs = phone.validator.cert_cache();
+    let held = certs.all(&n("/carol/team/laptop/KEY/k"));
+    let names: Vec<_> = held.iter().map(|c| (*c.name).clone()).collect();
+    assert_eq!(names, [(*genuine.name).clone()]);
+    let digest = ndn_security::public_key_digest(&genuine.public_key);
+    assert!(certs.get_by_key_digest(&digest).is_some());
+}
+
 /// The root, a namespace the policy keeps out, the device's own namespace and every one
 /// over or under it, a trusted namespace under another anchor, and one over or under a
 /// trusted one are refused, each with its reason; the same namespace under the anchor

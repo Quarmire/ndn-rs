@@ -699,9 +699,7 @@ impl Inner {
                 }));
             }
             let (key, inviter_key) = signer.ok_or_else(forged)?;
-            for c in theirs.chain(&key, &inviter) {
-                self.node.validator().cert_cache().insert(c);
-            }
+            theirs.keep_chain(self.node.validator(), &signed).await;
             // The joiner is no stranger from here on: the space is opened (the data
             // layer pulls what it lacks, the epoch key by its grant among it) and
             // noted as joined, so that a put in the window before the entry that lists
