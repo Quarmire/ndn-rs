@@ -128,6 +128,11 @@ impl Fields {
             .collect()
     }
 
+    /// Whether no field is left.
+    pub fn is_over(&mut self) -> bool {
+        self.0.peek().is_none()
+    }
+
     /// Nothing is left. `known`: the types of this record.
     pub fn end(&mut self, known: RangeInclusive<u64>) -> Result<(), FieldError> {
         match self.0.peek() {

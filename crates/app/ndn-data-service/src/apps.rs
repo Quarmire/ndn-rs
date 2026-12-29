@@ -83,7 +83,7 @@ impl Apps {
 
     /// The right `app` has in `p`. An entry counts for the collection of exactly its name: what
     /// begins with it may be somebody else's.
-    fn right(&self, app: &str, p: &PolicyId) -> Option<Right> {
+    pub(crate) fn right(&self, app: &str, p: &PolicyId) -> Option<Right> {
         let name = p.prefix();
         let all = self.of.lock();
         let of = all.get(app)?.rights.iter();

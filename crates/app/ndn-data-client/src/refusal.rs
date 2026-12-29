@@ -25,6 +25,49 @@ pub(crate) fn too_long() -> Refused {
     of(NextStep::FixRequest, 197, why.into())
 }
 
+/// `FixRequest` 194: closed with something still open.
+pub(crate) fn in_use() -> Refused {
+    let why = "a collection of this session is still in use: let go of it, and the session closes \
+               by itself";
+    of(NextStep::FixRequest, 194, why.into())
+}
+
+/// `FixRequest` 200: a name that is no collection's.
+pub(crate) fn not_a_collection() -> Refused {
+    let why = "this is no collection's name; take one from the collections kept here";
+    of(NextStep::FixRequest, 200, why.into())
+}
+
+/// `FixRequest` 204: a value of nothing.
+pub(crate) fn nothing_to_save() -> Refused {
+    let why = "a value of no octets is how something is removed; remove it, or save at least one \
+               octet";
+    of(NextStep::FixRequest, 204, why.into())
+}
+
+/// `FixLocal` 194: the system gives no random octets.
+pub(crate) fn no_random(e: impl Display) -> Refused {
+    let why = format!(
+        "the system's random source failed ({e}), and nothing can be saved or made without it; \
+         repair this system, then try again"
+    );
+    of(NextStep::FixLocal, 194, why)
+}
+
+/// `RetryLater` 195: a code nobody can show any more.
+pub(crate) fn code_not_shown() -> Refused {
+    let why = "the program that keeps your collections ended before it could show the code: close \
+               it in the list of codes if it is there, then make a new one";
+    of(NextStep::RetryLater, 195, why.into())
+}
+
+/// `RetryLater` 196: a write of which nobody heard.
+pub(crate) fn not_known_if_saved() -> Refused {
+    let why = "it is not known whether this was saved: the program that keeps your collections \
+               ended meanwhile; read what stands there, then decide whether to save it again";
+    of(NextStep::RetryLater, 196, why.into())
+}
+
 /// `RetryLater` 192: the service doesn't take this program in.
 pub(crate) fn no_service(e: impl Display) -> Refused {
     let why = format!(

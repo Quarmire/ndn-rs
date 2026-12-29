@@ -6,16 +6,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_channel::{Core as _, Found, Object, Parties, Standing};
+use futures::StreamExt;
+use ndn_channel::{Core as _, Found, Message, Object, Parties, Standing};
 use ndn_object::VersionName;
 use ndn_packet::fields::FieldError;
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{Changed, PolicyId, Signer};
 use ndn_refusal::{NextStep, Reason, Refused};
+use ndn_signer::BoxFuture;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
-use crate::RemoteCore;
-use crate::wire::{self, Ask, Done, Hello, Mine, Push};
+use crate::wire::{self, Ask, Hello, Item, Load, Mine, Push, Secret, Welcome};
+use crate::{
+    Alert, Code, CodeEntry, CodeState, Connecting, Data, Got, KeepSyncing, Kept, LetGo, Lost,
+    Members, Mode, Notice, Offer, Options, RemoteCore, Role, Select, Session, Sharing, Socket,
+    Split, What,
+};
 
 fn n(s: &str) -> Name {
     s.parse().unwrap()
@@ -92,8 +98,8 @@ fn holds<T: Debug + PartialEq>(
         assert_ne!(decode(&other.into()).as_ref(), Ok(value), "changed at {i}");
     }
     let with = |typ: u8| Bytes::from([&whole[..], &[typ, 0]].concat());
-    assert_eq!(decode(&with(0xC0)).as_ref(), Ok(value));
-    assert_eq!(decode(&with(0xC1)), Err(FieldError::Unknown(0xC1)));
+    assert_eq!(decode(&with(0xE0)).as_ref(), Ok(value));
+    assert_eq!(decode(&with(0xE1)), Err(FieldError::Unknown(0xE1)));
 }
 
 #[test]
@@ -209,11 +215,231 @@ fn every_record_reads_as_it_was_written() {
         );
     }
     for done in [
-        Done::Whole(Bytes::from_static(b"x")),
-        Done::InParts(1 << 30),
+        Load::Whole(Bytes::from_static(b"x")),
+        Load::InParts(1 << 30),
     ] {
-        holds(&done, &done.encode(), Done::decode);
+        holds(&done, &done.encode(), Load::decode);
     }
+}
+
+#[test]
+fn every_request_of_an_app_reads_as_it_was_written() {
+    let (of, path) = (policy(), n("/a/b"));
+    let puts = |again, value| Ask::Put {
+        of: of.clone(),
+        path: path.clone(),
+        id: [1; 16],
+        again,
+        value,
+    };
+    let few = || Load::Whole(Bytes::from_static(b"x"));
+    let asks = [
+        Ask::Create {
+            root: [4; 16],
+            sharing: Sharing::Shared,
+        },
+        Ask::Join(Secret("a code".into())),
+        Ask::Open(of.clone()),
+        puts(true, few()),
+        puts(false, Load::InParts(300_000)),
+        Ask::Read {
+            of: of.clone(),
+            path: path.clone(),
+        },
+        Ask::Members(of.clone()),
+        Ask::LetGo {
+            of: of.clone(),
+            person: n("/bob"),
+            seen: Some(version(1).name().clone()),
+            agreed: Some(Lost([2; 32])),
+        },
+        Ask::Invite {
+            of: of.clone(),
+            offer: Offer {
+                role: Role::Read,
+                valid_for: Duration::from_millis(77_001),
+                readmit: Some(n("/bob")),
+            },
+        },
+        Ask::Codes(of.clone()),
+        Ask::CloseCode {
+            of: of.clone(),
+            id: [3; 16],
+        },
+        Ask::Split(of.clone()),
+        Ask::Settle {
+            of: of.clone(),
+            people: vec![n("/bob"), n("/carol")],
+        },
+        Ask::KeepSyncing(Some(false)),
+        Ask::Emit {
+            of: of.clone(),
+            path: path.clone(),
+            mode: Mode::Window(7),
+            message: few(),
+        },
+        Ask::Get {
+            of: of.clone(),
+            what: Select::Prefix(path.clone()),
+        },
+    ];
+    for ask in asks {
+        let (typ, body) = ask.encode();
+        holds(&ask, &body, |b| Ask::decode(typ, b));
+        assert!(!format!("{ask:?}").contains("a code"));
+    }
+    for ask in [Ask::Collections, Ask::KeepSyncing(None)] {
+        let (typ, body) = ask.encode();
+        assert_eq!(Ask::decode(typ, &body), Ok(ask));
+    }
+    let alert = |what| {
+        let why = "why".into();
+        Push::Alert(Alert { what, why })
+    };
+    let device = n("/bob/d");
+    for push in [
+        Push::Ended(of.clone(), no(1)),
+        Push::Needs(of),
+        alert(What::Copied { device }),
+        alert(What::Lost { key: n("/bob/k") }),
+        alert(What::Restored),
+        alert(What::Odd),
+        alert(What::DiskLow),
+    ] {
+        let record = push.encode();
+        holds(&push, &record.slice(9..), |b| Push::decode(record[4], b));
+    }
+}
+
+#[test]
+fn every_answer_to_an_app_reads_as_it_was_written() {
+    let (of, path) = (policy(), n("/a/b"));
+    let kept = Kept {
+        path: path.clone(),
+        value: Some(Bytes::from_static(b"v")),
+        version: Some(version(1)),
+        by: n("/bob"),
+        device: n("/bob/member/phone"),
+        said_again_by: Some(n("/alice/admin/laptop")),
+        heads: vec![version(1), version(2)],
+        omitted: 3,
+    };
+    let read = [&wire::encode_read(&standing(), 1)[..], b"v"].concat();
+    let decode = |b: &Bytes| wire::decode_read(b, &path);
+    holds(&Some(kept.clone()), &read.into(), decode);
+    assert_eq!(decode(&Bytes::new()), Ok(None));
+    let gone = Kept {
+        path: path.clone(),
+        value: None,
+        version: None,
+        by: Name::root(),
+        device: Name::root(),
+        said_again_by: None,
+        heads: Vec::new(),
+        omitted: 0,
+    };
+    let message = Message {
+        path: path.clone(),
+        bytes: Bytes::new(),
+        by: n("/bob"),
+        device: n("/bob/member/phone"),
+        channel: 9,
+        seq: 10,
+    };
+    let device = n("/bob/d");
+    let items = [
+        Item::Kept(kept.clone()),
+        Item::Kept(Kept {
+            value: None,
+            ..kept
+        }),
+        Item::Kept(gone),
+        Item::Live {
+            message: message.clone(),
+            load: Load::Whole(Bytes::from_static(b"m")),
+        },
+        Item::Live {
+            message,
+            load: Load::InParts(1 << 20),
+        },
+        Item::Notice(Notice::Lagged { missed: 5 }),
+        Item::Notice(Notice::Retracted {
+            device: device.clone(),
+            channel: 1,
+            from: 2,
+            to: 3,
+        }),
+        Item::Notice(Notice::SenderEnded { device, why: no(2) }),
+        Item::Notice(Notice::KeptEnded { why: no(3) }),
+    ];
+    for item in items {
+        holds(&item, &item.encode(), Item::decode);
+    }
+
+    let members = Members {
+        owner: n("/alice"),
+        writers: vec![n("/alice"), n("/bob")],
+        readers: vec![n("/carol")],
+        settled: true,
+        version: version(1).name().clone(),
+    };
+    let whole = wire::encode_members(&members);
+    holds(&members, &whole, wire::decode_members);
+    let lose = LetGo::WouldLose {
+        lost: Lost([7; 32]),
+        count: 9,
+    };
+    holds(&lose, &wire::encode_let_go(&lose), wire::decode_let_go);
+    let done = wire::encode_let_go(&LetGo::Done);
+    assert_eq!(wire::decode_let_go(&done), Ok(LetGo::Done));
+    let code = Code {
+        text: "text".into(),
+        id: [1; 16],
+        until_ms: 5,
+    };
+    holds(&code, &wire::encode_code(&code), wire::decode_code);
+    let entry = |state, waiting| CodeEntry {
+        id: [1; 16],
+        collection: of.clone(),
+        role: Role::Write,
+        until_ms: 5,
+        state,
+        waiting,
+    };
+    let used = CodeState::Used { person: n("/bob") };
+    let states = [
+        (CodeState::Open, Some(no(1))),
+        (used, None),
+        (CodeState::Expired, None),
+        (CodeState::Closed, None),
+    ];
+    for (state, waiting) in states {
+        let codes = vec![entry(state, waiting)];
+        holds(&codes, &wire::encode_codes(&codes), wire::decode_codes);
+    }
+    let split = Some(Split {
+        everywhere: vec![n("/alice")],
+        apart: vec![n("/bob")],
+    });
+    let whole = wire::encode_split(split.as_ref());
+    holds(&split, &whole, wire::decode_split);
+    let none = wire::encode_split(None);
+    assert_eq!(wire::decode_split(&none), Ok(None));
+    let joined = (of.clone(), Role::Read, Sharing::Public);
+    let whole = wire::encode_joined(&joined.0, joined.1, joined.2);
+    holds(&joined, &whole, wire::decode_joined);
+    let saved = Some(version(2));
+    let whole = wire::encode_saved(saved.as_ref());
+    holds(&saved, &whole, wire::decode_saved);
+    let all = vec![of.clone(), of];
+    let whole = wire::encode_collections(&all);
+    holds(&all, &whole, wire::decode_collections);
+    let welcome = Welcome {
+        mine: mine(),
+        sandboxed: true,
+        syncing: KeepSyncing::Off,
+    };
+    holds(&welcome, &welcome.encode(), Welcome::decode);
 }
 
 /// Of a greeting in another version nothing but the version is read.
@@ -261,7 +487,12 @@ async fn scripted(before: Option<&RemoteCore>) -> (Arc<RemoteCore>, DuplexStream
     let greets = async {
         let hello = next_of(&mut theirs).await;
         assert_eq!(hello.typ, wire::HELLO);
-        let welcome = wire::record(wire::WELCOME, 0, &mine().encode());
+        let welcome = Welcome {
+            mine: mine(),
+            sandboxed: false,
+            syncing: KeepSyncing::On,
+        };
+        let welcome = wire::record(wire::WELCOME, 0, &welcome.encode());
         theirs.write_all(&welcome).await.unwrap();
         theirs
     };
@@ -320,6 +551,258 @@ async fn cl17_every_read_ends_with_the_socket() {
     );
 }
 
+/// A program whose service is this case: each connection it makes comes out here.
+struct Scripted(tokio::sync::mpsc::UnboundedSender<DuplexStream>);
+
+impl Session for Scripted {
+    fn connect(&self) -> Connecting<'_> {
+        Box::pin(async {
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            self.0.send(theirs).map_err(|_| no(50))?;
+            Ok((Box::new(ours) as Box<dyn Socket>, [1; 16]))
+        })
+    }
+    fn connection(&self) -> BoxFuture<'_, Result<Arc<dyn ndn_app::Connection>, Refused>> {
+        Box::pin(async { Err(no(51)) })
+    }
+    fn signer(&self) -> Arc<dyn ndn_signer::PacketSigner> {
+        unreachable!("nothing is signed")
+    }
+}
+
+/// What comes over a connection is taken in as the service does.
+async fn greets(theirs: &mut DuplexStream) {
+    assert_eq!(next_of(theirs).await.typ, wire::HELLO);
+    let welcome = Welcome {
+        mine: mine(),
+        sandboxed: true,
+        syncing: KeepSyncing::On,
+    };
+    let welcome = wire::record(wire::WELCOME, 0, &welcome.encode());
+    theirs.write_all(&welcome).await.unwrap();
+}
+
+/// P7: a save is asked for with `again` only if the service may have had all of it: a long value
+/// of which it had a part is a save like the first. Its octets are sent when there is room.
+#[tokio::test(start_paused = true)]
+async fn a_save_is_asked_for_again_as_what_it_is() {
+    // More than is on the way at once.
+    const LONG: usize = 3 << 20;
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let mut asked = Vec::new();
+        let put = |r: &wire::Record| match Ask::decode(r.typ, &r.body).unwrap() {
+            Ask::Put { again, id, .. } => (again, id),
+            other => panic!("{other:?}"),
+        };
+        let mut c = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let create = next_of(&mut c).await;
+        let made = Load::Whole(wire::encode_collections(&[policy()])).encode();
+        let made = wire::record(wire::DONE, create.request, &made);
+        c.write_all(&made).await.unwrap();
+        // A short one: heard, and it ends.
+        asked.push(put(&next_of(&mut c).await));
+        drop(c);
+        let mut c = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let again = next_of(&mut c).await;
+        asked.push(put(&again));
+        let saved = Load::Whole(wire::encode_saved(Some(&version(1)))).encode();
+        let saved = |request| wire::record(wire::DONE, request, &saved);
+        c.write_all(&saved(again.request)).await.unwrap();
+        // A long one: a part of it is heard, then it ends.
+        let ask = next_of(&mut c).await;
+        asked.push(put(&ask));
+        let more = wire::encode_more(LONG as u64);
+        let more = |request| wire::record(wire::MORE, request, &more);
+        assert!(
+            (tokio::time::timeout(Duration::from_secs(9), next_of(&mut c)).await).is_err(),
+            "it waits for room"
+        );
+        c.write_all(&more(ask.request)).await.unwrap();
+        assert_eq!(next_of(&mut c).await.body.len(), wire::PART_MAX);
+        drop(c);
+        let mut c = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let ask = next_of(&mut c).await;
+        asked.push(put(&ask));
+        c.write_all(&more(ask.request)).await.unwrap();
+        let mut got = 0;
+        loop {
+            let part = next_of(&mut c).await;
+            assert_eq!((part.typ, part.request), (wire::PART, ask.request));
+            got += part.body.len();
+            if part.body.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got, LONG);
+        // All of it is heard, and it ends.
+        drop(c);
+        let mut c = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        asked.push(put(&next_of(&mut c).await));
+        drop(c);
+        asked
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let short = Bytes::from_static(b"x");
+        assert_eq!(c.put(&n("/a"), short).await.unwrap(), version(1));
+        let e = c.put(&n("/a"), Bytes::from(vec![1; LONG])).await;
+        assert_eq!(
+            e.unwrap_err().reason,
+            Reason::new(NextStep::RetryLater, 196)
+        );
+    };
+    let (asked, ()) = tokio::join!(service, program);
+    let again: Vec<bool> = asked.iter().map(|a| a.0).collect();
+    assert_eq!(again, [false, true, false, false, true]);
+    let id = |i: usize| asked[i].1;
+    assert!(id(0) == id(1) && id(2) == id(3) && id(3) == id(4));
+    assert_ne!(id(1), id(2));
+}
+
+/// A long value a stream only names is asked for in its place; one that isn't here is asked for
+/// of the others while the rest goes on, and not any more once something else stands there. The
+/// service hears how much was taken.
+#[tokio::test(start_paused = true)]
+async fn a_stream_gives_a_long_value_in_its_place() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let kept = |path: &str, i: u8, value: Option<&'static [u8]>| {
+        Item::Kept(Kept {
+            path: n(path),
+            value: value.map(Bytes::from_static),
+            version: Some(version(i)),
+            by: n("/bob"),
+            device: n("/bob/d"),
+            said_again_by: None,
+            heads: vec![version(i)],
+            omitted: 0,
+        })
+    };
+    let service = async move {
+        let mut c: DuplexStream = connects.recv().await.unwrap();
+        greets(&mut c).await;
+        let create = next_of(&mut c).await;
+        let whole = |request, octets: Bytes| {
+            wire::record(wire::DONE, request, &Load::Whole(octets).encode())
+        };
+        let made = whole(create.request, wire::encode_collections(&[policy()]));
+        c.write_all(&made).await.unwrap();
+        let get = next_of(&mut c).await.request;
+        c.write_all(&whole(get, Bytes::new())).await.unwrap();
+        let gives = async |c: &mut DuplexStream, item: Item| {
+            let item = wire::record(wire::ITEM, get, &item.encode());
+            c.write_all(&item).await.unwrap();
+        };
+        let value = |r: &wire::Record| match Ask::decode(r.typ, &r.body).unwrap() {
+            Ask::Value { version, fetch, .. } => (version, fetch),
+            other => panic!("{other:?}"),
+        };
+        for (path, i) in [("/a", 1), ("/b", 2), ("/c", 3)] {
+            gives(&mut c, kept(path, i, None)).await;
+        }
+        gives(&mut c, kept("/d", 4, Some(b"d"))).await;
+        // One of them isn't here.
+        for i in 1..=3 {
+            let ask = next_of(&mut c).await;
+            assert_eq!(value(&ask), (version(i), false));
+            let answer = match i {
+                2 => {
+                    let later = Refused {
+                        reason: Reason::new(NextStep::RetryLater, 128),
+                        ..no(1)
+                    };
+                    let later = wire::encode_refused(&later);
+                    wire::record(wire::REFUSED, ask.request, &later)
+                }
+                _ => whole(ask.request, Bytes::from(vec![i; 3])),
+            };
+            c.write_all(&answer).await.unwrap();
+            if i == 2 {
+                // Of the others, beside what comes next.
+                let ask = next_of(&mut c).await;
+                assert_eq!(value(&ask), (version(2), true));
+            }
+        }
+        gives(&mut c, kept("/b", 5, Some(b"new"))).await;
+        let stop = next_of(&mut c).await;
+        assert_eq!(stop.typ, wire::STOP, "nobody wants it any more");
+        let message = Message {
+            path: n("/m"),
+            bytes: Bytes::new(),
+            by: n("/bob"),
+            device: n("/bob/d"),
+            channel: 1,
+            seq: 1,
+        };
+        let load = Load::InParts(200_000);
+        gives(&mut c, Item::Live { message, load }).await;
+        for part in [100_000, 100_000, 0] {
+            let part = wire::record(wire::PART, get, &vec![1; part]);
+            c.write_all(&part).await.unwrap();
+        }
+        for _ in 0..2 {
+            let more = next_of(&mut c).await;
+            assert_eq!((more.typ, more.request), (wire::MORE, get));
+            assert_eq!(wire::decode_more(&more.body), Ok(100_000));
+        }
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Prefix(Name::root())).await.unwrap();
+        let mut got = Vec::new();
+        for _ in 0..5 {
+            match items.next().await.unwrap().unwrap() {
+                Got::Kept(k) => got.push((k.path.to_string(), k.value.unwrap().len())),
+                Got::Live(m) => got.push((m.path.to_string(), m.bytes.len())),
+                other => panic!("{other:?}"),
+            }
+        }
+        let expected = [("/a", 3), ("/c", 3), ("/d", 1), ("/b", 3), ("/m", 200_000)];
+        assert_eq!(got, expected.map(|(p, n)| (p.to_owned(), n)));
+        match items.next().await {
+            Some(Err(Notice::KeptEnded { why })) => ended::<()>(Err(why)),
+            other => panic!("{other:?}"),
+        }
+        assert!(items.next().await.is_none());
+    };
+    tokio::join!(service, program);
+}
+
+/// While nobody can be reached those who wait hear it together, and don't each try in turn.
+#[tokio::test(start_paused = true)]
+async fn who_waits_for_a_connection_waits_once() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let session = Arc::new(Scripted(tell));
+    let (data, first) = tokio::join!(
+        async { Data::open(session, Options::default()).await.unwrap() },
+        async {
+            let mut c = connects.recv().await.unwrap();
+            greets(&mut c).await;
+            c
+        }
+    );
+    drop(first);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let begun = tokio::time::Instant::now();
+    let all = futures::future::join_all((0..10).map(|_| data.collections()));
+    // It connects, and nobody greets.
+    let (all, mut silent) = (all.await, Vec::new());
+    while let Ok(c) = connects.try_recv() {
+        silent.push(c);
+    }
+    assert!(all.iter().all(Result::is_err));
+    assert_eq!(silent.len(), 1);
+    assert!(begun.elapsed() < Duration::from_secs(31));
+}
+
 /// A request given up is taken back, and its answer, late, is nobody's. What isn't understood
 /// ends the core.
 #[tokio::test(start_paused = true)]
@@ -331,11 +814,11 @@ async fn a_request_given_up_is_taken_back() {
     let ask = next_of(&mut theirs).await;
     let stop = next_of(&mut theirs).await;
     assert_eq!((stop.typ, stop.request), (wire::STOP, ask.request));
-    let late = wire::record(wire::DONE, ask.request, &Done::Whole(Bytes::new()).encode());
+    let late = wire::record(wire::DONE, ask.request, &Load::Whole(Bytes::new()).encode());
     theirs.write_all(&late).await.unwrap();
     let answers = async {
         let ask = next_of(&mut theirs).await;
-        for part in [&Done::InParts(2).encode()[..], b"a", b"b", b""] {
+        for part in [&Load::InParts(2).encode()[..], b"a", b"b", b""] {
             let typ = match part.len() {
                 0 | 1 => wire::PART,
                 _ => wire::DONE,

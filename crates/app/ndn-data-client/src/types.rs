@@ -89,8 +89,8 @@ pub struct Alert {
 /// What a program is told without having asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum News {
-    /// A person should hear of this. Told again after each start of the program that keeps the
-    /// collections, and to no app in a sandbox.
+    /// A person should hear of this. Told again over each new connection, and to no app in a
+    /// sandbox.
     Alert(Alert),
     /// The lists of this collection of the person's don't agree: see
     /// [`Collection::split`](crate::Collection::split).

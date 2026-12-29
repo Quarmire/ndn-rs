@@ -18,7 +18,9 @@ use tokio::net::UnixStream;
 
 use super::world::{Dev, World, clock, oid, until};
 use super::{heads, is};
+use crate::budget::Of;
 use crate::peer::Peer;
+use crate::session::Comes;
 use crate::{Agent as _, App, AppId, Event};
 
 const MIB: usize = 1 << 20;
@@ -193,7 +195,7 @@ async fn rc3_nobody_takes_much_before_they_greet() {
     let (mut ours, theirs) = UnixStream::pair().unwrap();
     let other = std::os::unix::process::parent_id();
     let parts = Arc::clone(alice.service.parts());
-    tokio::spawn(parts.attend_to(theirs, Peer::new(Some(other))));
+    tokio::spawn(parts.attend_to(theirs, Comes::With(Peer::new(Some(other)))));
     let hello = Hello {
         version: wire::VERSION,
         pass: pass(&alice, other),
@@ -427,11 +429,11 @@ async fn cl8_a_program_that_reads_nothing_takes_its_room_and_no_more() {
     let parts = Arc::clone(alice.service.parts());
     let (ours, theirs) = UnixStream::pair().unwrap();
     let other = std::os::unix::process::parent_id();
-    tokio::spawn(Arc::clone(&parts).attend_to(theirs, Peer::new(Some(other))));
+    tokio::spawn(Arc::clone(&parts).attend_to(theirs, Comes::With(Peer::new(Some(other)))));
     let mut other = greeted(&alice, ours, other).await;
     for n in 1..=100 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let taken = parts.budgets.taken(std::process::id());
+        let taken = parts.budgets.taken(&Of::Process(std::process::id()));
         assert!(
             (2 * MIB as u64..=4 * MIB as u64).contains(&taken),
             "{taken}"
@@ -449,7 +451,8 @@ async fn cl8_a_program_that_reads_nothing_takes_its_room_and_no_more() {
         assert!(got > MIB);
     }
     // Each is given up 10 s after it got its room, and in the end all of that is free again.
-    until(100, async || parts.budgets.taken(std::process::id()) == 0).await;
+    let me = Of::Process(std::process::id());
+    until(100, async || parts.budgets.taken(&me) == 0).await;
 }
 
 /// cl17: a stream over the program's own channels, asked for before the service ended, gives

@@ -216,6 +216,32 @@ pub(crate) fn no_room() -> Refused {
     of(NextStep::RetryLater, 194, why.into())
 }
 
+/// `RetryLater` 194: a program is connected as often as it may, or too many are.
+pub(crate) fn too_many_sessions() -> Refused {
+    let why = "too many connections to the program that keeps your collections are open, of this \
+               app or of all: close one, then try again";
+    of(NextStep::RetryLater, 194, why.into())
+}
+
+/// `RetryLater` 194: too many streams in one session.
+pub(crate) fn too_many_streams() -> Refused {
+    let why = "one session has 64 streams at most: end one of them, then ask again";
+    of(NextStep::RetryLater, 194, why.into())
+}
+
+/// `FixRequest` 205: live data by the service, for who has channels of its own.
+pub(crate) fn own_channels() -> Refused {
+    let why = "a program that runs with your login sends and hears live data over channels of its \
+               own; open those";
+    of(NextStep::FixRequest, 205, why.into())
+}
+
+/// `FixRequest` 206: a code of another collection, or none.
+pub(crate) fn no_such_code() -> Refused {
+    let why = "there is no such code for this collection; take one from its list of codes";
+    of(NextStep::FixRequest, 206, why.into())
+}
+
 /// `Upgrade` 192: a program of another version.
 pub(crate) fn other_version(e: impl Display) -> Refused {
     let why = format!(

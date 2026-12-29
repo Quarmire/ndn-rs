@@ -4,18 +4,23 @@
 
 mod agent;
 mod alerts;
+mod answers;
 mod apps;
+mod budget;
 mod contexts;
 mod duties;
 mod feed;
 mod host;
 mod keys;
+mod live;
 mod make;
+mod out;
 mod peer;
 mod places;
 mod refresh;
 mod refusal;
 mod revoke;
+mod run;
 mod service;
 mod session;
 mod store;
@@ -27,5 +32,5 @@ mod write;
 
 pub use agent::{Agent, Allowed, App, AppId, Event, KeptOfKey, LostKey, Me, Ready, Right, Serving};
 pub use feed::{Changes, FeedCore};
-pub use ndn_data_client::{Alert, LetGo, Lost, Members, Sharing, Split, What};
+pub use ndn_data_client::{Alert, KeepSyncing, LetGo, Lost, Members, Sharing, Split, What};
 pub use service::{Collection, Config, Ended, Service};

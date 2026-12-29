@@ -668,6 +668,19 @@ impl Items {
         }))
     }
 
+    /// Whether what was kept at the beginning was given, so that messages come too.
+    pub fn has_begun(&self) -> bool {
+        self.reader.has_begun()
+    }
+
+    /// The next message or notice alone, also before what was kept is given: for who has no room
+    /// for more of that, and must not hold up what else the connection carries. What is kept waits,
+    /// as the paths that changed. `None` once no message comes any more; what the stream says last
+    /// gives [`poll_next`](Stream::poll_next).
+    pub fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, Notice>>> {
+        self.poll_live(cx)
+    }
+
     /// Nothing more is taken for this stream.
     fn let_go(&self) {
         self.sink.cancel();

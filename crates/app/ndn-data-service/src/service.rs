@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::{Access, LocalOpener, PersonKeys, ValidatorPersonKeys};
-use ndn_app::{Node, ServeGuard};
+use ndn_app::{Connection, Node, ServeGuard};
 use ndn_channel::{Kept, LocalCore};
-use ndn_data_client::{Alert, LetGo, Lost, Members, Sharing, Split};
+use ndn_data_client::{
+    Alert, Connecting, LetGo, Lost, Members, Options, Session, Sharing, Socket, Split,
+};
 use ndn_join::{Code, CodeEntry, Joined, JoinedEntry, Joins, Offer};
 use ndn_notice::{Contexts, Notices, group_of};
 use ndn_object::{HeldAsk, LocalLedger, Net, Objects, Store, VersionName, held_ask};
@@ -21,10 +23,11 @@ use ndn_security::{
     CertCache, Certificate, FOLLOWED_GROUPS_MAX, FOLLOWED_OCTETS_MAX, Keyring, SuspectMarks,
     Validator,
 };
-use ndn_signer::PacketSigner;
+use ndn_signer::{BoxFuture, PacketSigner};
 use ndn_surface::Surfaced;
 use ndn_sync::{DataStore, SvsConfig};
 use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -32,17 +35,19 @@ use tokio_util::task::TaskTracker;
 use crate::agent::{Agent, Event, Me};
 use crate::alerts::Alerts;
 use crate::apps::{Apps, Caller};
+use crate::budget::Budgets;
 use crate::contexts::Persons;
 use crate::duties::Splits;
 use crate::feed::{Changes, Feed, FeedCore};
 use crate::host::{Hosted, Hosting};
 use crate::keys::AgentKeys;
-use crate::make::is_private;
+use crate::live::Lives;
 use crate::peer::Peer;
 use crate::places::Places;
 use crate::refusal;
 use crate::revoke::{self, Run};
-use crate::session::Budgets;
+use crate::run::KeepsSyncing;
+use crate::session::Comes;
 use crate::store::{self, record};
 use crate::suspects::Suspects;
 use crate::values::Disk;
@@ -54,6 +59,7 @@ pub(crate) const ASK_FOR: Duration = Duration::from_secs(4);
 const CHAIN_MAX: usize = 9;
 /// How long ending takes at most.
 const CLOSE_WITHIN: Duration = Duration::from_secs(20);
+
 /// Where the service keeps what it keeps.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -62,6 +68,23 @@ pub struct Config {
     /// How many octets of the disk stay free of what nobody asked for; `None`: the larger of
     /// 2 GiB and a twentieth of the disk. What is written or read here is not held to it.
     pub keep_free: Option<u64>,
+    /// This computer has a battery: [`Service::run`] then ends once no program uses it, unless
+    /// the person chose otherwise.
+    pub on_battery: bool,
+    /// How long after the last program left that is.
+    pub grace: Duration,
+}
+
+impl Config {
+    /// In the directory `dir`, on a computer without a battery.
+    pub fn new(dir: PathBuf) -> Config {
+        Config {
+            dir,
+            keep_free: None,
+            on_battery: false,
+            grace: Duration::from_secs(60),
+        }
+    }
 }
 
 /// Why a service no longer runs.
@@ -71,6 +94,8 @@ pub enum Ended {
     AgentGone,
     /// [`Service::close`].
     Closed,
+    /// No program used it, and it costs battery to stay ([`Service::run`]).
+    NoApps,
 }
 
 /// A collection kept here.
@@ -87,8 +112,11 @@ pub(crate) struct Surroundings {
     pub(crate) svs: SvsConfig,
     pub(crate) joins: ndn_join::Config,
     pub(crate) disk: Disk,
-    /// How many octets the values on their way to one program may have together.
+    /// How many octets the values on their way to and from one program may have together, and one
+    /// app in a sandbox.
     pub(crate) room: u64,
+    pub(crate) app_room: u64,
+    pub(crate) on_battery: bool,
     /// How many persons the agent carries at most.
     pub(crate) crowd: usize,
 }
@@ -98,6 +126,8 @@ pub(crate) const CROWD: usize = 16_384;
 
 /// What a program of the person's may have on the way: two of the longest values.
 pub(crate) const ROOM: u64 = 128 << 20;
+/// The same of an app in a sandbox.
+pub(crate) const APP_ROOM: u64 = 32 << 20;
 
 /// Keeps the collections of one person on this device.
 pub struct Service {
@@ -134,6 +164,8 @@ pub(crate) struct Parts {
     pub(crate) disk: Disk,
     pub(crate) budgets: Budgets,
     pub(crate) apps: Apps,
+    pub(crate) lives: Lives,
+    pub(crate) keeps_syncing: KeepsSyncing,
     /// How often this device got another certificate.
     pub(crate) renewals: AtomicU64,
     pub(crate) places: Places,
@@ -230,6 +262,8 @@ impl Service {
                 keep_free: cfg.keep_free,
             },
             room: ROOM,
+            app_room: APP_ROOM,
+            on_battery: cfg.on_battery,
             crowd: CROWD,
         };
         Self::over(ds, agent, of).await
@@ -367,7 +401,9 @@ impl Service {
             alerts: Alerts::new(me.clone()),
             disk: of.disk,
             crowd: of.crowd,
-            budgets: Budgets::new(of.room),
+            budgets: Budgets::new(of.room, of.app_room),
+            lives: Lives::default(),
+            keeps_syncing: KeepsSyncing::open(&ds, of.on_battery),
             apps: Apps::new(serving.allowed),
             renewals: AtomicU64::new(0),
             me,
@@ -490,10 +526,7 @@ impl Service {
     /// A code that lets one person into `p`, as [`Joins::invite`] makes it. `FixRequest` 193 for
     /// this person's private collection.
     pub async fn invite(&self, p: &PolicyId, offer: Offer) -> Result<Code, Refused> {
-        if is_private(p) {
-            return Err(refusal::private());
-        }
-        self.parts.joins()?.invite(p, offer).await
+        self.parts.invite(p, offer).await
     }
 
     /// Join by the code another person gave, as [`Joins::join`] does. `FixLocal` 193, before
@@ -571,7 +604,26 @@ impl Service {
         }
         let pid = theirs.pid().and_then(|pid| u32::try_from(pid).ok());
         let parts = Arc::clone(&self.parts);
-        self.parts.run(parts.attend_to(socket, Peer::new(pid)));
+        let comes = Comes::With(Peer::new(pid));
+        self.parts.run(parts.attend_to(socket, comes));
+    }
+
+    /// Speak over `socket` with the app `id` in a sandbox, which this program knows it to be, as
+    /// its agent's table names it (`android:<package>`). The pass it shows says nothing.
+    pub fn accept_app<S>(&self, socket: S, id: &str)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let who = Caller::App(id.into());
+        let comes = Comes::Known(std::process::id(), who);
+        let parts = Arc::clone(&self.parts);
+        self.parts.run(parts.attend_to(socket, comes));
+    }
+
+    /// The collections for this program itself, as every other program has them.
+    pub async fn data(&self, o: Options) -> Result<ndn_data_client::Data, Refused> {
+        let within = Within(Arc::downgrade(&self.parts), Arc::clone(&self.parts.agent));
+        ndn_data_client::Data::open(Arc::new(within), o).await
     }
 
     /// What a person should have heard of so far, and what comes.
@@ -591,7 +643,6 @@ impl Service {
         self.parts.end(Ended::Closed).await
     }
 
-    #[cfg(test)]
     pub(crate) fn parts(&self) -> &Arc<Parts> {
         &self.parts
     }
@@ -618,6 +669,39 @@ fn mark(
         }
     }
     Ok(())
+}
+
+/// How this program reaches the service in it: as the others do, but for the socket.
+struct Within(Weak<Parts>, Arc<dyn Agent>);
+
+/// The octets on the way within one process.
+const WITHIN: usize = 256 * 1024;
+
+impl Session for Within {
+    fn connect(&self) -> Connecting<'_> {
+        Box::pin(async {
+            let parts = self.0.upgrade().filter(|p| !p.stop.is_cancelled());
+            let parts = parts.ok_or_else(refusal::ended)?;
+            let (ours, theirs) = tokio::io::duplex(WITHIN);
+            let comes = Comes::Known(std::process::id(), Caller::Person);
+            parts.run(Arc::clone(&parts).attend_to(theirs, comes));
+            Ok((Box::new(ours) as Box<dyn Socket>, [0; 16]))
+        })
+    }
+
+    fn connection(&self) -> BoxFuture<'_, Result<Arc<dyn Connection>, Refused>> {
+        self.1.connection()
+    }
+
+    fn signer(&self) -> Arc<dyn PacketSigner> {
+        self.1.signer()
+    }
+
+    fn clock(&self) -> fn() -> u64 {
+        self.0
+            .upgrade()
+            .map_or(SuspectMarks::wall_clock_ms, |p| p.clock)
+    }
 }
 
 impl Parts {
@@ -1085,7 +1169,7 @@ impl Parts {
         self.notices.renewed().await
     }
 
-    async fn end(&self, why: Ended) -> Result<(), Refused> {
+    pub(crate) async fn end(&self, why: Ended) -> Result<(), Refused> {
         let _one = self.closing.lock().await;
         if self.ended.borrow().is_some() {
             return Ok(());
@@ -1098,6 +1182,7 @@ impl Parts {
                 Some(joins) => joins.close().await,
                 None => Ok(()),
             };
+            self.lives.close().await;
             self.tasks.wait().await;
             let notices = self.notices.close().await;
             let objects = self.objects.close().await;

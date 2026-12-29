@@ -6,9 +6,11 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use ndn_channel::{Found, Object, Parties, Standing};
+use ndn_channel::{Found, Mode, Object, Parties, Select, Standing};
+use ndn_join::Offer;
 use ndn_object::VersionName;
 use ndn_packet::Name;
 use ndn_packet::fields::{
@@ -19,41 +21,77 @@ use ndn_refusal::{Reason, Refused};
 use ndn_tlv::TlvWriter;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+mod apps;
+
+pub use apps::*;
+use apps::{role, sharing, syncing, write_role, write_sharing, write_small, write_syncing};
+
+use crate::types::{Alert, KeepSyncing, Lost, Sharing, What};
+
 /// Another one isn't spoken.
 pub const VERSION: u64 = 1;
 /// The most octets of a record behind its length.
 pub const RECORD_MAX: usize = 1024 * 1024;
 /// The same of a [`HELLO`], which anybody may send.
 pub const HELLO_MAX: usize = 4 * 1024;
-/// The most octets of an answer that go in one record; a longer one goes in parts of this size,
-/// so that nothing else waits for it.
+/// The most octets of an answer, a value or a message that go in one record; a longer one goes in
+/// parts of this size, so that nothing else waits for it.
 pub const PART_MAX: usize = 256 * 1024;
 /// The requests on the way in one session.
 pub const ASKS_MAX: usize = 32;
+/// The octets of a stream's items that may be on the way before the program takes some.
+pub const WINDOW: u64 = 256 * 1024;
+/// The most octets of a value that a stream gives by itself.
+pub const KEPT_MAX: u64 = 64 * 1024;
 
 /// The most octets of an answer: the longest value, and as much again for a long list.
 pub const ANSWER_MAX: u64 = 128 << 20;
 
 pub const HELLO: u8 = 1;
-/// The program is taken in. Its body is that of a [`Push::Mine`].
+/// The program is taken in: [`Welcome`].
 pub const WELCOME: u8 = 2;
 /// The answer to a request.
 pub const DONE: u8 = 3;
 pub const REFUSED: u8 = 4;
-/// Octets of an answer that is longer than [`PART_MAX`]; an empty one ends it.
+/// Octets of a request, an answer or an item that are more than [`PART_MAX`]; an empty one ends
+/// them.
 pub const PART: u8 = 5;
-/// The request of this number is given up.
+/// The request or stream of this number is given up.
 pub const STOP: u8 = 6;
+/// So many octets more may be sent: of a request in parts, when there is room for them; of a
+/// stream, when that many were taken.
+pub const MORE: u8 = 7;
+const CREATE: u8 = 16;
+const JOIN: u8 = 17;
+const COLLECTIONS: u8 = 18;
+const OPEN: u8 = 19;
+const PUT: u8 = 24;
+const READ: u8 = 25;
 const VALUE: u8 = 26;
+const MEMBERS: u8 = 27;
+const LET_GO: u8 = 28;
+const INVITE: u8 = 29;
+const CODES: u8 = 30;
+const CLOSE_CODE: u8 = 31;
+const SPLIT: u8 = 32;
+const SETTLE: u8 = 33;
+const KEEP_SYNCING: u8 = 34;
 const PARTIES: u8 = 40;
 const MAY_READ: u8 = 41;
 const AUTHENTICATE: u8 = 42;
 const OBJECTS: u8 = 43;
 const TOGETHER: u8 = 44;
+const EMIT: u8 = 48;
+const GET: u8 = 49;
 const EPOCH: u8 = 64;
 const CHANGED: u8 = 65;
 const STANDS: u8 = 66;
 const MINE: u8 = 67;
+/// What a stream gives, with the number of the request that began it: [`Item`].
+pub const ITEM: u8 = 68;
+const ENDED: u8 = 69;
+const NEEDS: u8 = 70;
+const ALERT: u8 = 72;
 
 /// A collection, by [`PolicyId::prefix`].
 const COLLECTION: u64 = 0x81;
@@ -82,7 +120,21 @@ const LABEL: u64 = 0xAB;
 const OCTETS: u64 = 0xAD;
 const SIZE: u64 = 0xAF;
 const AGAIN_BY: u64 = 0xB1;
-const EVERY: std::ops::RangeInclusive<u64> = COLLECTION..=AGAIN_BY;
+/// Of a write, a root or a code.
+const ID: u64 = 0xB3;
+const SHARING: u64 = 0xB5;
+const CODE: u64 = 0xB7;
+const ROLE: u64 = 0xB9;
+const STATE: u64 = 0xBB;
+/// Of an item, or of an alert.
+const KIND: u64 = 0xBD;
+const MODE: u64 = 0xBF;
+const ENTRY: u64 = 0xC1;
+const EVERYWHERE: u64 = 0xC3;
+const APART: u64 = 0xC5;
+const SYNCING: u64 = 0xC7;
+const CHANNEL: u64 = 0xC9;
+const EVERY: std::ops::RangeInclusive<u64> = COLLECTION..=CHANNEL;
 
 /// The octets before a body: length, type, request.
 const HEAD: usize = 9;
@@ -169,7 +221,11 @@ fn write_collection(w: &mut TlvWriter, p: &PolicyId) {
 }
 
 fn collection(f: &mut Fields) -> Result<PolicyId, FieldError> {
-    let name = f.name(COLLECTION)?;
+    collection_of(f.one(COLLECTION)?)
+}
+
+fn collection_of(value: Bytes) -> Result<PolicyId, FieldError> {
+    let name = read_name(COLLECTION, value)?;
     PolicyId::of_prefix(&name).ok_or_else(|| shape(format_args!("{name} is no collection's name")))
 }
 
@@ -222,10 +278,69 @@ fn text(typ: u64, v: &Bytes) -> Result<String, FieldError> {
     read.map_err(|_| shape(format_args!("field {typ:#04x} is no text")))
 }
 
-/// A call of the data core. From the first one that names a collection on, what changes in it is
-/// told.
+/// What a program asks. From the first one that names a collection on, what changes in it is told
+/// to one that isn't in a sandbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
+    /// Make a collection: 16 random octets, so that asking again gives the same one.
+    Create {
+        root: [u8; 16],
+        sharing: Sharing,
+    },
+    /// Join by this code.
+    Join(Secret),
+    Collections,
+    /// Who it is for, if it may be used.
+    Open(PolicyId),
+    /// Save a value; one of no octets removes what stands there.
+    Put {
+        of: PolicyId,
+        path: Name,
+        /// 16 random octets of this write's own.
+        id: [u8; 16],
+        /// It was asked for before, and nobody heard the answer.
+        again: bool,
+        value: Load,
+    },
+    Read {
+        of: PolicyId,
+        path: Name,
+    },
+    Members(PolicyId),
+    LetGo {
+        of: PolicyId,
+        person: Name,
+        /// The version of the rules that had them in, as it was shown.
+        seen: Option<Name>,
+        agreed: Option<Lost>,
+    },
+    Invite {
+        of: PolicyId,
+        offer: Offer,
+    },
+    Codes(PolicyId),
+    CloseCode {
+        of: PolicyId,
+        id: [u8; 16],
+    },
+    Split(PolicyId),
+    Settle {
+        of: PolicyId,
+        people: Vec<Name>,
+    },
+    KeepSyncing(Option<bool>),
+    /// Send a message; only of an app in a sandbox.
+    Emit {
+        of: PolicyId,
+        path: Name,
+        mode: Mode,
+        message: Load,
+    },
+    /// Begin a stream of [`Item`]s; only of an app in a sandbox.
+    Get {
+        of: PolicyId,
+        what: Select,
+    },
     Parties(PolicyId),
     MayRead(PolicyId),
     Authenticate {
@@ -251,7 +366,129 @@ pub enum Ask {
 impl Ask {
     /// The type and the body of its record.
     pub fn encode(&self) -> (u8, Bytes) {
+        let of_one = |typ, p| (typ, body(|w| write_collection(w, p)));
         match self {
+            Ask::Create { root, sharing } => {
+                let b = body(|w| {
+                    w.write_tlv(ID, root);
+                    write_sharing(w, *sharing);
+                });
+                (CREATE, b)
+            }
+            Ask::Join(code) => (JOIN, body(|w| w.write_tlv(CODE, code.0.as_bytes()))),
+            Ask::Collections => (COLLECTIONS, Bytes::new()),
+            Ask::Open(p) => of_one(OPEN, p),
+            Ask::Put {
+                of,
+                path,
+                id,
+                again,
+                value,
+            } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_name(w, PATH, path);
+                    w.write_tlv(ID, id);
+                    write_flag(w, FLAG, *again);
+                    value.write(w);
+                });
+                (PUT, b)
+            }
+            Ask::Read { of, path } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_name(w, PATH, path);
+                });
+                (READ, b)
+            }
+            Ask::Members(p) => of_one(MEMBERS, p),
+            Ask::LetGo {
+                of,
+                person,
+                seen,
+                agreed,
+            } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_name(w, PERSON, person);
+                    write_names(w, VERSION_NAME, seen);
+                    if let Some(lost) = agreed {
+                        w.write_tlv(DIGEST, &lost.0);
+                    }
+                });
+                (LET_GO, b)
+            }
+            Ask::Invite { of, offer } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_role(w, offer.role);
+                    let ms = u64::try_from(offer.valid_for.as_millis()).unwrap_or(u64::MAX);
+                    write_number(w, NUMBER, ms);
+                    write_names(w, PERSON, &offer.readmit);
+                });
+                (INVITE, b)
+            }
+            Ask::Codes(p) => of_one(CODES, p),
+            Ask::CloseCode { of, id } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    w.write_tlv(ID, id);
+                });
+                (CLOSE_CODE, b)
+            }
+            Ask::Split(p) => of_one(SPLIT, p),
+            Ask::Settle { of, people } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_names(w, PERSON, people);
+                });
+                (SETTLE, b)
+            }
+            Ask::KeepSyncing(set) => {
+                let on = |on| match on {
+                    true => KeepSyncing::On,
+                    false => KeepSyncing::Off,
+                };
+                let b = body(|w| {
+                    if let Some(set) = set {
+                        write_syncing(w, on(*set));
+                    }
+                });
+                (KEEP_SYNCING, b)
+            }
+            Ask::Emit {
+                of,
+                path,
+                mode,
+                message,
+            } => {
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_name(w, PATH, path);
+                    match mode {
+                        Mode::Latest => write_small(w, MODE, 0),
+                        Mode::Reliable => write_small(w, MODE, 1),
+                        Mode::Window(n) => {
+                            write_small(w, MODE, 2);
+                            write_number(w, NUMBER, u64::from(*n));
+                        }
+                    }
+                    message.write(w);
+                });
+                (EMIT, b)
+            }
+            Ask::Get { of, what } => {
+                let (path, below) = match what {
+                    Select::Path(path) => (path, false),
+                    Select::Prefix(path) => (path, true),
+                };
+                let b = body(|w| {
+                    write_collection(w, of);
+                    write_name(w, PATH, path);
+                    write_flag(w, FLAG, below);
+                });
+                (GET, b)
+            }
             Ask::Parties(p) => (PARTIES, body(|w| write_collection(w, p))),
             Ask::MayRead(p) => (MAY_READ, body(|w| write_collection(w, p))),
             Ask::Authenticate { packet, carried } => {
@@ -290,15 +527,101 @@ impl Ask {
     /// The collection it is about.
     pub fn of(&self) -> Option<&PolicyId> {
         match self {
+            Ask::Open(p) | Ask::Members(p) | Ask::Codes(p) | Ask::Split(p) => Some(p),
             Ask::Parties(p) | Ask::MayRead(p) => Some(p),
+            Ask::Put { of, .. } | Ask::Read { of, .. } | Ask::LetGo { of, .. } => Some(of),
+            Ask::Invite { of, .. } | Ask::CloseCode { of, .. } => Some(of),
+            Ask::Settle { of, .. } | Ask::Emit { of, .. } | Ask::Get { of, .. } => Some(of),
             Ask::Objects { of, .. } | Ask::Together { of, .. } | Ask::Value { of, .. } => Some(of),
-            Ask::Authenticate { .. } => None,
+            Ask::Create { .. } | Ask::Join(_) | Ask::Collections => None,
+            Ask::KeepSyncing(_) | Ask::Authenticate { .. } => None,
+        }
+    }
+
+    /// The octets that go with it.
+    pub fn load(&self) -> Option<&Load> {
+        match self {
+            Ask::Put { value: load, .. } | Ask::Emit { message: load, .. } => Some(load),
+            _ => None,
         }
     }
 
     pub fn decode(typ: u8, b: &Bytes) -> Result<Ask, FieldError> {
         read(b, |f| {
             Ok(match typ {
+                CREATE => Ask::Create {
+                    root: f.array(ID)?,
+                    sharing: sharing(f)?,
+                },
+                JOIN => Ask::Join(Secret(text(CODE, &f.one(CODE)?)?)),
+                COLLECTIONS => Ask::Collections,
+                OPEN => Ask::Open(collection(f)?),
+                PUT => Ask::Put {
+                    of: collection(f)?,
+                    path: f.name(PATH)?,
+                    id: f.array(ID)?,
+                    again: f.flag(FLAG)?,
+                    value: Load::read(f)?,
+                },
+                READ => Ask::Read {
+                    of: collection(f)?,
+                    path: f.name(PATH)?,
+                },
+                MEMBERS => Ask::Members(collection(f)?),
+                LET_GO => Ask::LetGo {
+                    of: collection(f)?,
+                    person: f.name(PERSON)?,
+                    seen: maybe_name(f, VERSION_NAME)?,
+                    agreed: (f.maybe(DIGEST).map(|d| array(DIGEST, &d)))
+                        .transpose()?
+                        .map(Lost),
+                },
+                INVITE => Ask::Invite {
+                    of: collection(f)?,
+                    offer: Offer {
+                        role: role(f)?,
+                        valid_for: Duration::from_millis(f.number(NUMBER)?),
+                        readmit: maybe_name(f, PERSON)?,
+                    },
+                },
+                CODES => Ask::Codes(collection(f)?),
+                CLOSE_CODE => Ask::CloseCode {
+                    of: collection(f)?,
+                    id: f.array(ID)?,
+                },
+                SPLIT => Ask::Split(collection(f)?),
+                SETTLE => Ask::Settle {
+                    of: collection(f)?,
+                    people: f.names(PERSON)?,
+                },
+                KEEP_SYNCING if f.is_over() => Ask::KeepSyncing(None),
+                KEEP_SYNCING => match syncing(f)? {
+                    KeepSyncing::On => Ask::KeepSyncing(Some(true)),
+                    KeepSyncing::Off => Ask::KeepSyncing(Some(false)),
+                    KeepSyncing::Ask => return Err(shape("nobody chooses to be asked")),
+                },
+                EMIT => Ask::Emit {
+                    of: collection(f)?,
+                    path: f.name(PATH)?,
+                    mode: match f.array(MODE)? {
+                        [0] => Mode::Latest,
+                        [1] => Mode::Reliable,
+                        [2] => {
+                            let n = u32::try_from(f.number(NUMBER)?);
+                            Mode::Window(n.map_err(|_| shape("a window of too many messages"))?)
+                        }
+                        [n] => return Err(shape(format_args!("a mode numbered {n}"))),
+                    },
+                    message: Load::read(f)?,
+                },
+                GET => {
+                    let (of, path) = (collection(f)?, f.name(PATH)?);
+                    let what = match f.flag(FLAG)? {
+                        true => Select::Prefix(path),
+                        false => Select::Path(path),
+                    };
+                    Ask::Get { of, what }
+                }
                 PARTIES => Ask::Parties(collection(f)?),
                 MAY_READ => Ask::MayRead(collection(f)?),
                 AUTHENTICATE => Ask::Authenticate {
@@ -326,6 +649,10 @@ impl Ask {
     }
 }
 
+fn maybe_name(f: &mut Fields, typ: u64) -> Result<Option<Name>, FieldError> {
+    f.maybe(typ).map(|v| read_name(typ, v)).transpose()
+}
+
 /// What the service tells without being asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Push {
@@ -338,6 +665,40 @@ pub enum Push {
         until: Option<Result<u64, Refused>>,
     },
     Mine(Mine),
+    /// This app may use the collection no longer.
+    Ended(PolicyId, Refused),
+    /// A person has to settle who is in it.
+    Needs(PolicyId),
+    Alert(Alert),
+}
+
+/// What a program that is taken in is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Welcome {
+    pub mine: Mine,
+    /// It is an app in a sandbox.
+    pub sandboxed: bool,
+    pub syncing: KeepSyncing,
+}
+
+impl Welcome {
+    pub fn encode(&self) -> Bytes {
+        body(|w| {
+            self.mine.write(w);
+            write_flag(w, FLAG, self.sandboxed);
+            write_syncing(w, self.syncing);
+        })
+    }
+
+    pub fn decode(b: &Bytes) -> Result<Welcome, FieldError> {
+        read(b, |f| {
+            Ok(Welcome {
+                mine: Mine::read(f)?,
+                sandboxed: f.flag(FLAG)?,
+                syncing: syncing(f)?,
+            })
+        })
+    }
 }
 
 /// This device's own key as the others know it.
@@ -351,21 +712,17 @@ pub struct Mine {
 }
 
 impl Mine {
-    pub fn encode(&self) -> Bytes {
-        body(|w| {
-            write_signer(w, &self.signer);
-            write_until(w, &self.until);
-            self.chain.iter().for_each(|c| w.write_tlv(CERT, c));
-        })
+    fn write(&self, w: &mut TlvWriter) {
+        write_signer(w, &self.signer);
+        write_until(w, &self.until);
+        self.chain.iter().for_each(|c| w.write_tlv(CERT, c));
     }
 
-    pub fn decode(b: &Bytes) -> Result<Mine, FieldError> {
-        read(b, |f| {
-            Ok(Mine {
-                signer: signer(f)?,
-                until: until(f)?.ok_or_else(|| shape("whether the own key stands isn't said"))?,
-                chain: each(f, CERT, Ok)?,
-            })
+    fn read(f: &mut Fields) -> Result<Mine, FieldError> {
+        Ok(Mine {
+            signer: signer(f)?,
+            until: until(f)?.ok_or_else(|| shape("whether the own key stands isn't said"))?,
+            chain: each(f, CERT, Ok)?,
         })
     }
 }
@@ -400,26 +757,67 @@ impl Push {
                 });
                 (STANDS, b)
             }
-            Push::Mine(mine) => (MINE, mine.encode()),
+            Push::Mine(mine) => (MINE, body(|w| mine.write(w))),
+            Push::Ended(p, why) => {
+                let b = body(|w| {
+                    write_collection(w, p);
+                    write_refused(w, why);
+                });
+                (ENDED, b)
+            }
+            Push::Needs(p) => (NEEDS, body(|w| write_collection(w, p))),
+            Push::Alert(alert) => {
+                let (kind, name) = match &alert.what {
+                    What::Restored => (0, None),
+                    What::Copied { device } => (1, Some(device)),
+                    What::Odd => (2, None),
+                    What::Lost { key } => (3, Some(key)),
+                    What::DiskLow => (4, None),
+                };
+                let b = body(|w| {
+                    write_small(w, KIND, kind);
+                    write_names(w, DEVICE, name);
+                    w.write_tlv(WHY, alert.why.as_bytes());
+                });
+                (ALERT, b)
+            }
         };
         record(typ, 0, &b)
     }
 
     pub fn decode(typ: u8, b: &Bytes) -> Result<Push, FieldError> {
-        if typ == MINE {
-            return Mine::decode(b).map(Push::Mine);
-        }
         read(b, |f| {
             Ok(match typ {
+                MINE => Push::Mine(Mine::read(f)?),
+                ENDED => {
+                    let p = collection(f)?;
+                    let why = maybe_refused(f)?;
+                    let why = why.ok_or_else(|| shape("a right ended and it isn't said why"))?;
+                    Push::Ended(p, why)
+                }
+                NEEDS => Push::Needs(collection(f)?),
+                ALERT => {
+                    let what = match f.array(KIND)? {
+                        [0] => What::Restored,
+                        [1] => What::Copied {
+                            device: f.name(DEVICE)?,
+                        },
+                        [2] => What::Odd,
+                        [3] => What::Lost {
+                            key: f.name(DEVICE)?,
+                        },
+                        [4] => What::DiskLow,
+                        [n] => return Err(shape(format_args!("an alert of the kind {n}"))),
+                    };
+                    let why = text(WHY, &f.one(WHY)?)?;
+                    Push::Alert(Alert { what, why })
+                }
                 EPOCH => Push::Epoch(collection(f)?, f.number(NUMBER)?),
                 CHANGED if b.is_empty() => Push::Changed(Changed::All),
                 CHANGED => {
                     let mut these = Vec::new();
                     while let Some(name) = f.maybe(COLLECTION) {
-                        let name = read_name(COLLECTION, name)?;
-                        let p = PolicyId::of_prefix(&name)
-                            .ok_or_else(|| shape(format_args!("{name} is no collection's name")))?;
-                        these.push((p, f.name(OID)?));
+                        these.push((collection_of(name)?, f.name(OID)?));
                     }
                     Push::Changed(Changed::These(these))
                 }
@@ -475,29 +873,6 @@ pub fn decode_refused(b: &Bytes) -> Result<Refused, FieldError> {
     read(b, |f| {
         maybe_refused(f)?.ok_or_else(|| shape("a refusal without a reason"))
     })
-}
-
-/// The body of a [`DONE`]: all of the answer, or how long the parts behind it are.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Done {
-    Whole(Bytes),
-    InParts(u64),
-}
-
-impl Done {
-    pub fn encode(&self) -> Bytes {
-        body(|w| match self {
-            Done::Whole(octets) => w.write_tlv(OCTETS, octets),
-            Done::InParts(size) => write_number(w, SIZE, *size),
-        })
-    }
-
-    pub fn decode(b: &Bytes) -> Result<Done, FieldError> {
-        read(b, |f| match f.maybe(OCTETS) {
-            Some(octets) => Ok(Done::Whole(octets)),
-            None => Ok(Done::InParts(f.number(SIZE)?)),
-        })
-    }
 }
 
 fn write_signer(w: &mut TlvWriter, s: &Signer) {

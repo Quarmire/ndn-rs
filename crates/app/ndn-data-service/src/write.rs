@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_access::Sealed;
-use ndn_channel::{Core as _, Kept, Object};
+use ndn_channel::{Core as _, Kept, Object, Standing};
 use ndn_object::{Draft, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope};
 use ndn_packet::fields::{FieldError, Fields, write_name, write_names, write_number};
 use ndn_packet::{Name, NameComponent};
@@ -554,20 +554,10 @@ impl Parts {
     /// What stands at `path` of `p`, with its value, fetched if it isn't here; `None` for
     /// nothing.
     pub(crate) async fn read(&self, p: &PolicyId, path: &Name) -> Result<Option<Kept>, Refused> {
-        let core = self.feed.local();
-        core.may_read(p).await?;
-        let there = self.places.at(p, path).await?;
-        let live: Vec<Name> = (there.iter())
-            .filter(|o| !o.removed)
-            .map(|o| o.oid.clone())
-            .collect();
-        if live.is_empty() {
-            return Ok(None);
-        }
-        let Some(stands) = core.together(p, &live).await? else {
+        let Some(stands) = self.stands_at(p, path).await? else {
             return Ok(None);
         };
-        let value = core.value(p, &stands.version, true).await?;
+        let value = self.feed.local().value(p, &stands.version, true).await?;
         Ok(Some(Kept {
             path: path.clone(),
             value: Some(value),
@@ -578,6 +568,27 @@ impl Parts {
             heads: stands.heads,
             omitted: stands.omitted,
         }))
+    }
+}
+
+impl Parts {
+    /// What stands of all objects at `path` of `p` together; `None` for nothing.
+    pub(crate) async fn stands_at(
+        &self,
+        p: &PolicyId,
+        path: &Name,
+    ) -> Result<Option<Standing>, Refused> {
+        let core = self.feed.local();
+        core.may_read(p).await?;
+        let there = self.places.at(p, path).await?;
+        let live: Vec<Name> = (there.iter())
+            .filter(|o| !o.removed)
+            .map(|o| o.oid.clone())
+            .collect();
+        match live.is_empty() {
+            true => Ok(None),
+            false => core.together(p, &live).await,
+        }
     }
 }
 

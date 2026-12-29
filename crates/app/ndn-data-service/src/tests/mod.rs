@@ -1,6 +1,7 @@
 //! The cases of `docs/specs/data-service.md`.
 
 mod apps;
+mod data;
 mod duties;
 mod remote;
 mod revoke;
@@ -54,10 +55,7 @@ async fn so1_one_service_for_one_store_and_one_device() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let open = |at: &tempfile::TempDir| {
-        let cfg = Config {
-            dir: at.path().join("data"),
-            keep_free: None,
-        };
+        let cfg = Config::new(at.path().join("data"));
         Service::open(cfg, Arc::clone(kept.agent()) as Arc<dyn Agent>)
     };
     let first = open(&dir).await.unwrap();

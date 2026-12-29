@@ -44,7 +44,7 @@ impl Alerts {
         (st.told.clone(), self.tell.subscribe())
     }
 
-    fn told(&self, alert: Alert) {
+    pub(crate) fn told(&self, alert: Alert) {
         let mut st = self.st.lock();
         let news = match &alert.what {
             What::Odd => st.odd.len() < KEPT && st.odd.insert(alert.why.clone()),

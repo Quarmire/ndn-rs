@@ -1,0 +1,270 @@
+//! How much the programs that are connected take up: connections, memory, and what waits for it.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+
+use ndn_refusal::Refused;
+use parking_lot::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+
+use crate::apps::Caller;
+use crate::peer::Whose;
+use crate::refusal;
+
+/// The sessions at once, and those of one app in a sandbox.
+const SESSIONS_MAX: usize = 64;
+const SESSIONS_OF_ONE: usize = 8;
+/// The connections at once that have not said who they are, in all and of one program.
+const GREETING_MAX: usize = 16;
+const GREETING_OF_ONE: usize = 2;
+/// The requests of one program that wait for room.
+const WAITING_MAX: usize = 32;
+/// The octets a permit stands for.
+const UNIT: u64 = 1024;
+/// The octets of messages of one app that wait to be sent.
+const EMITS_MAX: u64 = 1 << 20;
+
+fn units(octets: u64) -> u32 {
+    u32::try_from(octets.div_ceil(UNIT)).unwrap_or(u32::MAX)
+}
+
+/// Whose memory it is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Of {
+    Process(u32),
+    App(Arc<str>),
+}
+
+impl Of {
+    pub(crate) fn new(who: &Caller, pid: u32) -> Of {
+        match who {
+            Caller::Person => Of::Process(pid),
+            Caller::App(id) => Of::App(Arc::clone(id)),
+        }
+    }
+}
+
+/// What the programs take up.
+pub(crate) struct Budgets {
+    sessions: Arc<Semaphore>,
+    /// How many sessions there are.
+    open: watch::Sender<usize>,
+    /// How many of whose haven't said who they are.
+    greeting: Mutex<HashMap<Whose, usize>>,
+    programs: Mutex<HashMap<Of, Weak<Program>>>,
+    /// The one value at a time that is larger than a program's room.
+    large: Arc<Semaphore>,
+    of_program: u32,
+    of_app: u32,
+}
+
+/// The room of one program, over all its sessions.
+pub(crate) struct Program {
+    room: Arc<Semaphore>,
+    units: u32,
+    waiting: AtomicUsize,
+    sessions: Arc<Semaphore>,
+    emits: Semaphore,
+}
+
+/// Room taken, until this is dropped.
+pub(crate) struct Room {
+    units: OwnedSemaphorePermit,
+    large: Option<OwnedSemaphorePermit>,
+}
+
+/// A session's place, until this is dropped.
+pub(crate) struct Place<'a> {
+    of: &'a Budgets,
+    _all: OwnedSemaphorePermit,
+    _own: OwnedSemaphorePermit,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.of.open.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Budgets {
+    /// How many octets the values on their way to and from one program may have together, and one
+    /// app in a sandbox.
+    pub(crate) fn new(of_program: u64, of_app: u64) -> Budgets {
+        Budgets {
+            sessions: Arc::new(Semaphore::new(SESSIONS_MAX)),
+            open: watch::Sender::new(0),
+            greeting: Mutex::default(),
+            programs: Mutex::default(),
+            large: Arc::new(Semaphore::new(1)),
+            of_program: units(of_program),
+            of_app: units(of_app),
+        }
+    }
+
+    /// How many sessions there are, now and at each change.
+    pub(crate) fn open(&self) -> watch::Receiver<usize> {
+        self.open.subscribe()
+    }
+
+    /// A place for one more that hasn't said who it is, if there is one.
+    pub(crate) fn greets(&self, whose: Whose) -> Option<Greets<'_>> {
+        let mut all = self.greeting.lock();
+        let of_one = all.get(&whose).copied().unwrap_or(0);
+        if of_one >= GREETING_OF_ONE || all.values().sum::<usize>() >= GREETING_MAX {
+            return None;
+        }
+        all.insert(whose.clone(), of_one + 1);
+        Some(Greets(self, whose))
+    }
+
+    /// A place for a session of `of`.
+    pub(crate) fn enters(&self, of: &Program) -> Result<Place<'_>, Refused> {
+        let place = |of: &Arc<Semaphore>| {
+            let one = Arc::clone(of).try_acquire_owned();
+            one.map_err(|_| refusal::too_many_sessions())
+        };
+        let place = Place {
+            _own: place(&of.sessions)?,
+            _all: place(&self.sessions)?,
+            of: self,
+        };
+        self.open.send_modify(|n| *n += 1);
+        Ok(place)
+    }
+
+    pub(crate) fn program(&self, of: Of) -> Arc<Program> {
+        let mut all = self.programs.lock();
+        all.retain(|_, p| p.strong_count() > 0);
+        if let Some(known) = all.get(&of).and_then(Weak::upgrade) {
+            return known;
+        }
+        let (units, sessions) = match of {
+            Of::Process(_) => (self.of_program, SESSIONS_MAX),
+            Of::App(_) => (self.of_app, SESSIONS_OF_ONE),
+        };
+        let new = Arc::new(Program {
+            room: Arc::new(Semaphore::new(units as usize)),
+            units,
+            waiting: AtomicUsize::new(0),
+            sessions: Arc::new(Semaphore::new(sessions)),
+            emits: Semaphore::new((EMITS_MAX / UNIT) as usize),
+        });
+        all.insert(of, Arc::downgrade(&new));
+        new
+    }
+
+    /// How many octets of room `of` takes up.
+    #[cfg(test)]
+    pub(crate) fn taken(&self, of: &Of) -> u64 {
+        let of = self.programs.lock().get(of).and_then(Weak::upgrade);
+        of.map_or(0, |p| {
+            (p.units as usize - p.room.available_permits()) as u64 * UNIT
+        })
+    }
+
+    /// Room for `octets` of `of`, once there is some. What is larger than all of its room gets
+    /// in when nothing else of it is on the way, and nobody's else that is so large.
+    pub(crate) async fn take(&self, of: &Program, octets: u64) -> Result<Room, Refused> {
+        let units = units(octets);
+        let waits = Waits::new(&of.waiting)?;
+        let ended = |_| refusal::ended();
+        let large = match units > of.units {
+            true => {
+                let one = Arc::clone(&self.large).acquire_owned().await;
+                Some(one.map_err(ended)?)
+            }
+            false => None,
+        };
+        let units = Arc::clone(&of.room).acquire_many_owned(units.min(of.units));
+        let units = units.await.map_err(ended)?;
+        drop(waits);
+        Ok(Room { units, large })
+    }
+}
+
+impl Program {
+    /// Room for `octets` now, if there is, and half of all stays for what is asked for: so
+    /// streams nobody reads keep no answer from coming.
+    pub(crate) fn spare(&self, octets: u64) -> Option<Room> {
+        let units = units(octets);
+        let left = self.room.available_permits();
+        if left < units as usize + self.units as usize / 2 {
+            return None;
+        }
+        let units = Arc::clone(&self.room).try_acquire_many_owned(units).ok()?;
+        Some(Room { units, large: None })
+    }
+
+    /// Return once messages of `octets` more may wait to be sent, until this is dropped.
+    pub(crate) async fn may_queue(&self, octets: usize) -> Result<SemaphorePermit<'_>, Refused> {
+        let units = units(octets as u64).clamp(1, units(EMITS_MAX));
+        self.emits
+            .acquire_many(units)
+            .await
+            .map_err(|_| refusal::ended())
+    }
+}
+
+impl Room {
+    /// It is `octets` after all.
+    pub(crate) fn shrink(&mut self, octets: u64) {
+        drop(self.split(octets));
+    }
+
+    /// Keep room for `octets`, and give the rest, if it is a whole unit.
+    pub(crate) fn split(&mut self, octets: u64) -> Option<Room> {
+        let more = self
+            .units
+            .num_permits()
+            .checked_sub(units(octets) as usize)?;
+        if self.large.is_some() || more == 0 {
+            return None;
+        }
+        let units = self.units.split(more)?;
+        Some(Room { units, large: None })
+    }
+
+    /// Both together.
+    pub(crate) fn join(&mut self, more: Room) {
+        self.units.merge(more.units);
+    }
+
+    pub(crate) fn octets(&self) -> u64 {
+        self.units.num_permits() as u64 * UNIT
+    }
+}
+
+/// A connection that hasn't said who it is, until this is dropped.
+pub(crate) struct Greets<'a>(&'a Budgets, Whose);
+
+impl Drop for Greets<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.greeting.lock();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// One of the requests that wait.
+struct Waits<'a>(&'a AtomicUsize);
+
+impl<'a> Waits<'a> {
+    fn new(of: &'a AtomicUsize) -> Result<Waits<'a>, Refused> {
+        let me = Waits(of);
+        match of.fetch_add(1, Ordering::SeqCst) < WAITING_MAX {
+            true => Ok(me),
+            false => Err(refusal::no_room()),
+        }
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}

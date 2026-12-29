@@ -250,8 +250,10 @@ pub(crate) struct Kept {
     disk: Arc<Disk>,
     /// How many octets go on its disk.
     space: Arc<AtomicU64>,
-    /// How many octets may be on their way to one program.
+    /// How many octets may be on their way to one program, and to one app in a sandbox.
     pub(crate) room: u64,
+    pub(crate) app_room: u64,
+    pub(crate) on_battery: bool,
     /// How many persons its agent carries.
     pub(crate) crowd: usize,
     /// Its disk takes a while to sync.
@@ -749,6 +751,8 @@ impl World {
             disk: Arc::default(),
             space: Arc::new(AtomicU64::new(100 << 30)),
             room: crate::service::ROOM,
+            app_room: crate::service::APP_ROOM,
+            on_battery: false,
             crowd: crate::service::CROWD,
             slow: false,
             after_kill: false,
@@ -816,6 +820,8 @@ impl Kept {
                 keep_free: None,
             },
             room: self.room,
+            app_room: self.app_room,
+            on_battery: self.on_battery,
             crowd: self.crowd,
         };
         Ok(Dev {

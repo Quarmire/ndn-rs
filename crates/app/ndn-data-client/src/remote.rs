@@ -1,13 +1,11 @@
 //! The data core of another program, over its socket (`docs/specs/data-service.md`, Another
 //! program's data core).
 
-use std::collections::{HashMap, HashSet};
-use std::io;
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use ndn_app::Connection;
 use ndn_channel::{Channels, Core, CoreFuture, Epoch, Found, Parties, Standing};
 use ndn_object::VersionName;
@@ -16,18 +14,14 @@ use ndn_packet::fields::FieldError;
 use ndn_policy::{Changed, PolicyId, Signer};
 use ndn_refusal::Refused;
 use ndn_signer::PacketSigner;
-use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
-use crate::queue::Queue;
+use crate::link::{Board, Link};
 use crate::refusal;
 use crate::tied::Tied;
-use crate::wire::{self, Ask, Done, Hello, Mine, Push, Record, broken};
+use crate::wire::{self, Ask};
 
-/// How long the service may take to take this program in.
-const WELCOME_WITHIN: Duration = Duration::from_secs(10);
 /// The most octets of names in one request for objects; more are asked in several.
 const NAMES_MAX: usize = wire::RECORD_MAX / 2;
 
@@ -38,9 +32,7 @@ const NAMES_MAX: usize = wire::RECORD_MAX / 2;
 /// is asked later is refused `RetryLater` 134, every collection's epoch moves, so that nothing
 /// more is sealed or believed by what was true before, and [`moved`](Core::moved) ends.
 pub struct RemoteCore {
-    link: Arc<Link>,
-    /// The last epoch of each collection in the core before this one.
-    before: HashMap<PolicyId, u64>,
+    pub(crate) link: Arc<Link>,
 }
 
 impl std::fmt::Debug for RemoteCore {
@@ -49,40 +41,6 @@ impl std::fmt::Debug for RemoteCore {
             .field("ended", &self.link.end.is_cancelled())
             .finish_non_exhaustive()
     }
-}
-
-/// A collection's epoch: what the service told, on top of where an earlier core ended.
-#[derive(Default)]
-struct Row {
-    base: u64,
-    now: AtomicU64,
-}
-
-struct Waiting {
-    tell: oneshot::Sender<Result<Bytes, Refused>>,
-    /// The answer names a signer, to be known before anything later is told of it.
-    names: bool,
-    /// Of an answer in parts: how long it is, and what came.
-    parts: Option<(usize, BytesMut)>,
-}
-
-struct State {
-    /// `None` once it ended.
-    waiting: Option<HashMap<u32, Waiting>>,
-    last: u32,
-    mine: Mine,
-    /// By the digest of the key.
-    signers: HashMap<[u8; 32], (Signer, Result<u64, Refused>)>,
-    changed: Queue,
-    moved: Option<watch::Sender<u64>>,
-}
-
-struct Link {
-    st: Mutex<State>,
-    epochs: Mutex<HashMap<PolicyId, Arc<Row>>>,
-    out: mpsc::UnboundedSender<Bytes>,
-    asks: Semaphore,
-    end: CancellationToken,
 }
 
 impl RemoteCore {
@@ -103,64 +61,23 @@ impl RemoteCore {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (mut from, mut to) = tokio::io::split(socket);
-        let hello = Hello {
-            version: wire::VERSION,
-            pass,
-            label: label.into(),
-        };
-        let greeted = async {
-            let hello = wire::record(wire::HELLO, 0, &hello.encode());
-            to.write_all(&hello).await?;
-            wire::read_record(&mut from, wire::RECORD_MAX).await
-        };
-        let greeted = tokio::time::timeout(WELCOME_WITHIN, greeted).await;
-        let answer = greeted
-            .unwrap_or_else(|late| Err(late.into()))
-            .map_err(refusal::no_service)?
-            .ok_or_else(|| refusal::no_service("it closed the connection"))?;
-        let mine = match answer.typ {
-            wire::WELCOME => Mine::decode(&answer.body).map_err(refusal::upgrade)?,
-            wire::REFUSED => {
-                return Err(wire::decode_refused(&answer.body).unwrap_or_else(refusal::upgrade));
-            }
-            typ => return Err(refusal::upgrade(format_args!("it answers with a {typ}"))),
-        };
+        Self::with_news(socket, pass, label, before, Board::new()).await
+    }
 
-        let (out, mut next) = mpsc::unbounded_channel::<Bytes>();
-        let end = CancellationToken::new();
-        let link = Arc::new(Link {
-            st: Mutex::new(State {
-                waiting: Some(HashMap::new()),
-                last: 0,
-                mine,
-                signers: HashMap::new(),
-                changed: Queue::default(),
-                moved: Some(watch::Sender::new(0)),
-            }),
-            epochs: Mutex::default(),
-            out,
-            asks: Semaphore::new(wire::ASKS_MAX),
-            end: end.clone(),
-        });
-        let (reads, stop) = (Arc::clone(&link), end.clone());
-        tokio::spawn(async move {
-            let done = stop.run_until_cancelled(reads.read(&mut from)).await;
-            if let Some(Err(e)) = done {
-                tracing::warn!(%e, "the program that keeps the collections isn't understood");
-            }
-            reads.ended();
-        });
-        tokio::spawn(end.run_until_cancelled_owned(async move {
-            while let Some(record) = next.recv().await {
-                // The reader sees the end too.
-                if to.write_all(&record).await.is_err() {
-                    return;
-                }
-            }
-        }));
-        let before = before.map(RemoteCore::epochs).unwrap_or_default();
-        Ok(Arc::new(RemoteCore { link, before }))
+    /// [`connect`](Self::connect), where what isn't the core's goes to `news`.
+    pub(crate) async fn with_news<S>(
+        socket: S,
+        pass: [u8; 16],
+        label: &str,
+        before: Option<&RemoteCore>,
+        news: Arc<Board>,
+    ) -> Result<Arc<RemoteCore>, Refused>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let before = before.map(|b| b.link.epochs()).unwrap_or_default();
+        let link = Link::connect(socket, pass, label, before, news).await?;
+        Ok(Arc::new(RemoteCore { link }))
     }
 
     /// Channels over `conn`, a connection of their own to this device's forwarder, that sign with
@@ -185,43 +102,13 @@ impl RemoteCore {
         self.link.end.cancelled().await;
     }
 
-    /// Where each collection's epoch is, also those only an earlier core knew.
-    fn epochs(&self) -> HashMap<PolicyId, u64> {
-        let mut all = self.before.clone();
-        let rows = self.link.epochs.lock();
-        all.extend((rows.iter()).map(|(p, row)| (p.clone(), row.now.load(Ordering::SeqCst))));
-        all
-    }
-
-    fn row(&self, p: &PolicyId) -> Arc<Row> {
-        let mut rows = self.link.epochs.lock();
-        if let Some(row) = rows.get(p) {
-            return Arc::clone(row);
-        }
-        let base = self.before.get(p).map_or(0, |last| last + 1);
-        let row = Arc::new(Row {
-            base,
-            now: AtomicU64::new(base),
-        });
-        rows.insert(p.clone(), Arc::clone(&row));
-        row
-    }
-
     /// Ask, and read the answer with `decode`.
     async fn ask<T>(
         &self,
         ask: Ask,
         decode: impl FnOnce(&Bytes) -> Result<T, FieldError>,
     ) -> Result<T, Refused> {
-        // What the service tells of its epoch from now on has a place.
-        if let Some(p) = ask.of() {
-            self.row(p);
-        }
-        let answer = self.link.ask(&ask).await?;
-        decode(&answer).map_err(|e| {
-            self.link.end.cancel();
-            refusal::upgrade(e)
-        })
+        Ok(self.link.ask(&ask, None, decode).await?)
     }
 }
 
@@ -231,163 +118,9 @@ impl Drop for RemoteCore {
     }
 }
 
-/// Takes back a request nobody waits for any more.
-struct Given<'a> {
-    link: &'a Link,
-    request: u32,
-}
-
-impl Drop for Given<'_> {
-    fn drop(&mut self) {
-        let mut st = self.link.st.lock();
-        let waiting = st.waiting.as_mut();
-        if waiting.is_some_and(|w| w.remove(&self.request).is_some()) {
-            let _ = self
-                .link
-                .out
-                .send(wire::record(wire::STOP, self.request, &[]));
-        }
-    }
-}
-
-impl Link {
-    async fn ask(&self, ask: &Ask) -> Result<Bytes, Refused> {
-        let (typ, body) = ask.encode();
-        if body.len() > wire::RECORD_MAX - 5 {
-            return Err(refusal::too_long());
-        }
-        let _place = self.asks.acquire().await.map_err(|_| refusal::ended())?;
-        let (tell, answer) = oneshot::channel();
-        let request = {
-            let mut st = self.st.lock();
-            // Not 0, which stands for none; one that runs is 32 behind at most.
-            st.last = st.last.checked_add(1).unwrap_or(1);
-            let request = st.last;
-            let waiting = Waiting {
-                tell,
-                names: matches!(ask, Ask::Authenticate { .. }),
-                parts: None,
-            };
-            let all = st.waiting.as_mut().ok_or_else(refusal::ended)?;
-            all.insert(request, waiting);
-            let _ = self.out.send(wire::record(typ, request, &body));
-            request
-        };
-        let _given = Given {
-            link: self,
-            request,
-        };
-        answer.await.unwrap_or_else(|_| Err(refusal::ended()))
-    }
-
-    /// Take in what the service tells, until it ends.
-    async fn read(&self, from: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-        while let Some(record) = wire::read_record(from, wire::RECORD_MAX).await? {
-            self.take(record).map_err(broken)?;
-        }
-        Ok(())
-    }
-
-    fn take(&self, record: Record) -> Result<(), FieldError> {
-        let of = match record.typ {
-            wire::DONE | wire::PART | wire::REFUSED => record.request,
-            typ => return self.told(Push::decode(typ, &record.body)?),
-        };
-        let mut st = self.st.lock();
-        let State {
-            waiting, signers, ..
-        } = &mut *st;
-        // Given up meanwhile, or ended.
-        let Some(waiting) = waiting.as_mut() else {
-            return Ok(());
-        };
-        let Some(mut one) = waiting.remove(&of) else {
-            return Ok(());
-        };
-        let wrong = |why: &str| FieldError::Shape(why.into());
-        let answer = match (record.typ, one.parts.take()) {
-            (wire::REFUSED, _) => Err(wire::decode_refused(&record.body)?),
-            (wire::DONE, None) => match Done::decode(&record.body)? {
-                Done::Whole(octets) => Ok(octets),
-                Done::InParts(size) if size <= wire::ANSWER_MAX => {
-                    let size = size as usize;
-                    one.parts = Some((size, BytesMut::with_capacity(size)));
-                    waiting.insert(of, one);
-                    return Ok(());
-                }
-                Done::InParts(_) => return Err(wrong("an answer longer than any")),
-            },
-            (wire::PART, Some((size, mut got))) => {
-                got.extend_from_slice(&record.body);
-                match (record.body.is_empty(), got.len()) {
-                    (true, n) if n == size => Ok(got.freeze()),
-                    (false, n) if n <= size => {
-                        one.parts = Some((size, got));
-                        waiting.insert(of, one);
-                        return Ok(());
-                    }
-                    _ => return Err(wrong("an answer isn't as long as it says")),
-                }
-            }
-            _ => return Err(wrong("an answer goes on that didn't begin")),
-        };
-        if let (Ok(octets), true) = (&answer, one.names) {
-            let (signer, until) = wire::decode_known(octets)?;
-            signers.insert(signer.key_digest, (signer, until));
-        }
-        // Who asked may have gone.
-        let _ = one.tell.send(answer);
-        Ok(())
-    }
-
-    fn told(&self, push: Push) -> Result<(), FieldError> {
-        // An epoch moves before anything else is done with what comes behind it.
-        if let Push::Epoch(p, n) = &push
-            && let Some(row) = self.epochs.lock().get(p)
-        {
-            let now = row.base.saturating_add(*n);
-            row.now.fetch_max(now, Ordering::SeqCst);
-        }
-        let mut st = self.st.lock();
-        match push {
-            Push::Epoch(..) => {}
-            Push::Changed(changed) => st.changed.add(&changed),
-            Push::Stands { digest, until } => match until {
-                Some(until) => {
-                    if let Some(known) = st.signers.get_mut(&digest) {
-                        known.1 = until;
-                    }
-                }
-                None => {
-                    st.signers.remove(&digest);
-                }
-            },
-            Push::Mine(mine) => st.mine = mine,
-        }
-        if let Some(moved) = &st.moved {
-            moved.send_modify(|n| *n += 1);
-        }
-        Ok(())
-    }
-
-    fn ended(&self) {
-        self.end.cancel();
-        self.asks.close();
-        let (waiting, moved) = {
-            let mut st = self.st.lock();
-            (st.waiting.take(), st.moved.take())
-        };
-        for row in self.epochs.lock().values() {
-            row.now.fetch_add(1, Ordering::SeqCst);
-        }
-        // Only now does anybody hear of it.
-        drop((waiting, moved));
-    }
-}
-
 impl Core for RemoteCore {
     fn epoch_of(&self, p: &PolicyId) -> Epoch {
-        let row = self.row(p);
+        let row = self.link.row(p);
         Arc::new(move || row.now.load(Ordering::SeqCst))
     }
 
@@ -403,21 +136,21 @@ impl Core for RemoteCore {
         Box::pin(async move {
             let ask = Ask::Parties(p.clone());
             let (parties, epoch) = self.ask(ask, wire::decode_parties).await?;
-            Ok((parties, self.row(p).base.saturating_add(epoch)))
+            Ok((parties, self.link.row(p).base.saturating_add(epoch)))
         })
     }
 
     fn me(&self) -> Result<Signer, Refused> {
         let st = self.link.st.lock();
-        match st.waiting {
-            Some(_) => Ok(st.mine.signer.clone()),
-            None => Err(refusal::ended()),
+        match st.has_ended() {
+            false => Ok(st.mine.signer.clone()),
+            true => Err(refusal::ended()),
         }
     }
 
     fn stands(&self, s: &Signer) -> Result<u64, Refused> {
         let st = self.link.st.lock();
-        if st.waiting.is_none() {
+        if st.has_ended() {
             return Err(refusal::ended());
         }
         if *s == st.mine.signer {

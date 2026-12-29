@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use ndn_access::Reader;
 use ndn_data_client::{LetGo, Lost, Members, Sharing};
+use ndn_join::{Code, Offer};
 use ndn_notice::group_of;
 use ndn_object::{ObjectRoot, Oid};
 use ndn_packet::{Name, NameComponent};
@@ -21,7 +22,7 @@ use crate::store::{self, record};
 /// What a private collection's name ends with, behind its root.
 const PRIVATE: &[u8] = b"private";
 
-pub(crate) fn is_private(p: &PolicyId) -> bool {
+fn is_private(p: &PolicyId) -> bool {
     let below = p.pid.components().get(1..).and_then(<[_]>::last);
     below.is_some_and(|c| c.value[..] == *PRIVATE)
 }
@@ -168,12 +169,22 @@ impl Parts {
             return Ok(Sharing::Private);
         }
         let heads = self.policy.policy_heads(p).await?;
+        if heads.is_empty() {
+            return Err(refusal::on_hold());
+        }
         Ok(
             match heads.iter().any(|v| self.policy.acl_of(v).is_some()) {
                 true => Sharing::Shared,
                 false => Sharing::Public,
             },
         )
+    }
+
+    pub(crate) async fn invite(&self, p: &PolicyId, offer: Offer) -> Result<Code, Refused> {
+        if is_private(p) {
+            return Err(refusal::private());
+        }
+        self.joins()?.invite(p, offer).await
     }
 
     pub(crate) async fn members(&self, p: &PolicyId) -> Result<Members, Refused> {
