@@ -332,7 +332,14 @@ impl HostWords {
                     ),
                     _ => String::new(),
                 };
-                let ca = ca_part(p);
+                let mut ca = ca_part(p);
+                if let Some(version) = p.get("refused_version") {
+                    ca.push_str(&format!(
+                        "; v{version} was refused on the way: {}. Somebody signs versions of \
+                         this namespace with a key that is not its root, or not any more",
+                        get("refused_reason")
+                    ));
+                }
                 match p.get("stored") {
                     Some(stored) => format!(
                         "adopted v{} (signed by {}, an anchor of v{}){through}; stored \
@@ -900,9 +907,12 @@ mod tests {
             [
                 ("stored", "/c".to_owned()),
                 ("published", "false".to_owned()),
+                ("refused_version", "7".to_owned()),
+                ("refused_reason", "WHY".to_owned()),
             ],
         );
         assert!(host.render_detail(&published).contains("HOST-NOT-SERVED"));
+        assert!(published.text.contains("v7 was refused on the way: WHY"));
         let certified = refuse(
             code::ALREADY_CERTIFIED,
             [

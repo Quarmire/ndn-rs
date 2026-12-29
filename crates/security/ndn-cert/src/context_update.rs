@@ -1574,6 +1574,38 @@ pub struct ContextStep {
     pub signer: Certificate,
 }
 
+/// A version refused on the way of a walk that reached the newest
+/// ([`follow_versions`]). Signed by a root that the namespace replaced, it says
+/// that somebody uses that root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedVersion {
+    pub version: u64,
+    pub reason: String,
+}
+
+impl RefusedVersion {
+    /// Log it, once the newest version of `namespace` is taken.
+    pub fn warn(&self, namespace: &Name) {
+        tracing::warn!(
+            target: "security",
+            %namespace,
+            version = self.version,
+            reason = %self.reason,
+            "a trust-context version was refused on the way to the newest: somebody signs versions \
+             of this namespace with a key that is not its root, or not any more"
+        );
+    }
+}
+
+/// What [`follow_versions`] went through.
+#[derive(Debug, Default)]
+pub struct Walk {
+    /// Every version reached, oldest first, the newest last.
+    pub steps: Vec<ContextStep>,
+    /// The first version refused and passed over.
+    pub refused: Option<RefusedVersion>,
+}
+
 /// Why a [`VersionSource`] returned no Data for a position.
 #[derive(Debug)]
 pub enum Unfetched {
@@ -1694,6 +1726,8 @@ pub struct ContextUpdate {
     /// of the held version ([`follow_versions`]); empty when it is. Keep and
     /// serve them too, so the nodes behind this one can follow the same way.
     pub walked: Vec<ContextStep>,
+    /// The first version refused on that way, for the person to be told.
+    pub refused: Option<RefusedVersion>,
 }
 
 /// Open `data` as an update of the held context `held`: a self-consistent
@@ -1890,7 +1924,9 @@ where
 ///
 /// At the first position that isn't had or is refused, the walk looks once from
 /// the last one back for where the gap ends (`gap_ends`), and goes on there if
-/// it finds it.
+/// it finds it. The version it finds may come after a recovery and be signed by
+/// the root that one replaced: if the last is refused then, the walk goes back
+/// and takes the positions in between in order.
 ///
 /// At most [`MAX_CATCH_UP_VERSIONS`] positions are walked; a longer range
 /// is refused before anything is fetched — except for a self-certifying
@@ -1908,13 +1944,13 @@ pub async fn follow_versions<S>(
     held: &SignedTrustContext,
     positions: RangeInclusive<u64>,
     source: &mut S,
-) -> Result<Vec<ContextStep>, CatchUpStop>
+) -> Result<Walk, CatchUpStop>
 where
     S: VersionSource + ?Sized,
 {
     let (first, last) = (*positions.start(), *positions.end());
     if first > last {
-        return Ok(Vec::new());
+        return Ok(Walk::default());
     }
     let gap = last - first + 1;
     let by_genesis = matches!(self_certifying_digest(held.namespace()), Ok(Some(_)));
@@ -1928,6 +1964,10 @@ where
     // Fetched already, on the way back to where a gap ends.
     let mut near: HashMap<u64, Result<Data, Unfetched>> = HashMap::new();
     let mut looked = false;
+    // Before it went on where a gap ends: the versions reached, the misses, the
+    // position passed over last and why.
+    let mut jumped: Option<(usize, u64, (u64, u64, String))> = None;
+    let mut first_refused: Option<RefusedVersion> = None;
     // Positions passed over since the last version reached: first, last, why.
     let mut passed: Option<(u64, u64, String)> = None;
     // The first refusal among them.
@@ -2000,16 +2040,31 @@ where
             }
         };
         let refusal = match unusable {
-            Ok(refusal) if position == last => refusal,
-            passed_over => {
-                misses += 1;
-                let mut next = position + 1;
-                if !std::mem::replace(&mut looked, true) {
-                    match gap_ends(from, next..=last, source, &mut near).await? {
-                        Some(end) => next = end,
-                        None => misses += 1,
-                    }
+            Ok(refusal) if position == last => {
+                if let Some((reached, missed, before)) = jumped.take() {
+                    steps.truncate(reached);
+                    misses = missed;
+                    position = before.1 + 1;
+                    refused = None;
+                    passed = Some(before);
+                    continue;
                 }
+                refusal
+            }
+            passed_over => {
+                if let Ok(refusal) = &passed_over {
+                    first_refused.get_or_insert_with(|| RefusedVersion {
+                        version: position,
+                        reason: refusal.to_string(),
+                    });
+                }
+                misses += 1;
+                let mut end = None;
+                if !std::mem::replace(&mut looked, true) {
+                    end = gap_ends(from, position + 1..=last, source, &mut near).await?;
+                    misses += u64::from(end.is_none());
+                }
+                let next = end.unwrap_or(position + 1);
                 // A refusal is told rather than what else wasn't had.
                 let told = match passed_over {
                     Ok(refusal) => {
@@ -2019,6 +2074,9 @@ where
                     Err(reason) => refused.clone().unwrap_or(reason),
                 };
                 let first = passed.map_or(position, |(first, _, _)| first);
+                if next > position + 1 {
+                    jumped = Some((steps.len(), misses, (first, position, told.clone())));
+                }
                 passed = Some((first, next - 1, told));
                 position = next;
                 continue;
@@ -2038,7 +2096,10 @@ where
             },
         });
     }
-    Ok(steps)
+    Ok(Walk {
+        steps,
+        refused: first_refused,
+    })
 }
 
 /// Check the namespace `namespace` for a newer version of the context held
@@ -2131,7 +2192,14 @@ where
                     source,
                 });
             };
-            return adopt_reached(keyring, &held, newest, found);
+            let walk = Walk {
+                steps: found,
+                refused: first_refused.map(|(version, refusal)| RefusedVersion {
+                    version,
+                    reason: refusal.to_string(),
+                }),
+            };
+            return adopt_reached(keyring, &held, newest, walk);
         }
         Err(source) => return Err(fetch_failed(source)),
     };
@@ -2158,7 +2226,7 @@ where
         newest: None,
         deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
     };
-    let (newest, walked) = reach_newest(&mut versions, &held, offered, &pointer)
+    let (newest, walk) = reach_newest(&mut versions, &held, offered, &pointer)
         .await
         .map_err(|unreached| match unreached {
             Unreached::Refused(refusal) => refused(refusal),
@@ -2166,16 +2234,16 @@ where
             Unreached::InProgress(e) => e.into(),
         })?;
 
-    adopt_reached(keyring, &held, newest, walked)
+    adopt_reached(keyring, &held, newest, walk)
 }
 
-/// Adopt `newest`, reached from the held version `held` through `walked`.
+/// Adopt `newest`, reached from the held version `held` through `walk`.
 #[allow(clippy::result_large_err)]
 fn adopt_reached(
     keyring: &Keyring,
     held: &Arc<SignedTrustContext>,
     newest: ContextStep,
-    walked: Vec<ContextStep>,
+    walk: Walk,
 ) -> Result<ContextRefresh, RefreshError> {
     let namespace = held.namespace();
     let ContextStep {
@@ -2205,7 +2273,8 @@ fn adopt_reached(
         data,
         signer,
         revoked,
-        walked,
+        walked: walk.steps,
+        refused: walk.refused,
     }))
 }
 
@@ -2285,7 +2354,7 @@ async fn reach_newest<E>(
     from: &SignedTrustContext,
     offered: u64,
     pointer: &Name,
-) -> Result<(ContextStep, Vec<ContextStep>), Unreached>
+) -> Result<(ContextStep, Walk), Unreached>
 where
     E: CaExchange + Send + ?Sized,
 {
@@ -2308,13 +2377,13 @@ where
         Err(UpdateFetchError::Fetch(source)) => return Err(Unreached::Fetch(source)),
     };
     match direct {
-        Ok(newest) => Ok((newest, Vec::new())),
+        Ok(newest) => Ok((newest, Walk::default())),
         // Not signed by an anchor of `from`: a version in between may have
         // installed the key that signed it (a recovery).
         Err(UpdateRefusal::NotSignedByHeldAnchor { .. } | UpdateRefusal::DroppedByForwarder(_))
             if offered > from.version() + 1 =>
         {
-            let mut walked = follow_versions(from, from.version() + 1..=offered, versions)
+            let mut walk = follow_versions(from, from.version() + 1..=offered, versions)
                 .await
                 .map_err(|stop| {
                     Unreached::Refused(UpdateRefusal::CatchUp {
@@ -2323,10 +2392,9 @@ where
                         stop,
                     })
                 })?;
-            let newest = walked
-                .pop()
-                .expect("a walk that succeeds ends at its last position");
-            Ok((newest, walked))
+            let newest =
+                (walk.steps.pop()).expect("a walk that succeeds ends at its last position");
+            Ok((newest, walk))
         }
         Err(refusal) => Err(Unreached::Refused(refusal)),
     }
@@ -2407,7 +2475,7 @@ where
         newest: None,
         deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
     };
-    let (newest, walked) = reach_newest(&mut versions, &held, offered, &pointer)
+    let (newest, walk) = reach_newest(&mut versions, &held, offered, &pointer)
         .await
         .map_err(|unreached| match unreached {
             Unreached::Refused(refusal) => AdoptError::NotContinuous {
@@ -2419,6 +2487,9 @@ where
             Unreached::Fetch(source) => fetch_failed(source),
             Unreached::InProgress(e) => e.into(),
         })?;
+    if let Some(refused) = &walk.refused {
+        refused.warn(namespace);
+    }
     if keyring
         .adopt_update_from(&held, Arc::clone(&newest.context))
         .is_err()
@@ -2431,7 +2502,7 @@ where
         context: newest.context,
         data: newest.data,
         fetched: true,
-        earlier: walked,
+        earlier: walk.steps,
         offline_genesis: false,
     })
 }
@@ -2644,7 +2715,7 @@ where
             newest: None,
             deadline: web_time::Instant::now() + MAX_CATCH_UP_TIME,
         };
-        let (newest, walked) = reach_newest(&mut versions, genesis.context(), offered, &pointer)
+        let (newest, walk) = reach_newest(&mut versions, genesis.context(), offered, &pointer)
             .await
             .map_err(|unreached| match unreached {
                 Unreached::Refused(refusal) => AdoptError::NotReached {
@@ -2661,7 +2732,10 @@ where
                 },
                 Unreached::InProgress(e) => e.into(),
             })?;
-        (newest, std::iter::once(first).chain(walked).collect())
+        if let Some(refused) = &walk.refused {
+            refused.warn(namespace);
+        }
+        (newest, std::iter::once(first).chain(walk.steps).collect())
     };
     if let Err(refusal) = keyring.adopt_genesis(&genesis, Arc::clone(&newest.context)) {
         // Taken meanwhile by another adoption: this one moves it on only

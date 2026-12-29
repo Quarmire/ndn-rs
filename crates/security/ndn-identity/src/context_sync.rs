@@ -134,7 +134,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_cert::{
-    ContextStep, ContextUpdate, MAX_CATCH_UP_TIME, Unfetched, UpdateRefusal, VersionSource,
+    ContextStep, ContextUpdate, MAX_CATCH_UP_TIME, Unfetched, UpdateRefusal, VersionSource, Walk,
     follow_versions, open_context_update,
 };
 use ndn_packet::{Data, Name, NameComponent};
@@ -308,14 +308,14 @@ async fn check_and_adopt(
         return ContextSyncOutcome::NotHeld { namespace };
     };
 
-    let (newest, walked) = match open_context_update(&held, &data).await {
+    let (newest, walk) = match open_context_update(&held, &data).await {
         Ok((context, signer)) => (
             ContextStep {
                 context: Arc::new(context),
                 data,
                 signer,
             },
-            Vec::new(),
+            Walk::default(),
         ),
         Err(refusal @ UpdateRefusal::NotSignedByHeldAnchor { .. }) => {
             // The sequence numbers are the versions republished: walk every
@@ -348,8 +348,8 @@ async fn check_and_adopt(
                 *verified = Some(group.reached);
             }
             match walk {
-                Ok(mut walked) => match walked.pop() {
-                    Some(newest) => (newest, walked),
+                Ok(mut walk) => match walk.steps.pop() {
+                    Some(newest) => (newest, walk),
                     None => return ContextSyncOutcome::Refused(refusal),
                 },
                 Err(stop) => {
@@ -381,7 +381,8 @@ async fn check_and_adopt(
             context,
             data,
             signer,
-            walked,
+            walked: walk.steps,
+            refused: walk.refused,
         }),
         // Another adoption changed the namespace while this one was checked.
         Err(Some(now)) if now >= context.version() => {
@@ -1147,6 +1148,34 @@ mod tests {
             other => panic!("the recovery was not followed: {other:?}"),
         }
         assert_eq!(held_version(&keyring), 4);
+
+        // A key that is no anchor signs a version, and later ones follow without it: it is passed
+        // over, and the update says so.
+        let again = |of: &Data, version| {
+            SignedTrustContext::decode_content(of.content().unwrap(), version).unwrap()
+        };
+        let forged = again(&v2.data, 5);
+        let forged = forged.sign_into_data_async(stranger.as_ref()).await;
+        fetcher.publish(5, &forged.unwrap());
+        let third: Arc<dyn Signer> =
+            Arc::new(Ed25519Signer::from_seed(&[9; 32], n("/home/bob/KEY/third")));
+        let v6 = again(&v4.data, 6);
+        v6.add_anchor(ndn_cert::recovery_anchor(Arc::clone(&third)).await.unwrap());
+        let v6 = v6.sign_into_data_async(new_root.as_ref()).await.unwrap();
+        let v7 = again(&v6, 7);
+        let v7 = v7.sign_into_data_async(third.as_ref()).await;
+        fetcher.publish(6, &v6);
+        fetcher.publish(7, &v7.unwrap());
+        match process_update(&update_at(7), &fetcher, &keyring)
+            .await
+            .outcome
+        {
+            ContextSyncOutcome::Adopted(adopted) => {
+                assert_eq!(adopted.context.version(), 7);
+                assert_eq!(adopted.refused.map(|r| r.version), Some(5));
+            }
+            other => panic!("the refused version was not passed over: {other:?}"),
+        }
     }
 
     /// The walk starts after the held version, not at the update's low end:

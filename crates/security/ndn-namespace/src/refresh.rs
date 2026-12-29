@@ -288,6 +288,10 @@ async fn refresh_one(p: &Participant, held: &SignedTrustContext) -> ContextRefre
             if !walked.is_empty() {
                 params.push(("walked", walked.join(",")));
             }
+            if let Some(refused) = &update.refused {
+                params.push(("refused_version", refused.version.to_string()));
+                params.push(("refused_reason", refused.reason.clone()));
+            }
             let detail = detail(detail_code::CONTEXT_UPDATED, params);
             info(RefreshState::Updated, version, revoked, detail)
         }

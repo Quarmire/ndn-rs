@@ -2014,7 +2014,10 @@ refused.
   on there; the positions between are passed over (rule 3). It stops looking at
   the first position that isn't had, and after `MAX_CATCH_UP_VERSIONS`; then it
   goes on with the next position. What was fetched on the way isn't fetched
-  again, unless a forwarder refused it. A recovery on an empty computer
+  again, unless a forwarder refused it. The position found may lie past a
+  recovery and be signed by the root that one replaced: if `M` is refused then,
+  the node goes back to where it looked and takes the positions in order, once.
+  A recovery on an empty computer
   numbers its version some sixty past the last one; asked one after the other,
   each missing number would be waited for at every neighbour of the group.
 - **Fetch:** position `p` is fetched by exact name `/<ns>/32=trust-context/v=<p>`
@@ -2041,9 +2044,12 @@ For each position `p` in order, with `from` = the last version reached
    else as **refused at `p`**.
 
 So every version taken is signed by an anchor of the version reached at that
-moment. A stranger who serves many refused versions costs a walk at most 128
+moment. An update reached past a refused version names the first one and why:
+the holder of a replaced root may be at work, and the person should learn of it.
+A stranger who serves many refused versions costs a walk at most 128
 fetches and signature checks on the way back from `M` (Gaps) and 128 misses on
-the way up, all within the deadline. He can still make a walk fail, as one who
+the way up, twice where the walk goes back, all within the deadline. He can
+still make a walk fail, as one who
 serves nothing can: by a refused `M`, or by using up the time or the misses
 before a version that follows. Nothing changes then, and the next look starts
 anew.
@@ -2958,6 +2964,8 @@ The group needs routes in both directions:
   address is a link too; a program's face is none). It does so when it joins and
   at every change of its routes, and sends a Sync Interest when a link is new:
   whoever is there hears at once which version it has, and answers with a newer.
+  It sends one such every 3 s at most, the last for all links that came
+  meanwhile, so a peer that keeps redialling has few sent.
 - **Down:** each face a group Sync Interest arrives on gets both routes, at
   cost 10.
 - **Own faces:** the node's own sync face is a nexthop of `<group>/v=2` only;

@@ -1947,7 +1947,10 @@ pub mod detail_code {
     pub const GENESIS_CONFIRMED: &str = "genesis-confirmed";
     /// A refresh adopted a newer version. Params: `version`, `signer`,
     /// `from`, `walked` (`,`-separated versions walked through, absent if
-    /// none), `published` (`true`/`false`), `stored` (where) or else
+    /// none), `refused_version` and `refused_reason` (the first version refused
+    /// on that way, absent if none: somebody signs with a key that is not the
+    /// namespace's root, or not any more), `published` (`true`/`false`),
+    /// `stored` (where) or else
     /// `cause` (why it is not kept: a refusal code) with its params,
     /// `ca_revoked` (`, `-separated), `ca_not_persisted` (error).
     pub const CONTEXT_UPDATED: &str = "context-updated";

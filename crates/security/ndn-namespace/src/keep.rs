@@ -599,6 +599,9 @@ pub fn keep_update(
         stored = matches!(&kept, Ok(Kept { stored: Ok(_), .. })),
         "adopted trust-context update"
     );
+    if let Some(refused) = &update.refused {
+        refused.warn(namespace);
+    }
     kept
 }
 

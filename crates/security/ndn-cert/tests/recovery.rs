@@ -1116,6 +1116,7 @@ async fn versions_of_the_replaced_root_are_passed_over() {
         let walked: Vec<u64> = update.walked.iter().map(|s| s.context.version()).collect();
         assert_eq!(walked, [v + 80, v + 81]);
         assert_eq!(node.version_of(&ns), Some(v + 82));
+        assert_eq!(update.refused.map(|r| r.version), Some(v + 1));
         assert!(
             !node.contexts()[0]
                 .anchors()
@@ -1153,6 +1154,35 @@ async fn versions_of_the_replaced_root_are_passed_over() {
         matches!(&found, Ok(ContextRefresh::Updated(u)) if u.context.version() == v + 82),
         "{found:?}"
     );
+}
+
+/// Whoever has the old root signs a version after the recovery that replaced it. It follows from
+/// what a device holds that missed the recovery, and lies nearer to the newest, which doesn't
+/// follow from it: the device goes the way in order then. The refused one is told of.
+#[tokio::test]
+async fn a_version_of_the_old_root_after_the_recovery_hides_no_way() {
+    let ns = n("/home/bob");
+    let root_dev = RootDevice::new().await;
+    let (_, held) = root_dev.held();
+    let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
+    let old_root = root_dev.root().await;
+    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Compromised).await;
+    let new_root = recovered.root_store.signer(None).await.unwrap();
+    let v = open(&with_kit).version();
+    let kit = seed.signer(&ns);
+    // v + 1 isn't had.
+    let recovery = resigned(&recovered.version.bump.data, v + 2, &kit).await;
+    let thief = resigned(&with_kit, v + 3, old_root.as_ref()).await;
+    let newest = resigned(&recovered.root_version.data, v + 4, new_root.as_ref()).await;
+    let node = holding(&with_kit);
+    let mut upstream = Upstream::serving(&[&recovery, &thief, &newest]);
+    let res = refresh_context(&node, None, &mut upstream, &ns).await;
+    let Ok(ContextRefresh::Updated(update)) = res else {
+        panic!("{res:?}");
+    };
+    let walked: Vec<u64> = update.walked.iter().map(|s| s.context.version()).collect();
+    assert_eq!((walked, update.context.version()), (vec![v + 2], v + 4));
+    assert_eq!(update.refused.map(|r| r.version), Some(v + 3));
 }
 
 /// After a recovery the newest version is `N+2`, signed by the new root:
