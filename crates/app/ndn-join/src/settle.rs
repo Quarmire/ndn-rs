@@ -121,8 +121,9 @@ impl Inner {
             of.push(c.rec.clone());
         }
         let joined: BTreeMap<PolicyId, JoinedRecord> = {
-            let all = self.joined.lock();
+            let (all, resting) = (self.joined.lock(), self.resting.lock());
             all.iter()
+                .filter(|(p, _)| !resting.contains(p))
                 .map(|(p, j)| (p.clone(), j.rec.clone()))
                 .collect()
         };
@@ -414,6 +415,27 @@ impl Inner {
         }
         self.wake.notify_one();
         Ok(())
+    }
+
+    pub(crate) async fn rests(&self, all: BTreeSet<PolicyId>) {
+        {
+            // A look under way would grant what is taken back here.
+            let _one = self.settling.lock().await;
+            let before = std::mem::replace(&mut *self.resting.lock(), all.clone());
+            if before == all {
+                return;
+            }
+            let joined = self.joined.lock();
+            let mut settled = self.settled.lock();
+            for p in all.difference(&before) {
+                if let Some(j) = joined.get(p) {
+                    (self.parts.host).revoke_grant(&j.rec.inviter_key, &p.prefix());
+                }
+                // Granted anew once it rests no more.
+                settled.joined.remove(p);
+            }
+        }
+        self.wake.notify_one();
     }
 
     /// A split of `p` in which somebody this device let in has a part, or a list that names them

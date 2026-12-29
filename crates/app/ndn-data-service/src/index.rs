@@ -82,29 +82,44 @@ struct Word {
     left: bool,
 }
 
+/// A word, and what it rests on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Said {
+    word: Word,
+    /// The versions of the list by which its turn is what it is, and by which this device found
+    /// the collection, each resting on the ones before; none, if it made or joined it. The word
+    /// counts only while all of them do: writing again what another device entered, or answering
+    /// it, doesn't vouch for it.
+    from: Vec<Name>,
+}
+
 /// Where the last word said on this device about `p` is.
 fn word_at(p: &PolicyId) -> Name {
     record("word").append_component(NameComponent::generic(p.prefix().encode_to_tlv()))
 }
 
-impl Word {
-    fn write(self, w: &mut TlvWriter) {
-        write_number(w, TURN, self.turn);
-        write_flag(w, LEFT, self.left);
+impl Said {
+    fn write(&self, w: &mut TlvWriter) {
+        write_names(w, FROM, &self.from);
+        write_number(w, TURN, self.word.turn);
+        write_flag(w, LEFT, self.word.left);
     }
 
-    fn read(f: &mut Fields) -> Result<Word, FieldError> {
-        Ok(Word {
-            turn: f.number(TURN)?,
-            left: f.flag(LEFT)?,
+    fn read(f: &mut Fields) -> Result<Said, FieldError> {
+        Ok(Said {
+            from: f.names(FROM)?,
+            word: Word {
+                turn: f.number(TURN)?,
+                left: f.flag(LEFT)?,
+            },
         })
     }
 
-    fn decode(kept: Bytes) -> Result<Word, FieldError> {
+    fn decode(kept: Bytes) -> Result<Said, FieldError> {
         let mut f = Fields::read(kept)?;
-        let word = Word::read(&mut f)?;
-        f.end(TURN..=LEFT)?;
-        Ok(word)
+        let said = Said::read(&mut f)?;
+        f.end(FROM..=LEFT)?;
+        Ok(said)
     }
 }
 
@@ -112,19 +127,14 @@ impl Word {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     p: PolicyId,
-    word: Word,
-    /// The versions this device found it by, each resting on the ones before; none, if it made or
-    /// joined the collection. The entry counts only while all of them do: writing again what
-    /// another device entered doesn't vouch for it.
-    from: Vec<Name>,
+    said: Said,
 }
 
 impl Entry {
     fn encode(&self) -> Bytes {
         let mut w = TlvWriter::new();
         write_name(&mut w, COLLECTION, &self.p.prefix());
-        write_names(&mut w, FROM, &self.from);
-        self.word.write(&mut w);
+        self.said.write(&mut w);
         w.finish()
     }
 
@@ -132,30 +142,43 @@ impl Entry {
     fn decode(value: Bytes) -> Option<Entry> {
         let mut f = Fields::read(value).ok()?;
         let p = PolicyId::of_prefix(&f.name(COLLECTION).ok()?)?;
-        let from: Vec<Name> = f.names(FROM).ok()?;
-        let word = Word::read(&mut f).ok()?;
+        let said = Said::read(&mut f).ok()?;
         f.end(COLLECTION..=LEFT).ok()?;
-        let is = !is_index(&p) && from.len() <= FROM_MAX;
-        is.then_some(Entry { p, word, from })
+        let is = !is_index(&p) && said.from.len() <= FROM_MAX;
+        is.then_some(Entry { p, said })
     }
 }
 
-/// A version of the list that was opened: that never changes, only whether it counts.
+/// A version of the list: that never changes, only whether it counts.
 struct Read {
-    entry: Option<Entry>,
+    /// What it says, once it was opened: no entry at all, if the inner one is `None`.
+    entry: Option<Option<Entry>>,
     /// The list of readers it is sealed for.
     acl: Option<Name>,
+    /// Those it was written over.
+    parents: Vec<Name>,
 }
 
 /// How a collection is entered.
 #[derive(Clone, Debug, Default)]
 struct Stands {
     word: Word,
+    /// What an entry rests on by which this device writes it again, or answers it: the shortest
+    /// way it knows.
+    from: Option<Vec<Name>>,
     /// Some entry is sealed for everybody who can read the list now: also a device that was
     /// paired after the person's key changed.
     open: bool,
-    /// What it is entered from when this device writes it again: the shortest way it knows.
-    from: Option<Vec<Name>>,
+}
+
+/// What the list says.
+struct Entered {
+    of: BTreeMap<PolicyId, Stands>,
+    /// The versions that count, each by itself, and those of removed devices that were signed
+    /// anew, each by the one that counts in its place.
+    count: BTreeMap<Name, Name>,
+    /// Those of which that can't be told yet.
+    unproven: BTreeSet<Name>,
 }
 
 fn sooner(a: Option<Instant>, b: Instant) -> Option<Instant> {
@@ -170,7 +193,7 @@ pub(crate) struct Reasons {
     /// Asked for on this device in this run, whether anybody let the person in or not.
     asked: Mutex<BTreeSet<PolicyId>>,
     /// What was said on this device of those that were left or joined again.
-    words: Mutex<BTreeMap<PolicyId, Word>>,
+    words: Mutex<BTreeMap<PolicyId, Said>>,
     /// Whose collections are being joined.
     joining: Mutex<Vec<Name>>,
     /// Named by the person's list, as far as that can be read.
@@ -192,7 +215,22 @@ impl Reasons {
     fn word(&self, p: &PolicyId) -> Option<Word> {
         let listed = self.listed.lock();
         let listed = listed.as_ref().and_then(|all| all.get(p)).map(|s| s.word);
-        listed.max(self.words.lock().get(p).copied())
+        listed.max(self.words.lock().get(p).map(|s| s.word))
+    }
+
+    /// The same with what an answer to it rests on.
+    fn said(&self, p: &PolicyId) -> Said {
+        let mut said = self.words.lock().get(p).cloned();
+        let listed = self.listed.lock();
+        if let Some(s) = listed.as_ref().and_then(|all| all.get(p))
+            && Some(s.word) > said.as_ref().map(|s| s.word)
+        {
+            said = Some(Said {
+                word: s.word,
+                from: s.from.clone().unwrap_or_default(),
+            });
+        }
+        said.unwrap_or_default()
     }
 
     /// Whether the person left `p`, on this device or another.
@@ -302,14 +340,14 @@ impl Parts {
     }
 
     /// What this device enters: [those](Self::to_enter), and what it said of any.
-    fn to_say(&self) -> BTreeMap<PolicyId, Word> {
+    fn to_say(&self) -> BTreeMap<PolicyId, Said> {
         let words = self.reasons.words.lock().clone();
-        let mut all: BTreeMap<PolicyId, Word> = (self.to_enter().into_iter())
-            .map(|p| (p, Word::default()))
+        let mut all: BTreeMap<PolicyId, Said> = (self.to_enter().into_iter())
+            .map(|p| (p, Said::default()))
             .collect();
-        for (p, word) in words {
-            if word.left || all.contains_key(&p) {
-                all.insert(p, word);
+        for (p, said) in words {
+            if said.word.left || all.contains_key(&p) {
+                all.insert(p, said);
             }
         }
         all
@@ -338,7 +376,7 @@ impl Parts {
             let name = last.and_then(|c| Name::decode_from_tlv(c.value.clone()).ok());
             match (
                 name.as_ref().and_then(PolicyId::of_prefix),
-                Word::decode(kept),
+                Said::decode(kept),
             ) {
                 (Some(p), Ok(word)) => _ = self.reasons.words.lock().insert(p, word),
                 _ => tracing::warn!(%at, "a damaged record of what was left is passed over"),
@@ -377,18 +415,41 @@ impl Parts {
             || joined.contains(p)
     }
 
-    fn says(&self, p: &PolicyId, word: Word) {
+    fn says(&self, p: &PolicyId, said: Said) {
         let mut w = TlvWriter::new();
-        word.write(&mut w);
+        said.write(&mut w);
         self.ds.insert(word_at(p), w.finish());
-        self.reasons.words.lock().insert(p.clone(), word);
+        self.reasons.words.lock().insert(p.clone(), said);
     }
 
     /// The person wants `p`, also if they had left it.
-    pub(crate) fn wants_again(&self, p: &PolicyId) {
-        if let Some(word) = self.reasons.word(p).filter(|w| w.left) {
+    pub(crate) async fn wants_again(&self, p: &PolicyId) {
+        let Said { word, from } = self.reasons.said(p);
+        if word.left {
             let turn = word.turn.saturating_add(1);
-            self.says(p, Word { turn, left: false });
+            let word = Word { turn, left: false };
+            self.says(p, Said { word, from });
+            self.rest_what_was_left().await;
+        }
+    }
+
+    /// The person left `p`, at the turn that holds now.
+    fn says_left(&self, p: &PolicyId, now: Said) {
+        let turn = now.word.turn;
+        let from = match turn {
+            0 => Vec::new(),
+            _ => now.from,
+        };
+        let word = Word { turn, left: true };
+        self.says(p, Said { word, from });
+    }
+
+    /// No link goes by a join of what was left on another device.
+    async fn rest_what_was_left(&self) {
+        if let Ok(joins) = self.joins() {
+            let mut all = self.joined_here();
+            all.retain(|p| self.reasons.is_left(p));
+            joins.rests(all).await;
         }
     }
 
@@ -406,8 +467,7 @@ impl Parts {
         }
         // How often it was joined again: a word below that would count nowhere.
         self.read_index().await?;
-        let turn = self.reasons.word(p).unwrap_or_default().turn;
-        self.says(p, Word { turn, left: true });
+        self.says_left(p, self.reasons.said(p));
         self.reasons.asked.lock().remove(p);
         self.joins()?.leave(p).await?;
         self.synced().await?;
@@ -447,7 +507,7 @@ impl Parts {
     /// The collections entered in `index`: by any version there that counts, whatever was written
     /// over it or removed it. So nobody takes one away, and what a stolen device entered goes when
     /// what it signed counts no more.
-    async fn entries(&self, index: &PolicyId) -> Result<BTreeMap<PolicyId, Stands>, Refused> {
+    async fn entries(&self, index: &PolicyId) -> Result<Entered, Refused> {
         let heads = self.policy.policy_heads(index).await?;
         if heads.is_empty() {
             return Err(refusal::on_hold());
@@ -456,51 +516,54 @@ impl Parts {
         // If the list opens, whatever of it doesn't now never will here.
         self.access.agreed(index).await?;
         // Whether each that counts is this device's own.
-        let mut count = BTreeMap::new();
+        let mut valid = BTreeMap::new();
+        let mut unproven = BTreeSet::new();
         for (v, signer) in self.policy.versions(index, None) {
             // However they came into the rules, nobody else's counts.
-            if v.keyword() != b"obj"
-                || v.writer() != self.me.person
-                || !matches!(self.policy.judge(&v).await, Verdict::Valid)
-            {
+            if v.keyword() != b"obj" || v.writer() != self.me.person {
                 continue;
             }
-            if !self.reasons.read.lock().contains_key(v.name())
-                && let Some(read) = self.reads(&v).await
-            {
-                self.reasons.read.lock().insert(v.name().clone(), read);
+            let is = self.policy.judge(&v).await;
+            if matches!(is, Verdict::Unproven { .. }) {
+                unproven.insert(v.name().clone());
             }
-            let own = signer.key_digest == self.objects.key_digest();
-            count.insert(v.name().clone(), own);
+            if matches!(is, Verdict::Valid) {
+                self.reads(&v).await;
+                let own = signer.key_digest == self.objects.key_digest();
+                valid.insert(v.name().clone(), own);
+            }
         }
+        let count = self.counting(index, valid.keys()).await;
         let read = self.reasons.read.lock();
         let mut all: BTreeMap<PolicyId, Stands> = BTreeMap::new();
-        for (v, own) in &count {
+        for (v, own) in &valid {
             let Some(Read {
-                entry: Some(entry),
+                entry: Some(Some(Entry { p, said })),
                 acl,
+                ..
             }) = read.get(v)
             else {
                 continue;
             };
-            if !entry.from.iter().all(|v| count.contains_key(v))
-                || (entry.word.left && entry.p.owner == self.me.person)
-            {
+            if said.word.left && p.owner == self.me.person {
                 continue;
             }
-            let stands = all.entry(entry.p.clone()).or_default();
-            match entry.word.cmp(&stands.word) {
+            let from: Option<Vec<Name>> = said.from.iter().map(|v| count.get(v).cloned()).collect();
+            let Some(mut from) = from else { continue };
+            // That one version stands for another only who opens both can tell.
+            let plain = from == said.from;
+            let stands = all.entry(p.clone()).or_default();
+            match said.word.cmp(&stands.word) {
                 Ordering::Less => continue,
                 Ordering::Equal => {}
                 Ordering::Greater => {
                     *stands = Stands {
-                        word: entry.word,
+                        word: said.word,
                         ..Stands::default()
                     }
                 }
             }
-            stands.open |= acl.as_ref().is_some_and(|acl| now.contains(acl));
-            let mut from = entry.from.clone();
+            stands.open |= plain && acl.as_ref().is_some_and(|acl| now.contains(acl));
             // What this device wrote it need not find again.
             if !own {
                 from.push(v.clone());
@@ -509,19 +572,98 @@ impl Parts {
                 stands.from = Some(from);
             }
         }
-        Ok(all)
+        Ok(Entered {
+            of: all,
+            count,
+            unproven,
+        })
     }
 
-    /// The version `v` of the list, if it can be opened.
-    async fn reads(&self, v: &VersionName) -> Option<Read> {
-        let Ok(Opened::Value(value)) = self.access.open_value(v).await else {
-            return None;
+    /// What counts in the list, given what is `valid`. A device that stays signs anew what one
+    /// that is removed wrote before it was lost, over that and with its value: what rests on the
+    /// old version rests on the new one. With any other value it is a word of its own.
+    async fn counting(
+        &self,
+        index: &PolicyId,
+        valid: impl Iterator<Item = &Name>,
+    ) -> BTreeMap<Name, Name> {
+        let mut count: BTreeMap<Name, Name> = valid.map(|v| (v.clone(), v.clone())).collect();
+        let mut new: Vec<(Name, Name)> = count.clone().into_iter().collect();
+        while let Some((v, by)) = new.pop() {
+            let parents = match self.reasons.read.lock().get(&v) {
+                Some(read) => read.parents.clone(),
+                None => continue,
+            };
+            for old in parents {
+                if count.contains_key(&old) || !self.policy.is_of(index, &old) {
+                    continue;
+                }
+                let Ok(of) = VersionName::parse(old.clone()) else {
+                    continue;
+                };
+                self.reads(&of).await;
+                let same = {
+                    let read = self.reasons.read.lock();
+                    let entry = |v: &Name| read.get(v).and_then(|r| r.entry.as_ref());
+                    entry(&v).is_some_and(|e| e.is_some() && entry(&old) == Some(e))
+                };
+                if same {
+                    count.insert(old.clone(), by.clone());
+                    new.push((old, by.clone()));
+                }
+            }
+        }
+        count
+    }
+
+    /// Read the version `v` of the list, unless that was done, and open it if it can be.
+    async fn reads(&self, v: &VersionName) {
+        let known = self
+            .reasons
+            .read
+            .lock()
+            .get(v.name())
+            .map(|r| r.entry.is_some());
+        if known == Some(true) {
+            return;
+        }
+        let wire = self.objects.store().fetch(v.name()).ok().flatten();
+        let Some(envelope) = wire.and_then(|w| envelope(&w).ok()) else {
+            return;
         };
-        let wire = self.objects.store().fetch(v.name()).ok()??;
-        Some(Read {
-            entry: Entry::decode(value),
-            acl: envelope(&wire).ok()?.acl,
-        })
+        let entry = match self.access.open_value(v).await {
+            Ok(Opened::Value(value)) => Some(Entry::decode(value)),
+            _ => None,
+        };
+        let read = Read {
+            entry,
+            acl: envelope.acl,
+            parents: envelope.parents,
+        };
+        self.reasons.read.lock().insert(v.name().clone(), read);
+    }
+
+    /// Say anew what this device said resting on what counts no more, as things stand now.
+    fn say_what_fell(&self, now: &Entered) {
+        let words = self.reasons.words.lock().clone();
+        for (p, said) in words {
+            let from = said.from.iter().map(|v| now.count.get(v).cloned());
+            if let Some(from) = from.collect::<Option<Vec<Name>>>() {
+                if from != said.from {
+                    let word = said.word;
+                    self.says(&p, Said { word, from });
+                }
+                continue;
+            }
+            if said.from.iter().any(|v| now.unproven.contains(v)) {
+                continue;
+            }
+            self.ds.remove(&word_at(&p));
+            self.reasons.words.lock().remove(&p);
+            if said.word.left {
+                self.says_left(&p, self.reasons.said(&p));
+            }
+        }
     }
 
     /// The collections of others the list names, if it can be read.
@@ -529,7 +671,7 @@ impl Parts {
         let Some(index) = self.index() else {
             return BTreeSet::new();
         };
-        let mut all = self.entries(&index).await.unwrap_or_default();
+        let mut all = self.entries(&index).await.map(|e| e.of).unwrap_or_default();
         all.retain(|p, stands| p.owner != self.me.person && !stands.word.left);
         all.into_keys().collect()
     }
@@ -540,8 +682,10 @@ impl Parts {
             return Ok(());
         };
         if self.policy.policies().contains(&index) {
-            let entered = self.entries(&index).await?;
-            *self.reasons.listed.lock() = Some(entered);
+            let mut entered = self.entries(&index).await?;
+            *self.reasons.listed.lock() = Some(std::mem::take(&mut entered.of));
+            self.say_what_fell(&entered);
+            self.rest_what_was_left().await;
         }
         Ok(())
     }
@@ -618,21 +762,19 @@ impl Keeping {
         let mut missing = Vec::new();
         let mut shut = me.reasons.listed.lock().clone().unwrap_or_default();
         let mut wanted: Vec<Entry> = Vec::new();
-        for (p, word) in mine {
+        for (p, said) in mine {
             let there = shut.get(&p);
-            let word = match there {
+            let said = match there {
                 // Another device said more of it.
-                Some(s) if s.word > word && s.word.left => continue,
-                Some(s) => s.word.max(word),
-                None => word,
+                Some(s) if s.word > said.word && s.word.left => continue,
+                Some(s) if s.word > said.word => Said {
+                    word: s.word,
+                    from: s.from.clone().unwrap_or_default(),
+                },
+                _ => said,
             };
-            if there.is_none_or(|s| s.word < word || !s.open) {
-                let entry = Entry {
-                    p: p.clone(),
-                    word,
-                    from: vec![],
-                };
-                wanted.push(entry);
+            if there.is_none_or(|s| s.word < said.word || !s.open) {
+                wanted.push(Entry { p: p.clone(), said });
             }
             shut.remove(&p);
         }
@@ -642,18 +784,18 @@ impl Keeping {
         for (p, stands) in shut {
             let word = stands.word;
             let from = stands.from.unwrap_or_default();
-            if from.len() > FROM_MAX {
-                continue;
-            }
             // Another's device is let do it first.
             if !from.is_empty() {
                 let pace = || Pace::first(AGAIN).later(AGAIN_MAX);
                 self.again.entry((p.clone(), word)).or_insert_with(pace);
             }
-            wanted.push(Entry { p, word, from });
+            let said = Said { word, from };
+            wanted.push(Entry { p, said });
         }
+        // No device would read it.
+        wanted.retain(|e| e.said.from.len() <= FROM_MAX);
         for entry in wanted {
-            let at = (entry.p.clone(), entry.word);
+            let at = (entry.p.clone(), entry.said.word);
             match self.again.get(&at).filter(|a| now < a.next) {
                 Some(again) => next = sooner(next, again.next),
                 None => missing.push(entry),
@@ -673,7 +815,7 @@ impl Keeping {
             if let Err(e) = me.enter(index, &entry).await {
                 return self.failed("a collection isn't entered", &e.why);
             }
-            let at = (entry.p, entry.word);
+            let at = (entry.p, entry.said.word);
             let pace = self.again.get(&at).copied();
             let pace = pace.unwrap_or(Pace::first(AGAIN)).later(AGAIN_MAX);
             self.again.insert(at, pace);

@@ -366,7 +366,7 @@ join is mended by joining again.
 | jw1–jw4 | the ask and the answer against octets made from this text alone; fields unknown, repeated, out of order; every octet flipped; an answer to another ask |
 | jr1 | records after a crash, and damaged ones |
 | ji1–ji11 | §2 and §3: what can't be offered; silence; credentials; a claim and an adoption killed at every write; two askers at once; ends and forgetting |
-| jj1–jj10 | §4, on a simulated network in paused time: nothing sent for a code that can't be joined by; false inviters; nobody answers; later, then in; killed once let in; each missing piece; another device; let go and in again |
+| jj1–jj11 | §4, on a simulated network in paused time: nothing sent for a code that can't be joined by; false inviters; nobody answers; later, then in; killed once let in; each missing piece; another device; let go and in again |
 | js1 | §6's table: each row crosses, its nearest neighbour doesn't |
 | ta1 | §6a: a table told what a device's codes and joins say answers as they do, for every row, its neighbours, and versions and pieces really held |
 | ta2–ta4 | §6a: marks are each folder's own; gaps, resets, bodies in parts, every octet changed or cut; 100,000 marks; looks during changes (`ndn-surface`) |

@@ -509,7 +509,7 @@ impl Service {
     /// people from then on, and this device's changes are announced to them. `FixLocal` 193 when
     /// that would be one too many.
     pub async fn follow(&self, p: &PolicyId, want: &[Name], by: &Name) -> Result<(), Refused> {
-        self.parts.wants_again(p);
+        self.parts.wants_again(p).await;
         self.parts.follow(p).await?;
         self.parts.notices.want_from(p, want, by);
         Ok(())
@@ -1052,7 +1052,7 @@ impl Parts {
     /// what is still to be done of an earlier one.
     pub(crate) async fn follow(&self, p: &PolicyId) -> Result<(), Refused> {
         if self.reasons.is_joining(p) {
-            self.wants_again(p);
+            self.wants_again(p).await;
         }
         if self.reasons.is_left(p) {
             return Err(refusal::not_a_collection());

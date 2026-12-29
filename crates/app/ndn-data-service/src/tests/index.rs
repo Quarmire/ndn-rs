@@ -12,6 +12,7 @@ use ndn_packet::fields::{write_flag, write_name, write_number};
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::{FOLLOWED_GROUPS_MAX, RevocationCut};
+use ndn_surface::Surfaced as _;
 use ndn_tlv::TlvWriter;
 use sha2::{Digest, Sha256};
 
@@ -638,7 +639,15 @@ async fn sx11_a_collection_is_left_on_every_device() {
     let tablet = tablet.killed().await;
     laptop.service.leave(&p).await.unwrap();
     assert_eq!(has(&laptop), mine);
+    // No link of the phone goes by its join any more.
+    let head = heads(&bob, &p).await.remove(0);
+    let links = |d: &Dev| {
+        let table = &d.kept.agent().table;
+        table.peer_may_ask(&p.prefix(), &head)
+    };
+    assert!(links(&phone));
     until(120, async || has(&phone) == mine).await;
+    until(60, async || !links(&phone)).await;
     assert_eq!(kept(&phone), 0);
     assert_eq!(laptop.service.leave(&p).await.unwrap_err().reason, nothing);
     let tablet = tablet.open().await.unwrap();
@@ -663,6 +672,7 @@ async fn sx11_a_collection_is_left_on_every_device() {
     };
     let code = bob.service.invite(&p, back).await.unwrap();
     phone.service.join(&code.text).await.unwrap();
+    assert!(links(&phone));
     for d in [&phone, &laptop] {
         if !has(d).contains(&p) {
             joins(d).await;
@@ -719,6 +729,167 @@ async fn sx12_what_a_stolen_device_left_comes_back() {
     for d in [&laptop, &phone] {
         until(1_800, async || has(d) == both).await;
     }
+}
+
+/// sx13: a stolen tablet leaves a collection at a turn one below the highest there is, and the
+/// phone joins it again. Once the tablet is removed, the person leaves it and joins it again as
+/// often as they like. So it is too when the tablet had written where the phone enters it, so that
+/// the phone's own word was written over that; and when the laptop had left it again meanwhile: it
+/// stays left then.
+#[tokio::test(start_paused = true)]
+async fn sx13_no_turn_of_a_stolen_device_stays() {
+    for (at_the_phones, left_again) in [(false, false), (true, false), (false, true)] {
+        a_stolen_device_leaves(at_the_phones, left_again).await;
+    }
+}
+
+async fn a_stolen_device_leaves(at_the_phones: bool, left_again: bool) {
+    let mut w = World::new().await;
+    let _bobs = w.publishes("bob").await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "member/phone", EVERYBODY).await;
+    let tablet = w.device("alice", "member/tablet", EVERYBODY).await;
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let p = bob.service.create([2; 16], Sharing::Shared).await.unwrap();
+    let joins = async |d: &Dev| {
+        let code = bob.service.invite(&p, Offer::default()).await.unwrap();
+        d.service.join(&code.text).await.unwrap();
+    };
+    let (none, one): (BTreeSet<PolicyId>, BTreeSet<_>) = ([].into(), [p.clone()].into());
+    let all = async |devices: &[&Dev], want: &BTreeSet<PolicyId>| {
+        for d in devices {
+            until(1_800, async || has(d) == *want).await;
+        }
+    };
+    joins(&laptop).await;
+    all(&[&laptop, &phone, &tablet], &one).await;
+    hours_pass(1);
+    let mut cut = RevocationCut::new(tablet.service.parts().me.key.clone());
+    cut.set_lost_at(clock());
+    hours_pass(1);
+    let at = match at_the_phones {
+        true => phone.device(),
+        false => tablet.device(),
+    };
+    writes(&tablet, &path_of(&p, &at), left(&p, u64::MAX - 1)).await;
+    all(&[&laptop, &phone], &none).await;
+    joins(&phone).await;
+    all(&[&laptop, &phone], &one).await;
+    let stays = if left_again { &none } else { &one };
+    if left_again {
+        laptop.service.leave(&p).await.unwrap();
+        all(&[&laptop, &phone], &none).await;
+    }
+
+    let person = w.people.get_mut("alice").unwrap();
+    person.cuts.push(cut);
+    person.publish();
+    tablet.killed().await;
+    for d in [&laptop, &phone] {
+        d.kept.agent().contexts.send_replace(w.contexts(EVERYBODY));
+    }
+    tokio::time::sleep(Duration::from_secs(1_300)).await;
+    all(&[&laptop, &phone], stays).await;
+    if left_again {
+        joins(&laptop).await;
+        all(&[&laptop, &phone], &one).await;
+    }
+    for (leaves, comes) in [(&laptop, &phone), (&phone, &laptop), (&laptop, &laptop)] {
+        leaves.service.leave(&p).await.unwrap();
+        all(&[&laptop, &phone], &none).await;
+        joins(comes).await;
+        all(&[&laptop, &phone], &one).await;
+    }
+}
+
+/// sx14: a device is removed that nobody stole, and a word another device said rests on its own.
+/// While that other device is off, the collection stays left on the ones that are there, and on
+/// one that is paired only then and has the person's new key alone. Also without a new key a
+/// device that opens everything says anew what rests on what was signed anew.
+#[tokio::test(start_paused = true)]
+async fn sx14_what_was_left_stays_so_when_an_old_device_goes() {
+    for new_key in [true, false] {
+        an_old_device_goes(new_key).await;
+    }
+}
+
+async fn an_old_device_goes(new_key: bool) {
+    let mut w = World::new().await;
+    let alice = w.people.get_mut("alice").unwrap();
+    let tablet = alice.ns.clone().append("member").append("tablet");
+    alice.rooted = Some(tablet.append("KEY").append("1"));
+    alice.publish();
+    let _bobs = w.publishes("bob").await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let phone = w.device("alice", "member/phone", EVERYBODY).await;
+    let tablet = w.device("alice", "member/tablet", EVERYBODY).await;
+    let bob = w.device("bob", "member/phone", EVERYBODY).await;
+    let p = bob.service.create([2; 16], Sharing::Shared).await.unwrap();
+    let own = tablet.service.create([3; 16], Sharing::Private).await;
+    let own = own.unwrap();
+    let (none, one): (BTreeSet<PolicyId>, BTreeSet<_>) =
+        ([own.clone()].into(), [own, p.clone()].into());
+    let all = async |want: &BTreeSet<PolicyId>| {
+        for d in [&laptop, &phone, &tablet] {
+            until(600, async || has(d) == *want).await;
+        }
+    };
+    // The tablet made the list, so the phone's removal needs no other.
+    all(&none).await;
+    for _ in 0..2 {
+        let code = bob.service.invite(&p, Offer::default()).await.unwrap();
+        phone.service.join(&code.text).await.unwrap();
+        all(&one).await;
+        laptop.service.leave(&p).await.unwrap();
+        all(&none).await;
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    laptop.killed().await;
+    let parts = tablet.service.parts();
+    parts.refresh(&w.ns("alice")).await.unwrap();
+    hours_pass(1);
+    let lost = LostKey {
+        key: phone.service.parts().me.key.clone(),
+        digest: None,
+        lost_at: clock(),
+    };
+    let mut cut = RevocationCut::new(lost.key.clone());
+    cut.set_lost_at(lost.lost_at);
+    phone.killed().await;
+    let person = w.people.get_mut("alice").unwrap();
+    let old = person.enc_key();
+    if new_key {
+        person.change_key(2).await;
+    }
+    let certificate = new_key.then(|| person.enc_cert());
+    tablet.kept.agent().gets_key(&w.people["alice"]);
+    let ready = asks(&tablet, vec![lost], certificate).await.unwrap();
+    for kept in ready.kept {
+        cut.set_key_digest(kept.digest);
+    }
+    let person = w.people.get_mut("alice").unwrap();
+    if new_key {
+        person.revoked.push(old);
+    }
+    person.cuts.push(cut);
+    person.publish();
+    says(&tablet, Event::Revoked(true)).await;
+    tablet
+        .kept
+        .agent()
+        .contexts
+        .send_replace(w.contexts(EVERYBODY));
+    for _ in 0..1_300 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(has(&tablet), none);
+    }
+    let at = path_of(&p, &tablet.device());
+    let anew = tablet.service.read(&index_of(&tablet), &at).await;
+    assert!(anew.unwrap().is_some());
+    let new = w.device("alice", "member/new", EVERYBODY).await;
+    until(600, async || has(&new) == none).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(has(&new), none);
 }
 
 /// What the agent didn't carry when it was found is followed at a later round.

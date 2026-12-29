@@ -951,6 +951,32 @@ async fn jj10_who_left_comes_back_by_a_new_code() {
     assert_eq!(records(&phone), 1);
 }
 
+/// jj11: by a join that rests no link goes; its record stays, and the links are there again
+/// without a code once it rests no more.
+#[tokio::test(start_paused = true)]
+async fn jj11_no_link_goes_by_a_join_that_rests() {
+    let w = World::new().await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let phone = w.device("bob", "phone").await;
+    phone.joins.join(&made.text).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let told = || phone.told(|t| (t.grants.len(), t.revoked.len()));
+    let of = || phone.joins.surface().collections().len();
+    let (grants, revoked) = told();
+    assert_eq!(of(), 1);
+    for _ in 0..2 {
+        phone.joins.rests([p.clone()].into()).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(told(), (grants, revoked + 1));
+        assert_eq!((of(), records(&phone)), (0, 1));
+    }
+    phone.joins.rests([].into()).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(told(), (grants + 1, revoked + 1));
+    assert_eq!(of(), 1);
+}
+
 /// ji11 from the other side: this device joins, and somebody under the inviter's name asks it
 /// at the same moment.
 #[tokio::test(start_paused = true)]

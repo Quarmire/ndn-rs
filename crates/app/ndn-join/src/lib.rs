@@ -295,6 +295,8 @@ struct Inner {
     /// The codes whose records are damaged, and what to say of them.
     bad_codes: HashMap<[u8; 16], Refused>,
     joined: Mutex<BTreeMap<PolicyId, HeldJoin>>,
+    /// Those of them by which nothing goes ([`Joins::rests`]).
+    resting: Mutex<BTreeSet<PolicyId>>,
     /// One ask, one closing, one adoption at a time: what one of them read is still so when it
     /// writes, and no two persons are taken in without knowing of each other.
     turn: tokio::sync::Mutex<()>,
@@ -355,6 +357,7 @@ impl Joins {
             turn: tokio::sync::Mutex::default(),
             taking: Mutex::default(),
             reaching: Mutex::default(),
+            resting: Mutex::default(),
             settled: Mutex::default(),
             settling: tokio::sync::Mutex::default(),
             busy: tokio::sync::RwLock::default(),
@@ -460,6 +463,12 @@ impl Joins {
     /// it was never joined here.
     pub async fn leave(&self, p: &PolicyId) -> Result<(), Refused> {
         self.inner.leave(p).await
+    }
+
+    /// Of the collections joined here `all` were left on another device: their joins are kept,
+    /// but until this is said anew without them no link goes by them.
+    pub async fn rests(&self, all: BTreeSet<PolicyId>) {
+        self.inner.rests(all).await;
     }
 
     /// Stop answering and settling, once what is under way has ended.

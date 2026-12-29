@@ -523,7 +523,10 @@ TLV ‖ `ndn-data/index/1`)[..16].
   SHA-256(collection's Name TLV ‖ entering device's Name TLV): `COLLECTION` 0x81, that Name; then
   `FROM` 0x83, the Name of a version of the list, at most 32 times; `TURN` 0x85, a number; `LEFT`
   0x87, empty, if the collection was left. It counts only as this person's, and only while every
-  version in `FROM` does. Each version that counts does so by itself, whatever was written over
+  version in `FROM` does, or one written over it with the same value: that is how a removed
+  device's word is signed anew (policy.md §7b, `torn`). Only who opens both can tell, so an entry
+  resting on such a one is written again too, naming the new version. Each version that counts
+  does so by itself, whatever was written over
   it or removed it: nobody takes an entry away. **A device
   enters only what it made or joined itself, with no `FROM`.**
   That it holds a collection, or that its rules name the person, says nothing: a stolen device may
@@ -549,12 +552,18 @@ TLV ‖ `ndn-data/index/1`)[..16].
   an entry with `LEFT`; so it goes from every device, also from one that joined it. What was read
   or written stays (H12). Of all entries of one collection those with the greatest `TURN` hold,
   and of those one with `LEFT` before any other. Joining it again, by a new code, enters it with a
-  `TURN` one higher. What a device said last it keeps in `word/<collection>`, so that it holds
-  while the list can't be written. The owner isn't told, and the person stays in the rules until
-  they are let go. One's own can't be left (`FixRequest` 208), and an entry saying so counts
-  nowhere. Another device keeps the record of its join: if a removed device had said `LEFT` after
-  it was lost, the collection is there again. *Left:* such a device can keep others' collections
-  away until its removal.
+  `TURN` one higher, and names in `FROM` the entry it answers and what that one rests on; so does
+  leaving at a `TURN` above 0. So a number a stolen device chose falls with its removal, and
+  every one built on it: whoever had left says so again at the `TURN` that holds then, and
+  whoever had joined falls back to their join. What a device said last it keeps in
+  `word/<collection>`, so that it holds while the list can't be written. The owner isn't told, and
+  the person stays in the rules until they are let go. One's own can't be left (`FixRequest` 208),
+  and an entry saying so counts nowhere. Another device keeps the record of its join, but no link
+  goes by it while the collection is left (`Joins::rests`): if a removed device had said `LEFT`
+  after it was lost, the collection is there again, and so are the links. *Left:* such a device can
+  keep others' collections away until its removal. After about 32 times in which one device left
+  and another joined, the next change stays on the device where it was made.
+- 0x89 is kept for the fingerprint of an owner whose name doesn't prove their key.
 - **X3** Every collection entered is followed (§6). Places go first to the list, then to the
   person's own, to those joined or asked for here, to those whose rules name the person, to the
   others, and last to those of which no rules ever came. A new device gets the
@@ -674,7 +683,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |
 | `sr5` | V: the most keys; `Wrote` |
-| `sx1`–`sx12`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection, what a stolen device listed or left, a device paired after the key changed, values nobody asked for, a collection left |
+| `sx1`–`sx14`, `sr22` | §7e: a device that never ran before, lists made apart, a joined collection, a guest device, no key yet, wrong and removed entries, more names than places, a removed device's collection, what a stolen device listed or left, a device paired after the key changed, values nobody asked for, a collection left |
 | `nobody_else_reads_the_list` | §7e: a reader and a writer let into the list |
 | `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
