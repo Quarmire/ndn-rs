@@ -250,6 +250,7 @@ impl Persons {
         };
         let (newest, wire) = (Arc::clone(newest), data.raw().clone());
         if !self.untreated(&newest).is_empty() {
+            self.trusts_already(&newest);
             *self.back.lock() = Some((newest, wire));
             self.comes.notify_one();
             return Ok(());
@@ -259,6 +260,20 @@ impl Persons {
             self.store.insert(record("own"), wire);
         }
         Ok(())
+    }
+
+    /// Whom `newer` trusts is trusted from now on, though what it revokes waits: after a recovery
+    /// this device's own certificate rests on the new root alone, and what is mended is signed
+    /// with that key.
+    fn trusts_already(&self, newer: &SignedTrustContext) {
+        let Some(held) = self.keyring.held(&self.own) else {
+            return;
+        };
+        for anchor in newer.anchors().iter() {
+            if !held.is_anchor(anchor.key()) && !held.is_revoked(anchor.key()) {
+                held.add_anchor(anchor.value().clone());
+            }
+        }
     }
 
     /// The device keys of this person that `newer` revokes, whose loss is to be mended before it

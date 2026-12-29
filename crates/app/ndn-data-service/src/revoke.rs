@@ -44,6 +44,8 @@ const SIGNED_WITHIN: Duration = Duration::from_secs(600);
 const PAUSE: Duration = Duration::from_secs(5);
 const PAUSE_MAX: Duration = Duration::from_secs(600);
 const TRIES: usize = 10;
+/// How often at most it is begun anew because something came meanwhile that isn't to count.
+const ROUNDS: usize = 4;
 /// The versions, and the octets, signed together.
 const BATCH: usize = 64;
 const BATCH_OCTETS: usize = 16 << 20;
@@ -113,6 +115,8 @@ impl Run {
 pub(crate) struct Suspected {
     pub(crate) said: Vec<(Name, u64)>,
     here: BTreeMap<Name, u64>,
+    /// Those that the version that waits will not certify ([`Parts::doubt`]).
+    doubted: BTreeMap<Name, u64>,
 }
 
 impl Suspected {
@@ -120,11 +124,13 @@ impl Suspected {
         Suspected {
             said,
             here: BTreeMap::new(),
+            doubted: BTreeMap::new(),
         }
     }
     fn all(&self) -> Vec<(Name, u64)> {
         let mut all: BTreeMap<Name, u64> = self.here.clone();
-        for (key, since) in &self.said {
+        let said = self.said.iter().map(|(key, since)| (key, since));
+        for (key, since) in said.chain(&self.doubted) {
             let at = all.entry(key.clone()).or_insert(*since);
             *at = (*at).min(*since);
         }
@@ -212,6 +218,53 @@ impl Parts {
             losses.by.insert(digest, (l.key.clone(), bound));
         }
         Ok(losses)
+    }
+
+    /// While `ctx` waits here, the issuers it revokes are still believed: whoever has the lost
+    /// computer can certify another device in this person's name. So what a key of theirs signed
+    /// that `ctx` doesn't certify counts only if it was here before `since`. Whether one is new.
+    fn doubt(&self, ctx: &SignedTrustContext, since: u64) -> Result<bool, Refused> {
+        let policies = self.policy.policies();
+        let keys: BTreeSet<Name> = (policies.iter())
+            .flat_map(|p| self.policy.signers(p))
+            .filter(|s| s.person == self.me.person && s.key != self.me.key)
+            .map(|s| s.key)
+            .filter(|key| !ctx.is_revoked(key) && self.loses_issuer(ctx, key))
+            .collect();
+        let any = {
+            let mut suspected = self.suspected.lock();
+            let known = suspected.doubted.len();
+            for key in keys {
+                suspected.doubted.entry(key).or_insert(since);
+            }
+            suspected.doubted.len() > known
+        };
+        if any {
+            self.mark_all()?;
+        }
+        Ok(any)
+    }
+
+    /// Whether each certificate held of `key` rests on one that `ctx` revokes.
+    fn loses_issuer(&self, ctx: &SignedTrustContext, key: &Name) -> bool {
+        let certs = self.validator.cert_cache();
+        let (mut next, mut seen) = (vec![key.clone()], BTreeSet::new());
+        let mut loses = false;
+        while let Some(key) = next.pop() {
+            for cert in certs.vouched(&key) {
+                let Some(issuer) = cert.issuer.as_deref() else {
+                    continue;
+                };
+                if ctx.is_revoked(&cert.name) || ctx.is_revoked(issuer) {
+                    loses = true;
+                } else if ctx.is_anchor(issuer) {
+                    return false;
+                } else if seen.insert(issuer.clone()) {
+                    next.push(issuer.clone());
+                }
+            }
+        }
+        loses
     }
 
     /// Every public key known by the names of `lost`, by its digest.
@@ -625,6 +678,7 @@ impl Parts {
     /// `keys` are revoked, and nothing more is to be done about it.
     async fn settled(&self, keys: &[Name]) -> Result<(), Refused> {
         self.persons.treated(keys).await?;
+        self.suspected.lock().doubted.clear();
         self.unmark(keys)?;
         self.drop_records_of(keys);
         Ok(())
@@ -748,58 +802,87 @@ impl Parts {
                 None => {}
             }
         }
-        if !lost.is_empty() {
+        if let Some(since) = lost.iter().map(|l| l.lost_at).min() {
+            let since = since.min((self.clock)());
             let before = self.others_listed().await;
-            let losses = self.mark_lost(lost).await?;
-            let listed = |p: &PolicyId| {
-                let pol = NameComponent::keyword(Bytes::from_static(b"pol"));
-                let at = p.owner.clone().append_component(pol);
-                let at = Name::from_components(
-                    at.components().iter().chain(p.pid.components()).cloned(),
-                );
-                let cuts = ctx.revocation_cuts().iter();
-                cuts.flat_map(|c| c.exact()).any(|n| n.has_prefix(&at))
-            };
-            let bounds = losses.bounds();
-            let mut any = false;
-            for p in self.own_policies() {
-                let signers = self.policy.signers(&p);
-                let theirs = signers
-                    .iter()
-                    .any(|s| losses.by.contains_key(&s.key_digest));
-                if theirs && !listed(&p) {
-                    let claim = self.claim(&p).await?;
-                    self.policy.ratify(&claim, &p, &bounds).await?;
-                    any = true;
+            self.doubt(ctx, since)?;
+            let mut gone = 0;
+            for round in 0..ROUNDS {
+                let waits = (first && round == 0).then_some(since);
+                gone = self.mend_lost(ctx, lost.clone(), waits).await?;
+                if !self.doubt(ctx, since)? {
+                    break;
                 }
             }
-            if any {
-                self.access.reissue(&bounds).await?;
-            }
-            let digests = losses.digests();
-            if first {
-                self.wait_for_the_others(ctx, &losses).await;
-            }
-            self.lists_of_the_lost().await?;
-            let (mut gone, mut failed) = (0, None);
-            for p in self.policy.policies() {
-                match self.write_anew(&p, &digests).await {
-                    Ok(n) => gone += n + self.policy.left_out(&p, &digests),
-                    Err(e) => failed = failed.filter(is_locked).or(Some(e)),
-                }
-            }
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            self.synced().await?;
             let left = self.others_left(&before).await;
             if gone + left > 0
-                && let Some(l) = losses.lost.first()
+                && let Some(l) = lost.first()
             {
                 self.alerts.lost(&l.key, Some((gone, left)));
             }
         }
         self.settled(&keys).await
+    }
+
+    /// Mend what the loss of `lost` tears; `waits`: once the others had their turn, and since when
+    /// the keys that `ctx` leaves without an issuer are in doubt. How many things are gone.
+    async fn mend_lost(
+        &self,
+        ctx: &SignedTrustContext,
+        lost: Vec<LostKey>,
+        waits: Option<u64>,
+    ) -> Result<usize, Refused> {
+        let losses = self.mark_lost(lost).await?;
+        self.ratify_anew(ctx, &losses).await?;
+        if let Some(since) = waits {
+            self.wait_for_the_others(ctx, &losses).await;
+            if self.doubt(ctx, since)? {
+                self.policy.refresh().await?;
+                self.ratify_anew(ctx, &losses).await?;
+            }
+        }
+        self.lists_of_the_lost().await?;
+        let digests = losses.digests();
+        let (mut gone, mut failed) = (0, None);
+        for p in self.policy.policies() {
+            match self.write_anew(&p, &digests).await {
+                Ok(n) => gone += n + self.policy.left_out(&p, &digests),
+                Err(e) => failed = failed.filter(is_locked).or(Some(e)),
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        self.synced().await?;
+        Ok(gone)
+    }
+
+    /// Sign anew the own rules, and the lists, that rest on a lost key, but those whose rules
+    /// `ctx` itself lists.
+    async fn ratify_anew(&self, ctx: &SignedTrustContext, losses: &Losses) -> Result<(), Refused> {
+        let listed = |p: &PolicyId| {
+            let pol = NameComponent::keyword(Bytes::from_static(b"pol"));
+            let at = p.owner.clone().append_component(pol);
+            let at = at.components().iter().chain(p.pid.components()).cloned();
+            let at = Name::from_components(at);
+            let cuts = ctx.revocation_cuts().iter();
+            cuts.flat_map(|c| c.exact()).any(|n| n.has_prefix(&at))
+        };
+        let bounds = losses.bounds();
+        let mut any = false;
+        for p in self.own_policies() {
+            let signers = self.policy.signers(&p);
+            let theirs = (signers.iter()).any(|s| losses.by.contains_key(&s.key_digest));
+            if theirs && !listed(&p) {
+                let claim = self.claim(&p).await?;
+                self.policy.ratify(&claim, &p, &bounds).await?;
+                any = true;
+            }
+        }
+        if any {
+            self.access.reissue(&bounds).await?;
+        }
+        Ok(())
     }
 
     /// One device after the other, so that each thing is written anew once. Nothing goes wrong
