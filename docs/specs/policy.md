@@ -241,10 +241,13 @@ change a verdict, or now while something waits for no Name.
   `pol` or `acl` body is held, a further copy of that version is taken only if the cut lists
   that very copy; any other is `Tombstoned` and writes nothing. An `acl` or `key` version
   past the tombstone cap is refused as revoked (`AskOwner` 38), not asked for again.
-  `O`'s root device keeps the bodies of a key it marked, held at the mark, until a
+  Every device whose key may sign `O`'s `pol` versions (admin and member devices, the root
+  device among them, no guest) keeps the bodies of a key it marked, held at the mark, until a
   `done` record (one per `ratify` run and `p`) names that key for every policy `O` owns, then
   converts them (`acl` and `key` bodies after `reissued`; pre-bound `pol` bodies once a held
-  cut of the key lists `pol` versions, i.e. RK6 is signed); a key revoked but not marked there
+  cut of the key lists `pol` versions, i.e. RK6 is signed). Any of them may have to restate what
+  a lost device changed: without the bodies the rules fell back to an older version, and whom
+  that device had let go was in again. A key revoked but not marked there, or no longer marked,
   keeps no body. Data naming a tombstone or a verified Name is judged by D3.10.
 - **A5 Memo.** Per policy: the in-force set, in-force child counts, `R(p)`, the hold state;
   updated in O(parents) per `pol` admission and per generation change of a key that signed one.

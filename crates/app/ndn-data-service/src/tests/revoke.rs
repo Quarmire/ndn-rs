@@ -333,6 +333,104 @@ async fn sr7_killed_while_it_mends_it_mends_the_rest() {
     assert_eq!(alerts(&dev), [What::Lost { key: gone.key }]);
 }
 
+/// sr14: a revocation made without this service's help, where only the tablet is there, which
+/// isn't the root device. The rules the phone had changed before it was lost hold on: the
+/// collection it alone made stands, whom it let go of the other one stays out though older rules
+/// name him; whom it let in after the loss isn't in. The tablet is killed at every fourth of its
+/// writes on the way. And while the phone is only suspected nothing is lost: once it isn't any more all
+/// is as it was, with nobody there to ask.
+#[tokio::test(start_paused = true)]
+async fn sr14_rules_a_removed_device_changed_hold_on() {
+    let mut f = four(Sharing::Public).await;
+    let (alice, bob) = (f.w.ns("alice"), f.w.ns("bob"));
+    let (carol, dora) = (f.w.ns("carol"), f.w.ns("dora"));
+    let p = f.p.clone();
+    let made = f.phone.create("made", std::slice::from_ref(&bob)).await;
+    let made = made.unwrap();
+    let first = heads(&f.phone, &made).await;
+    for d in [&f.tablet, &f.bob] {
+        let by = f.phone.device();
+        d.service.follow(&made, &first, &by).await.unwrap();
+        until(120, async || heads(d, &made).await == first).await;
+    }
+    put(&f.bob, &made, "/bobs", "bob's").await.unwrap();
+    put(&f.phone, &made, "/hers", "phone's").await.unwrap();
+    f.phone.let_write(&made, &carol).await.unwrap();
+    f.phone.lets_go(&p, &bob).await;
+    let who = async |d: &Dev, p: &PolicyId| {
+        let policy = &d.service.parts().policy;
+        let writers = policy.members(p).await.unwrap().writers;
+        writers.into_iter().collect::<BTreeSet<Name>>()
+    };
+    let honest = [
+        (&p, BTreeSet::from([alice.clone()])),
+        (
+            &made,
+            BTreeSet::from([alice.clone(), bob.clone(), carol.clone()]),
+        ),
+    ];
+    let hers = Some(("phone's".to_owned(), alice.clone(), 1));
+    let bobs = Some(("bob's".to_owned(), bob.clone(), 1));
+    for (p, honest) in &honest {
+        until(600, async || who(&f.tablet, p).await == *honest).await;
+    }
+    until(600, async || at(&f.tablet, &made, "/hers").await == hers).await;
+    until(600, async || at(&f.tablet, &made, "/bobs").await == bobs).await;
+    hours_pass(1);
+    let gone = lost(&f.phone, clock());
+    hours_pass(1);
+    for p in [&p, &made] {
+        f.phone.let_write(p, &dora).await.unwrap();
+        until(600, async || who(&f.tablet, p).await.contains(&dora)).await;
+    }
+    f.revokes(&[&gone], &[]);
+    let version = f.w.people["alice"].contexts.len();
+    for d in [&f.laptop, &f.phone, &f.bob] {
+        d.service.close().await.unwrap();
+    }
+
+    let marks = |all: Vec<(Name, u64)>| says(&f.tablet, Event::Marks(all));
+    marks(vec![(gone.key.clone(), gone.lost_at)]).await;
+    for p in [&p, &made] {
+        until(60, async || !who(&f.tablet, p).await.contains(&dora)).await;
+    }
+    marks(Vec::new()).await;
+    for (p, honest) in &honest {
+        let all: BTreeSet<Name> = honest.iter().chain([&dora]).cloned().collect();
+        until(60, async || who(&f.tablet, p).await == all).await;
+    }
+    assert_eq!(at(&f.tablet, &made, "/hers").await, hers);
+
+    let now = f.w.contexts(EVERYBODY);
+    let kept = f.tablet.killed().await;
+    kept.agent().contexts.send_replace(now);
+    for n in (0..).step_by(4) {
+        let mut kept = kept.with_disk(kept.backup());
+        kept.after_kill = true;
+        let life = Arc::<Life>::default();
+        life.die_after(1_000_000);
+        let dev = kept.open_as(&life).await.unwrap();
+        life.die_after(n);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let done = !life.is_dead();
+        dev.killed().await;
+        let dev = kept.open().await.unwrap();
+        until(900, async || holds(&dev, &f.w, version)).await;
+        for (p, honest) in &honest {
+            assert_eq!(who(&dev, p).await, *honest, "after {n}");
+        }
+        assert_eq!(at(&dev, &made, "/hers").await, hers, "after {n}");
+        assert_eq!(at(&dev, &made, "/bobs").await, bobs, "after {n}");
+        let (told, _) = dev.service.parts().alerts.listen();
+        assert!(told.is_empty(), "after {n}: {told:?}");
+        dev.killed().await;
+        if done {
+            break;
+        }
+        assert!(n < 100);
+    }
+}
+
 async fn asks(d: &Dev, lost: Vec<LostKey>, new_enc: Option<Bytes>) -> Result<Ready, Refused> {
     let (answer, answered) = oneshot::channel();
     let ask = Event::Revoking {

@@ -379,7 +379,8 @@ async fn pa58_lists_and_keep_in_merges() {
 }
 
 /// pa59 under `caps`: a key-packet flood by a revoked key, the separate caps, the `acl`
-/// bodies A4 keeps, the root's run bodies and `P_ACL` in `pol` tombstones.
+/// bodies A4 keeps on another person's device, the root's run bodies and `P_ACL` in `pol`
+/// tombstones.
 async fn a4_extended(caps: Caps) {
     let s = setup().await;
     let S { pp, owner, p, .. } = &s;
@@ -391,7 +392,7 @@ async fn a4_extended(caps: Caps) {
     let ak = list(&laptop, p, &s.pv, Vec::new(), b"k").await;
     let kp = packet(&laptop, &s.pv, &ak, 1).await;
     let pk = laptop.change(p, listed(&[&pp.bob], Some(&ak))).await;
-    let d = &s.d;
+    let d = &Device::new(pp, &pp.alice).await;
     let early = [
         s.pv_wire(),
         laptop.wire(ak.name()),

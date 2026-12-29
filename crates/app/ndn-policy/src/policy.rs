@@ -504,11 +504,21 @@ pub(crate) struct PolKey {
     pub full: usize,
 }
 
-/// A ratify run's keys and its `Kpre`, for the root report.
-#[derive(Clone, Debug, Default)]
+/// A ratify run of the policy `p`: its keys and its `Kpre`, for the root report.
+#[derive(Clone, Debug)]
 pub(crate) struct Run {
+    pub p: PolicyId,
     pub keys: BTreeSet<[u8; 32]>,
     pub kpre: HashSet<Name>,
+}
+
+impl Run {
+    /// Whether the held version `q` was signed by a key of this run and not taken over by it.
+    fn left_out(&self, q: &Ver) -> bool {
+        self.keys.contains(&q.signer.key_digest)
+            && !self.kpre.contains(q.v.name())
+            && q.policy_id().as_ref() == Some(&self.p)
+    }
 }
 
 /// A cached verdict and what it depends on.
@@ -825,7 +835,13 @@ impl Policy {
         }
         for (name, v) in scan(ds, "run")? {
             let r = R::of(&v, &name)?;
+            let (Some(owner), Some(pid)) = (r.name(3), r.name(4)) else {
+                return Err(refusal::local(format_args!(
+                    "the record of the run {name} is damaged"
+                )));
+            };
             st.runs.push(Run {
+                p: PolicyId { owner, pid },
                 keys: r
                     .all(1)
                     .filter_map(|d| <[u8; 32]>::try_from(d.as_ref()).ok())
@@ -2559,13 +2575,13 @@ impl Policy {
     /// every copy forgotten). A list or `pol` version whose full Name the key's revocation
     /// cut lists keeps its body (§13.4 RK6); so does a list version recorded before its
     /// key's bound or named by an authenticated reference (`p`'s in-force set is up to
-    /// date). `O`'s root device keeps the bodies of a key it marked until the flow naming
-    /// that key is done for every policy `O` owns (`ratify`'s `Kpre` and `not_adopted`, A4;
-    /// the re-signing of key packets), and the key's pre-bound `pol` bodies until a held
-    /// revocation cut of the key lists `pol` versions (RK6 signed); a body arriving after
-    /// the mark is a tombstone already (`store`).
+    /// date). Whoever may sign `O`'s rules, and so may have to restate them, keeps the bodies
+    /// of a key it marked until the flow naming that key is done for every policy `O` owns
+    /// (`ratify`'s `Kpre` and `not_adopted`, A4; the re-signing of key packets), and the key's
+    /// pre-bound `pol` bodies until a held revocation cut of the key lists `pol` versions (RK6
+    /// signed); a body arriving after the mark is a tombstone already (`store`).
     fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
-        let marked: Vec<[u8; 32]> = if self.root_of(&p.owner) {
+        let marked: Vec<[u8; 32]> = if self.inner.trust.signs_rules(&p.owner) {
             revoked
                 .iter()
                 .filter(|(k, r)| r.is_some() && self.inner.trust.marked(k))
@@ -3502,6 +3518,7 @@ impl Policy {
         // The root report: a durable flag on every held version with an ancestor signed by
         // a key in 𝒦 outside Kpre (one pass over the edges), and `tainted` for H.
         let run = Run {
+            p: p.clone(),
             keys: ks.clone(),
             kpre: kpre.iter().cloned().collect(),
         };
@@ -3519,6 +3536,7 @@ impl Policy {
             for n in &run.kpre {
                 w = w.name(2, n);
             }
+            w = w.name(3, &p.owner).name(4, &p.pid);
             self.inner.records.insert(key("run", Some(&id)), w.finish());
             self.st().runs.push(run);
         }
@@ -3614,10 +3632,8 @@ impl Policy {
                 for q in &v.parents {
                     let Some(qv) = st.vers.get(q) else { continue };
                     f.extend(st.flags.get(q).into_iter().flatten().copied());
-                    for r in &st.runs {
-                        if r.keys.contains(&qv.signer.key_digest) && !r.kpre.contains(q) {
-                            f.insert(qv.signer.key_digest);
-                        }
+                    if st.runs.iter().any(|r| r.left_out(qv)) {
+                        f.insert(qv.signer.key_digest);
                     }
                 }
                 if f.len() != before || (x == *n && !f.is_empty()) {
@@ -3673,14 +3689,10 @@ impl Policy {
             .parents
             .iter()
             .filter(|q| st.flags.get(*q).is_none_or(|f| f.is_empty()))
-            .filter_map(|q| match &st.vers.get(q)?.body {
-                Body::Full(qb) => {
-                    let signer = st.vers[q].signer.key_digest;
-                    (!st.runs
-                        .iter()
-                        .any(|r| r.keys.contains(&signer) && !r.kpre.contains(q)))
-                    .then(|| Arc::clone(qb))
-                }
+            .filter_map(|q| st.vers.get(q))
+            .filter(|q| !st.runs.iter().any(|r| r.left_out(q)))
+            .filter_map(|q| match &q.body {
+                Body::Full(b) => Some(Arc::clone(b)),
                 _ => None,
             })
             .collect();

@@ -1786,38 +1786,157 @@ async fn pa53_a_re_sent_verified_name_moves_nothing() {
     assert_eq!(e.records.writes(), writes, "nothing is written");
 }
 
-/// The root device is the key with `KeyRole::ROOT_DEVICE` in `O`'s held context, not an
-/// anchor key: the laptop (K1) holding the role keeps K2's marked body for `ratify`; the
-/// anchor device without it reduces the body to a tombstone.
+/// Whoever may sign `O`'s rules keeps a marked key's bodies for `ratify`: the root device, and
+/// every other admin and member device. A guest device of `O`'s, and another person's, keep
+/// none.
 #[tokio::test]
-async fn pa45_the_root_device_is_the_key_with_the_root_device_role() {
+async fn pa45_who_may_ratify_keeps_the_bodies() {
     set_clock(1_000);
     let pp = people();
-    let anchor = Device::new(&pp, &pp.o_root).await;
-    let laptop = Device::new(&pp, &pp.k1).await;
+    let member = Key::new("/o/member/car/KEY/7", 17);
+    let guest = Key::new("/o/guest/tv/KEY/8", 18);
     let po = oid(&n("/o"), "photos");
-    let (p, pv) = anchor.create(&po, body(&[&pp.bob])).await;
+    let laptop = Device::new(&pp, &pp.k1).await;
+    let (p, pv) = laptop.create(&po, body(&[&pp.bob])).await;
     let (_, kw) = Pen::new(&pp.k2)
         .pol(&po, vec![pv.clone()], &body(&[&pp.bob, &pp.carol]))
         .await;
-    laptop.take(&[anchor.wire(pv.name())]).await;
     let roles = Arc::new(context_roles(&pp.o_root, 2, &[&pp.k1]));
-    for d in [&anchor, &laptop] {
-        d.take(std::slice::from_ref(&kw)).await;
+    for (key, tombs) in [
+        (&pp.k1, 0),
+        (&pp.k3, 0),
+        (&member, 0),
+        (&guest, 1),
+        (&pp.bob, 1),
+    ] {
+        let d = Device::new(&pp, key).await;
+        d.certs
+            .insert(key.certified_by(pp.root_of(key), 0, u64::MAX));
+        d.take(&[laptop.wire(pv.name()), kw.clone()]).await;
         d.adopt(Arc::clone(&roles));
         d.mark(&pp.k2, 500);
         d.policy.policy_heads(&p).await.unwrap();
+        assert_eq!(d.policy.tombstones(&pp.k2.digest()), tombs, "{}", key.name);
     }
-    assert_eq!(
-        laptop.policy.tombstones(&pp.k2.digest()),
-        0,
-        "the laptop holds the role: K2's body is kept for ratify"
-    );
-    assert_eq!(
-        anchor.policy.tombstones(&pp.k2.digest()),
-        1,
-        "an anchor key without the role is not the root device"
-    );
+}
+
+/// The laptop is lost, and only the tablet, which isn't the root device, is there to restate
+/// what it had changed: `kept`, a collection an older version of the root's names Mallory in,
+/// whom the laptop let go since; and `made`, which the laptop alone made. The root signs the
+/// revocation and restates nothing. What the laptop signed after the loss doesn't count.
+#[tokio::test]
+async fn pa66_a_device_that_isnt_the_root_restates_what_a_lost_one_changed() {
+    for lifted in [false, true] {
+        let f = flow().await;
+        let let_go = removal("/mallory", 1, None);
+        let without = |who: &[&Key]| with_removal(body(who), let_go.clone());
+        let p2 = f
+            .laptop
+            .change(&f.p, without(&[&f.pp.bob, &f.pp.carol]))
+            .await;
+        let (made, m1) = f
+            .laptop
+            .create(&oid(&n("/o"), "made"), body(&[&f.pp.bob, &f.pp.mallory]))
+            .await;
+        let m2 = f
+            .laptop
+            .change(&made, without(&[&f.pp.bob, &f.pp.carol]))
+            .await;
+        let tablet = Device::new(&f.pp, &f.pp.k3).await;
+        set_clock(2_000);
+        tablet
+            .take(&[f.w(&f.pv), f.w(&p2), f.w(&m1), f.w(&m2)])
+            .await;
+        set_clock(5_500);
+        // A thief lets Alice in.
+        let thief = Pen::new(&f.pp.k1);
+        let more = without(&[&f.pp.alice, &f.pp.bob, &f.pp.carol]);
+        let (t1, t1w) = thief
+            .pol(&oid(&n("/o"), "photos"), vec![p2.clone()], &more)
+            .await;
+        tablet.take(std::slice::from_ref(&t1w)).await;
+        set_clock(6_000);
+        let who = async |d: &Device, p: &PolicyId| {
+            let writers = d.policy.members(p).await.unwrap().writers;
+            let owner = |w: &Name| *w != p.owner;
+            writers.into_iter().filter(owner).collect::<Vec<Name>>()
+        };
+        tablet.mark(&f.pp.k1, 5_000);
+        tablet.policy.refresh().await.unwrap();
+        let tablet = tablet
+            .restart(Arc::new(ndn_security::CertCache::new()))
+            .await;
+        for k in f.pp.devices() {
+            tablet
+                .certs
+                .insert(k.certified_by(f.pp.root_of(k), 0, u64::MAX));
+        }
+        tablet.policy.refresh().await.unwrap();
+        if lifted {
+            // It was a false alarm: nothing is missing, and nobody had to be asked.
+            tablet.marks.unsuspect(&f.pp.k1.name).unwrap();
+            tablet.policy.refresh().await.unwrap();
+            assert_eq!(tablet.policy.tombstones(&f.pp.k1.digest()), 0);
+            assert_eq!(tablet.policy.policy_heads(&f.p).await.unwrap(), [t1]);
+            assert_eq!(tablet.policy.policy_heads(&made).await.unwrap(), [m2]);
+            continue;
+        }
+        let bound = RecordBound {
+            held_before_ms: Some(5_000),
+        };
+        let keys = [(f.pp.k1.digest(), bound)];
+        let (bob, carol) = (f.pp.bob.person(), f.pp.carol.person());
+        for p in [&f.p, &made] {
+            let claim = tablet.claim(&p.pid).await;
+            let r = tablet.policy.ratify(&claim, p, &keys).await.unwrap();
+            assert_eq!(r.checkpoints.len(), 1);
+            assert_eq!(who(&tablet, p).await, [bob.clone(), carol.clone()]);
+        }
+        // The revocation comes, and lists nothing. The bodies are of no more use.
+        tablet.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+        tablet.marks.unsuspect(&f.pp.k1.name).unwrap();
+        tablet.policy.refresh().await.unwrap();
+        for p in [&f.p, &made] {
+            assert_eq!(who(&tablet, p).await, [bob.clone(), carol.clone()]);
+        }
+        assert!(tablet.policy.tombstones(&f.pp.k1.digest()) > 0);
+        // Somebody else takes it from there.
+        let d = Device::new(&f.pp, &f.pp.bob).await;
+        d.take(&[f.w(&f.pv)]).await;
+        d.adopt(revoking(&f.pp.o_root, 2, &f.pp.k1, &[]));
+        for p in [&f.p, &made] {
+            let cp = tablet.policy.policy_heads(p).await.unwrap();
+            d.take(&[tablet.wire(cp[0].name())]).await;
+            assert_eq!(who(&d, p).await, [bob.clone(), carol.clone()]);
+        }
+    }
+}
+
+/// Each collection is restated in a run of its own. What one run took over isn't unknown to
+/// the next one: neither reports the other's honest versions, before a restart or after it.
+#[tokio::test]
+async fn pa67_a_run_reports_nothing_of_another_collection() {
+    let f = flow().await;
+    let p2 = f
+        .laptop
+        .change(&f.p, body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]))
+        .await;
+    let (q, q1) = f
+        .laptop
+        .create(&oid(&n("/o"), "q"), body(&[&f.pp.bob]))
+        .await;
+    let q2 = f.laptop.change(&q, body(&[&f.pp.bob, &f.pp.carol])).await;
+    f.root.take(&[f.w(&p2), f.w(&q1), f.w(&q2)]).await;
+    set_clock(6_000);
+    let (r, _) = f.revoke(&f.pp.k1, 5_000, &[&f.p, &q, &f.p], 2).await;
+    assert!(r.iter().all(|r| r.tainted.is_empty()));
+    assert_eq!(f.root.policy.take_alerts(), []);
+    let certs = Arc::clone(&f.root.certs);
+    let root = f.root.restart(certs).await;
+    root.change(&q, body(&[&f.pp.bob, &f.pp.carol, &f.pp.alice]))
+        .await;
+    assert_eq!(root.policy.refresh().await.unwrap(), []);
+    assert_eq!(root.policy.take_alerts(), []);
 }
 
 /// The checkpoints of `r` are exactly the heads of `p` on the root (each in force).

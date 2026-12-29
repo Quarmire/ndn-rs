@@ -254,9 +254,9 @@ record of, is never signed anew.
 - A cut without a time: nothing is signed anew, and the alert `Lost` says so. It also says how
   many things couldn't be. A try that fails is made again after 5 s, doubling to 600 s; after ten
   the version is taken as it is.
-- *Left:* a device that isn't the person's root device keeps no bodies of the rules a marked key
-  signed ([policy.md](policy.md) A4), so what a removed device changed in the rules, and no
-  revocation run of the root device restated, isn't restated by B.
+- What the removed device changed in the rules before it was lost is restated by whichever
+  device of the person's mends first, the root device or not: each keeps the bodies of the rules
+  a marked key signed until then ([policy.md](policy.md) A4).
 
 ## 7b. Another program's data core
 

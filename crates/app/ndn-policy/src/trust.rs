@@ -99,10 +99,14 @@ pub trait Trust: Send + Sync {
     /// Whether the key's authority record cap was reached.
     fn record_full(&self, key: &Name) -> bool;
     /// Whether this device is one of `owner`'s root devices: its own key Name has
-    /// `KeyRole::ROOT_DEVICE` in the trust context held for `owner` (the root report and
-    /// the bodies kept for `ratify`, A2/A4). Read from that signed context, never from
-    /// whether the key is an anchor or from a certificate cache.
+    /// `KeyRole::ROOT_DEVICE` in the trust context held for `owner` (the root report, A2).
+    /// Read from that signed context, never from whether the key is an anchor or from a
+    /// certificate cache.
     fn root_device(&self, owner: &Name) -> bool;
+    /// Whether the trust context held for `owner` lets this device's key sign `owner`'s `pol`
+    /// versions: an admin or member device of theirs, which may have to restate what a lost
+    /// one signed (A4).
+    fn signs_rules(&self, owner: &Name) -> bool;
     /// Whether this device marked the key with this digest: a durable suspect mark lists
     /// the digest (D3.9's flow marks every key first).
     fn marked(&self, key_digest: &[u8; 32]) -> bool;
@@ -366,6 +370,27 @@ impl ValidatorTrust {
     }
 }
 
+impl ValidatorTrust {
+    /// Whether the context held for `key` is `person`'s and lets it sign their versions under
+    /// `keyword`.
+    fn may_write(&self, person: &Name, keyword: &'static [u8], key: &Name) -> bool {
+        let Some(ctx) = self.validator.keyring().held_for(key) else {
+            return false;
+        };
+        if ctx.namespace() != person {
+            return false;
+        }
+        // The schema judges the shape, not the ids.
+        let version = person
+            .clone()
+            .append_component(NameComponent::keyword(Bytes::from_static(keyword)))
+            .append_component(NameComponent::generic(Bytes::from_static(&[0; 16])))
+            .append_component(NameComponent::new(VERSION_DIGEST, vec![0; 32].into()));
+        let cert = self.validator.cert_cache().get_vouched(key);
+        ctx.authorizes_hop(&version, key, cert.as_ref().map(|c| &*c.name))
+    }
+}
+
 fn no_marks() -> Refused {
     refusal::local("no suspect marks are attached to the validator, so no record exists")
 }
@@ -620,6 +645,10 @@ impl Trust for ValidatorTrust {
             .is_some_and(|ctx| ctx.has_key_role(&self.own, KeyRole::ROOT_DEVICE))
     }
 
+    fn signs_rules(&self, owner: &Name) -> bool {
+        self.may_write(owner, b"pol", &self.own)
+    }
+
     fn marked(&self, key_digest: &[u8; 32]) -> bool {
         self.validator
             .suspect_marks()
@@ -638,21 +667,7 @@ impl Trust for ValidatorTrust {
     }
 
     fn may_announce(&self, signer: &Signer) -> bool {
-        let Some(ctx) = self.validator.keyring().held_for(&signer.key) else {
-            return false;
-        };
-        if *ctx.namespace() != signer.person {
-            return false;
-        }
-        // Any data version of the person: the schema judges the shape, not the ids.
-        let version = signer
-            .person
-            .clone()
-            .append_component(NameComponent::keyword(Bytes::from_static(b"obj")))
-            .append_component(NameComponent::generic(Bytes::from_static(&[0; 16])))
-            .append_component(NameComponent::new(VERSION_DIGEST, vec![0; 32].into()));
-        let cert = self.validator.cert_cache().get_vouched(&signer.key);
-        ctx.authorizes_hop(&version, &signer.key, cert.as_ref().map(|c| &*c.name))
+        self.may_write(&signer.person, b"obj", &signer.key)
     }
 
     fn certified_until(&self, signer: &Signer) -> Result<u64, Refused> {

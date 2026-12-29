@@ -191,6 +191,9 @@ impl Trust for Counted {
     fn root_device(&self, owner: &Name) -> bool {
         self.inner.root_device(owner)
     }
+    fn signs_rules(&self, owner: &Name) -> bool {
+        self.inner.signs_rules(owner)
+    }
     fn marked(&self, key_digest: &[u8; 32]) -> bool {
         self.inner.marked(key_digest)
     }

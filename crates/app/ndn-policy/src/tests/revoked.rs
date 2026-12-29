@@ -244,10 +244,12 @@ async fn pa64_a_revoked_key_s_verified_name_is_refused() {
 }
 
 /// S6: which of a marked key's list versions were recorded before its mark is asked once
-/// for the key, whatever the number of its lists.
+/// for the key, whatever the number of its lists. On a device that can't restate them: it
+/// keeps none of the later ones.
 #[tokio::test]
 async fn pa65_a_marked_key_s_record_is_read_once() {
-    let s = setup().await;
+    let mut s = setup().await;
+    s.d = Device::new(&s.pp, &s.pp.alice).await;
     let k = &s.pp.k1;
     let lists: Vec<Bytes> = (1..=1_000)
         .map(|i| copy(k, &by(k, &s, b"acl", KIND_ACL, &lid(&s.p), i), 0))
