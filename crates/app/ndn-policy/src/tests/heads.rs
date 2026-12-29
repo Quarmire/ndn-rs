@@ -504,7 +504,7 @@ async fn ph9_what_was_written_under_a_revoked_keys_rules_stands() {
         assert!(matches!(d.judge(&b2).await, Verdict::Valid));
         let h = w.heads(d).await;
         assert_eq!(h.winner, Some(b2.clone()));
-        assert_eq!(h.all, [b2.clone()]);
+        assert_eq!(h.all, std::slice::from_ref(&b2));
         refused(&d.judge(&m).await, ndn_refusal::NextStep::AskOwner, 37);
     }
 }

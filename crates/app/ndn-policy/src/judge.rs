@@ -239,6 +239,16 @@ impl Policy {
         }
         let mut fp = self.key_fp(&ver.signer.key_digest);
         fp.push(self.st().auth.get(&p).map_or(0, |a| a.epoch));
+        // Whether the list it is sealed for counts depends on that one's key (J1).
+        let of_list = {
+            let st = self.st();
+            ver.acl.as_ref().and_then(|a| {
+                let held = st.vers.get(a).map(|x| &x.signer);
+                let signer = held.or_else(|| st.verified.get(a).map(|x| &x.signer))?;
+                Some(signer.key_digest)
+            })
+        };
+        fp.extend(of_list.into_iter().flat_map(|k| self.key_fp(&k)));
         let now = self.inner.trust.now_ms();
         // Read before judging: an admission meanwhile leaves the entry stale-marked.
         let stream_gen = self.st().stream_gen.get(&ver.stream).copied().unwrap_or(0);
@@ -636,11 +646,27 @@ impl Policy {
                 }
             }
         }
-        // 8. Sealed values (J1): Names only, no fetch.
-        if v.kind >= KIND_DATA_MIN
-            && let Some(e) = sealed_step(v, &p.owner, &refs, d310, pv_acl.as_ref())
-        {
-            return refused(e);
+        // 8. Sealed values (J1).
+        if v.kind >= KIND_DATA_MIN {
+            let own = pv_acl.as_ref().and_then(Option::as_ref);
+            // A list only a revoked key's rules name may be a thief's.
+            let own = match own.filter(|own| d310 && v.acl.as_ref() == Some(*own)) {
+                Some(a) if !refs.iter().any(|b| b.acl.as_ref() == Some(a)) => {
+                    match self.list_counts(p, a) {
+                        Some(true) => Some(a),
+                        Some(false) => None,
+                        None => {
+                            needs.names.push((Need::Policy, a.clone()));
+                            let want = vec![a.clone()];
+                            return Verdict::Unproven { want, why: None };
+                        }
+                    }
+                }
+                _ => own,
+            };
+            if let Some(e) = sealed_step(v, &p.owner, &refs, d310, own, pv_acl.is_some()) {
+                return refused(e);
+            }
         }
         Verdict::Valid
     }
@@ -970,29 +996,26 @@ fn keyword_of(kind: u64) -> &'static [u8] {
 }
 
 /// J1 for data-kind version `v` of the policy of `owner`: `refs` is the reference set
-/// (Pv's body, or under D3.10 the heads'), `pv_acl` Pv's own `P_ACL` when Pv is held
-/// (body or tombstone).
+/// (Pv's body, or under D3.10 the heads'), `own` Pv's own `P_ACL`, and `pv_held` whether Pv is
+/// held (body or tombstone).
 fn sealed_step(
     v: &Ver,
     owner: &Name,
     refs: &[std::sync::Arc<PolicyBody>],
     d310: bool,
-    pv_acl: Option<&Option<Name>>,
+    own: Option<&Name>,
+    pv_held: bool,
 ) -> Option<Refused> {
     let name = v.v.name();
     // Under D3.10 the reference set is the heads and Pv's own list (R4k: none when Pv is
     // only a verified Name).
-    let own = if d310 {
-        pv_acl.and_then(Option::as_ref)
-    } else {
-        None
-    };
+    let own = own.filter(|_| d310);
     let mut members = refs.iter().map(|b| b.acl.as_ref()).chain(own.map(Some));
     let Some(a) = &v.acl else {
         // 1. Plain: the named Pv must have no list (a verified-only Pv: any head's).
-        let named = match (d310, pv_acl) {
-            (true, Some(own)) => own.is_some(),
-            _ => refs.iter().any(|b| b.acl.is_some()),
+        let named = match d310 && pv_held {
+            true => own.is_some(),
+            false => refs.iter().any(|b| b.acl.is_some()),
         };
         return named.then(|| refusal::plain_under_list(name));
     };

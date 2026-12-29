@@ -71,7 +71,8 @@ readers, unsorted or duplicate readers, or a `t` whose public half is not `A_TAG
 must name a list version of the policy's owner (`FixRequest` 36); **P1** (a merge of heads
 naming different lists needs a superseding list version, `FixRequest` 49) and **P2**
 (`P_KEEP` in merges); A4 extended to `acl` and `key` (separate caps, bodies kept when named);
-**J1**, the sealed-version step (`AskOwner` 40, 41, 42; `FixRequest` 48), which compares
+**J1**, the sealed-version step (`AskOwner` 40, 41, 42; `FixRequest` 48), which takes no list
+that a key signed after it was lost if only that key's rules name it, and else compares
 Names only; `Policy::authenticated_owner`, `recorded_kind`, `held_data`, `policies`,
 `authenticate_packet`.
 

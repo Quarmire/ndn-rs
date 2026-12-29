@@ -1,4 +1,4 @@
-//! pw3, pj9, pj10, pa58, pa59, pa61: access lists in `ndn-policy` (stage 4): `P_ACL`'s owner,
+//! pw3, pj9–pj11, pa58, pa59, pa61: access lists in `ndn-policy` (stage 4): `P_ACL`'s owner,
 //! the sealed-version step (J1), step 4's scope for data kinds only, lists and `P_KEEP` in
 //! merges (P1, P2), and A4 extended to `acl` and `key`.
 
@@ -230,6 +230,9 @@ async fn pj9_the_sealed_version_step() {
         dev.take(&pol_wires).await;
         dev.take(&[owner.wire(head.name())]).await;
         dev.take(&data).await;
+        // Whose list it is, and so whether that one still counts, isn't known without it.
+        assert_eq!(unproven(&dev.judge(&ok).await), [a1.name().clone()]);
+        dev.take(&[owner.wire(a1.name())]).await;
         assert!(valid(&dev.judge(&ok).await), "under pk's own P_ACL");
         refused(&dev.judge(&old0).await, AskOwner, 40);
         assert!(valid(&dev.judge(&early).await), "plain under list-less pk0");
@@ -251,6 +254,79 @@ async fn pj9_the_sealed_version_step() {
     // Nothing is fetched: no verdict is Unproven.
     for v in [&ok, &old0, &early, &plain] {
         assert!(!matches!(d.judge(v).await, Verdict::Unproven { .. }));
+    }
+}
+
+/// J1 under D3.10: the list that a revoked key's rules name counts if somebody else signed it,
+/// or the revoked key before it was lost: this device recorded it then, or the revocation says
+/// so. What an honest writer sealed for a thief's list, which nobody can open, stands nowhere,
+/// and what was there before does.
+#[tokio::test]
+async fn pj11_a_thief_s_list_counts_for_nothing() {
+    let s = setup().await;
+    let S { pp, d, p, bob, .. } = &s;
+    let laptop = Device::new(pp, &pp.k1).await;
+    laptop.take(&[s.pv_wire()]).await;
+    let mine = list(&laptop, p, &s.pv, Vec::new(), b"mine").await;
+    let rules = laptop.change(p, listed(&[&pp.bob], Some(&mine))).await;
+    let (before, before_w) = sealed(bob, &rules, mine.name()).await;
+    let honest = [
+        s.pv_wire(),
+        laptop.wire(mine.name()),
+        laptop.wire(rules.name()),
+        before_w,
+    ];
+    d.take(&honest).await;
+    set_clock(6_000);
+    let theirs = list(&laptop, p, &rules, vec![mine.clone()], b"theirs").await;
+    let rules = laptop.change(p, listed(&[&pp.bob], Some(&theirs))).await;
+    let (after, after_w) = {
+        let claim = bob.claim(&p.pid, 1).await;
+        let oid = Oid {
+            root: before.root(),
+            readable: Vec::new(),
+        };
+        let draft = Draft {
+            oid: Some(oid),
+            kind: KIND_DATA_MIN,
+            parents: vec![before.clone()],
+            policy: Some(rules.clone()),
+            claim,
+            value: Value::Sealed {
+                acl: theirs.name().clone(),
+                ct: Bytes::from_static(b"nobody opens it"),
+            },
+            path: None,
+        };
+        let v = bob.objects.put(draft).await.unwrap();
+        let w = bob.wire(&v);
+        (v, w)
+    };
+    let stolen = [
+        laptop.wire(theirs.name()),
+        laptop.wire(rules.name()),
+        after_w,
+    ];
+    d.take(&stolen).await;
+    let winner = async |d: &Device| d.policy.heads(p, &before.pid()).await.unwrap().winner;
+    assert_eq!(winner(d).await, Some(after.clone()));
+    d.mark(&pp.k1, 5_000);
+    assert_eq!(winner(d).await, Some(before.clone()));
+    refused(&d.judge(&after).await, AskOwner, 41);
+
+    d.adopt(revoking(&pp.o_root, 2, &pp.k1, &[]));
+    assert_eq!(winner(d).await, Some(before.clone()));
+    refused(&d.judge(&after).await, AskOwner, 41);
+
+    // Others join later: the laptop's own list counts for them if the revocation names it.
+    for exact in [vec![full(&laptop.objects, &mine)], vec![]] {
+        let late = Device::new(pp, &pp.alice).await;
+        late.adopt(revoking(&pp.o_root, 2, &pp.k1, &exact));
+        late.take(&honest).await;
+        late.take(&stolen).await;
+        let there = (!exact.is_empty()).then(|| before.clone());
+        assert_eq!(winner(&late).await, there);
+        refused(&late.judge(&after).await, AskOwner, 41);
     }
 }
 

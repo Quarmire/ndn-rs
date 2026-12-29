@@ -1766,6 +1766,27 @@ impl Policy {
         memo[&signer.key_digest].1.contains(a)
     }
 
+    /// Whether the list version `a` of `p` counts as a list: its key stands, or signed it before
+    /// it was lost, or a rule or packet that counts names it. `None`: it isn't held.
+    pub(crate) fn list_counts(&self, p: &PolicyId, a: &Name) -> Option<bool> {
+        let (signer, copies) = {
+            let st = self.st();
+            match st.vers.get(a) {
+                Some(v) => (
+                    v.signer.clone(),
+                    v.copies.iter().map(|c| c.0).collect::<Vec<_>>(),
+                ),
+                None => (st.verified.get(a)?.signer.clone(), Vec::new()),
+            }
+        };
+        if !self.revoked_any(&signer, &p.owner) || self.pre_bound(&signer, a) {
+            return Some(true);
+        }
+        let exact = self.readmitted(&p.owner, &signer);
+        let named = |c: &[u8; 32]| exact.contains(&a.clone().append_implicit_digest(*c));
+        Some(copies.iter().any(named) || self.referenced(&self.st(), p, a))
+    }
+
     /// Whether an authenticated reference names list version `a` of `p`: the `P_ACL` of an
     /// in-force version, or the `<A vd>` of a held in-force key packet (steps 3–5 and 7 on
     /// the held envelope, step 2 having passed at its admission).

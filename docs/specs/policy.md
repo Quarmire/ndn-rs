@@ -130,13 +130,18 @@ policy versions.
    a list stays valid. (2) Sealed with `ACL_REF` `A`: `A` must be a list version of the
    policy's `O`, else `FixRequest` 48. (3) A member of the reference set (under D3.10 the
    heads and `Pv`'s own; a verified-only `Pv` gives the heads' alone) has `P_ACL` = `A`;
-   none has a `P_ACL` → `AskOwner` 41, else `AskOwner` 40 (`OldList`). J1 reads Names only
-   (and one stored `P_ACL`): no fetch, no `Unproven`; the cache keys below cover it.
+   none has a `P_ACL` → `AskOwner` 41, else `AskOwner` 40 (`OldList`). A list that under D3.10
+   `Pv` alone names is a member only if that list version counts: its key isn't revoked, or it
+   keeps its body by A4 (recorded here before its key's bound, listed by the revocation's cut, or
+   named by an authenticated reference). Else a thief's list, which nobody can open, would hide
+   what stood before. While it isn't held: `Unproven`, and it is wanted. Otherwise J1 reads Names
+   only (and one stored `P_ACL`), and fetches nothing.
 
 **Cache.** `Valid` and `Refused` are cached per Name, keyed on the trust and source generations
-of the signing key, the policy's authority generation, the stream's generation, the Names the
-verdict awaited, and the earliest validity deadline (`Trust::recheck_at`). `Unproven` is never
-cached. A verdict is a pure function of the held set, trust and source state and the clock.
+of the signing key and of the key of the list `V` is sealed for, the policy's authority
+generation, the stream's generation, the Names the verdict awaited, and the earliest validity
+deadline (`Trust::recheck_at`). `Unproven` is never cached. A verdict is a pure function of the
+held set, trust and source state and the clock.
 
 ## 2a. What `refresh` judges
 
