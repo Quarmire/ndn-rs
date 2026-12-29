@@ -35,7 +35,9 @@
 //! [`STREAM_WINDOW`], and so does the end that reads it; more is granted as frames are taken. Nothing
 //! of the stream goes before a grant came, and a frame past it closes the face. A grant takes nothing
 //! back: one that is less than the last changes nothing. A peer that grants more than it takes holds
-//! what it is sent, or leaves it in the socket; one that grants nothing is sent nothing.
+//! what it is sent, or leaves it in the socket; one that grants nothing is sent nothing. A program
+//! built before the grants says `u64::MAX` in its hello and knows of none: it is sent everything, and
+//! what it sends past its grant is dropped.
 //!
 //! A face's side frames go through a bounded `SideLane` written by a [`SidePump`] the owner of the
 //! face runs as a task (this crate spawns nothing): `send_side` waits for room in it,
@@ -66,8 +68,12 @@ pub const RECORD_MAX: usize = STREAM_FRAME_GRANT;
 /// How many frames each queue of a lane holds for its pump before `forward_side` refuses more.
 pub const LANE_FRAMES: usize = 1024;
 
-/// How many octets (frames and their record headers) each queue of a lane holds in all.
+/// How many octets (frames and their record headers) both queues of a lane hold in all.
 pub const LANE_OCTETS: usize = 4 * 1024 * 1024;
+
+/// How many of them may be the ordered stream's: a peer that takes none of it is still sent the
+/// rest.
+const LANE_STREAM_OCTETS: usize = LANE_OCTETS / 4 * 3;
 
 /// How much of the peer's stream an end holds that nobody has taken yet.
 pub const STREAM_WINDOW: u64 = 4 * 1024 * 1024;
@@ -213,12 +219,6 @@ struct Frames {
 }
 
 impl Frames {
-    /// Whether a frame whose record is `octets` long is under both bounds: the one test of a
-    /// push and of every look for room.
-    fn fits(&self, octets: usize) -> bool {
-        self.frames.len() < LANE_FRAMES && self.octets + octets <= LANE_OCTETS
-    }
-
     fn push(&mut self, frame: Bytes, ingress: Option<FaceId>) {
         self.octets += frame.len() + RECORD_HEADER_LEN;
         self.frames.push_back((frame, ingress));
@@ -243,8 +243,13 @@ struct LaneState {
 }
 
 impl LaneState {
-    fn queue(&self, stream: bool) -> &Frames {
-        if stream { &self.stream } else { &self.others }
+    /// Whether a frame, of the ordered stream or not, whose record is `octets` long is under every
+    /// bound: the one test of a push and of every look for room.
+    fn fits(&self, stream: bool, octets: usize) -> bool {
+        let queue = if stream { &self.stream } else { &self.others };
+        queue.frames.len() < LANE_FRAMES
+            && self.stream.octets + self.others.octets + octets <= LANE_OCTETS
+            && (!stream || self.stream.octets + octets <= LANE_STREAM_OCTETS)
     }
 
     /// What may be written now: everything else, then of the stream what the peer has room for.
@@ -339,7 +344,7 @@ impl SideLane {
         if state.closed {
             return Err(SideRefused::Closed);
         }
-        if !state.queue(stream).fits(frame.len() + RECORD_HEADER_LEN) {
+        if !state.fits(stream, frame.len() + RECORD_HEADER_LEN) {
             return Err(SideRefused::Full);
         }
         let queue = match stream {
@@ -358,8 +363,7 @@ impl SideLane {
     /// (a frame of one octet: any frame needs at least that); room is not reserved.
     pub(crate) fn has_room(&self, class: SideClass) -> bool {
         let state = self.lock();
-        let queue = state.queue(class == SideClass::Stream);
-        state.closed || queue.fits(RECORD_HEADER_LEN + 1)
+        state.closed || state.fits(class == SideClass::Stream, RECORD_HEADER_LEN + 1)
     }
 
     /// [`has_room`](Self::has_room) for `frame`: what `try_push` would answer for it without
@@ -371,8 +375,7 @@ impl SideLane {
             return true;
         }
         let state = self.lock();
-        let queue = state.queue(of_stream(frame));
-        state.closed || queue.fits(frame.len() + RECORD_HEADER_LEN)
+        state.closed || state.fits(of_stream(frame), frame.len() + RECORD_HEADER_LEN)
     }
 
     /// Queue `frame`, waiting for room.
@@ -456,20 +459,26 @@ impl SideLane {
     }
 
     /// Keep `inbound` until it is [taken](Self::next) if it is of the ordered stream; else it is
-    /// given back, for the reader of everything. An error if no room was granted for it.
+    /// given back, for the reader of everything. With no room granted for it it is an error, or
+    /// dropped if the peer knows of no grants.
     pub(crate) fn keep(&self, inbound: Inbound) -> std::io::Result<Option<Inbound>> {
         if !of_stream(&inbound.wire) {
             return Ok(Some(inbound));
         }
+        let knows_grants = self.lock().limit != u64::MAX;
         let mut arrived = self.arrived();
-        arrived.came += cost(&inbound.wire);
-        if arrived.came > arrived.granted {
+        let came = arrived.came + cost(&inbound.wire);
+        if came > arrived.granted {
+            if !knows_grants {
+                return Ok(None);
+            }
             return Err(invalid(format!(
-                "the peer sent {} of the ordered channel stream and was granted {}: it does not \
-                 speak the side-record framing, so the stream is closed",
-                arrived.came, arrived.granted
+                "the peer sent {came} of the ordered channel stream and was granted {}: it does \
+                 not speak the side-record framing, so the stream is closed",
+                arrived.granted
             )));
         }
+        arrived.came = came;
         arrived.frames.push_back(inbound);
         drop(arrived);
         self.came.notify_one();
@@ -751,7 +760,7 @@ mod tests {
     /// without end no more than there is.
     #[test]
     fn the_stream_goes_as_far_as_the_peer_has_room() {
-        for (len, window) in [(20, 1024), (RECORD_MAX, 3)] {
+        for (len, window, queue) in [(20, 1024, 1024), (RECORD_MAX, 3, 2)] {
             let lane = SideLane::new();
             lane.may_send(0);
             let fills = |lane: &SideLane| {
@@ -761,8 +770,16 @@ mod tests {
             fills(&lane);
             assert!(lane.lock().take().is_empty());
             lane.may_send(STREAM_WINDOW);
-            assert_eq!(lane.lock().take().len(), window);
-            fills(&lane);
+            let mut went = 0;
+            loop {
+                let next = lane.lock().take().len();
+                if next == 0 {
+                    break;
+                }
+                went += next;
+                fills(&lane);
+            }
+            assert_eq!(went, window);
             lane.try_push(&frame(46), None).unwrap();
             let next = lane.lock().take();
             assert_eq!((next.len(), &next[0].0), (1, &frame(46)));
@@ -772,7 +789,7 @@ mod tests {
             assert_eq!(lane.lock().take().len(), 1);
             lane.may_send(u64::MAX);
             fills(&lane);
-            assert_eq!(lane.lock().take().len(), window);
+            assert_eq!(lane.lock().take().len(), queue);
             assert!(lane.lock().take().is_empty());
         }
     }
@@ -809,6 +826,55 @@ mod tests {
         }
         let past = came().unwrap_err().to_string();
         assert!(past.contains("was granted"), "{past}");
+    }
+
+    /// A program built before the grants says in its hello that everything may come, and sends
+    /// without waiting: what there is no room for is lost, as it was, and the next is taken when there
+    /// is room again.
+    #[test]
+    fn what_an_older_program_sends_past_the_grant_is_dropped() {
+        let lane = SideLane::new();
+        let came = || {
+            let wire = stream(20);
+            lane.keep(Inbound {
+                wire,
+                ingress: None,
+            })
+        };
+        lane.may_send(u64::MAX);
+        for _ in 0..1_500 {
+            assert!(came().unwrap().is_none());
+        }
+        for _ in 0..1_024 {
+            assert!(lane.try_next().is_some());
+        }
+        assert!(lane.try_next().is_none());
+        assert!(came().unwrap().is_none() && lane.try_next().is_some());
+        assert_eq!(lane.arrived().came, 1_025 * FRAME_COST_MIN);
+    }
+
+    /// Both queues of a lane hold no more than one bound together, and the ordered stream leaves
+    /// room for the rest: a reader that takes none of it still gets packets' worth of the others.
+    #[test]
+    fn both_queues_share_one_bound() {
+        let lane = SideLane::new();
+        lane.may_send(0);
+        while lane.try_push(&stream(100_000), None).is_ok() {}
+        assert!(!lane.has_room_for(&stream(100_000)));
+        let mut others = 0;
+        while lane.try_push(&frame(8_900), None).is_ok() {
+            others += 1;
+        }
+        assert!(others > 100, "{others}");
+        let st = lane.lock();
+        assert!(st.stream.octets + st.others.octets <= LANE_OCTETS);
+        drop(st);
+        // Without the stream the others have all of it.
+        let lane = SideLane::new();
+        lane.may_send(0);
+        while lane.try_push(&frame(100_000), None).is_ok() {}
+        assert!(lane.lock().others.octets > LANE_OCTETS - 200_000);
+        assert!(!lane.has_room_for(&stream(100_000)));
     }
 
     /// A grant is a record of no frame: 13 octets, marker, how much, length 0; what follows it
