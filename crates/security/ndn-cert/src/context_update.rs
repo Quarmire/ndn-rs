@@ -61,7 +61,7 @@
 //! See `docs/wiki/src/reference/revocation.md` and
 //! `docs/wiki/src/reference/context-updates.md`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -1826,6 +1826,46 @@ where
     }
 }
 
+/// Where the gap ends that a walk came to: the last of `positions` but their
+/// end that follows from `from`, the version reached, looked for from that end
+/// back to the first that isn't had. `None`: none does. What was fetched on the
+/// way goes into `near`, for the walk to use. A recovery on an empty computer
+/// numbers on by some sixty; asked for one after the other, each number that
+/// isn't there would be waited for wherever several could have it.
+async fn gap_ends<S>(
+    from: &SignedTrustContext,
+    positions: RangeInclusive<u64>,
+    source: &mut S,
+    near: &mut HashMap<u64, Result<Data, Unfetched>>,
+) -> Result<Option<u64>, CatchUpStop>
+where
+    S: VersionSource + ?Sized,
+{
+    let (first, last) = (*positions.start(), *positions.end());
+    let earliest = first.max(last.saturating_sub(MAX_CATCH_UP_VERSIONS));
+    for position in (earliest..last).rev() {
+        match source.fetch(position, from).await {
+            Ok(data) => {
+                let follows = open_context_update(from, &data).await.is_ok();
+                near.insert(position, Ok(data));
+                if follows {
+                    return Ok(Some(position));
+                }
+            }
+            Err(Unfetched::InProgress(e)) => return Err(e.into()),
+            Err(missing @ Unfetched::Missing(_)) => {
+                near.insert(position, Err(missing));
+                return Ok(None);
+            }
+            // A forwarder drops what doesn't follow from `from`: it is asked for
+            // again when the walk has come to the one before. Past its time a
+            // source gives nothing more, wherever it is asked.
+            Err(Unfetched::Dropped(_) | Unfetched::MissingUntil { .. }) => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Follow `held`'s namespace from `held` through `positions`, in order —
 /// the versions this node is missing, oldest first — adopting nothing:
 /// each version must be signed by an anchor of the version before it (the
@@ -1843,6 +1883,9 @@ where
 /// - A position carrying a version not newer than the one reached is passed
 ///   over, except the last.
 /// - The last position must be fetched and must follow.
+///
+/// At the first position that isn't had, the walk looks once from the last one
+/// back for where the gap ends (`gap_ends`), and goes on there if it finds it.
 ///
 /// At most [`MAX_CATCH_UP_VERSIONS`] positions are walked; a longer range
 /// is refused before anything is fetched — except for a self-certifying
@@ -1877,6 +1920,9 @@ where
         });
     }
     let mut steps: Vec<ContextStep> = Vec::new();
+    // Fetched already, on the way back to where a gap ends.
+    let mut near: HashMap<u64, Result<Data, Unfetched>> = HashMap::new();
+    let mut looked = false;
     // Positions passed over since the last version reached: first, last, why.
     let mut passed: Option<(u64, u64, String)> = None;
     // Positions fetched and passed over (nothing fetched, or not newer).
@@ -1896,7 +1942,11 @@ where
             position = last;
         }
         let from: &SignedTrustContext = steps.last().map_or(held, |s| s.context.as_ref());
-        let refusal = match source.fetch(position, from).await {
+        let fetched = match near.remove(&position) {
+            Some(fetched) => fetched,
+            None => source.fetch(position, from).await,
+        };
+        let refusal = match fetched {
             Ok(data) => match open_context_update(from, &data).await {
                 Ok((context, signer)) => {
                     steps.push(ContextStep {
@@ -1922,11 +1972,18 @@ where
             Err(Unfetched::InProgress(e)) => return Err(e.into()),
             Err(Unfetched::Missing(reason)) if position < last => {
                 misses += 1;
+                let mut next = position + 1;
+                if !std::mem::replace(&mut looked, true) {
+                    match gap_ends(from, next..=last, source, &mut near).await? {
+                        Some(end) => next = end,
+                        None => misses += 1,
+                    }
+                }
                 passed = Some(match passed {
-                    Some((first, _, _)) => (first, position, reason),
-                    None => (position, position, reason),
+                    Some((first, _, _)) => (first, next - 1, reason),
+                    None => (position, next - 1, reason),
                 });
-                position += 1;
+                position = next;
                 continue;
             }
             // Passed over up to `next`, never past the last position, which

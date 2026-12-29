@@ -834,6 +834,22 @@ mod tests {
             let signer = self.mgr.get_signer_sync(&self.init.anchor_key).unwrap();
             ctx.sign_into_data(signer.as_ref()).unwrap()
         }
+
+        /// Version `at`, signed by this root's key and naming another, and version `then`, signed
+        /// by that one.
+        async fn moved(&self, at: u64, then: u64) -> (Data, Data) {
+            let other: Arc<dyn Signer> =
+                Arc::new(Ed25519Signer::from_seed(&[7; 32], n("/home/bob/KEY/other")));
+            let anchor = ndn_cert::recovery_anchor(Arc::clone(&other)).await.unwrap();
+            let content = self.init.context.encode_content();
+            let names = SignedTrustContext::decode_content(&content, at).unwrap();
+            assert!(names.add_anchor(anchor));
+            let root = self.mgr.get_signer_sync(&self.init.anchor_key).unwrap();
+            let first = names.sign_into_data(root.as_ref()).unwrap();
+            let newest = SignedTrustContext::decode_content(&names.encode_content(), then);
+            let newest = newest.unwrap().sign_into_data_async(other.as_ref()).await;
+            (first, newest.unwrap())
+        }
     }
 
     /// A node holding `root`'s v1, adopted from its link.
@@ -1500,6 +1516,27 @@ mod tests {
             2,
             "nothing adopted from a stopped walk"
         );
+        cancel.cancel();
+    }
+
+    /// A recovery jumps ahead by some sixty numbers. The version it was signed at is found from the
+    /// end, not after each number that isn't there.
+    #[tokio::test]
+    async fn a_walk_over_a_gap_begins_at_its_far_side() {
+        let root = Root::new();
+        let keyring = Arc::new(node_holding(&root));
+        let fetcher = Flaky::new(0);
+        let kept = Arc::default();
+        let cancel = CancellationToken::new();
+        let (updates, _) = subscribe(&keyring, &fetcher, &kept, &cancel);
+        let (follows, newest) = root.moved(66, 67).await;
+        fetcher.serve("device-b", 66, &follows);
+        fetcher.serve("device-b", 67, &newest);
+        updates.send(update_from("device-b", 67, 67)).await.unwrap();
+        until("v67 was not adopted", || held_version(&keyring) == 67).await;
+        let fetches: usize = fetcher.fetches.iter().map(|e| *e.value()).sum();
+        // The newest, one that isn't there, and the one that leads to the newest.
+        assert_eq!(fetches, 3);
         cancel.cancel();
     }
 

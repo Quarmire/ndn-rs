@@ -2010,6 +2010,14 @@ refused.
   clock starts when the refresh begins fetching the newest version. A
   position not fetched by then counts as missing, and the positions left
   are passed over at once.
+- **Gaps:** at the first position that isn't had, the node looks once from
+  `M - 1` back for a position whose Data passes §5.2 against `from`, and goes
+  on there; the positions between are passed over (rule 3). It stops looking at
+  the first position that isn't had, or whose Data a forwarder refuses, and
+  after `MAX_CATCH_UP_VERSIONS`; then it goes on with the next position. What
+  was fetched on the way isn't fetched again. A recovery on an empty computer
+  numbers its version some sixty past the last one; asked one after the other,
+  each missing number would be waited for at every neighbour of the group.
 - **Fetch:** position `p` is fetched by exact name `/<ns>/32=trust-context/v=<p>`
   (refresh), or as the group Data `<member>/seg=<p>` (sync, §9.3). Position
   `M` reuses `D`.
