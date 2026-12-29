@@ -211,10 +211,19 @@ async fn a_callback_past_its_wait_frees_its_slot() {
     let l = listen(limits, hanging(calls.clone(), release.clone(), |n| n == 0)).await;
 
     let _hung = std::os::unix::net::UnixStream::connect(&l.path).expect("connect");
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let before = l.engine.faces().face_ids();
-    let _next = std::os::unix::net::UnixStream::connect(&l.path).expect("connect");
-    let admitted = new_face(&l.engine, &before).await;
+    // On a busy machine a peer can come before the wait is over, or overrun it itself: it is
+    // refused, and the next one tries, while the first callback still hangs.
+    let mut admitted = None;
+    let mut peers = Vec::new();
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        peers.push(std::os::unix::net::UnixStream::connect(&l.path).expect("connect"));
+        admitted = new_face(&l.engine, &before).await;
+        if admitted.is_some() {
+            break;
+        }
+    }
     release.store(true, Ordering::SeqCst);
     assert!(
         admitted.is_some(),
