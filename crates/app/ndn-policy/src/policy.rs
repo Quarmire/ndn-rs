@@ -2831,7 +2831,8 @@ impl Policy {
 
     /// Reduce the held `pol`, `acl` and `key` envelopes of `p` signed by revoked keys to
     /// tombstones (in admission order, each kind under its own cap; past it, verified Names,
-    /// every copy forgotten). A list or `pol` version whose full Name the key's revocation
+    /// every copy forgotten but of rules that others name). A list or `pol` version whose full
+    /// Name the key's revocation
     /// cut lists keeps its body (§13.4 RK6); so does a list version recorded before its
     /// key's bound or named by an authenticated reference (`p`'s in-force set is up to
     /// date). Whoever may sign `O`'s rules, and so may have to restate them, keeps the bodies
@@ -2916,7 +2917,10 @@ impl Policy {
                 .get(&(p.owner.clone(), k, kind))
                 .copied()
                 .unwrap_or(0);
-            if let Some(v) = st.vers.get(&n) {
+            // Rules that others name: a new device asks for them, to judge what was written by
+            // them, and gets them from nobody else.
+            let named = kind == KIND_POL && self.vouched(&st, p, &n);
+            if let Some(v) = st.vers.get(&n).filter(|_| !named) {
                 for c in &v.copies {
                     let f = v.v.name().clone().append_implicit_digest(c.0);
                     let _ = self

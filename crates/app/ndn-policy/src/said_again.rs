@@ -78,6 +78,26 @@ fn beneath<'a>(st: &'a State, from: &'a Name) -> HashSet<&'a Name> {
     found
 }
 
+/// The held versions that `from` was built on without one that `stays` between, the nearest
+/// first, at most `most`.
+fn void_beneath(st: &State, from: &Name, stays: impl Fn(&Name) -> bool, most: usize) -> Vec<Name> {
+    let (mut found, mut at): (Vec<Name>, usize) = (Vec::new(), 0);
+    let mut of = from.clone();
+    loop {
+        for q in st.vers.get(&of).into_iter().flat_map(|v| &v.parents) {
+            let new = !stays(q) && st.vers.contains_key(q) && !found.contains(q);
+            if new && found.len() < most {
+                found.push(q.clone());
+            }
+        }
+        let Some(next) = found.get(at) else {
+            return found;
+        };
+        of = next.clone();
+        at += 1;
+    }
+}
+
 fn repeats(v: &Ver, h: &Name) -> bool {
     v.kind == KIND_SAID_AGAIN && v.parents.first() == Some(h)
 }
@@ -200,6 +220,9 @@ pub struct Torn {
     pub again: Option<VersionName>,
     /// What it was built on that would stand again.
     pub beneath: Vec<VersionName>,
+    /// What else it was built on that doesn't count, the nearest first. A device that was off may
+    /// have one of these and never see the head, and has to see that it was written over.
+    pub void: Vec<VersionName>,
 }
 
 /// What to sign in place of a [`Torn`] head, so that afterwards the same stands as before.
@@ -220,6 +243,9 @@ impl Torn {
             (None, true) => {
                 // The head itself comes last: what is before it in a row stands meanwhile.
                 rest.push(self.head.clone());
+                let room = PARENTS_MAX.saturating_sub(rest.len());
+                let void = self.void.iter().take(room).cloned();
+                rest.splice(0..0, void);
                 (KIND_DATA_MIN, self.head.clone(), None)
             }
             (None, false) => (KIND_SAID_AGAIN, self.head.clone(), Some(self.head.clone())),
@@ -330,11 +356,15 @@ impl Policy {
                     .collect();
                 let lost = by_lost(name);
                 if lost || !beneath.is_empty() {
+                    let counts = |n: &Name| set.counts(n) && !by_lost(n);
+                    let void = void_beneath(&st, name, counts, PARENTS_MAX);
+                    let void = void.iter().filter_map(|n| st.vers.get(n));
                     out.push(Torn {
                         head: head.v.clone(),
                         lost,
                         again: again.remove(name).filter(|of| !by_lost(of.name())),
                         beneath,
+                        void: void.map(|v| v.v.clone()).collect(),
                     });
                 }
             }
