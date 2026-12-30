@@ -736,7 +736,7 @@ pub async fn join(
         contact,
     } = read_code(&request.code)?;
     let lock = p.enroll_lock(&namespace);
-    let Ok(one_at_a_time) = lock.try_lock() else {
+    let Ok(turn) = lock.try_lock() else {
         return Err(TrustRefusal::new(
             code::ENROLL_BUSY,
             format!(
@@ -881,7 +881,7 @@ pub async fn join(
         },
         adopted_context,
         identity,
-        one_at_a_time,
+        turn,
         &code.secret,
         on_code,
         cancel,
@@ -941,7 +941,7 @@ struct Granted {
     endpoints: Vec<SocketAddr>,
 }
 
-/// Step 8 of §6.1: enrol `identity` as the record's mode says, letting `one_at_a_time` go once a
+/// Step 8 of §6.1: enrol `identity` as the record's mode says, letting `turn` go once a
 /// request for approval is recorded.
 #[allow(clippy::too_many_arguments)]
 async fn enrol(
@@ -950,7 +950,7 @@ async fn enrol(
     granted: Granted,
     adopted_context: Option<AdoptedContextInfo>,
     identity: Name,
-    one_at_a_time: tokio::sync::MutexGuard<'_, ()>,
+    turn: crate::EnrollTurn<'_>,
     secret: &[u8; ndn_pair_code::SECRET_LEN],
     on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
     cancel: &CancellationToken,
@@ -997,7 +997,7 @@ async fn enrol(
                 expires_at_secs: Some(hint.until),
                 device_hint: None,
             };
-            enroll_by_invite(p, vault, &invite, enrolling, asking).await
+            enroll_by_invite(p, vault, &invite, enrolling, turn, asking).await
         }
         PairMode::TokenThenApproval => {
             ask_for_approval(
@@ -1011,6 +1011,7 @@ async fn enrol(
                     endpoints,
                 }),
                 enrolling,
+                Some(turn),
                 asking,
             )
             .await
@@ -1021,9 +1022,7 @@ async fn enrol(
         EnrollOutcome::Enrolled(info) => return enrolled(info, namespace),
         EnrollOutcome::Pending(pending) => pending,
     };
-    // The request is recorded: the wait finishes it under the same lock another enrollment's
-    // install takes, so it is let go first.
-    drop(one_at_a_time);
+    // The wait finishes the request under the lock this join held until here.
     on_code(&pending);
     match wait_for_decision(p, vault, &pending.key, None, cancel).await {
         Waited::Ended(request) => match request.state {

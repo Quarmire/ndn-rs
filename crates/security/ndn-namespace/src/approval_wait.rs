@@ -436,7 +436,7 @@ async fn issue(
     // watch's) may have ended it meanwhile, and the record as kept then
     // decides, so the CA is asked to issue once.
     let lock = p.enroll_lock(&namespace);
-    let _one_at_a_time = tokio::select! {
+    let turn = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Issue::Abandoned,
         guard = lock.lock() => guard,
@@ -484,6 +484,7 @@ async fn issue(
                 enrolling,
                 Spent::Approval,
                 Some((store, &mut request)),
+                Some(turn),
             )
             .await
             {

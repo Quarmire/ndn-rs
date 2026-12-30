@@ -53,7 +53,7 @@ use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, SignedTrustContext, Signer};
 
 use crate::words::refuse;
-use crate::{KeyVault, Participant, hex, iso, now_secs};
+use crate::{EnrollTurn, KeyVault, Participant, hex, iso, now_secs};
 
 /// The refusal of an invite enrollment that failed with `e`: its code by
 /// what failed, `error` its text.
@@ -528,7 +528,7 @@ pub async fn enroll(
     let link = parse_link(&request.link_uri)?;
     let namespace = link.namespace().clone();
     let lock = p.enroll_lock(&namespace);
-    let Ok(_one_at_a_time) = lock.try_lock() else {
+    let Ok(turn) = lock.try_lock() else {
         return Err(TrustRefusal::new(
             code::ENROLL_BUSY,
             format!(
@@ -599,11 +599,22 @@ pub async fn enroll(
     };
     match (route, &link) {
         (Route::Invite, EnrollLink::Invite(invite)) => {
-            enroll_by_invite(p, vault, invite, enrolling, &asking).await
+            enroll_by_invite(p, vault, invite, enrolling, turn, &asking).await
         }
         (Route::Approval { ca_prefix, token }, _) => {
             let role = device.role;
-            ask_for_approval(p, vault, &ca_prefix, role, token, None, enrolling, &asking).await
+            ask_for_approval(
+                p,
+                vault,
+                &ca_prefix,
+                role,
+                token,
+                None,
+                enrolling,
+                Some(turn),
+                &asking,
+            )
+            .await
         }
         (Route::Invite, EnrollLink::Anchor(_)) => {
             unreachable!("an anchor link never routes by invite")
@@ -655,6 +666,7 @@ pub(crate) async fn enroll_by_invite(
     vault: &dyn KeyVault,
     invite: &InviteLink,
     enrolling: Enrolling,
+    turn: EnrollTurn<'_>,
     asking: &Asking,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let identity = &enrolling.identity;
@@ -711,6 +723,7 @@ pub(crate) async fn enroll_by_invite(
         enrolling,
         Spent::Invite,
         None,
+        Some(turn),
     )
     .await?;
     Ok(EnrollOutcome::Enrolled(enrolled))
@@ -755,7 +768,10 @@ pub async fn enroll_by_approval(
     enrolling: Enrolling,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let asking = Asking::default();
-    ask_for_approval(p, vault, ca_prefix, role, token, join, enrolling, &asking).await
+    ask_for_approval(
+        p, vault, ca_prefix, role, token, join, enrolling, None, &asking,
+    )
+    .await
 }
 
 /// [`enroll_by_approval`], the CA asked again as long as `asking` lasts.
@@ -768,6 +784,7 @@ pub(crate) async fn ask_for_approval(
     token: Option<String>,
     join: Option<PairJoin>,
     enrolling: Enrolling,
+    turn: Option<EnrollTurn<'_>>,
     asking: &Asking,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let requests = request_store(vault)?;
@@ -865,6 +882,7 @@ pub(crate) async fn ask_for_approval(
                 enrolling,
                 Spent::Approval,
                 None,
+                turn,
             )
             .await?;
             Ok(EnrollOutcome::Enrolled(enrolled))
@@ -1013,9 +1031,10 @@ fn chain_of(cert: &Data, kept: Vec<Data>) -> Vec<Data> {
 /// of the enrollment reads the requests, and is told nothing more of this
 /// one). `spent`: what getting the certificate
 /// used up, for the refusal when keeping it fails (the key is then
-/// deleted).
+/// deleted). `turn`: the namespace's enrollment lock, given back once all is
+/// recorded and before the host is told.
 #[allow(clippy::too_many_arguments)]
-pub async fn install(
+pub(crate) async fn install(
     p: &Participant,
     vault: &dyn KeyVault,
     key: &Name,
@@ -1024,6 +1043,7 @@ pub async fn install(
     enrolling: Enrolling,
     spent: Spent,
     request: Option<(&RequestStore, &mut OutgoingRequest)>,
+    turn: Option<EnrollTurn<'_>>,
 ) -> Result<EnrolledInfo, TrustRefusal> {
     let Enrolling {
         namespace,
@@ -1119,6 +1139,9 @@ pub async fn install(
         crate::approval_wait::record(store, request);
         request.request_id.as_str()
     });
+    // Whoever hears of it may enroll next at once. What follows only looks at the other
+    // certificates, and may ask the network.
+    drop(turn);
     crate::membership::enrolled(p, &namespace, key, issued.cert.valid_until, request);
     // The other certificates the device holds in the namespace, judged
     // against the context held now: the one checked before asking, or the

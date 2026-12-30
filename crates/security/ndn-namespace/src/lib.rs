@@ -376,6 +376,9 @@ impl Participant {
 /// One namespace's enrollment lock ([`Participant::enroll_lock`]).
 pub(crate) type EnrollLock = Arc<tokio::sync::Mutex<()>>;
 
+/// That lock, held: this enrollment is the one that runs in its namespace.
+pub(crate) type EnrollTurn<'a> = tokio::sync::MutexGuard<'a, ()>;
+
 /// A failed renewal of one key ([`Participant::renewal_failure`]).
 pub(crate) struct RenewalFailed {
     /// The certificate the renewal was of.
