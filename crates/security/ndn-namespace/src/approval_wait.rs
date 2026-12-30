@@ -14,7 +14,7 @@
 //!   [`ndn_cert::approval::STATUS_ANSWER_MARGIN`]), sent again as soon as the
 //!   CA answers pending or the Interest expires;
 //! - on the CA-signed answer: approved — the issuance exchange runs at once
-//!   and the certificate is installed ([`crate::enroll::install`]); denied or
+//!   and the certificate is installed (`enroll::install`); denied or
 //!   expired — the record says why (and what to do) and the key is deleted.
 //!   An answer that is not the CA's changes nothing;
 //! - when the CA cannot be asked, or answers early (it stopped; a relay's
