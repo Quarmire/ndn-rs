@@ -1938,7 +1938,7 @@ where an anchor of an earlier version kept here signed it, the person is told, o
 namespace (`other-line`), that its owner may have recovered in a way this node can't
 check, and to ask them for a new code. No link leads to a question: strangers could nag.
 A code does. After the person's yes exactly the line shown takes the place of every version
-kept, in one durable step, and its history starts there. It gets no offline mark (§4.5.4):
+kept, in one durable step, and its history starts there. It gets no offline mark (§4.5.3):
 the person said which line it is, and whoever serves the other one can't have it dropped
 as a fork.
 
