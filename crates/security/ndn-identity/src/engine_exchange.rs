@@ -2,6 +2,7 @@
 //! the engine-bound onboarding calls ([`crate::adopt`], [`crate::invite`])
 //! use, so their Interests are forwarded by the engine's FIB like any app's.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -38,15 +39,71 @@ const REEXPRESS_GAP: Duration = Duration::from_secs(1);
 /// expression inside it.
 const REEXPRESS_MIN_LEFT: Duration = Duration::from_millis(250);
 
-/// How long an enrollment goes on asking, over all its exchanges together,
-/// where there is no route or no answer ([`EngineExchange::asking`]): links
-/// are made again just as a device is paired, and for that moment nothing
-/// leads to the CA.
+/// How long a pairing or an enrollment goes on asking ([`Asking`]).
 pub(crate) const ASKING_FOR: Duration = Duration::from_secs(20);
 
 /// The pause before an enrollment asks again: doubling from the first to the
 /// last.
 const ASKING_PAUSES: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(2)];
+
+/// The time a device goes on asking where there is no route or no answer, some
+/// 20 s: links are made again just as a device is paired, and for that moment
+/// nothing leads to the CA. Clones share it, so that all steps of one pairing
+/// or enrollment have it once together.
+#[derive(Clone, Debug)]
+pub struct Asking(Arc<Mutex<Left>>);
+
+#[derive(Debug)]
+struct Left {
+    time: Duration,
+    /// The pause before the next ask.
+    pause: Duration,
+}
+
+impl Default for Asking {
+    fn default() -> Self {
+        Self::lasting(ASKING_FOR)
+    }
+}
+
+impl Asking {
+    /// No time at all: what gets no route or no answer is over.
+    pub fn once() -> Self {
+        Self::lasting(Duration::ZERO)
+    }
+
+    fn lasting(time: Duration) -> Self {
+        let pause = ASKING_PAUSES[0];
+        Self(Arc::new(Mutex::new(Left { time, pause })))
+    }
+
+    /// After an ask made at `asked` that came to nothing: whether to ask again,
+    /// once the pause this makes is over. What the ask took and the pause come
+    /// off the time; an answer that came late uses none.
+    pub async fn again(&self, asked: Instant) -> bool {
+        let pause = {
+            let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if left.time.is_zero() {
+                return false;
+            }
+            if left.time == ASKING_FOR {
+                tracing::info!(target: "security", "no way to the other device or no answer from it yet; still asking");
+            }
+            let pause = left.pause;
+            left.time = left.time.saturating_sub(asked.elapsed() + pause);
+            left.pause = (pause * 2).min(ASKING_PAUSES[1]);
+            pause
+        };
+        tokio::time::sleep(pause).await;
+        true
+    }
+
+    /// Something was answered: the next pause is short again.
+    fn answered(&self) {
+        let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        left.pause = ASKING_PAUSES[0];
+    }
+}
 
 /// The consumer face lives as long as this value (its face is torn down on
 /// drop).
@@ -56,11 +113,10 @@ pub(crate) struct EngineExchange {
     /// How many times a plain fetch is asked ([`Self::fetching`]); 1 for an
     /// exchange that may carry commands.
     tries: u32,
-    /// What is left of [`ASKING_FOR`]; zero for an exchange that asks once.
-    asking: Duration,
-    /// When the last Interest was asked, and the pause before the next.
+    /// Nothing is left of it from the start for an exchange that asks once.
+    asking: Asking,
+    /// When the last Interest was asked.
     asked: Instant,
-    pause: Duration,
     /// The face plain Interests go out of, whatever the routes say.
     link: Option<FaceId>,
 }
@@ -74,22 +130,21 @@ impl EngineExchange {
             consumer: engine.app_consumer(cancel.clone()),
             _face: cancel.drop_guard(),
             tries: 1,
-            asking: Duration::ZERO,
+            asking: Asking::once(),
             asked: Instant::now(),
-            pause: ASKING_PAUSES[0],
             link: None,
         }
     }
 
     /// An exchange for an enrollment. What gets no route or no answer is asked
-    /// again after a short pause, for [`ASKING_FOR`] in all: a plain Interest
+    /// again after a short pause, as long as `asking` lasts: a plain Interest
     /// here, a NEW or CHALLENGE by who signs it ([`CaExchange::ask_again`]). A
     /// NEW asked twice opens a session more at the CA, which lapses; a
     /// CHALLENGE asked twice is given the answer the CA gave it before, so an
     /// invite is redeemed once.
-    pub(crate) fn asking(engine: &ForwarderEngine) -> Self {
+    pub(crate) fn asking(engine: &ForwarderEngine, asking: &Asking) -> Self {
         Self {
-            asking: ASKING_FOR,
+            asking: asking.clone(),
             ..Self::new(engine)
         }
     }
@@ -120,10 +175,18 @@ impl EngineExchange {
             consumer: engine.consumer_past(own, cancel.clone()),
             _face: cancel.drop_guard(),
             tries: FETCH_TRIES,
-            asking: Duration::ZERO,
+            asking: Asking::once(),
             asked: Instant::now(),
-            pause: ASKING_PAUSES[0],
             link: None,
+        }
+    }
+
+    /// [`fetching_past`](Self::fetching_past) for an adoption: what gets no
+    /// route is asked again too, as long as `asking` lasts.
+    pub(crate) fn adopting(engine: &ForwarderEngine, own: Option<FaceId>, asking: &Asking) -> Self {
+        Self {
+            asking: asking.clone(),
+            ..Self::fetching_past(engine, own)
         }
     }
 
@@ -145,9 +208,8 @@ impl EngineExchange {
             consumer: Consumer::new(face.connection),
             _face: cancel.drop_guard(),
             tries: FETCH_TRIES,
-            asking: Duration::ZERO,
+            asking: Asking::once(),
             asked: Instant::now(),
-            pause: ASKING_PAUSES[0],
             link: Some(link),
         }
     }
@@ -187,7 +249,8 @@ impl CaExchange for EngineExchange {
     /// exchange expresses a plain Interest again inside its lifetime and
     /// asks again while nothing answers or what answers is a copy that does
     /// not verify, within its bounds. An [`asking`](EngineExchange::asking)
-    /// exchange asks a plain Interest again that gets no route or no answer.
+    /// exchange asks a plain Interest again that gets no route or no answer, an
+    /// [`adopting`](EngineExchange::adopting) one that gets no route.
     async fn express(&mut self, mut interest: Bytes) -> Result<Data, CertError> {
         let decoded = Interest::decode(interest.clone()).ok();
         let name = decoded
@@ -226,7 +289,7 @@ impl CaExchange for EngineExchange {
             };
             match got {
                 Ok(data) => {
-                    self.pause = ASKING_PAUSES[0];
+                    self.asking.answered();
                     return Ok(data);
                 }
                 Err(AppError::Timeout)
@@ -237,8 +300,10 @@ impl CaExchange for EngineExchange {
                 Err(AppError::Refused {
                     reason: Refusal::BadSignature,
                 }) if again.is_some() && tried < self.tries => {}
-                Err(AppError::Timeout | AppError::Nacked { .. })
-                    if decoded.as_ref().is_some_and(plain) && self.ask_again().await =>
+                Err(e @ (AppError::Timeout | AppError::Nacked { .. }))
+                    if decoded.as_ref().is_some_and(plain)
+                        && (again.is_none() || matches!(e, AppError::Nacked { .. }))
+                        && self.ask_again().await =>
                 {
                     if let Some(i) = &decoded {
                         interest = asked_again(i).build();
@@ -278,17 +343,7 @@ impl CaExchange for EngineExchange {
     }
 
     async fn ask_again(&mut self) -> bool {
-        if self.asking.is_zero() {
-            return false;
-        }
-        if self.asking == ASKING_FOR {
-            tracing::info!(target: "security", "no way to the CA or no answer from it yet; still asking");
-        }
-        let pause = self.pause;
-        self.asking = self.asking.saturating_sub(self.asked.elapsed() + pause);
-        self.pause = (pause * 2).min(ASKING_PAUSES[1]);
-        tokio::time::sleep(pause).await;
-        true
+        self.asking.again(self.asked).await
     }
 }
 

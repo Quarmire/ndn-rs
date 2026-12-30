@@ -886,7 +886,8 @@ async fn p2_e5_a_member_holds_the_key_from_its_pairing_grant() {
     root.stop().await;
 }
 
-/// The way to the CA is gone for 2 s just as a device enrolls (its Hub makes a link again), and
+/// The way to the CA is there only 1 s after a device starts to enroll, which has the trust
+/// context still to fetch, and is gone again for 2 s (its Hub makes a link again), and
 /// the CA's answer that spends the invite is lost too: the device asks again and is enrolled, by
 /// the one invite and with one certificate.
 #[tokio::test]
@@ -905,7 +906,11 @@ async fn an_enrollment_outlasts_a_way_that_is_gone_for_a_moment() {
     };
     let (way, near) = up(phone.p.engine());
     let (_, far) = up(&root.engine);
-    phone.p.engine().fib().add_nexthop(&ns(), way, 0);
+    let device = phone.p.engine().clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        device.fib().add_nexthop(&ns(), way, 0);
+    });
     let device = phone.p.engine().clone();
     let lost = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&lost);

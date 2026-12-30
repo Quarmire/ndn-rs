@@ -323,7 +323,10 @@ introduction surface is open while "an offer or a pairing code is open"
    key expected. The joiner's scope is the introduction prefixes of `/<ns>/CA`
    (`/<ns>/CA/32=intro`, `/<ns>/CA/32=hint`), which carry the record and no
    NDNCERT name.
-3. Fetch `/<ns>/CA/32=hint/<T>`, up to 8 tries.
+3. Fetch `/<ns>/CA/32=hint/<T>`. A dial (steps 2 and 7), this fetch and the
+   enrolment's exchanges are asked again, after pauses of 0.25 s to 2 s, where
+   they get no link, no route or no answer: for 20 s over all of them together. A
+   relay that has just started refuses at once until the CA's device links to it.
 4. Verify the record (§6.2). On any failure nothing more is dialled, adopted or
    asked.
 5. Take the first-contact link down, whatever the record said: it proved nothing.
@@ -411,7 +414,7 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 |---|---|---|---|
 | `pair-code-unreadable` | joiner, step 1 | the code does not read (a ShortCode error of invite.md §17.2), names a CA under `/localhost` or `/localhop`, or its first contact is no address; nothing dialled (error) | `FixRequest` (check the code on the CA device) |
 | `pair-not-a-pairing-code` | joiner, step 1 | the device slot names a device, not `/<ns>/CA` (device) | `FixRequest` (an invitation to a space: use join) |
-| `pair-unreachable` | joiner, steps 2–3, 6 | the first contact or the relay did not answer, or no record after 8 tries (contact, tries) | `RetryLater` |
+| `pair-unreachable` | joiner, steps 2–3, 6 | the first contact or the relay did not answer, or no record came, within 20 s of asking (contact, tries) | `RetryLater` |
 | `pair-endpoint-invalid` | joiner, after step 5; or the CA's `device-approval` refusal | a node's endpoints include a wildcard, port 0, a multicast or broadcast or IPv4-mapped address, a repeat, or more than 8 (endpoints, error); at the CA, a value that does not read or is not signed by the request key (error). Nothing is opened and the code is not used | `FixLocal` (fix where the link socket listens) |
 | `pair-endpoint-not-a-node` | the CA's `device-approval` refusal | endpoints from a key that is not `/<ns>/node/<device>` (error); nothing opened | `FixRequest` (pair by a node code) |
 | `pair-endpoint-no-namespace` | the CA's `device-approval` refusal | the CA is no namespace's CA (error); nothing opened | `UseOtherDevice` (pair with the namespace's own CA) |

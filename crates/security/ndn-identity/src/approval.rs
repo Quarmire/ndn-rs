@@ -24,7 +24,7 @@ use ndn_cert::{
 use ndn_packet::Name;
 use ndn_security::{Keyring, Signer};
 
-use crate::engine_exchange::EngineExchange;
+use crate::engine_exchange::{Asking, EngineExchange};
 
 /// The longest [`poll_approval_via_engine`] can take: every exchange it may
 /// make ([`ndn_cert::approval::POLL_MAX_EXCHANGES`]) timing out at the
@@ -37,7 +37,8 @@ pub fn poll_via_engine_budget() -> std::time::Duration {
 /// One poll of the CA at `ca_prefix` (of `namespace`, whose trust context
 /// `keyring` holds) for `device_key`, through `engine`: see
 /// [`ndn_cert::poll_approval`]. Where nothing leads to the CA or it doesn't
-/// answer, it is asked again for some 20 s before that is the outcome.
+/// answer, it is asked again as long as `asking` lasts before that is the
+/// outcome.
 #[allow(clippy::too_many_arguments)]
 pub async fn poll_approval_via_engine(
     engine: &ForwarderEngine,
@@ -49,8 +50,9 @@ pub async fn poll_approval_via_engine(
     token: Option<&str>,
     join: Option<&ndn_cert::approval::PairJoin>,
     enc_delivery: Option<bytes::Bytes>,
+    asking: &Asking,
 ) -> Result<ApprovalPoll, ApprovalEnrollError> {
-    let mut exchange = EngineExchange::asking(engine);
+    let mut exchange = EngineExchange::asking(engine, asking);
     ndn_cert::poll_approval(
         &mut exchange,
         keyring,

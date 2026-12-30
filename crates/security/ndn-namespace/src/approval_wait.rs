@@ -444,6 +444,7 @@ async fn issue(
     }
     // The fresh NEW after approval carries the delivery key again.
     let delivery = p.enrolment_delivery(&namespace, &identity, &signer).await;
+    let asking = ndn_identity::Asking::default();
     let poll = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Issue::Abandoned,
@@ -457,6 +458,7 @@ async fn issue(
             None,
             None,
             delivery,
+            &asking,
         ) => poll,
     };
     match poll {

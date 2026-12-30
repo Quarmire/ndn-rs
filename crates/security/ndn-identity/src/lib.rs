@@ -41,6 +41,7 @@ pub use ca::{NdncertCa, NdncertCaBuilder};
 pub use delegation::{Delegation, DelegationError};
 pub use device::{DeviceConfig, FactoryCredential, RenewalPolicy};
 pub use email::LoggingEmailSender;
+pub use engine_exchange::Asking;
 pub use enroll::{ChallengeParams, NdncertClient};
 pub use error::IdentityError;
 pub use facade::Identity;

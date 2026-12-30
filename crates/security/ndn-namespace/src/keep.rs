@@ -27,6 +27,7 @@ use ndn_cert::report::{
     code, detail_code,
 };
 use ndn_cert::{AdoptError, AnchorLink, CaRevocation, ContextUpdate, LinkAdoption};
+use ndn_identity::Asking;
 use ndn_packet::{Data, Name};
 use ndn_security::SignedTrustContext;
 
@@ -382,28 +383,32 @@ pub fn keep_adopted(
 /// ([`AnchorLink::fetches`]) goes to the forwarders serving the namespace,
 /// not to this device's own publisher, and never takes a pointer this
 /// device cached. The namespace's encryption packets are then fetched,
-/// validated and kept before it answers ([`crate::enc_device`]).
+/// validated and kept before it answers ([`crate::enc_device`]). With no route
+/// it ends at once: a recovery without a network goes on from its kit.
 pub async fn adopt_link(
     p: &Participant,
     link: &AnchorLink,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
-    adopt_link_following(p, link, Follow::ByCaller).await
+    adopt_link_following(p, link, Follow::ByCaller, &Asking::once()).await
 }
 
 /// [`adopt_link`] on the way to an enrolment: the encryption packets are
 /// followed on a task, so the enrolment (whose SUCCESS carries its grant)
-/// never waits for them.
+/// never waits for them. With no route it is asked again as long as `asking`
+/// lasts.
 pub(crate) async fn adopt_link_to_enroll(
     p: &Participant,
     link: &AnchorLink,
+    asking: &Asking,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
-    adopt_link_following(p, link, Follow::Spawned).await
+    adopt_link_following(p, link, Follow::Spawned, asking).await
 }
 
 async fn adopt_link_following(
     p: &Participant,
     link: &AnchorLink,
     follow: Follow,
+    asking: &Asking,
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
     let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
@@ -413,17 +418,18 @@ async fn adopt_link_following(
     // namespace, not from this device's own publisher (which holds only the
     // versions this device already has).
     let own = p.publisher().map(|publisher| publisher.face());
-    let adopted = ndn_identity::adopt_anchor_link_via_engine(p.engine(), p.keyring(), link, own)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                target: "security",
-                namespace = %link.namespace,
-                error = %e,
-                "trust context not adopted"
-            );
-            adopt_refusal(&e)
-        })?;
+    let (engine, keyring) = (p.engine(), p.keyring());
+    let adopted =
+        ndn_identity::adopt_anchor_link_via_engine(engine, keyring, link, own, asking).await;
+    let adopted = adopted.map_err(|e| {
+        tracing::warn!(
+            target: "security",
+            namespace = %link.namespace,
+            error = %e,
+            "trust context not adopted"
+        );
+        adopt_refusal(&e)
+    })?;
     if by_name {
         // Adopted by name from its network: a mark of an earlier offline
         // adoption of it is answered. Another line found stays told of.

@@ -19,7 +19,7 @@ use ndn_cert::{
 use ndn_packet::{Data, Name};
 use ndn_security::{Keyring, ScopedContext, SignedTrustContext};
 
-use crate::engine_exchange::EngineExchange;
+use crate::engine_exchange::{Asking, EngineExchange};
 
 /// Adopt the namespace `link` names into `keyring`, fetching through
 /// `engine` whatever the adoption needs from the network
@@ -33,13 +33,15 @@ use crate::engine_exchange::EngineExchange;
 /// own publisher on the face `own`, which may hold older versions. The consumer
 /// face lives only for this call (each fetch waits the Interest timeout, and
 /// one unanswered or answered by a copy that does not verify is asked again,
-/// a bounded number of times). Persisting and publishing the adopted context are the
+/// a bounded number of times, and one with no route as long as `asking`
+/// lasts). Persisting and publishing the adopted context are the
 /// caller's.
 pub async fn adopt_anchor_link_via_engine(
     engine: &ForwarderEngine,
     keyring: &Keyring,
     link: &AnchorLink,
     own: Option<FaceId>,
+    asking: &Asking,
 ) -> Result<LinkAdoption, AdoptError> {
     if !link.fetches(keyring) {
         // Inline, and checked against the link and what is held alone
@@ -48,7 +50,7 @@ pub async fn adopt_anchor_link_via_engine(
         return ndn_cert::adopt_anchor_link(keyring, None, &mut NoNetwork, link).await;
     }
     let validator = engine.validator();
-    let mut exchange = EngineExchange::fetching_past(engine, own);
+    let mut exchange = EngineExchange::adopting(engine, own, asking);
     ndn_cert::adopt_anchor_link(keyring, validator.as_deref(), &mut exchange, link).await
 }
 

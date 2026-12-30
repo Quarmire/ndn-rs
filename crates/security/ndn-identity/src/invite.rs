@@ -14,7 +14,7 @@ use ndn_app::ForwarderEngine;
 use ndn_cert::{InviteEnrollFailure, InviteEnrollment, InviteLink};
 use ndn_security::{Keyring, Signer};
 
-use crate::engine_exchange::EngineExchange;
+use crate::engine_exchange::{Asking, EngineExchange};
 
 /// The longest [`enroll_with_invite_via_engine`] can take: every exchange it
 /// may make ([`ndn_cert::INVITE_ENROLL_MAX_EXCHANGES`]) timing out at the
@@ -30,17 +30,18 @@ pub fn enroll_via_engine_budget() -> std::time::Duration {
 /// chain is checked against `keyring`). The CA's policy decides the
 /// certificate's lifetime. Storing the key's certificate, persisting an
 /// adopted context and selecting the identity are the caller's. Where nothing
-/// leads to the CA or it doesn't answer, it is asked again for some 20 s before
-/// that is the outcome. See [`ndn_cert::enroll_with_invite`].
+/// leads to the CA or it doesn't answer, it is asked again as long as `asking`
+/// lasts before that is the outcome. See [`ndn_cert::enroll_with_invite`].
 pub async fn enroll_with_invite_via_engine(
     engine: &ForwarderEngine,
     keyring: &Arc<Keyring>,
     invite: &InviteLink,
     device_key: Arc<dyn Signer>,
     enc_delivery: Option<bytes::Bytes>,
+    asking: &Asking,
 ) -> Result<InviteEnrollment, InviteEnrollFailure> {
     let validator = engine.validator();
-    let mut exchange = EngineExchange::asking(engine);
+    let mut exchange = EngineExchange::asking(engine, asking);
     ndn_cert::enroll_with_invite(
         keyring,
         validator.as_deref(),

@@ -48,6 +48,7 @@ use ndn_cert::{
     IssuedCertificate, OutgoingRequest, OutgoingState, RequestStore, anchor_fingerprint,
     new_device_key_name,
 };
+use ndn_identity::Asking;
 use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, SignedTrustContext, Signer};
 
@@ -374,9 +375,10 @@ pub fn parse_link(uri: &str) -> Result<EnrollLink, TrustRefusal> {
 /// it) when it is not held — the link must name its root's expected
 /// fingerprint — else check the held one is signed by the root the link
 /// expects. `Some`: the context adopted now.
-pub async fn ensure_context(
+async fn ensure_context(
     p: &Participant,
     link: &EnrollLink,
+    asking: &Asking,
 ) -> Result<Option<AdoptedContextInfo>, TrustRefusal> {
     let namespace = link.namespace();
     if let Some(held) = p.held_context(namespace) {
@@ -419,7 +421,8 @@ pub async fn ensure_context(
             &from_invite
         }
     };
-    crate::keep::adopt_link_to_enroll(p, anchor).await.map(Some)
+    let adopted = crate::keep::adopt_link_to_enroll(p, anchor, asking).await;
+    adopted.map(Some)
 }
 
 /// What enrollment in `namespace` needs an admin's approval for: what its
@@ -545,7 +548,8 @@ pub async fn enroll(
         device_of(invite, &identity)?;
     }
 
-    let adopted_context = ensure_context(p, &link).await?;
+    let asking = Asking::default();
+    let adopted_context = ensure_context(p, &link, &asking).await?;
     let route = route(p, &link, device.role)?;
 
     let previous_identity = vault
@@ -586,10 +590,11 @@ pub async fn enroll(
     };
     match (route, &link) {
         (Route::Invite, EnrollLink::Invite(invite)) => {
-            enroll_by_invite(p, vault, invite, enrolling).await
+            enroll_by_invite(p, vault, invite, enrolling, &asking).await
         }
         (Route::Approval { ca_prefix, token }, _) => {
-            enroll_by_approval(p, vault, &ca_prefix, device.role, token, None, enrolling).await
+            let role = device.role;
+            ask_for_approval(p, vault, &ca_prefix, role, token, None, enrolling, &asking).await
         }
         (Route::Invite, EnrollLink::Anchor(_)) => {
             unreachable!("an anchor link never routes by invite")
@@ -636,11 +641,12 @@ fn generate_key(
 
 /// Redeem `invite` for a new key of `enrolling.identity` and install the
 /// certificate.
-pub async fn enroll_by_invite(
+pub(crate) async fn enroll_by_invite(
     p: &Participant,
     vault: &dyn KeyVault,
     invite: &InviteLink,
     enrolling: Enrolling,
+    asking: &Asking,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let identity = &enrolling.identity;
     let (key, signer) = generate_key(vault, identity)?;
@@ -661,6 +667,7 @@ pub async fn enroll_by_invite(
         invite,
         Arc::clone(&signer),
         delivery,
+        asking,
     )
     .await
     {
@@ -738,6 +745,22 @@ pub async fn enroll_by_approval(
     join: Option<PairJoin>,
     enrolling: Enrolling,
 ) -> Result<EnrollOutcome, TrustRefusal> {
+    let asking = Asking::default();
+    ask_for_approval(p, vault, ca_prefix, role, token, join, enrolling, &asking).await
+}
+
+/// [`enroll_by_approval`], the CA asked again as long as `asking` lasts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_for_approval(
+    p: &Participant,
+    vault: &dyn KeyVault,
+    ca_prefix: &Name,
+    role: Role,
+    token: Option<String>,
+    join: Option<PairJoin>,
+    enrolling: Enrolling,
+    asking: &Asking,
+) -> Result<EnrollOutcome, TrustRefusal> {
     let requests = request_store(vault)?;
     let identity = enrolling.identity.to_string();
     let outstanding = expire_overdue(p, vault, &requests).and_then(|()| {
@@ -776,6 +799,7 @@ pub async fn enroll_by_approval(
         token.as_deref(),
         join.as_ref(),
         delivery,
+        asking,
     )
     .await;
     match poll {

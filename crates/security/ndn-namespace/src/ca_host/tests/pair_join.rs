@@ -160,9 +160,36 @@ pub(crate) struct Bridge {
     held_at_enrollment: StdMutex<Option<bool>>,
     /// Where this device's links take links ([`PairLinks::endpoints`]).
     pub(crate) endpoints: StdMutex<Vec<SocketAddr>>,
+    /// How often each kind of dial is refused at once, and how long after a dial the far side
+    /// has a route: it is a relay just started. Set before the join.
+    refuses: StdMutex<[u32; 2]>,
+    late: StdMutex<Duration>,
 }
 
 impl Bridge {
+    /// Route `prefix` over the bridge once the far side has a route too.
+    fn route(&self, prefix: Name) {
+        let (engine, face, late) = (self.engine.clone(), self.face, *self.late.lock().unwrap());
+        if late.is_zero() {
+            engine.fib().add_nexthop(&prefix, face, 0);
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(late).await;
+            engine.fib().add_nexthop(&prefix, face, 0);
+        });
+    }
+
+    fn refuses(&self, kind: usize) -> Result<(), String> {
+        match &mut self.refuses.lock().unwrap()[kind] {
+            0 => Ok(()),
+            left => {
+                *left -= 1;
+                Err("the device there takes no more links for now".into())
+            }
+        }
+    }
+
     /// Join `phone` to `far` by a face on each, routing nothing yet.
     pub(crate) fn new(phone: &ForwarderEngine, far: &ForwarderEngine) -> Arc<Self> {
         let cancel = CancellationToken::new();
@@ -187,6 +214,8 @@ impl Bridge {
             calls: StdMutex::new(Vec::new()),
             held_at_enrollment: StdMutex::new(None),
             endpoints: StdMutex::new(Vec::new()),
+            refuses: StdMutex::default(),
+            late: StdMutex::default(),
         })
     }
 
@@ -207,9 +236,10 @@ impl PairLinks for Bridge {
         _: Duration,
     ) -> FirstDialing<'a> {
         Box::pin(async move {
+            self.refuses(0)?;
             self.record(Call::First(ca_prefix.clone(), addr));
             for prefix in ndn_pair_code::introduction_prefixes(ca_prefix) {
-                self.engine.fib().add_nexthop(&prefix, self.face, 0);
+                self.route(prefix);
             }
             Ok(FIRST_KEY)
         })
@@ -224,6 +254,7 @@ impl PairLinks for Bridge {
 
     fn dial_enrollment<'a>(&'a self, relay: &'a RelayDial, _: Duration) -> Dialing<'a> {
         Box::pin(async move {
+            self.refuses(1)?;
             self.record(Call::Enrollment(relay.clone()));
             let held = self.engine.security().is_some_and(|m| {
                 m.keyring()
@@ -232,9 +263,7 @@ impl PairLinks for Bridge {
                     .any(|c| *c.namespace() == relay.namespace)
             });
             *self.held_at_enrollment.lock().unwrap() = Some(held);
-            self.engine
-                .fib()
-                .add_nexthop(&relay.namespace, self.face, 0);
+            self.route(relay.namespace.clone());
             Ok(())
         })
     }
@@ -409,6 +438,18 @@ async fn pair_by_code_with(
     endpoints: &[SocketAddr],
 ) -> Paired {
     let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
+    pair_over(laptop, phone, code, second_wait, endpoints, bridge).await
+}
+
+/// [`pair_by_code_with`], over `bridge`.
+async fn pair_over(
+    laptop: &Laptop,
+    phone: &Phone,
+    code: &str,
+    second_wait: bool,
+    endpoints: &[SocketAddr],
+    bridge: Arc<Bridge>,
+) -> Paired {
     *bridge.endpoints.lock().unwrap() = endpoints.to_vec();
     let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
     let on_code = move |pending: &crate::PendingEnrollInfo| {
@@ -1137,6 +1178,67 @@ async fn a_self_certifying_namespace_pairs() {
     let yes = &approvals.records()[0].request_id;
     let refused = approvals.withdraw(yes, "uid 1000 (bob)", "doubts");
     assert_eq!(refused.unwrap_err().code, "approval-issued");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// The code names a relay that has just started: it refuses the first dials, and says "no route"
+/// at once until the CA's device has linked to it, 3 s after each dial. The phone goes on asking
+/// and is paired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_outlasts_a_relay_that_has_just_started() {
+    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, _) = person_laptop(user_dir.path(), 1, false).await;
+    let made = laptop.make().await;
+    let phone = phone(phone_dir.path()).await;
+    let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
+    *bridge.refuses.lock().unwrap() = [2, 2];
+    *bridge.late.lock().unwrap() = Duration::from_secs(3);
+    let paired = pair_over(&laptop, &phone, &made.code, false, &[], bridge).await;
+    let joined = paired
+        .joined
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.reason));
+    assert!(matches!(joined, Joined::Enrolled { .. }), "{joined:?}");
+    phone.shutdown.shutdown().await;
+    laptop.stop().await;
+}
+
+/// Nobody ever answers: the pairing ends, after one time of asking for all its steps together.
+#[tokio::test]
+async fn a_pairing_nobody_answers_ends_after_one_time_of_asking() {
+    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, _) = person_laptop(user_dir.path(), 1, false).await;
+    let made = laptop.make().await;
+    let phone = phone(phone_dir.path()).await;
+    let bridge = Bridge::new(phone.p.engine(), &laptop.engine);
+    // The dials that are refused use some of it, the fetch of the record the rest.
+    *bridge.refuses.lock().unwrap() = [6, 0];
+    *bridge.late.lock().unwrap() = Duration::from_secs(600);
+    let began = std::time::Instant::now();
+    let request = JoinRequest {
+        code: made.code.clone(),
+        device: None,
+    };
+    let (on_code, cancel) = (|_: &crate::PendingEnrollInfo| {}, CancellationToken::new());
+    let (p, vault) = (&phone.p, &phone.vault);
+    let refused = join(
+        p,
+        vault,
+        bridge.as_ref(),
+        &SystemResolver,
+        &request,
+        &on_code,
+        &cancel,
+    );
+    // A host runs it on a task of its own.
+    fn spawnable<F: Future + Send>(join: F) -> F {
+        join
+    }
+    let refused = spawnable(refused).await.expect_err("nobody answers");
+    assert_eq!(refused.code, code::PAIR_UNREACHABLE.code, "{refused:?}");
+    let took = began.elapsed();
+    let (least, most) = (Duration::from_secs(15), Duration::from_secs(26));
+    assert!(took > least && took < most, "{took:?}");
     phone.shutdown.shutdown().await;
     laptop.stop().await;
 }

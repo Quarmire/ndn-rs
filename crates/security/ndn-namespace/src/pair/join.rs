@@ -9,23 +9,25 @@
 //! holding the namespace, so the relay is identified on it at once and the link is not made
 //! again while NDNCERT runs), then NDNCERT as the record's mode says:
 //! [`crate::enroll::enroll_by_approval`] with the code's token `K` (`device-approval` redeeming
-//! `K` once) and [`crate::approval_wait::wait_for_decision`], or
-//! [`crate::enroll::enroll_by_invite`]. The verification code the person compares on both screens
-//! is handed to the caller's `on_code` the moment the CA answers pending: no timer.
+//! `K` once) and [`crate::approval_wait::wait_for_decision`], or an enrollment with `K` as an
+//! invite's token. All steps until the CA has answered share one [`Asking`]. The verification
+//! code the person compares on both screens is handed to the caller's `on_code` the moment the CA
+//! answers pending: no timer.
 //!
 //! Nothing is dialled past the first contact, adopted, generated or asked until the record has
 //! passed every check; every refusal is a [`TrustRefusal`] with its [`NextStep`](ndn_cert::report::NextStep).
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ndn_app::EngineAppExt as _;
+use ndn_app::{EngineAppExt as _, ForwarderEngine};
 use ndn_cert::approval::PairJoin;
 use ndn_cert::report::{EnrollOutcome, EnrolledInfo, PendingEnrollInfo, TrustRefusal, code};
 use ndn_cert::roles::Role;
 use ndn_cert::roles::parse_device_identity;
 use ndn_cert::{AnchorLink, InviteLink, OutgoingState, TokenDenial};
+use ndn_identity::Asking;
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Name};
 use ndn_pair_code::{Contact, ShortCode};
@@ -39,10 +41,11 @@ use super::ca::Resolver;
 use super::wire::{PairGoneReason, PairHint, PairMode, PairRecord};
 use super::{enrolment_token, hint_record_name, pairing_namespace};
 use crate::approval_wait::{Waited, wait_for_decision};
-use crate::enroll::{Enrolling, certified_in, enroll_by_approval, enroll_by_invite, pending_info};
+use crate::enroll::{Enrolling, ask_for_approval, certified_in, enroll_by_invite, pending_info};
 use crate::{AdoptedContextInfo, KeyVault, Participant, hex};
 
-/// How many times the record is asked for over the first contact (§6.1 step 3).
+/// How many times ndn-agent's own fetch of the record asks. A pairing asks as long as its
+/// [`Asking`] lasts ([`fetch_record`]).
 pub const HINT_TRIES: u32 = 8;
 /// The lifetime of each ask for the record.
 pub const HINT_TRY_LIFETIME: Duration = Duration::from_secs(2);
@@ -649,21 +652,45 @@ pub(super) fn as_pairing(refusal: TrustRefusal) -> TrustRefusal {
     }
 }
 
-/// Fetch `asked` over whatever routes it (the first contact), up to [`HINT_TRIES`] times.
-async fn fetch_record(p: &Participant, asked: &Name) -> Option<Data> {
+/// Fetch the record named `asked` over whatever routes it (the first contact), as long as
+/// `asking` lasts: a relay just started says "no route" at once until the CA's device has
+/// linked to it. `Err`: how many times it was asked for in vain.
+pub async fn fetch_record(
+    engine: &ForwarderEngine,
+    asked: &Name,
+    asking: &Asking,
+) -> Result<Data, u32> {
     let cancel = CancellationToken::new();
     let _face = cancel.clone().drop_guard();
-    let mut consumer = p.engine().app_consumer(cancel);
-    for _ in 0..HINT_TRIES {
+    let mut consumer = engine.app_consumer(cancel);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let began = Instant::now();
         let interest = InterestBuilder::new(asked.clone())
             .must_be_fresh()
             .lifetime(HINT_TRY_LIFETIME);
         match consumer.fetch_with(interest).await {
-            Ok(data) => return Some(data),
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Ok(data) => return Ok(data),
+            Err(_) if asking.again(began).await => {}
+            Err(_) => return Err(tries),
         }
     }
-    None
+}
+
+/// What `dial` comes to, dialled again as long as `asking` lasts: the device there may refuse
+/// links for a moment, or not listen yet.
+async fn dialled<T, F: Future<Output = Result<T, String>>>(
+    asking: &Asking,
+    mut dial: impl FnMut() -> F,
+) -> Result<T, String> {
+    loop {
+        let began = Instant::now();
+        match dial().await {
+            Err(_) if asking.again(began).await => {}
+            done => return done,
+        }
+    }
 }
 
 fn name_of(s: &str) -> Result<Name, TrustRefusal> {
@@ -722,34 +749,36 @@ pub async fn join(
         .with("namespace", &namespace));
     };
     let ca_prefix = code.device.clone();
+    // One time of asking for all that follows until the CA answered.
+    let asking = Asking::default();
 
     // 2–4: the first contact, the record, its checks.
-    let first = links
-        .dial_first(&ca_prefix, contact, FIRST_CONTACT_WITHIN)
-        .await
-        .map_err(|e| {
-            TrustRefusal::new(
-                code::PAIR_UNREACHABLE,
-                format!(
-                    "the first contact {contact} did not answer ({e}): is the CA's device on and \
-                     online? Try again"
-                ),
-            )
-            .with("contact", contact)
-            .with("error", e)
-        })?;
-    let asked = hint_record_name(&ca_prefix, &code.secret);
-    let verified = match fetch_record(p, &asked).await {
-        None => Err(TrustRefusal::new(
+    let first = dialled(&asking, || {
+        links.dial_first(&ca_prefix, contact, FIRST_CONTACT_WITHIN)
+    });
+    let first = first.await.map_err(|e| {
+        TrustRefusal::new(
             code::PAIR_UNREACHABLE,
             format!(
-                "no pairing record came from {contact} after {HINT_TRIES} tries: is the CA's \
+                "the first contact {contact} did not answer ({e}): is the CA's device on and \
+                 online? Try again"
+            ),
+        )
+        .with("contact", contact)
+        .with("error", e)
+    })?;
+    let asked = hint_record_name(&ca_prefix, &code.secret);
+    let verified = match fetch_record(p.engine(), &asked, &asking).await {
+        Err(tries) => Err(TrustRefusal::new(
+            code::PAIR_UNREACHABLE,
+            format!(
+                "no pairing record came from {contact} after {tries} tries: is the CA's \
                  device on and online? Try again"
             ),
         )
         .with("contact", contact)
-        .with("tries", HINT_TRIES)),
-        Some(data) => verify(
+        .with("tries", tries)),
+        Ok(data) => verify(
             &code,
             &data,
             &Held::of(p, vault),
@@ -821,20 +850,18 @@ pub async fn join(
         ..
     } = verified;
     let adopted_context = adopt(p, &namespace, anchor, context, &hint.lineage).await?;
-    links
-        .dial_enrollment(&relay, RELAY_WITHIN)
-        .await
-        .map_err(|e| {
-            TrustRefusal::new(
-                code::PAIR_UNREACHABLE,
-                format!(
-                    "the relay at {contact} did not link by the key its trusted prefix lists ({e}): \
-                     try again"
-                ),
-            )
-            .with("contact", contact)
-            .with("error", e)
-        })?;
+    let linked = dialled(&asking, || links.dial_enrollment(&relay, RELAY_WITHIN));
+    linked.await.map_err(|e| {
+        TrustRefusal::new(
+            code::PAIR_UNREACHABLE,
+            format!(
+                "the relay at {contact} did not link by the key its trusted prefix lists ({e}): \
+                 try again"
+            ),
+        )
+        .with("contact", contact)
+        .with("error", e)
+    })?;
     let Some(link_fingerprint) = links.link_fingerprint() else {
         links.undial_enrollment(&relay);
         return Err(TrustRefusal::new(
@@ -861,6 +888,7 @@ pub async fn join(
         &code.secret,
         on_code,
         cancel,
+        &asking,
     )
     .await;
     match &enrolled {
@@ -929,6 +957,7 @@ async fn enrol(
     secret: &[u8; ndn_pair_code::SECRET_LEN],
     on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
     cancel: &CancellationToken,
+    asking: &Asking,
 ) -> Result<Joined, TrustRefusal> {
     let Granted {
         namespace,
@@ -971,10 +1000,10 @@ async fn enrol(
                 expires_at_secs: Some(hint.until),
                 device_hint: None,
             };
-            enroll_by_invite(p, vault, &invite, enrolling).await
+            enroll_by_invite(p, vault, &invite, enrolling, asking).await
         }
         PairMode::TokenThenApproval => {
-            enroll_by_approval(
+            ask_for_approval(
                 p,
                 vault,
                 &ca,
@@ -985,6 +1014,7 @@ async fn enrol(
                     endpoints,
                 }),
                 enrolling,
+                asking,
             )
             .await
         }
