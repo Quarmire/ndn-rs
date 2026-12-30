@@ -443,7 +443,7 @@ async fn adopt_link_following(
 
 /// Remove every offline mark of `namespace` (under `context_change`); what
 /// fails is logged (the mark stays, and errs on the side of refusing).
-fn clear_marks_of(p: &Participant, namespace: &Name) {
+pub(crate) fn clear_marks_of(p: &Participant, namespace: &Name) {
     let marks = match p.store().offline_marks() {
         Ok(marks) => marks,
         Err(e) => {

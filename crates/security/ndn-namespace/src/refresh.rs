@@ -1602,6 +1602,13 @@ mod tests {
                 look(&p, &ns, recovered).await.unwrap(),
                 Look::Held { version: 3, .. }
             ));
+            // Who serves the old one still, and is asked first, takes nothing from here.
+            let old = vec![copy(&v1), copy(&v2)];
+            let first = (engine.faces().alloc_id(), 1);
+            one_more_way(&engine, &ns, first, Says::Newest, old);
+            assert!(p.store().offline_marks().unwrap().is_empty());
+            refresh_contexts(&p, None).await.unwrap();
+            assert_eq!(p.keyring().version_of(&ns), Some(3), "it stands");
             let next = version(4, 1, &[1]).await;
             let held = p.keyring().held(&ns).unwrap();
             assert!(ndn_cert::open_context_update(&held, &next).await.is_err());

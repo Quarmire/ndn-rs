@@ -1937,6 +1937,10 @@ removed it. Of two recoveries by kits nobody removed, the first to come is taken
 where an anchor of an earlier version kept here signed it, the person is told, once per
 namespace (`other-line`), that its owner may have recovered in a way this node can't
 check, and to ask them for a new code. No link leads to a question: strangers could nag.
+A code does. After the person's yes exactly the line shown takes the place of every version
+kept, in one durable step, and its history starts there. It gets no offline mark (§4.5.4):
+the person said which line it is, and whoever serves the other one can't have it dropped
+as a fork.
 
 **What it can't prevent.** Whoever has the old root can still sign a version that drops
 the owner's kit. It follows, and on every node that takes it before her recovery, that

@@ -15,7 +15,9 @@ use ndn_security::{Keyring, SignedTrustContext, anchor_fingerprint, context_name
 use ndn_transport::FaceId;
 
 use crate::Participant;
-use crate::keep::{Dropped, adopt_introduced_alone, adopt_refusal, drop_namespace, keep_update};
+use crate::keep::{
+    Dropped, adopt_introduced_alone, adopt_refusal, clear_marks_of, drop_namespace, keep_update,
+};
 
 /// What a link has as the last trust context of a namespace held here.
 #[derive(Debug)]
@@ -277,12 +279,14 @@ pub async fn take(p: &Participant, line: AnotherLine) -> Result<AdoptedContextIn
             tracing::error!(target: "security", %namespace, error = %left, "another line is kept, and is put in its place at the next start");
         }
         drop_namespace(p, namespace, Dropped::Replaced)?;
-        let taken = adopt_introduced_alone(p, &link, &line.lineage).await;
         // It is on the disk, and was checked: this run goes by it too.
         if let Some(ctx) = alone.held(namespace) {
             p.keyring().hold(ctx);
         }
-        return taken;
     }
-    adopt_introduced_alone(p, &link, &line.lineage).await
+    let taken = adopt_introduced_alone(p, &link, &line.lineage).await;
+    // The person said which line it is. Asked of the network once more, whoever serves the
+    // other one would have it dropped here as a fork.
+    clear_marks_of(p, namespace);
+    taken
 }
