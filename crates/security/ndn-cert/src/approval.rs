@@ -578,8 +578,8 @@ impl ApprovalStore {
     /// Records persisted in `store` ([`CaStore::record_approval`]) and loaded
     /// from it now, so pending requests survive a restart of the CA. An
     /// approval whose record doesn't name the certificate that the store holds
-    /// of its key (made before records did, or the CA stopped in between) is
-    /// marked issued.
+    /// of its key, made since the approval (by an older version, or the CA
+    /// stopped in between), is marked issued.
     pub fn with_store(
         ca_prefix: Name,
         namespace: Option<Name>,
@@ -605,7 +605,14 @@ impl ApprovalStore {
                 let Ok(key) = record.key_name.parse::<Name>() else {
                     continue;
                 };
-                let certificate = certificates.iter().filter(|c| c.has_prefix(&key)).max();
+                let ApprovalState::Approved { at_secs: since, .. } = record.state else {
+                    continue;
+                };
+                // A certificate's version is when it was made, in ms.
+                let made = |c: &Name| Some(c.components().last()?.as_version()? / 1000);
+                let certificate = (certificates.iter())
+                    .filter(|c| c.has_prefix(&key) && made(c).is_some_and(|at| at >= since))
+                    .max();
                 if let (
                     Some(name),
                     ApprovalState::Approved {

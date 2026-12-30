@@ -518,7 +518,12 @@ checking that it is still approved and has not run out; then it signs, and adds
 the certificate's name. A record that is marked but names no certificate (the CA
 stopped, or could not sign, in between) counts as issued: the device gets its
 certificate when it asks again. A device that asks again under a record that
-names a certificate the CA still serves gets that one.
+names a certificate the CA still serves, and that is valid, gets that one. When
+it isn't valid any more (one shorter-lived than the record), the device gets a
+new one: a yes certifies its key until the record is pruned, unless the key is
+revoked. A CA that starts with an approved record that names no certificate takes
+the newest one it issued for that key at or after the approval; an earlier one
+isn't that approval's.
 
 **Withdrawal.** Until the record is marked, a local operator of the CA host can
 withdraw the approval, by request id or key name: the request becomes denied,

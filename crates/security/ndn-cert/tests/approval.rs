@@ -1899,6 +1899,16 @@ async fn a_stop_between_the_mark_and_the_signature_counts_as_issued() {
     disk.record_approval(&record).unwrap();
     let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
     assert_eq!(issued_by(&ca, &id), Some(Some(certificate)));
+
+    // A certificate made before the yes isn't that yes's: it can still be withdrawn.
+    match &mut record.state {
+        ApprovalState::Approved { at_secs, .. } => *at_secs += 3600,
+        other => panic!("{other:?}"),
+    }
+    disk.record_approval(&record).unwrap();
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    assert_eq!(issued_by(&ca, &id), None);
+    ca.approvals.withdraw(&id, BOB, "doubts").unwrap();
 }
 
 /// An approval inside a composite challenge is marked too, whichever part is met last.
