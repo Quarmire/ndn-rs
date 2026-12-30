@@ -245,7 +245,19 @@ pub struct SvsConfig {
     /// default and in every preset; `None` turns it off (the period never
     /// stretches).
     pub idle_backoff: Option<IdleBackoff>,
+    /// Every Sync Interest sent is one of its own, by 8 random octets behind
+    /// the state vector ([`TLV_APART`]). Without them those of two nodes with
+    /// the same state have one name: a forwarder that has the first pending
+    /// passes the second on to nobody, and nobody learns that it came. For a
+    /// group whose forwarders learn from Sync Interests where its members
+    /// are. Off by default.
+    pub apart: bool,
 }
+
+/// The random octets of a Sync Interest sent [`apart`](SvsConfig::apart), in
+/// its ApplicationParameters behind the state vector. Even: a reader that
+/// doesn't know it goes on to what follows.
+pub const TLV_APART: u64 = 0x0864;
 
 impl Default for SvsConfig {
     fn default() -> Self {
@@ -264,6 +276,7 @@ impl Default for SvsConfig {
             max_producers: MAX_TRACKED_PRODUCERS,
             vouch: None,
             idle_backoff: Some(IdleBackoff::default()),
+            apart: false,
         }
     }
 }
@@ -527,8 +540,7 @@ impl GroupCore {
             &self.node,
             send,
             self.current_mapping.clone(),
-            &self.config.signer,
-            self.config.dialect,
+            &self.config,
         )
         .await;
     }
@@ -821,18 +833,23 @@ fn record_vector(recorded: &mut HashMap<String, (u64, u64)>, remote_sv: &[StateE
 }
 
 /// `mapping` adds a `MappingData` (0xCD) TLV after the `StateVector`.
-/// The Interest is signed by `signer` ([`Insecure`](crate::security::Insecure)
+/// The Interest is signed by the config's `signer` ([`Insecure`](crate::security::Insecure)
 /// leaves it unsigned).
 async fn send_sync_interest(
     group: &Name,
     node: &SvsNode,
     send: &mpsc::Sender<Bytes>,
     mapping: Option<Bytes>,
-    signer: &Arc<dyn SyncSigner>,
-    dialect: WireDialect,
+    config: &SvsConfig,
 ) {
+    let dialect = config.dialect;
     let entries = node.state_entries().await;
     let mut app_params = dialect.encode_state_vector(&entries).to_vec();
+    if config.apart {
+        let mut own = BytesMut::new();
+        write_tlv(&mut own, TLV_APART, &fastrand::u64(..).to_be_bytes());
+        app_params.extend_from_slice(&own);
+    }
 
     if let Some(mapping_bytes) = mapping {
         let seq = node.local_seq().await;
@@ -844,7 +861,7 @@ async fn send_sync_interest(
     let builder = InterestBuilder::new(sync_name)
         .lifetime(Duration::from_millis(1000))
         .app_parameters(app_params);
-    let wire = signer.sign(builder);
+    let wire = config.signer.sign(builder);
     let _ = send.send(wire).await;
 }
 
@@ -1053,6 +1070,38 @@ mod tests {
 
     /// Default test dialect.
     const V2: WireDialect = WireDialect::V2;
+
+    /// Two nodes with the same state send Interests of two names, and each is read as if nothing
+    /// were added.
+    #[tokio::test]
+    async fn sync_interests_sent_apart_have_names_of_their_own() {
+        let group: Name = "/g".parse().unwrap();
+        for dialect in [V2, WireDialect::V3] {
+            let (send, mut sent) = mpsc::channel(4);
+            for apart in [false, false, true, true] {
+                let config = SvsConfig {
+                    apart,
+                    dialect,
+                    ..SvsConfig::default()
+                };
+                let node = SvsNode::with_boot_seq(&"/g/a".parse().unwrap(), 0, 3);
+                let mapping = Some(Bytes::from_static(b"m"));
+                send_sync_interest(&group, &node, &send, mapping, &config).await;
+            }
+            let mut names = Vec::new();
+            for _ in 0..4 {
+                let wire = sent.recv().await.unwrap();
+                let (vector, mappings) = parse_sync_interest(&group, &wire, dialect).unwrap();
+                assert_eq!((vector.len(), vector[0].seq), (1, 3));
+                assert_eq!(mappings["/g/a"], Bytes::from_static(b"m"));
+                names.push(ndn_packet::Interest::decode(wire).unwrap().name.to_string());
+            }
+            assert_eq!(names[0], names[1]);
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), 3);
+        }
+    }
 
     /// The named-environment presets carry sensible per-environment tunings and change
     /// nothing else — an app picks an environment instead of reverse-engineering the

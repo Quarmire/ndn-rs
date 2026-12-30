@@ -3157,7 +3157,7 @@ The group uses ndn-rs SVS with the `wan` preset and the V2 (ndn-svs) dialect:
 | Parameter | Value |
 |---|---|
 | Sync Interest name | `<group>/v=2` (plus ParametersSha256Digest) |
-| ApplicationParameters | StateVector (201) of entries (202) = Name (7), SeqNo (204) |
+| ApplicationParameters | StateVector (201) of entries (202) = Name (7), SeqNo (204); then 8 random octets (`0x0864`), new in every Sync Interest |
 | Interest signing | none (insecure signer and validator) |
 | InterestLifetime | 1000 ms |
 | Periodic interval | 15 s + uniform jitter 0–2000 ms |
@@ -3238,12 +3238,23 @@ The group needs routes in both directions:
   It sends one such every 3 s at most, the last for all links that came
   meanwhile, so a peer that keeps redialling has few sent.
 - **Down:** each face a group Sync Interest arrives on gets both routes, at
-  cost 10.
+  cost 10. For that a member MUST send the random octets of §9.2: members that
+  only read have the same state, so without them two Sync Interests within a
+  second have one name, a forwarder that has the first pending passes the second
+  on to nobody, and the way to its sender isn't learned before its next.
 - **Own faces:** the node's own sync face is a nexthop of `<group>/v=2` only;
   its serving face is a nexthop of `<member>` only.
 
 A relay carries the group only if it runs context sync itself. Otherwise the
 devices behind it get updates by refresh.
+
+**How soon a removal arrives (ndn-fwd).** Without loss, within 2 s at every member
+that is linked, over relays that run context sync. When a Sync Interest is lost, with
+the next one: the root device begins its periods anew with each version, so 17 s for
+each one lost. A relay that was restarted knows the way to a member again with that
+member's next Sync Interest: at once over a link that came up anew, else (UDP faces
+that nobody tells of the restart) after up to 8 idle periods, 2 min 2 s. A member that
+no push reaches has it by the refresh (§8). A removed device counts there until then.
 
 ### 9.7 What an announcement proves
 

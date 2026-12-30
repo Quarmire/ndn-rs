@@ -119,7 +119,7 @@ pub use svs_local::{
 };
 pub use svs_multi::{MultiSvs, spawn_multi_svs};
 pub use svs_sync::{
-    IdleBackoff, ProducerVouch, RetryPolicy, SvsConfig, fetch_with_retry, join_svs_group,
+    IdleBackoff, ProducerVouch, RetryPolicy, SvsConfig, TLV_APART, fetch_with_retry, join_svs_group,
 };
 pub use svsync::{
     DataStore, IngestValidator, MAX_NDN_PACKET_SIZE, MAX_PUBLISHABLE_CONTENT, MemoryStore,

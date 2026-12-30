@@ -34,7 +34,9 @@
 //! there may hold a version this node lacks, or lack one it holds.
 //! Down: each face a Sync Interest of the group arrives on is added to the
 //! group's route, so the root device reaches the devices that joined
-//! without a route configured toward them. Each such face routes both the
+//! without a route configured toward them; none of them is sent under the name
+//! of another ([`SvsConfig::apart`]), or the relay would not see it. Each such
+//! face routes both the
 //! Sync Interests (`<group>/v=<SVS dialect>`) and the group Data
 //! (`<group>`); this node's own sync face routes the Sync Interests only.
 //! Were it a nexthop of `<group>`, a neighbour's fetch of `<group>/<member>/
@@ -202,7 +204,13 @@ pub fn prepare(member: NameComponent, store: Arc<dyn ContextStore>) -> (ContextS
             // group. A new version, and a member joining, are announced at
             // once; the period bounds how soon a lost announcement is
             // repeated.
-            svs: SvsConfig::wan(),
+            // Each Sync Interest is one of its own: the relay learns from it
+            // where its sender is, though another member with the same state
+            // sent one a moment before.
+            svs: SvsConfig {
+                apart: true,
+                ..SvsConfig::wan()
+            },
             retry: group::Retry::default(),
         },
     )
@@ -956,6 +964,7 @@ mod tests {
             sync_interval: Duration::from_millis(300),
             jitter_ms: 50,
             suppression_period: Duration::from_millis(50),
+            apart: true,
             ..SvsConfig::wan()
         }
     }
@@ -1163,6 +1172,74 @@ mod tests {
         drop(rogue_handle);
         root_down.shutdown().await;
         dev_down.shutdown().await;
+    }
+
+    /// Two members come to the group at one moment, over one relay, with nothing of their own to
+    /// say, as after a power cut. The relay learns the way to each: a removal pushed then reaches
+    /// both at once, and not only once their next Sync Interests come.
+    #[tokio::test]
+    async fn members_that_join_at_one_moment_all_hear_the_next_version() {
+        let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+        let ns: Name = "/home/bob".parse().unwrap();
+        let store = ndn_security::keeper::KeyStore::File;
+        let pib = FilePib::create(dirs[0].path(), None, store).unwrap();
+        let root = &ndn_cert::NewRootStore::File;
+        let init = ndn_cert::init_namespace_in_pib(&pib, &ns, "desk", false, root)
+            .await
+            .unwrap();
+        let signer = RootStore::open_for(&pib, &ns).unwrap().unwrap();
+        let signer = signer.signer(None).await.unwrap();
+        let v1 = &init.init.context_data;
+        let anchor = ndn_cert::anchor_fingerprint(&init.init.anchor);
+        let held = || {
+            let keyring = Keyring::new();
+            ndn_cert::adopt_with_tofu(&keyring, v1, &ns, &anchor).unwrap();
+            keyring
+        };
+
+        let cancel = CancellationToken::new();
+        let mut engines = Vec::new();
+        for _ in 0..4 {
+            engines.push(engine().await);
+        }
+        let e = |i: usize| &engines[i].0;
+        for (from, to) in [(0, 1), (1, 2), (1, 3)] {
+            let up = link(e(from), e(to), &cancel);
+            e(to).fib().add_nexthop(&ns, up, 10);
+        }
+        // After its first, nobody's own Sync Interest is due within the test.
+        let quiet = || SvsConfig {
+            sync_interval: Duration::from_secs(3600),
+            ..prepare(
+                member_id(dirs[0].path()),
+                Arc::new(PibContextStore::new(dirs[0].path())),
+            )
+            .1
+            .svs
+        };
+        let start = |i: usize| node_with(e(i), held(), dirs[i].path(), &cancel, quiet());
+        let relay = start(1);
+        let desk = start(0);
+        let members = [start(2), start(3)];
+        // All that was said at the start is over.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let v2 = SignedTrustContext::decode_content(v1.content().unwrap(), 2)
+            .unwrap()
+            .with_revocation("/home/bob/member/lost/KEY/k1".parse().unwrap())
+            .sign_into_data_async(signer.as_ref())
+            .await
+            .unwrap();
+        crate::keep::apply_update(&desk, v2.raw().clone())
+            .await
+            .unwrap();
+        for node in members.iter().chain([&relay]) {
+            holds(node.keyring(), &ns, 2).await;
+        }
+        cancel.cancel();
+        for (_, down) in engines {
+            down.shutdown().await;
+        }
     }
 
     /// A forgotten namespace's trust-context group is left: the device runs
