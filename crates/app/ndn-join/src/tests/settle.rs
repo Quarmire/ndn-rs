@@ -535,13 +535,20 @@ async fn js2_strangers_only_while_a_code_tells_them_something() {
         ask.clone().append("more"),
         digest(&n("/alice/member/tablet/32=intro")),
         p.prefix().append("x"),
+        ndn_cert::rdr_prefix(&n("/alice")),
+        ndn_cert::rdr_prefix(&n("/alice")).append_component(kw("sync")),
+        ndn_cert::rdr_prefix(&n("/bob")).append_version(1),
     ] {
         assert!(!s.carries(&x), "{x}");
     }
+    // Who knows her by another root key asks for her line before he says who he is.
+    let context = ndn_cert::rdr_prefix(&n("/alice")).append_version(2);
+    let pointer = ndn_cert::rdr_metadata_name(&n("/alice"));
+    assert!(s.carries(&context) && s.carries(&pointer));
     set_clock(START + HOUR + DAY - 1);
     assert!(s.open() && s.carries(&ask));
     set_clock(START + HOUR + DAY);
-    assert!(!s.open() && !s.carries(&ask));
+    assert!(!s.open() && !s.carries(&ask) && !s.carries(&context));
 
     set_clock(START + 2 * DAY);
     let code2 = laptop.joins.invite(&p, hour).await.unwrap();
