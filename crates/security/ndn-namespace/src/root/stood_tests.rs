@@ -265,6 +265,39 @@ async fn a_removal_lists_what_stood_and_keeps_the_earlier_lists() {
     assert!(!w.counts(&thing(TABLET, 1)).await);
 }
 
+/// A removal the root's secret is refused for leaves the contexts' directory
+/// as it was, whatever there was to list; the next one lists it.
+#[tokio::test]
+async fn a_refused_removal_leaves_nothing_behind() {
+    struct Wrong;
+    #[async_trait::async_trait]
+    impl SecretSource for Wrong {
+        async fn secret(&self, _: &SecretRequest) -> Result<RootSecret, RootError> {
+            Ok(RootSecret::new(b"another".to_vec()))
+        }
+    }
+    let w = World::new().await;
+    let files = || {
+        let dir = std::fs::read_dir(w.pib.join(ndn_cert::CONTEXTS_DIR)).unwrap();
+        let mut names: Vec<_> = dir.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = files();
+    let key = n(PHONE);
+    for given in [vec![], vec![things(PHONE, 0..2)]] {
+        let planned = revoke::plan(&w.pib, None, &key, None, None).unwrap();
+        let none = end_keys::Ending::none();
+        let says = Says::these(given);
+        let refused = revoke::revoke(planned, &key, none, &w.pib, &says, &Wrong).await;
+        assert!(refused.is_err());
+        assert_eq!(files(), before);
+    }
+    w.revoke(PHONE, &Says::these(vec![things(PHONE, 0..2)]))
+        .await;
+    assert!(w.counts(&thing(PHONE, 1)).await);
+}
+
 /// M5, M9: more is added later, for a version of its own; the tree doesn't
 /// grow with what fills it up. Nothing to add signs nothing.
 #[tokio::test]
@@ -440,9 +473,8 @@ async fn what_the_next_version_starts_from() {
         async move {
             let says = Says::these(given);
             let version = held.version() + 1;
-            let (_, stood) =
-                stood::prepare(&says, &pib, &held, version, &[], &mut [], lost_at).await;
-            stood
+            let made = stood::prepare(&says, &pib, &held, version, &[], &mut [], lost_at).await;
+            made.keep(&pib, held.namespace()).1
         }
     };
     assert_eq!(next(None, vec![]).await.list, None, "carried as it is");
@@ -556,6 +588,7 @@ impl Made {
             lost_at,
         )
         .await
+        .keep(self.pib(), held.namespace())
     }
 }
 

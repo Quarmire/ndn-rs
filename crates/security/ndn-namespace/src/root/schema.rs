@@ -360,7 +360,7 @@ pub async fn update(
         new_enc,
     )
     .await?;
-    let stood = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
+    let list = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -370,6 +370,7 @@ pub async fn update(
         &ending,
     )
     .await?;
+    let stood = list.keep_for(pib_dir, root.context.namespace(), &mut to_end);
     let signed = bump_context_schema(
         signer.as_ref(),
         &root.data,
@@ -563,7 +564,7 @@ pub async fn set_data_requires_cut(
         new_enc,
     )
     .await?;
-    let stood = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
+    let list = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -573,6 +574,7 @@ pub async fn set_data_requires_cut(
         &ending,
     )
     .await?;
+    let stood = list.keep_for(pib_dir, root.context.namespace(), &mut to_end);
     let bump = bump_context_data_requires_cut(
         signer.as_ref(),
         &root.data,

@@ -1325,7 +1325,8 @@ a kit signs asks the running device what apps had signed with a key it ends, or
 an earlier one ended, before that was lost, and adds it: at most 262,144
 digests for a key, and never an index over the total of 1,048,576; what doesn't
 fit is left out, the newest first, and the caller told how many. The packets are
-stored before the version is signed. A key is left out, and the caller told,
+stored once the key that signs is unlocked, so a refused operation leaves
+nothing, and before the version is signed. A key is left out, and the caller told,
 when the version doesn't revoke it with a cut naming that public key. The list
 grows and never shrinks, with two exceptions: a version made by software that
 doesn't know the field has none, and the next one made here names the last list

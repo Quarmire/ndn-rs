@@ -167,7 +167,7 @@ pub async fn readmit(
         new_enc,
     )
     .await?;
-    let stood = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
+    let list = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -175,6 +175,7 @@ pub async fn readmit(
         &ending,
     )
     .await?;
+    let stood = list.keep_for(pib_dir, root.context.namespace(), &mut to_end);
     let bump = bump_context_readmitting(
         signer.as_ref(),
         &root.data,

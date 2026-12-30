@@ -1062,7 +1062,8 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
             for cut in cuts.iter_mut().filter(own) {
                 cut.set_lost_at(now);
             }
-            let (list, stood) = super::stood::prepare(
+            // The kit is open: nothing is refused for its secret any more.
+            let list = super::stood::prepare(
                 self.device,
                 self.pib_dir,
                 self.held,
@@ -1072,6 +1073,7 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
                 Some(self.lost_at),
             )
             .await;
+            let (list, stood) = list.keep(self.pib_dir, self.held.namespace());
             let asked = ndn_cert::AskedCuts { cuts, stood: list };
             *self.done.lock() = Some((cert, told, stood));
             Ok(asked)

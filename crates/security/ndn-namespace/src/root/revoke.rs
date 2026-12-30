@@ -355,10 +355,9 @@ pub(super) async fn sign_revoking(
     let told = Told::tell(device, &root.context, revoking, cuts, new_enc).await?;
     let next = held_version.saturating_add(1);
     let held = &root.context;
-    let (list, stood) =
-        super::stood::prepare(device, pib_dir, held, next, revoking, cuts, None).await;
-    to_end.stood = list;
+    let list = super::stood::prepare(device, pib_dir, held, next, revoking, cuts, None).await;
     let signer = unlock_root(&root.store, secrets, change, ending).await?;
+    let stood = list.keep_for(pib_dir, held.namespace(), &mut to_end);
     let bump = bump_context_ending(
         signer.as_ref(),
         &root.data,

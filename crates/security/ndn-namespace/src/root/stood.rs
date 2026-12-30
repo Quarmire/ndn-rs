@@ -5,7 +5,8 @@
 //! Every version the root signs asks the running device what is to be added
 //! ([`RunningDevice::stood`]) and names the list it comes to; [`add`] signs
 //! one for that alone. The list only grows, key by key. The packets are
-//! stored beside the contexts before the version is signed, as a cut's
+//! stored beside the contexts once the signing key is unlocked, so a refused
+//! operation leaves nothing, and before the version is signed, as a cut's
 //! manifest is, and the running device serves them with it.
 //!
 //! A key can only be listed when the version revokes it with a cut naming its
@@ -130,26 +131,104 @@ impl Base {
     }
 }
 
-/// The secret that tells what fills the trees up, made at first use. Lost, or
-/// on another device after a recovery, what filled them up counts as listed.
-fn fill(pib_dir: &Path) -> Result<Fill, String> {
-    let path = pib_dir
-        .join(ndn_cert::CONTEXTS_DIR)
-        .join("stood-before.fill");
+fn fill_path(pib_dir: &Path) -> PathBuf {
+    let contexts = pib_dir.join(ndn_cert::CONTEXTS_DIR);
+    contexts.join("stood-before.fill")
+}
+
+/// The secret that tells what fills the trees up; `None` before the first is
+/// made here. Lost, or on another device after a recovery, what filled them
+/// up counts as listed.
+fn kept_fill(pib_dir: &Path) -> Result<Option<Fill>, String> {
+    let path = fill_path(pib_dir);
     match std::fs::read(&path) {
-        Ok(secret) => {
-            if let Ok(secret) = secret.try_into() {
-                return Ok(Fill::new(secret));
+        Ok(secret) => Ok(secret.try_into().ok().map(Fill::new)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} can't be read: {e}", path.display())),
+    }
+}
+
+/// The list of a version about to be signed. Nothing of it is stored yet, so
+/// an operation that is refused, for a wrong passphrase say, leaves nothing.
+#[must_use = "its packets are stored by `keep`"]
+pub(super) struct Made {
+    list: StoodList,
+    stood: Stood,
+    packets: Vec<Bytes>,
+    /// The secret of [`kept_fill`], when it was made for this one.
+    new_fill: Option<[u8; 32]>,
+    /// The list started from.
+    from: Option<Name>,
+}
+
+impl Made {
+    fn of(list: StoodList, stood: Stood) -> Self {
+        Self {
+            list,
+            stood,
+            packets: Vec::new(),
+            new_fill: None,
+            from: None,
+        }
+    }
+
+    /// Not added to: the version names what there is.
+    fn failed(ns: &Name, why: String, unread: Option<Name>, from: Option<Name>) -> Self {
+        tracing::warn!(target: "security", namespace = %ns, error = %why, "the list of what removed devices made before is not added to");
+        let stood = Stood {
+            failed: Some(why),
+            unread,
+            not_carried: from,
+            ..Stood::default()
+        };
+        Self::of(StoodList::Carried, stood)
+    }
+
+    /// Store it, once the key that signs the version is unlocked and before
+    /// it signs. Killed in between, the secret is there whole or not at all
+    /// and is used again, and so are the packets by the same operation tried
+    /// again; else they go after a day ([`remove_unreached`]). What can't be
+    /// stored isn't named: the version names what there was.
+    pub(super) fn keep(self, pib_dir: &Path, ns: &Name) -> (StoodList, Stood) {
+        let tidied = stored_parts(pib_dir, ns).and_then(|p| remove_unreached(pib_dir, ns, &p));
+        if let Err(e) = tidied {
+            tracing::warn!(target: "security", namespace = %ns, error = %e, "list packets no version names any more were not removed");
+        }
+        match self.store(pib_dir, ns) {
+            Ok(()) => (self.list, self.stood),
+            Err(why) => {
+                let made = Self::failed(ns, why, None, self.from);
+                (made.list, made.stood)
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{} can't be read: {e}", path.display())),
     }
-    let mut secret = [0; 32];
-    getrandom::getrandom(&mut secret).map_err(|e| format!("no random octets: {e}"))?;
-    ndn_security::secure_fs::write_private(&path, secret)
-        .map_err(|e| format!("{} can't be written: {e}", path.display()))?;
-    Ok(Fill::new(secret))
+
+    /// [`keep`](Self::keep), and have the version that ends the keys of
+    /// `to_end` name it.
+    pub(super) fn keep_for(self, pib_dir: &Path, ns: &Name, to_end: &mut KeysToEnd) -> Stood {
+        let (list, stood) = self.keep(pib_dir, ns);
+        to_end.stood = list;
+        stood
+    }
+
+    fn store(&self, pib_dir: &Path, ns: &Name) -> Result<(), String> {
+        if let Some(secret) = &self.new_fill {
+            let path = fill_path(pib_dir);
+            ndn_security::secure_fs::write_private(&path, secret)
+                .map_err(|e| format!("{} can't be written: {e}", path.display()))?;
+        }
+        for wire in &self.packets {
+            let not_stored =
+                |e: String| format!("its packets can't be stored beside the contexts: {e}");
+            let path = ndn_cert::persist_cut_manifest_packet(pib_dir, ns, wire)
+                .map_err(|e| not_stored(e.to_string()))?;
+            // One there already is as good as new ([`remove_unreached`]).
+            (std::fs::File::options().write(true).open(path))
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+                .map_err(|e| not_stored(e.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 /// The keys that sign `ctx`'s versions, kits aside: the same ones, the same
@@ -265,7 +344,7 @@ fn read_base(
     parts: &Parts,
     ns: &Name,
     source: Option<Source>,
-    fill: &Fill,
+    fill: Option<&Fill>,
 ) -> Result<Base, NotListed> {
     let Some(source) = source else {
         return Ok(Base::default());
@@ -286,7 +365,10 @@ fn read_base(
         .filter(|k| ends(&source.ctx, &k.key, &public_key_digest(&k.public_key)).is_ok())
         .map(|entry| {
             let real = lists.digests(&entry);
-            let real = real.map(|all| fill.removed(&entry.public_key, all));
+            let real = real.map(|all| match fill {
+                Some(fill) => fill.removed(&entry.public_key, all),
+                None => all,
+            });
             Listed { entry, real }
         })
         .collect();
@@ -302,7 +384,7 @@ fn read_base(
 }
 
 /// The list the version `version` after `held` names, which newly revokes
-/// `revoking` with `cuts`: asked of `device`, made and stored. `lost_at`: of
+/// `revoking` with `cuts`: asked of `device` and made. `lost_at`: of
 /// a recovery, when the root was lost. A cut that says no
 /// public key and names nothing gets the one given for its key. Never an
 /// error: a version is not held up by its list.
@@ -314,7 +396,7 @@ pub(super) async fn prepare(
     revoking: &[Name],
     cuts: &mut [RevocationCut],
     lost_at: Option<u64>,
-) -> (StoodList, Stood) {
+) -> Made {
     let gone = ndn_cert::read_lists_given_up(pib_dir, held.namespace());
     let mut named = None;
     let made = async {
@@ -325,19 +407,15 @@ pub(super) async fn prepare(
         )
         .await
     };
-    let (why, unread) = match made.await {
-        Ok(made) => return made,
-        Err(NotListed::Unread(list, why)) => (why, Some(list)),
-        Err(NotListed::Failed(why)) => (why, None),
-    };
-    tracing::warn!(target: "security", namespace = %held.namespace(), error = %why, "the list of what removed devices made before is not added to");
-    let stood = Stood {
-        failed: Some(why),
-        unread,
-        not_carried: named,
-        ..Stood::default()
-    };
-    (StoodList::Carried, stood)
+    let made = made.await;
+    match made {
+        Ok(made) => Made {
+            from: named,
+            ..made
+        },
+        Err(NotListed::Unread(list, why)) => Made::failed(held.namespace(), why, Some(list), named),
+        Err(NotListed::Failed(why)) => Made::failed(held.namespace(), why, None, named),
+    }
 }
 
 /// A recovery is signed: the list it was to carry on
@@ -354,19 +432,17 @@ pub(super) fn note_unread(pib_dir: &Path, ns: &Name, stood: &Stood) {
     }
 }
 
-/// [`prepare`] for the version after `held` that ends the keys of `to_end`,
-/// which then names the list.
+/// [`prepare`] for the version after `held` that ends the keys of `to_end`:
+/// [`Made::keep_for`] has it name the list.
 pub(super) async fn of_version(
     device: &dyn RunningDevice,
     pib_dir: &Path,
     held: &SignedTrustContext,
     to_end: &mut KeysToEnd,
-) -> Stood {
+) -> Made {
     let version = held.version().saturating_add(1);
     let (keys, cuts) = (&to_end.keys, &mut to_end.cuts);
-    let (list, stood) = prepare(device, pib_dir, held, version, keys, cuts, None).await;
-    to_end.stood = list;
-    stood
+    prepare(device, pib_dir, held, version, keys, cuts, None).await
 }
 
 #[allow(
@@ -382,14 +458,11 @@ async fn listed(
     cuts: &mut [RevocationCut],
     lost_at: Option<u64>,
     source: Option<Source>,
-) -> Result<(StoodList, Stood), NotListed> {
+) -> Result<Made, NotListed> {
     let ns = held.namespace();
-    let fill = fill(pib_dir)?;
+    let fill = kept_fill(pib_dir)?;
     let parts = stored_parts(pib_dir, ns)?;
-    if let Err(e) = remove_unreached(pib_dir, ns, &parts) {
-        tracing::warn!(target: "security", namespace = %ns, error = %e, "list packets no version names any more were not removed");
-    }
-    let base = read_base(&parts, ns, source, &fill)?;
+    let base = read_base(&parts, ns, source, fill.as_ref())?;
     let lost: Vec<LostKey> = (cuts.iter())
         .filter(|c| revoking.contains(c.key()) && !held.is_revoked(c.key()))
         .filter_map(|c| {
@@ -474,7 +547,7 @@ async fn listed(
             }
             _ => StoodList::Carried,
         };
-        return Ok((list, stood));
+        return Ok(Made::of(list, stood));
     }
     let remade =
         |k: &StoodKey| (new.iter()).any(|l| l.key == k.key && l.public_key == k.public_key);
@@ -483,25 +556,27 @@ async fn listed(
         .filter(|k| !remade(k))
         .collect();
     if new.is_empty() && carried.is_empty() {
-        return Ok((StoodList::Gone, stood));
+        return Ok(Made::of(StoodList::Gone, stood));
     }
+    let (fill, new_fill) = match fill {
+        Some(fill) => (fill, None),
+        None => {
+            let mut secret = [0; 32];
+            getrandom::getrandom(&mut secret).map_err(|e| format!("no random octets: {e}"))?;
+            (Fill::new(secret), Some(secret))
+        }
+    };
     let built = build(ns, version, new, carried, &fill).map_err(|e| e.to_string())?;
-    for wire in &built.packets {
-        let not_stored =
-            |e: String| format!("its packets can't be stored beside the contexts: {e}");
-        let path = ndn_cert::persist_cut_manifest_packet(pib_dir, ns, wire)
-            .map_err(|e| not_stored(e.to_string()))?;
-        // One there already is as good as new ([`remove_unreached`]).
-        (std::fs::File::options().write(true).open(path))
-            .and_then(|file| file.set_modified(std::time::SystemTime::now()))
-            .map_err(|e| not_stored(e.to_string()))?;
-    }
     stood.list = Some(built.root.clone());
-    Ok((StoodList::Named(built.root), stood))
+    Ok(Made {
+        packets: built.packets,
+        new_fill,
+        ..Made::of(StoodList::Named(built.root), stood)
+    })
 }
 
 /// How long packets no version leads to stay: another operation may have
-/// stored them, and wait for the root's secret.
+/// stored them, and is about to sign.
 const LEFTOVER_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove the list packets of `parts` that no version stored here leads to:
@@ -627,10 +702,10 @@ pub async fn add(
     check_device(device, pib_dir).await?;
     let version = held_version.saturating_add(1);
     let held = &root.context;
-    let (mut list, mut stood) = prepare(device, pib_dir, held, version, &[], &mut [], None).await;
+    let mut made = prepare(device, pib_dir, held, version, &[], &mut [], None).await;
     let mut given_up: Vec<Name> = Vec::new();
     let mut gone = ndn_cert::read_lists_given_up(pib_dir, &namespace);
-    let mut unread = stood.unread.clone().filter(|list| Some(list) == without);
+    let mut unread = (made.stood.unread.clone()).filter(|list| Some(list) == without);
     while let Some(lost) = unread.take() {
         gone.push(lost.clone());
         given_up.push(lost);
@@ -639,17 +714,16 @@ pub async fn add(
             listed(device, pib_dir, held, version, &[], &mut [], None, source).await
         };
         match next.await {
-            Ok((next, made)) => {
+            Ok(next) => {
+                made = next;
                 // Without one before it, none is named any more.
-                list = match next {
-                    StoodList::Carried => StoodList::Gone,
-                    next => next,
-                };
-                stood = made;
+                if made.list == StoodList::Carried {
+                    made.list = StoodList::Gone;
+                }
             }
             Err(NotListed::Unread(before, _)) => unread = Some(before),
             Err(NotListed::Failed(why)) => {
-                stood.failed = Some(why);
+                made.stood.failed = Some(why);
                 given_up.clear();
             }
         }
@@ -658,17 +732,17 @@ pub async fn add(
         ndn_cert::persist_lists_given_up(pib_dir, &namespace, &gone)
             .and_then(|()| ndn_cert::remove_unfinished_list(pib_dir, &namespace))
     };
-    if !given_up.is_empty() && list == StoodList::Gone && held.stood_before().is_none() {
+    if !given_up.is_empty() && made.list == StoodList::Gone && held.stood_before().is_none() {
         note_given_up()?;
         return Ok(StoodAdded {
             namespace,
             held_version,
-            stood,
+            stood: made.stood,
             given_up,
             signed: None,
         });
     }
-    let nothing = || {
+    let nothing = |stood: &Stood| {
         let mut refused = RootError::new(
             code::NOTHING_TO_SIGN,
             "nothing more of what removed devices made before they were lost is known here, or \
@@ -689,20 +763,18 @@ pub async fn add(
         }
         refused
     };
-    if list == StoodList::Carried {
-        return Err(nothing());
+    if made.list == StoodList::Carried {
+        return Err(nothing(&made.stood));
     }
-    let ending = KeysToEnd {
-        stood: list,
-        ..KeysToEnd::default()
-    };
     let change = VersionChange::StoodBefore {
         namespace: namespace.clone(),
     };
     let signer = unlock_root(&root.store, secrets, change, &Ending::none()).await?;
+    let mut ending = KeysToEnd::default();
+    let stood = made.keep_for(pib_dir, &namespace, &mut ending);
     let bump = bump_context_ending(signer.as_ref(), &root.data, &ending, None).await;
     drop(signer);
-    let bump = bump?.ok_or_else(nothing)?;
+    let bump = bump?.ok_or_else(|| nothing(&stood))?;
     let version = bump.context.version();
     if !given_up.is_empty()
         && let Err(e) = note_given_up()

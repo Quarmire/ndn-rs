@@ -515,12 +515,13 @@ pub async fn create_several(
     let told = Told::tell(device, &ctx, &to_end.keys, &mut to_end.cuts, new_enc)
         .await
         .map_err(not_added)?;
-    let stood = super::stood::of_version(device, &pib_dir, &ctx, &mut to_end).await;
+    let list = super::stood::of_version(device, &pib_dir, &ctx, &mut to_end).await;
     let signed = async {
         let change = VersionChange::AddKit {
             namespace: namespace.clone(),
         };
         let root = unlock_root(&store, secrets, change, &ending).await?;
+        let stood = list.keep_for(&pib_dir, &namespace, &mut to_end);
         let by_a_kit = old_kit.is_some();
         let signer = match old_kit {
             Some(kit) => kit.signer,
@@ -541,10 +542,10 @@ pub async fn create_several(
             true => Some(ndn_cert::reissue_version(root.as_ref(), &bump.data).await?),
             false => None,
         };
-        Ok::<_, RootError>((bump, by, of_the_root))
+        Ok::<_, RootError>((bump, by, of_the_root, stood))
     }
     .await;
-    let (bump, signer, of_the_root) = signed.map_err(not_added)?;
+    let (bump, signer, of_the_root, stood) = signed.map_err(not_added)?;
     for (new, passphrase) in fresh.iter().zip(&passphrases) {
         let (KitLocation::File(out), Some(seed), Some(passphrase)) =
             (&new.kit, &new.seed, passphrase)
@@ -928,7 +929,7 @@ pub async fn revoke(
     let rotation = super::enc::rotation_for(&pib, &ctx, &revoking).await?;
     let new_enc = rotation.as_ref().map(|r| &r.cert);
     let told = Told::tell(device, &ctx, &to_end.keys, &mut to_end.cuts, new_enc).await?;
-    let stood = super::stood::of_version(device, pib_dir, &ctx, &mut to_end).await;
+    let list = super::stood::of_version(device, pib_dir, &ctx, &mut to_end).await;
     let root = unlock_root(
         &store,
         secrets,
@@ -936,6 +937,7 @@ pub async fn revoke(
         &ending,
     )
     .await?;
+    let stood = list.keep_for(pib_dir, ctx.namespace(), &mut to_end);
     let bump = remove_recovery_anchor(
         root.as_ref(),
         &held_data,
