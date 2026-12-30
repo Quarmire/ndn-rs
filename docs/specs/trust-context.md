@@ -2647,8 +2647,14 @@ bound (else before its mark), by full name: what the owner may re-admit in a
 later version (p8). Until a data layer exists a revocation's cut keeps
 nothing. Refusals: next-step.md §6.
 
+`SuspectMarks::records_after(key, after, most)` gives them all, of one key or of every one, in the
+order of their seq and so many at a time.
+
 Data records are dropped only when the host says which no longer matter
-(`SuspectMarks::forget_data`), and none of a marked key.
+(`SuspectMarks::forget_data`), and none of a marked key. Under `<pib>/suspect/` nobody does: they
+are needed to say what a removed device had made before. The data service cleans only the record it
+keeps in its own store (data-service.md §7c). What is lost there all the same: what follows the
+first damaged record in a key's file, and what is past the bounds.
 
 Residuals: without that the per-key slots stay taken by
 keys since rotated or revoked. A CS recheck through the gate validates the

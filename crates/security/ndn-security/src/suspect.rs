@@ -13,7 +13,7 @@
 //! the wire. The order of events on this device (`seq`) decides whether a
 //! packet was first verified before the mark; the clock only narrows it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -664,6 +664,49 @@ impl SuspectMarks {
         let all = state.data.records.values().flat_map(|r| r.recs.values());
         all.filter(|r| r.at_ms < at_ms)
             .map(|r| r.name.clone())
+            .collect()
+    }
+
+    /// At most `most` records with their signer's key name, data and authority records alike, in
+    /// the order in which they were made: those after the `seq` `after`, of `key` (a key or
+    /// certificate name; `None`: of every key). To go through all of them, ask again with the last
+    /// one's `seq` until none comes; what is recorded meanwhile comes at the end. A packet may come
+    /// twice, once as each kind. The order holds over a restart, so a host that never uses
+    /// [`Self::forget_data`] can go on where it was. Packets wait to be judged while one answer is
+    /// put together.
+    pub fn records_after(
+        &self,
+        key: Option<&Name>,
+        after: Option<u64>,
+        most: usize,
+    ) -> Vec<(Name, FirstVerified)> {
+        let key = key.map(key_name_of);
+        let state = self.lock();
+        // The first so many of them, the last one on top.
+        let mut first = BinaryHeap::new();
+        let all = [&state.data, &state.authority];
+        let of = (all.into_iter().flat_map(|pool| &pool.records))
+            .filter(|(of, _)| key.as_ref().is_none_or(|key| key == *of));
+        for (of, recs) in of {
+            for (id, rec) in &recs.recs {
+                if after.is_some_and(|after| rec.seq <= after) {
+                    continue;
+                }
+                if first.len() < most {
+                    first.push((rec.seq, of, id));
+                } else if let Some(mut last) = first.peek_mut()
+                    && rec.seq < last.0
+                {
+                    *last = (rec.seq, of, id);
+                }
+            }
+        }
+        (first.into_sorted_vec().into_iter())
+            .filter_map(|(seq, of, id)| {
+                let held = |pool: &&Pool| pool.records.get(of)?.recs.get(id).cloned();
+                let rec = all.iter().filter_map(held).find(|rec| rec.seq == seq)?;
+                Some((of.clone(), rec))
+            })
             .collect()
     }
 

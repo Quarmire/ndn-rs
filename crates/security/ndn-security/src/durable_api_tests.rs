@@ -817,6 +817,67 @@ async fn r4_data_records_go_when_told() {
     assert_eq!(all.unwrap().len(), 3);
 }
 
+/// Every record of a key, or of all, comes once and in the order it was made, however few are asked
+/// for at a time and also after a restart, with what a list of them needs.
+#[tokio::test]
+async fn r6_records_are_gone_through_in_order() {
+    let w = World::new();
+    let other = Key::new("/home/bob/member/e/KEY/k", 9);
+    w.certs.insert(other.certified_by(&w.root));
+    let mut made = Vec::new();
+    let (e1, e2) = ("/home/bob/member/e/1", "/home/bob/member/e/2");
+    for (i, (key, name)) in [(&w.dev, A), (&other, e2), (&w.dev, C), (&other, e1)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 1_000 + i as u64;
+        NOW.with(|c| c.set(at));
+        let data = key.data(name, &[i as u8]);
+        let judged = w.v.validate_durable(&data).await;
+        assert!(matches!(judged, ValidationResult::Valid(_)), "{judged:?}");
+        made.push((key.name.clone(), n(name), data.implicit_digest(), at));
+    }
+    let safe = w.safe(&w.dev.data(D, b"d")).await;
+    assert_eq!(w.v.record_verified(&safe), Ok(Recorded::New));
+    let through = |marks: &SuspectMarks, key: Option<&Name>, most| {
+        let (mut all, mut after) = (Vec::new(), None);
+        loop {
+            let some = marks.records_after(key, after, most);
+            assert!(some.len() <= most);
+            let Some((_, last)) = some.last() else {
+                return all;
+            };
+            after = Some(last.seq);
+            all.extend(some);
+        }
+    };
+    let again = MemorySuspectStore::with(w.store.stored());
+    let again = SuspectMarks::open(Arc::new(again), vec![n("/home/bob")], clock).unwrap();
+    for marks in [&*w.marks, &*again] {
+        for most in [1, 2, 100] {
+            let all = through(marks, None, most);
+            assert_eq!(all.len(), 5);
+            assert_eq!((&all[4].0, &all[4].1.name), (&w.dev.name, &n(D)));
+            for ((key, rec), made) in all.iter().zip(&made) {
+                let got = (key, &rec.name, &rec.implicit_digest, &rec.at_ms);
+                assert_eq!(got, (&made.0, &made.1, &made.2, &made.3));
+            }
+            let of: Vec<_> = (all.iter().filter(|r| r.0 == other.name))
+                .cloned()
+                .collect();
+            assert_eq!(of.len(), 2);
+            assert_ne!(of[0].1.key_digest, all[0].1.key_digest);
+            assert_eq!(through(marks, Some(&other.name), most), of);
+        }
+        assert!(marks.records_after(None, None, 0).is_empty());
+        assert!(
+            marks
+                .records_after(Some(&n("/no/KEY/1")), None, 9)
+                .is_empty()
+        );
+    }
+}
+
 #[tokio::test]
 async fn r3_what_record_verified_does_not_record() {
     let w = World::new();
