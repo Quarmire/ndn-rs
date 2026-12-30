@@ -17,7 +17,7 @@ mod rekey;
 mod seal;
 pub mod wire;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -79,8 +79,9 @@ pub struct Access {
     /// What an earlier list version is to a key of this person's, so that it is opened once to
     /// know it.
     pub(crate) older: Mutex<HashMap<(ListName, Name), Older>>,
-    /// The earlier list versions that opened here once.
-    pub(crate) opened: Mutex<HashSet<ListName>>,
+    /// The earlier list versions looked at: `None` for one that opened here once, else with how
+    /// many key packets held it didn't.
+    pub(crate) looked: Mutex<HashMap<ListName, Option<usize>>>,
     pub(crate) held: held::State,
     /// Held for the whole of every call that signs a list, a key packet or a policy change:
     /// what one of them read about the readers and the removals is still so when it signs.
@@ -120,7 +121,7 @@ impl Access {
             unfinished: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             older_to: Mutex::new(BTreeSet::new()),
-            opened: Mutex::new(HashSet::new()),
+            looked: Mutex::new(HashMap::new()),
             older: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),

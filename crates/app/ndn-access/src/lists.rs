@@ -1097,15 +1097,23 @@ impl Access {
         }
         let mut shut = BTreeSet::new();
         for old in self.history_of(p, &list, From::History).await? {
-            if self.opened.lock().contains(&old) {
-                continue;
+            let with = self.objects.store().held(&old.keys_prefix()).len();
+            let known = self.looked.lock().get(&old).copied();
+            match known {
+                Some(None) => continue,
+                Some(Some(before)) if before == with => {
+                    shut.insert(old.name());
+                    continue;
+                }
+                _ => {}
             }
             match self.open_list(&old, |_| no_packet(&old)).await {
                 Ok(Got::Yes(_)) => {
-                    self.opened.lock().insert(old);
+                    self.looked.lock().insert(old, None);
                 }
                 Err(e) if is(&e, NextStep::UseOtherDevice, 1) => {
                     shut.insert(old.name());
+                    self.looked.lock().insert(old, Some(with));
                 }
                 // On its way, or damaged.
                 Ok(Got::Want(_)) | Err(_) => {}
