@@ -1350,6 +1350,13 @@ leads to are removed by a later operation, after a day.
 SHOULD keep the whole list and serve it as they do the cut manifests, but
 never more than 8,192 packets of one. Others keep what they needed.
 
+**A reader without an agent**, which goes by a context and list packets kept
+beside the data, finds test vectors in ndn-rs,
+`crates/security/ndn-cert/tests/corpus/`: `reader-contexts.json`, which of
+several contexts counts and what is to be remembered, and `reader-lists.json`,
+whether a packet counts by the list. Each case has its expected outcome; both
+files say how they are read.
+
 **Older nodes** skip the field and refuse what the list admits. A version
 that such a node makes has no list; then nothing listed counts until a later
 version names it again.
