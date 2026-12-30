@@ -126,6 +126,10 @@ pub struct EncDelivery {
     pub data: ndn_packet::Data,
     /// The delivery key's raw X25519 public key.
     pub public: [u8; 32],
+    /// A person approved this very request on this CA
+    /// ([`ApprovalStore`](crate::approval::ApprovalStore)): not for one by
+    /// an invite alone, nor for a renewal.
+    pub approved: bool,
 }
 
 /// Where a CA gets the person-key grant for a joiner it certifies (stage 1d
@@ -1215,6 +1219,7 @@ impl CaState {
                                         issued,
                                         &pending.cert_request,
                                         pending.enc_delivery.as_ref(),
+                                        !approvals.is_empty(),
                                     )
                                     .await
                                 }
@@ -1562,6 +1567,7 @@ impl CaState {
         mut response: ChallengeResponseTlv,
         req: &CertRequest,
         delivery: Option<&bytes::Bytes>,
+        approved: bool,
     ) -> ChallengeResponseTlv {
         let (Some(delivery), Some(source)) = (delivery, self.grant_source.get()) else {
             return response;
@@ -1615,6 +1621,7 @@ impl CaState {
             role,
             data,
             public,
+            approved,
         };
         match source.grant_at_success(&found).await {
             Some(grant)

@@ -68,7 +68,7 @@ here before using it.
 | 0x040A | [trust-context.md](trust-context.md) §3.3.12: `CutLostAt` (a sub-TLV of RevocationCut) |
 | 0x040B | free |
 | 0x040C | [trust-context.md](trust-context.md) §3.3.14: `ENC_DELIVERY` (even; in NDNCERT NEW, the signed delivery-key Data) |
-| 0x040D | free |
+| 0x040D | [trust-context.md](trust-context.md) §3.3.14: `ENC_OLDER` (odd; the content of the packet that gives a device the person's earlier encryption keys) |
 | 0x040E | [trust-context.md](trust-context.md) §3.3.15: `StoodBefore` (even; the list of what revoked keys signed before they were lost) |
 | 0x040F | free |
 | 0x0410–0x043E | [trust-context.md](trust-context.md) |

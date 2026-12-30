@@ -792,6 +792,7 @@ impl Push {
                         things,
                     } => (8, collections.iter().collect(), Some(*things)),
                     What::NoWay { collection, owner } => (9, vec![collection, owner], None),
+                    What::TooOldToGive { collections } => (10, collections.iter().collect(), None),
                 };
                 let b = body(|w| {
                     write_small(w, KIND, kind);
@@ -836,18 +837,17 @@ impl Push {
                         },
                         [8] => {
                             let things = count(f)?;
-                            let mut collections = Vec::new();
-                            while let Some(name) = f.maybe(DEVICE) {
-                                collections.push(read_name(DEVICE, name)?);
-                            }
                             What::SharedMissing {
-                                collections,
+                                collections: devices(f)?,
                                 things,
                             }
                         }
                         [9] => What::NoWay {
                             collection: f.name(DEVICE)?,
                             owner: f.name(DEVICE)?,
+                        },
+                        [10] => What::TooOldToGive {
+                            collections: devices(f)?,
                         },
                         [n] => return Err(shape(format_args!("an alert of the kind {n}"))),
                     };
@@ -871,6 +871,14 @@ impl Push {
             })
         })
     }
+}
+
+fn devices(f: &mut Fields) -> Result<Vec<Name>, FieldError> {
+    let mut names = Vec::new();
+    while let Some(name) = f.maybe(DEVICE) {
+        names.push(read_name(DEVICE, name)?);
+    }
+    Ok(names)
 }
 
 fn write_until(w: &mut TlvWriter, until: &Result<u64, Refused>) {

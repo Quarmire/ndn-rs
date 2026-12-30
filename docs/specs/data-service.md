@@ -111,6 +111,7 @@ in words, each thing once in a run:
 | `SharedComing` | §7f: after a recovery here, before all is signed anew | what was shared is coming; told no more once it is done |
 | `SharedKept` | all of it stands again | in how many collections; once |
 | `SharedMissing` | something that stood before doesn't; or, on a device no recovery was begun on, things of the own collections didn't open at two rounds, as they lie under lists made for an encryption key it never had | how many things, in which collections; told no more once they stand, or open |
+| `TooOldToGive` | on the device that pairs the others: things of the own collections stand under lists made for an encryption key that is older than those a device paired later is given (trust-context.md §3.3.14, "Older keys": 190) | in which collections, and to save them again here; told no more once nothing does |
 
 **After a device was put back from a backup** it gets back what the person did since from any device
 it had heard in the collection before and that is on: one of theirs, or of anybody in it. If there

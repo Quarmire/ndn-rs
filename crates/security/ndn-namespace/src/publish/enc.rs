@@ -123,7 +123,7 @@ impl EncSet {
         let Ok(data) = Data::decode(wire.clone()) else {
             return false;
         };
-        if !admits(namespace, &data) {
+        if !admits(namespace, &data) && !crate::older::is_older(namespace, &data.name) {
             return false;
         }
         self.packets
@@ -235,6 +235,10 @@ pub(crate) const GRANTS: &str = "grants";
 /// The certificates of the namespace's admin and member devices this node
 /// vouched for ([`crate::ContextStore::record_device_cert`]).
 pub(crate) const DEVICES: &str = "devices";
+
+/// Which root device this one was paired with by a code
+/// ([`crate::ContextStore::keep_paired`]).
+pub(crate) const PAIRED: &str = "paired";
 
 /// `<pib>/enc/<part>/<first 16 octets of SHA-256 of the namespace URI, hex>`:
 /// one directory per namespace for `part` ([`SERVED`], [`OUTBOX`],

@@ -1053,6 +1053,32 @@ async fn two_waits_on_one_approved_request_issue_one_certificate() {
     laptop.stop().await;
 }
 
+/// The root device, off.
+struct NotRunning;
+
+#[async_trait::async_trait]
+impl crate::root::RunningDevice for NotRunning {
+    fn address(&self) -> String {
+        "nowhere".into()
+    }
+
+    async fn reach(&self) -> Result<crate::root::device::Reach, crate::root::RootError> {
+        Ok(crate::root::device::Reach::NotRunning {
+            error: "it is off".into(),
+        })
+    }
+
+    async fn collections(
+        &self,
+        _: &[crate::root::collections::LostKey],
+        _: Option<&Certificate>,
+    ) -> Result<Vec<crate::root::collections::KeptOfKey>, crate::root::RootError> {
+        Ok(Vec::new())
+    }
+
+    fn collections_done(&self, _: bool) {}
+}
+
 /// Asks no secret: the roots these tests make are `file` stores.
 struct NoSecrets;
 
@@ -1711,20 +1737,24 @@ async fn a_grant_signed_by_a_suspected_key_is_not_applied() {
     pair_holding_keys(true).await;
 }
 
-/// Pair a member holding its encryption keys first; with `suspect`, the phone's engine suspects
-/// every admin key of the laptop's PIB (the grant's signer) before it pairs.
-async fn pair_holding_keys(suspect: bool) {
-    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (laptop, ns) = person_laptop(user_dir.path(), 1, false).await;
-    // The laptop as the running root device: its encryption duties and own certificates served.
+/// What the running root device does, while this is kept.
+struct Duties {
+    _enc: crate::root::enc::RootEnc,
+    _own: Arc<crate::publish::OwnCertificates>,
+    cancel: CancellationToken,
+}
+
+/// Run `laptop` as the root device of the PIB `dir`, its encryption duties and own certificates
+/// served, until the token is cancelled.
+async fn root_duties(laptop: &Laptop, dir: &Path) -> Duties {
     let cancel = CancellationToken::new();
     let tasks = tokio_util::task::TaskTracker::new();
-    let store = PibContextStore::new(user_dir.path());
+    let store = PibContextStore::new(dir);
     let face_id = laptop.engine.faces().alloc_id();
     let (face, publisher) = crate::publish::prepare(&store, face_id);
     laptop.engine.add_face(face, cancel.child_token());
     let published = publisher.spawn(&laptop.engine, cancel.child_token(), &tasks);
-    let pib = FilePib::open(user_dir.path(), None).unwrap();
+    let pib = FilePib::open(dir, None).unwrap();
     let own: Vec<Bytes> = pib
         .list_keys()
         .unwrap()
@@ -1732,8 +1762,8 @@ async fn pair_holding_keys(suspect: bool) {
         .filter_map(|k| pib.get_issued_cert(k).ok().flatten())
         .collect();
     let keyring = laptop.engine.security().unwrap().keyring().clone();
-    let _ = ndn_cert::load_persisted_contexts(user_dir.path(), &keyring);
-    let _own = crate::publish::OwnCertificates::spawn(
+    let _ = ndn_cert::load_persisted_contexts(dir, &keyring);
+    let own = crate::publish::OwnCertificates::spawn(
         &laptop.engine,
         own,
         &[],
@@ -1743,6 +1773,122 @@ async fn pair_holding_keys(suspect: bool) {
     );
     let enc = laptop.host.run_enc(published);
     enc.started().await;
+    Duties {
+        _enc: enc,
+        _own: own,
+        cancel,
+    }
+}
+
+/// The whole of it: the person removed a device, then pairs another by a code, approving it by the
+/// digits. What was sealed to them before the removal opens there, also when the new device is
+/// restarted while it waits for the approval, and the root device after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_device_holds_the_earlier_person_keys() {
+    let (dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, ns) = person_laptop(dir.path(), 1, false).await;
+    let current = || {
+        let (ctx, _) = ndn_cert::read_stored_context(dir.path(), &ns)
+            .unwrap()
+            .unwrap();
+        let mut keys = ctx.keys_with_role(ndn_security::KeyRole::PERSON_ENCRYPTION);
+        keys.next().unwrap().clone()
+    };
+    let old = current();
+    let cfg = CaHostConfig {
+        identity: ns.clone().append("CA"),
+        prefix: ns.clone(),
+        ..namespace_cfg(dir.path(), vec![])
+    };
+    // The person removes a device while the laptop is off.
+    laptop.stop().await;
+    let gone = ns
+        .clone()
+        .append("member")
+        .append("gone")
+        .append("KEY")
+        .append("1");
+    use crate::root::revoke::{plan, revoke};
+    let ending = crate::root::end_keys::Ending::none;
+    let planned = plan(dir.path(), None, &gone, None, None).unwrap();
+    revoke(
+        planned,
+        &gone,
+        ending(),
+        dir.path(),
+        &NotRunning,
+        &NoSecrets,
+    )
+    .await
+    .unwrap();
+    assert_ne!(current(), old);
+
+    let laptop = start_laptop(dir.path(), &cfg).await;
+    let duties = root_duties(&laptop, dir.path()).await;
+    let made = laptop.make().await;
+    let keys = || {
+        let root = phone_dir.path().join("pib");
+        let pib = FilePib::create(&root, None, ndn_security::keeper::KeyStore::File);
+        ndn_security::EncKeys::open(Arc::new(pib.unwrap()))
+    };
+    let before = phone(phone_dir.path()).await;
+    before.p.hold_enc_keys(keys(), &before.vault).await.unwrap();
+    let shown = pend(&laptop, &before, &made).await;
+    before.shutdown.shutdown().await;
+
+    let store = laptop.host.approvals().unwrap().clone();
+    crate::approver::decide(
+        &laptop.p,
+        std::slice::from_ref(&store),
+        || Ok(Vec::new()),
+        &shown.code,
+        Decision::Approve,
+        "uid 1000 (bob)",
+    )
+    .await
+    .unwrap();
+    let after = phone(phone_dir.path()).await;
+    let _ = ndn_cert::load_persisted_contexts(&after.vault.root, after.p.keyring());
+    after.p.hold_enc_keys(keys(), &after.vault).await.unwrap();
+    let bridge = Bridge::new(after.p.engine(), &laptop.engine);
+    bridge.route(ns.clone());
+    let waited = crate::approval_wait::wait_for_decision(
+        &after.p,
+        &after.vault,
+        &shown.key,
+        Some(std::time::Instant::now() + Duration::from_secs(30)),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(waited, crate::approval_wait::Waited::Ended(_)));
+    let noted = PibContextStore::new(&after.vault.root).paired(&ns).unwrap();
+    let (device, root) = noted.last.expect("SUCCESS says the root device");
+    assert!(device.to_string() == shown.key && noted.root == Some(root));
+
+    // Restarted, the root device serves the packet still.
+    duties.cancel.cancel();
+    laptop.stop().await;
+    let laptop = start_laptop(dir.path(), &cfg).await;
+    let duties = root_duties(&laptop, dir.path()).await;
+    after.p.engine().fib().remove_nexthop(&ns, bridge.face);
+    let bridge = Bridge::new(after.p.engine(), &laptop.engine);
+    bridge.route(ns.clone());
+    crate::enc_device::ensure_current(&after.p).await;
+    let held = keys().held().unwrap();
+    let holds = |key: &Name| held.iter().any(|(k, _)| k == key);
+    assert!(holds(&current()) && holds(&old), "{held:?}");
+    after.shutdown.shutdown().await;
+    duties.cancel.cancel();
+    laptop.stop().await;
+}
+
+/// Pair a member holding its encryption keys first; with `suspect`, the phone's engine suspects
+/// every admin key of the laptop's PIB (the grant's signer) before it pairs.
+async fn pair_holding_keys(suspect: bool) {
+    let (user_dir, phone_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (laptop, ns) = person_laptop(user_dir.path(), 1, false).await;
+    let pib = FilePib::open(user_dir.path(), None).unwrap();
+    let duties = root_duties(&laptop, user_dir.path()).await;
     let (ctx, _) = ndn_cert::read_stored_context(user_dir.path(), &ns)
         .unwrap()
         .expect("the namespace is kept");
@@ -1805,8 +1951,7 @@ async fn pair_holding_keys(suspect: bool) {
             "a grant signed by a suspected key is not applied; it holds {held:?}"
         );
         phone.shutdown.shutdown().await;
-        drop(enc);
-        cancel.cancel();
+        duties.cancel.cancel();
         laptop.stop().await;
         return;
     }
@@ -1829,7 +1974,6 @@ async fn pair_holding_keys(suspect: bool) {
         )
         .unwrap_or_else(|r| panic!("it agrees with the current key: {}", r.why));
     phone.shutdown.shutdown().await;
-    drop(enc);
-    cancel.cancel();
+    duties.cancel.cancel();
     laptop.stop().await;
 }

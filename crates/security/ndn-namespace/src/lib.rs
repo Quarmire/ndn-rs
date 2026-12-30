@@ -22,6 +22,7 @@
 //! - [`ca_host`]: run the namespace's CA on the device that holds it, on
 //!   any engine (prepare, start, stop).
 //! - [`renewal`]: renew the device's certificates before they expire.
+//! - [`older`]: the person's earlier encryption keys for a device paired later.
 //! - [`enc_device`]: the person encryption key on a device — keep and serve
 //!   each namespace's encryption packets, and open this device's grant of
 //!   the current key.
@@ -93,6 +94,7 @@ pub mod host;
 pub mod keep;
 mod lines;
 pub mod membership;
+pub mod older;
 pub mod pair;
 pub mod publish;
 pub mod refresh;

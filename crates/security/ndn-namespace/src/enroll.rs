@@ -911,7 +911,12 @@ pub async fn install(
     // the identity is activated it remakes the enrollment link and tells
     // the request issued; the device holds the key by then. The rest of the
     // namespace's encryption packets are followed on a task.
-    p.enrolled_enc(&namespace, issued.enc_grant.as_ref()).await;
+    let approved = matches!(spent, Spent::Approval).then(|| crate::older::Approved {
+        device: key.clone(),
+        first: held_besides(p, vault, &namespace, key).is_empty(),
+    });
+    p.enrolled_enc(&namespace, issued.enc_grant.as_ref(), approved)
+        .await;
     if let Err(e) = vault.store_certificate(key, &issued.data) {
         discard(vault, key);
         return Err(refuse(

@@ -288,6 +288,12 @@ pub trait Agent: Send + Sync {
     /// alone. [`Event::Chain`] comes after it changed.
     fn accepted_key(&self) -> BoxFuture<'_, Result<Option<[u8; 32]>, Refused>>;
 
+    /// On the device that pairs the person's others: their earlier encryption keys that are more
+    /// than it can give to one paired later (`ndn_namespace::older::left_out`). Elsewhere none.
+    fn keys_not_given(&self) -> BoxFuture<'_, Result<Vec<Name>, Refused>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// The trust contexts of every person the agent keeps, as they were signed: the newest, and
     /// the first one of a person whose name proves their key.
     fn contexts(&self) -> watch::Receiver<Arc<Vec<Bytes>>>;

@@ -1,7 +1,7 @@
 //! What a person should hear of: what the objects, the policies and the notices found that no
 //! honest device does, in words, each once.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ndn_data_client::{Alert, What};
 use ndn_notice::NoticeAlert;
@@ -268,6 +268,36 @@ impl Alerts {
             collections: Vec::new(),
             things: 0,
         };
+        self.told(Alert::new(what, why));
+    }
+
+    /// What stands in `collections`, by their prefix, from before doesn't open on the devices the
+    /// person pairs with this one; none: it all does.
+    pub(crate) fn too_old_to_give(&self, collections: BTreeSet<Name>) {
+        let what = What::TooOldToGive {
+            collections: collections.into_iter().collect(),
+        };
+        if self.st.lock().known.contains(&what) {
+            return;
+        }
+        let of = |what: &What| matches!(what, What::TooOldToGive { .. });
+        {
+            let mut st = self.st.lock();
+            st.known.retain(|what| !of(what));
+            st.told.retain(|a| !of(&a.what));
+        }
+        let What::TooOldToGive { collections } = &what else {
+            return;
+        };
+        if collections.is_empty() {
+            return;
+        }
+        let why = format!(
+            "what was saved long ago in {} of your collections does not open on devices you pair \
+             with this one, as your encryption key was changed too often since; to have it there, \
+             open it on this device and save it again",
+            collections.len()
+        );
         self.told(Alert::new(what, why));
     }
 

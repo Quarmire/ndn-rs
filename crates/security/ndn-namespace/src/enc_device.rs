@@ -45,7 +45,7 @@ pub(crate) struct EncHeld {
 }
 
 impl EncHeld {
-    fn get(&self) -> Option<Arc<EncKeys>> {
+    pub(crate) fn get(&self) -> Option<Arc<EncKeys>> {
         self.keys.lock().clone()
     }
 }
@@ -69,7 +69,7 @@ fn identity_of(key: &Name) -> Name {
 
 /// Whether `name` is a delivery key of an admin or member identity of `ns`
 /// (`<ns>/<role>/<device>/32=enc/<id>`).
-fn is_delivery_of(ns: &Name, name: &Name) -> bool {
+pub(crate) fn is_delivery_of(ns: &Name, name: &Name) -> bool {
     let n = ns.len();
     name.len() == n + 4
         && name.has_prefix(ns)
@@ -182,6 +182,7 @@ impl Participant {
         if let Some(own) = self.own_certs() {
             own.serve_delivery(wire.clone());
         }
+        self.serve_handed_up(ns, signer.key_name());
         Ok(Some(wire))
     }
 
@@ -218,13 +219,20 @@ impl Participant {
     /// each time its route to `ns` changes (up to [`ENROLLED_RETRIES`]
     /// times; the periodic [`ensure_current`] covers the rest). A grant
     /// that does not open is logged.
-    pub(crate) async fn enrolled_enc(&self, ns: &Name, grant: Option<&Bytes>) {
+    /// `approved`: a person approved this enrollment, whose root device is
+    /// noted then ([`crate::older::note_root`]).
+    pub(crate) async fn enrolled_enc(
+        &self,
+        ns: &Name,
+        grant: Option<&Bytes>,
+        approved: Option<crate::older::Approved>,
+    ) {
         let grant = grant.cloned();
         let follower = Follower::of(self);
         let mut changes = follower.engine.fib().changes();
         let mut route = route_to(&follower.engine, ns);
         if let Some(grant) = &grant
-            && let Err(e) = follower.open_first(ns, grant).await
+            && let Err(e) = follower.open_first(ns, grant, approved.as_ref()).await
         {
             tracing::info!(target: "security", namespace = %ns, error = %e, "the grant SUCCESS carried does not open yet; it is tried again as the namespace is followed");
         }
@@ -235,7 +243,7 @@ impl Participant {
         runtime.spawn(async move {
             let attempt = async |follower: &Follower| {
                 if let Some(grant) = &grant {
-                    let _ = follower.open_first(&ns, grant).await;
+                    let _ = follower.open_first(&ns, grant, approved.as_ref()).await;
                 }
                 follower.follow(&ns).await
             };
@@ -324,6 +332,7 @@ pub async fn ensure_current(p: &Participant) -> Vec<(Name, Refused)> {
         let lacks_key = held.iter().any(|(k, _)| is_delivery_of(ns, k))
             && listed(&ctx).is_some_and(|current| !held.iter().any(|(k, _)| *k == current));
         if !lacks_key && follower.missing(ns, &ctx).is_empty() {
+            follower.take_older(ns, &ctx).await;
             continue;
         }
         if let Err(e) = follower.follow(ns).await {
@@ -634,7 +643,12 @@ impl Follower {
     /// Open `grant` (the one SUCCESS carried) alone, kept once it
     /// validates under the held context of `ns`: one certificate fetch, no
     /// walk of the namespace's other packets ([`Self::follow`] does that).
-    async fn open_first(&self, ns: &Name, grant: &Bytes) -> Result<(), Refused> {
+    async fn open_first(
+        &self,
+        ns: &Name,
+        grant: &Bytes,
+        approved: Option<&crate::older::Approved>,
+    ) -> Result<(), Refused> {
         let Some(ctx) = self.held(ns) else {
             return Ok(());
         };
@@ -650,6 +664,10 @@ impl Follower {
         let grants = match &current {
             Some(key) if is_grant_of(ns, key, &grant.name) => {
                 if self.keep(ns, &grant, &validator).await {
+                    if let Some(of) = approved {
+                        let store = self.store.as_ref();
+                        crate::older::note_root(store, &ctx, &grant, of, &validator).await;
+                    }
                     vec![grant]
                 } else {
                     Vec::new()
@@ -797,8 +815,26 @@ impl Follower {
                 }
             }
         }
-        self.open(ns, &ctx, current, current_grants, &validator)
-            .await
+        let opened = self
+            .open(ns, &ctx, current, current_grants, &validator)
+            .await;
+        self.take_older(ns, &ctx).await;
+        opened
+    }
+
+    /// Take the person's earlier keys the root device sealed to this device
+    /// ([`crate::older::take`]), if one is known that isn't held here.
+    async fn take_older(&self, ns: &Name, ctx: &SignedTrustContext) {
+        let Some(keys) = &self.keys else { return };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _faces = cancel.clone().drop_guard();
+        let validator = crate::root::enc::validator(&self.engine, &self.keyring, &cancel);
+        let own = self.publisher.as_ref().map(|p| p.face());
+        let store = self.store.as_ref();
+        let taken = crate::older::take(store, keys, ctx, &validator, &self.engine, own);
+        if let Err(e) = taken.await {
+            tracing::warn!(target: "security", namespace = %ns, error = %e, "the person's earlier encryption keys were not taken; they are asked for again");
+        }
     }
 
     /// Holding a delivery key of `ns` and not `current` (the person key

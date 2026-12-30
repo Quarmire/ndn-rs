@@ -348,6 +348,8 @@ pub(crate) struct TestAgent {
     pub(crate) chain: Mutex<Vec<Bytes>>,
     /// The encryption key the person accepted as they paired this device again.
     pub(crate) accepted: Mutex<Option<[u8; 32]>>,
+    /// The earlier keys that a device paired with this one isn't given.
+    pub(crate) not_given: Mutex<Vec<Name>>,
     pub(crate) contexts: watch::Sender<Arc<Vec<Bytes>>>,
     pub(crate) events: Mutex<Option<mpsc::Sender<Event>>>,
     pub(crate) marks: Mutex<Vec<(Name, u64)>>,
@@ -517,6 +519,10 @@ impl Agent for TestAgent {
     fn contexts(&self) -> watch::Receiver<Arc<Vec<Bytes>>> {
         self.contexts.subscribe()
     }
+    fn keys_not_given(&self) -> BoxFuture<'_, Result<Vec<Name>, Refused>> {
+        Box::pin(async { Ok(self.not_given.lock().clone()) })
+    }
+
     fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> BoxFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
         match self.locked.load(Ordering::SeqCst) {
             true => Box::pin(async { Err(no(8, "the keys are locked")) }),
@@ -697,6 +703,13 @@ impl TestAgent {
         self.gets_secret(&person.enc.name, &person.enc.seed);
     }
 
+    /// The encryption keys held on this device.
+    pub(crate) fn secrets(&self) -> Vec<(Name, [u8; 32])> {
+        let names = self.pib.list_secrets().unwrap();
+        let of = |k: &Name| self.pib.secret(k).unwrap().unwrap()[..].try_into().unwrap();
+        names.into_iter().map(|k| (k.clone(), of(&k))).collect()
+    }
+
     pub(crate) fn gets_secret(&self, key: &Name, seed: &[u8; 32]) {
         self.pib.store_secret(key, seed).unwrap();
     }
@@ -826,6 +839,7 @@ impl World {
             ),
             chain: Mutex::new(vec![key.certified(&person.root).await]),
             accepted: Mutex::default(),
+            not_given: Mutex::default(),
             contexts: watch::Sender::new(self.contexts(knows)),
             events: Mutex::default(),
             marks: Mutex::default(),

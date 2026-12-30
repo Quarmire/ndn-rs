@@ -148,6 +148,7 @@ impl Parts {
                 me.end_what_waits().await;
                 me.round().await;
                 me.tell_shut(true).await;
+                me.tell_too_old().await;
                 if me.records_fill() || looked.is_none_or(|at| at.elapsed() >= DAY) {
                     me.drop_old_records();
                     looked = Some(Instant::now());

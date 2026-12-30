@@ -31,7 +31,7 @@ use crate::confidentiality::{
     ContentKey, RecipientKey, Sealed, unwrap_ck, wrap_ck_to, wrap_secret_to, x25519_kek,
 };
 use crate::pib::{FilePib, PibError};
-use crate::trust_context::tlv::{ENC_GRANT, ENC_WRAP};
+use crate::trust_context::tlv::{ENC_GRANT, ENC_OLDER, ENC_WRAP};
 use crate::{Certificate, KeyRole, SignedTrustContext, TrustError, ValidationResult, Validator};
 
 /// The HKDF info prefix of [`EncKeys::agree`], prepended there and nowhere
@@ -82,6 +82,10 @@ const UNWRAP_TAMPERED: Code = ("unwrap-tampered", NextStep::FixRequest, 15);
 /// Domain label of the reader tag (SHAPES-DATA-CORE §13.4 D4.5). Crate-private, as
 /// `X25519_KEK_LABEL`: nothing derives under it but [`reader_tag_for`] and [`EncKeys::unwrap`].
 pub(crate) const TAG_LABEL: &[u8] = b"ndn-access/reader-tag/1";
+/// The most earlier keys one packet gives ([`EncKeys::older`]): it then fits one Data packet.
+pub const OLDER_KEYS_MAX: usize = 190;
+/// An earlier key in it: the octets of its `<id>`, and its secret.
+const OLDER_KEY_LEN: usize = 8 + 32;
 /// Length of a reader tag `B`.
 pub const READER_TAG_LEN: usize = 16;
 /// Length of a key packet's `WRAPPED`: ephemeral (32) ‖ nonce (12) ‖ tag (16) ‖ wrapped CK (32).
@@ -155,6 +159,17 @@ pub fn enc_key_name(ns: &Name) -> Result<Name, TrustError> {
 /// `<ns>/32=enc/KEY/<id>`. Escrow keys: [`is_escrow_key_name`].
 pub fn is_enc_key_name(ns: &Name, key: &Name) -> bool {
     enc_prefix(key, KEY_COMPONENT).is_some_and(|p| p == ns.components())
+}
+
+/// The octets of the `<id>` of a person encryption key's name.
+fn key_id_of(key: &Name) -> Option<[u8; 8]> {
+    enc_prefix(key, KEY_COMPONENT)?;
+    let hex = std::str::from_utf8(&key.components().last()?.value).ok()?;
+    let mut out = [0; 8];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Whether `key` is an escrow key name of `ns`: `<ns>/32=enc/ESCROW/<id>`.
@@ -785,6 +800,96 @@ impl EncKeys {
             ));
         };
         EncGrant::seal(key, secret.expose(), to, grant_name)
+    }
+
+    /// The content of the Data `packet` that gives the held `keys` (at most
+    /// [`OLDER_KEYS_MAX`]) to the delivery key `to`, under an ephemeral key
+    /// of its own.
+    pub fn older(&self, keys: &[Name], to: &[u8; 32], packet: &Name) -> Result<Bytes, Refused> {
+        let bad = |why: &str| refuse(ENC_GRANT_BAD, format_args!("{packet}: {why}"));
+        if keys.len() > OLDER_KEYS_MAX {
+            return Err(bad("more keys than one packet gives"));
+        }
+        let mut plain = Zeroizing::new(Vec::with_capacity(keys.len() * OLDER_KEY_LEN));
+        for key in keys {
+            let id = key_id_of(key).ok_or_else(|| bad("not a person encryption key's name"))?;
+            let Some(secret) = self.secret(key)? else {
+                return Err(refuse(
+                    AGREE_KEY_NOT_HELD,
+                    format_args!("{key} is not held on this device, so it cannot give it"),
+                ));
+            };
+            plain.extend_from_slice(&id);
+            plain.extend_from_slice(secret.expose());
+        }
+        let (eph, sealed) = wrap_secret_to(to, &plain, &packet.encode_to_tlv())
+            .map_err(|e| bad(&format!("cannot seal it to that delivery key: {e}")))?;
+        let mut content = eph.to_vec();
+        content.extend_from_slice(&sealed.to_bytes());
+        let mut w = TlvWriter::new();
+        w.write_tlv(ENC_OLDER, &content);
+        Ok(w.finish())
+    }
+
+    /// Keep the earlier keys of `ns` that the verified Data `packet` gives
+    /// to the held delivery key `via`: each that isn't held yet and of
+    /// which `may(name, public, held)` is true, `held` being the public
+    /// key of another secret held under that name, which it replaces.
+    /// Every key it gives that is held
+    /// here then, and whether it was kept now.
+    pub fn apply_older(
+        &self,
+        packet: &Data,
+        ns: &Name,
+        via: &Name,
+        may: impl Fn(&Name, &[u8; 32], Option<&[u8; 32]>) -> bool,
+    ) -> Result<Vec<(Name, bool)>, Refused> {
+        let bad = |why: &str| refuse(ENC_GRANT_BAD, format_args!("{}: {why}", packet.name));
+        let mut r = TlvReader::new(packet.content().cloned().unwrap_or_default());
+        let (typ, content) = (r.read_tlv()).map_err(|_| bad("it holds no older keys"))?;
+        if typ != ENC_OLDER || content.len() < 60 {
+            return Err(bad("it holds no older keys"));
+        }
+        let Some(own) = self.secret(via)? else {
+            return Err(refuse(
+                ENC_GRANT_MISSING,
+                format_args!("{via} is not held on this device, so nothing sealed to it opens"),
+            ));
+        };
+        let eph: [u8; 32] = content[..32].try_into().expect("32 octets");
+        let sealed = Sealed::from_bytes(&content[32..]).map_err(|_| bad("it is damaged"))?;
+        let plain = own
+            .unwrap_secret(&eph, &sealed, &packet.name.encode_to_tlv())
+            .map_err(|_| bad("it is not sealed to this device"))?;
+        if !plain.len().is_multiple_of(OLDER_KEY_LEN) {
+            return Err(bad("it is damaged"));
+        }
+        let mut out = Vec::with_capacity(plain.len() / OLDER_KEY_LEN);
+        for one in plain.chunks_exact(OLDER_KEY_LEN) {
+            let (id, secret) = one.split_at(8);
+            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            let name = ns
+                .clone()
+                .append_component(enc_component())
+                .append(KEY_COMPONENT)
+                .append(hex);
+            let secret = RecipientKey::from_bytes(secret.try_into().expect("32 octets"));
+            match self.secret(&name)? {
+                Some(held) if held.public() == secret.public() => out.push((name, false)),
+                Some(held) if may(&name, &secret.public(), Some(&held.public())) => {
+                    self.pib
+                        .store_secret(&name, secret.expose())
+                        .map_err(store_failed)?;
+                    out.push((name, true));
+                }
+                None if may(&name, &secret.public(), None) => {
+                    self.keep_new(&name, &secret)?;
+                    out.push((name, true));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     /// Open the verified grant Data `grant` with the held delivery key

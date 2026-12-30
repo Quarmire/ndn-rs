@@ -4,7 +4,8 @@
 //! above `ndn-packet`'s `REFLEXIVE_NAME = 0x0402` with `0x0403–0x040F` as
 //! headroom (of which [`CUT_TIP`] 0x0404, [`CUT_TIP_DIGEST`] 0x0406 and
 //! [`CUT_LOST_AT`] 0x040A are sub-TLVs of a [`REVOCATION_CUT`], and
-//! [`ENC_GRANT`] 0x0408, [`ENC_WRAP`] 0x0409 and [`ENC_DELIVERY`] 0x040C
+//! [`ENC_GRANT`] 0x0408, [`ENC_WRAP`] 0x0409, [`ENC_DELIVERY`] 0x040C
+//! and [`ENC_OLDER`] 0x040D
 //! carry the person encryption key's grants and delivery keys, and
 //! [`STOOD_BEFORE`] 0x040E names the list of what stood before), continued
 //! in `0x0420–0x042F` once every even number of the
@@ -209,6 +210,13 @@ pub const ENC_GRANT: u64 = 0x0408;
 /// tag(16) ‖ ct(32)`, the key's secret wrapped to a delivery or escrow key
 /// with the grant Data's Name TLV as AAD. Critical (odd).
 pub const ENC_WRAP: u64 = 0x0409;
+
+/// The Content of the packet that gives a device the person's earlier
+/// encryption keys: `ephemeral(32) ‖ nonce(12) ‖ tag(16) ‖ ct`, sealed to
+/// its delivery key with the Data's Name TLV as AAD; the plaintext is, for
+/// each key, the 8 octets of its `<id>` and its 32-octet secret
+/// ([`EncKeys::older`](crate::EncKeys::older)). Outside the context; odd.
+pub const ENC_OLDER: u64 = 0x040D;
 
 /// In an NDNCERT NEW body: the joiner's delivery-key Data (wire), signed by
 /// its device key. Even: a CA without it skips it.

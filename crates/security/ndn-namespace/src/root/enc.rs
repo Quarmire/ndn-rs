@@ -212,7 +212,7 @@ pub(crate) fn is_grant_of(ns: &Name, key: &Name, name: &Name) -> bool {
 
 // ── what the root device keeps ─────────────────────────────────────────────
 
-pub(super) fn local(what: &str, e: impl std::fmt::Display) -> RootError {
+pub(crate) fn local(what: &str, e: impl std::fmt::Display) -> RootError {
     RootError::new(
         code::ROOT_LOCAL_FAILURE,
         format!("the person encryption key: {what}"),
@@ -220,7 +220,7 @@ pub(super) fn local(what: &str, e: impl std::fmt::Display) -> RootError {
     .with("error", e)
 }
 
-fn refused(e: ndn_refusal::Refused) -> RootError {
+pub(crate) fn refused(e: ndn_refusal::Refused) -> RootError {
     local("the encryption key store refused", &e.why)
 }
 
@@ -264,7 +264,7 @@ pub fn directory(pib_dir: &Path) -> Result<Vec<(Name, Data)>, RootError> {
 
 /// The identity of a device key (`<identity>/KEY/<id>`) or of a delivery
 /// key (`<identity>/32=enc/<id>`): the name without its last two components.
-fn identity_of(name: &Name) -> Name {
+pub(crate) fn identity_of(name: &Name) -> Name {
     Name::from_components(
         name.components()[..name.len().saturating_sub(2)]
             .iter()
@@ -301,7 +301,7 @@ fn version(data: &Data) -> u64 {
         .unwrap_or(0)
 }
 
-fn to_outbox(pib_dir: &Path, ns: &Name, wires: &[Bytes]) -> io::Result<()> {
+pub(crate) fn to_outbox(pib_dir: &Path, ns: &Name, wires: &[Bytes]) -> io::Result<()> {
     let dir = packets::ns_dir(pib_dir, OUTBOX, ns);
     for wire in wires {
         packets::write_packet(&dir, wire)?;
@@ -312,6 +312,25 @@ fn to_outbox(pib_dir: &Path, ns: &Name, wires: &[Bytes]) -> io::Result<()> {
 fn keep_certificate(pib_dir: &Path, ns: &Name, wire: &Bytes) -> io::Result<()> {
     packets::write_packet(&packets::ns_dir(pib_dir, CERTS, ns), wire)?;
     to_outbox(pib_dir, ns, std::slice::from_ref(wire))
+}
+
+/// Give the devices the person let in the earlier keys they lack
+/// ([`crate::older::give`]), and serve what that replaces no more.
+async fn give_older(pib: &FilePib, ctx: &SignedTrustContext, published: &PublishedContexts) {
+    let (ns, store) = (ctx.namespace(), PibContextStore::new(pib.root()));
+    match crate::older::give(pib, ctx).await {
+        Ok(gone) => {
+            for name in &gone {
+                if let Err(e) = store.forget_enc_packet(ns, name) {
+                    tracing::warn!(target: "security", %name, error = %e, "a replaced packet of older keys is still kept");
+                }
+            }
+            published.withdraw_enc(ns, &gone);
+        }
+        Err(e) => {
+            tracing::warn!(target: "security", namespace = %ns, error = %e.refusal.reason, "a paired device was not given the earlier encryption keys; the next pass tries again");
+        }
+    }
 }
 
 /// Publish what the outbox of `ns` holds (moved to the packets served).
@@ -330,7 +349,7 @@ pub(crate) fn drain(store: &dyn ContextStore, publisher: Option<&PublishedContex
 
 // ── keys and signers ───────────────────────────────────────────────────────
 
-fn enc_keys(pib: &FilePib) -> EncKeys {
+pub(crate) fn enc_keys(pib: &FilePib) -> EncKeys {
     EncKeys::open(Arc::new(pib.clone()))
 }
 
@@ -355,7 +374,7 @@ fn signer(pib: &FilePib, key: &Name) -> Result<Arc<dyn Signer>, RootError> {
 }
 
 /// The root device's admin key (it signs grants and grant sets).
-fn device_signer(pib: &FilePib, ns: &Name) -> Result<Arc<dyn Signer>, RootError> {
+pub(crate) fn device_signer(pib: &FilePib, ns: &Name) -> Result<Arc<dyn Signer>, RootError> {
     let key = ca_dir_key(pib.root(), ns, ndn_cert::namespace::DEVICE_CERT_FILE)?;
     signer(pib, &key)
 }
@@ -407,7 +426,7 @@ pub(super) async fn certify_by(
     .map_err(|e| local(&format!("{key} could not be certified"), e))
 }
 
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -530,7 +549,7 @@ impl SetState {
         let mut entries = Vec::new();
         for line in lines {
             let (r, recipient) = line.split_once(' ').ok_or_else(bad)?;
-            let r = unhex16(r).ok_or_else(bad)?;
+            let r = unhex(r).ok_or_else(bad)?;
             entries.push((r, recipient.parse().map_err(|_| bad())?));
         }
         Ok(Self { version, entries })
@@ -545,11 +564,11 @@ impl SetState {
     }
 }
 
-fn unhex16(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 {
+pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != 2 * N {
         return None;
     }
-    let mut out = [0u8; 16];
+    let mut out = [0u8; N];
     for (i, b) in out.iter_mut().enumerate() {
         *b = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
@@ -734,7 +753,10 @@ async fn list_grants(
 /// revokes is seen with it. A version file that cannot be read names
 /// nothing; the current one unreadable or absent is an error, for the
 /// others may all predate a revocation.
-fn stored_versions(pib_dir: &Path, ns: &Name) -> Result<Vec<SignedTrustContext>, RootError> {
+pub(crate) fn stored_versions(
+    pib_dir: &Path,
+    ns: &Name,
+) -> Result<Vec<SignedTrustContext>, RootError> {
     let Some((current, _)) = ndn_cert::read_stored_context(pib_dir, ns)? else {
         return Err(local(
             &format!(
@@ -759,7 +781,10 @@ fn skipped_unnamed(key: &Name) {
 }
 
 /// Whether one of `versions` lists `key` as the person key or revokes it.
-fn names_key<'a>(versions: impl IntoIterator<Item = &'a SignedTrustContext>, key: &Name) -> bool {
+pub(crate) fn names_key<'a>(
+    versions: impl IntoIterator<Item = &'a SignedTrustContext>,
+    key: &Name,
+) -> bool {
     versions
         .into_iter()
         .any(|v| v.has_key_role(key, KeyRole::PERSON_ENCRYPTION) || v.is_revoked(key))
@@ -1502,6 +1527,14 @@ impl RootGrants {
         let grant = sealed.first().map(|s| s.wire.clone());
         let at = set_version_now(&ctx, &key);
         list_grants(self.pib.root(), ns, &key, sealed, &device, at, false).await?;
+        if delivery.approved {
+            match crate::older::approve(self.pib.root(), ns, &delivery.subject_key) {
+                Ok(()) => give_older(&self.pib, &ctx, &self.published).await,
+                Err(e) => {
+                    tracing::warn!(target: "security", device = %delivery.subject_key, error = %e, "a device the person let in does not get the earlier encryption keys: it was not written down; let it read older things on this device");
+                }
+            }
+        }
         drain(
             &PibContextStore::new(self.pib.root()),
             Some(&self.published),
@@ -1797,6 +1830,16 @@ impl Inner {
             }
         }
         let made = grant_missing(pib, &ctx, &key).await;
+        if let Some(mgr) = self.engine.security() {
+            let cancel = CancellationToken::new();
+            let _faces = cancel.clone().drop_guard();
+            let validator = validator(&self.engine, mgr.keyring(), &cancel);
+            if let Err(e) = crate::older::take_handed_up(pib, &ctx, &self.engine, &validator).await
+            {
+                tracing::warn!(target: "security", namespace = %ns, error = %e.refusal.reason, "the earlier encryption keys a device hands up were not taken; the next pass tries again");
+            }
+        }
+        give_older(pib, &ctx, &self.published).await;
         // The kit opens everything sealed to the person: a key rotated away
         // while its grants could not be written is granted to escrow too.
         let escrowed = match escrow_target(pib.root(), &ctx)? {

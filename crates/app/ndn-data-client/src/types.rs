@@ -135,6 +135,10 @@ pub enum What {
         collections: Vec<Name>,
         things: usize,
     },
+    /// The person's encryption key was changed more often than a device paired later can be given
+    /// earlier ones: what stands in these collections from before opens on those that had it alone.
+    /// Told on the device that pairs others, and no more once it opens on all.
+    TooOldToGive { collections: Vec<Name> },
     /// None of the person's devices has a way to those of this collection's owner any more, as far
     /// as this one knows, and nothing came for seven days. It is told no more once something does.
     NoWay { collection: Name, owner: Name },

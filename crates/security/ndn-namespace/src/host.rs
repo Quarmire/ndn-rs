@@ -151,6 +151,20 @@ pub trait ContextStore: Send + Sync {
         Ok(())
     }
 
+    /// Keep `paired`, what this device knows of its pairings in `namespace`
+    /// ([`crate::older`]), in place of what is kept, durably before this
+    /// returns. A store that keeps none refuses.
+    fn keep_paired(&self, namespace: &Name, paired: &crate::older::Paired) -> Result<(), String> {
+        let _ = (namespace, paired);
+        Err("this store doesn't keep which root device it was paired with".into())
+    }
+
+    /// What is kept so.
+    fn paired(&self, namespace: &Name) -> Result<crate::older::Paired, String> {
+        let _ = namespace;
+        Ok(crate::older::Paired::default())
+    }
+
     /// On the root device: the packets a root operation signed for
     /// `namespace` while this device was not running them (the encryption
     /// outbox, `root::enc`), moved to the packets kept
@@ -251,6 +265,9 @@ impl PibContextStore {
     /// Remove the encryption packets served of `namespace` (an outbox a root operation filled
     /// stays: the root device publishes it). What is left of them, if any.
     fn forget_served(&self, namespace: &Name) -> Option<String> {
+        let paired =
+            crate::publish::enc::ns_dir(&self.root, crate::publish::enc::PAIRED, namespace);
+        let _ = std::fs::remove_dir_all(paired);
         let served =
             crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
         match std::fs::remove_dir_all(&served) {
@@ -440,6 +457,25 @@ impl ContextStore for PibContextStore {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn keep_paired(&self, namespace: &Name, paired: &crate::older::Paired) -> Result<(), String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::PAIRED, namespace);
+        ndn_security::secure_fs::create_private_dir_all(&dir)
+            .and_then(|()| {
+                ndn_security::secure_fs::write_private(&dir.join("root"), paired.encode())
+            })
+            .map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    fn paired(&self, namespace: &Name) -> Result<crate::older::Paired, String> {
+        let dir = crate::publish::enc::ns_dir(&self.root, crate::publish::enc::PAIRED, namespace);
+        match std::fs::read_to_string(dir.join("root")) {
+            Ok(text) => crate::older::Paired::decode(&text)
+                .ok_or_else(|| format!("{} is damaged", dir.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(format!("{}: {e}", dir.display())),
         }
     }
 

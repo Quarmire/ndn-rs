@@ -312,6 +312,9 @@ fn every_request_of_an_app_reads_as_it_was_written() {
             collections: vec![n("/bob/a"), n("/bob/b")],
             things: 7,
         }),
+        alert(What::TooOldToGive {
+            collections: vec![n("/bob/a"), n("/bob/b")],
+        }),
         alert(What::NoWay {
             collection: n("/bob/32=pol/x"),
             owner: n("/bob"),

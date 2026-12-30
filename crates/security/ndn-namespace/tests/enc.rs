@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ndn_app::EngineAppExt as _;
+use ndn_cert::namespace::device_key_name;
 use ndn_cert::report::{ContextRefreshInfo, TrustRefusal, code};
 use ndn_cert::roles::Role;
 use ndn_cert::{
@@ -3932,4 +3933,297 @@ async fn downgrade_schema(dir: &Path, pib: &FilePib, made: &ndn_cert::PersistedN
     .unwrap()
     .expect("a narrower schema signs");
     ndn_cert::persist_context(dir, &bump.bump.context, &bump.bump.data).unwrap();
+}
+
+/// The key `device` signs with in Bob's namespace.
+fn device_key(device: &Device) -> Name {
+    let keys = device.vault.keys().unwrap();
+    (keys.into_iter())
+        .find(|k| k.has_prefix(&device.identity))
+        .expect("enrolled")
+}
+
+/// Whether `device` takes older keys when it looks now.
+async fn looks(device: &Device) {
+    ndn_namespace::enc_device::ensure_current(&device.p).await;
+}
+
+/// A device the person approved after a removal reads what was sealed before it; one that came by
+/// an invite alone gets the current key only, until the person lets it read older things. What a
+/// removed device was given is served no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_the_person_let_in_gets_the_earlier_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let old = current(&root.held());
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+    let new = current(&root.held());
+
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    laptop.enroll_admin(&root).await;
+    phone.enroll(root.invite("member")).await;
+    root.enc.pass().await;
+    looks(&laptop).await;
+    looks(&phone).await;
+    assert!(laptop.holds(&new) && phone.holds(&new));
+    assert!(laptop.holds(&old), "approved by the person");
+    assert!(!phone.holds(&old), "nobody approved it");
+
+    let history = ndn_security::EncHistory::from_contexts(&[root.held()]);
+    let eph = ndn_security::RecipientKey::from_bytes([7u8; 32]).public();
+    let named = ndn_security::AgreeKey::Named(&old);
+    assert!(laptop.keys.agree(named, &history, &eph, b"", b"").is_ok());
+
+    let of_phone = device_key(&phone);
+    ndn_namespace::older::let_read_older(&root.pib, &ns(), &of_phone).unwrap();
+    root.enc.pass().await;
+    looks(&phone).await;
+    assert!(phone.holds(&old), "the person let it");
+
+    let tv = Device::new(&root.engine, "/home/bob/guest/tv", true).await;
+    tv.enroll(root.invite("guest")).await;
+    let refused = ndn_namespace::older::let_read_older(&root.pib, &ns(), &device_key(&tv));
+    assert!(refused.is_err(), "a guest is given nothing");
+
+    let id = phone
+        .delivery()
+        .unwrap()
+        .components()
+        .last()
+        .unwrap()
+        .clone();
+    let older = ns()
+        .append_component(enc_component())
+        .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"grant",
+        )))
+        .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"older",
+        )))
+        .append_component(id);
+    assert!(laptop.fetch(older.clone(), true).await.is_some());
+    revoke(&root, &phone.identity, &root.running()).await;
+    root.enc.pass().await;
+    let readers = ndn_namespace::older::readers_of_older(&root.pib, &ns()).unwrap();
+    assert_eq!(readers, [device_key(&laptop)]);
+    let served = PibContextStore::new(&root.pib)
+        .stored_enc_packets(&ns())
+        .unwrap();
+    let served = |under: &Name| {
+        (served.iter()).any(|w| Data::decode(w.clone()).unwrap().name.has_prefix(under))
+    };
+    assert!(
+        !served(&older),
+        "a removed device's packet stays on nobody's disk"
+    );
+    assert!(
+        ndn_namespace::older::let_read_older(&root.pib, &ns(), &of_phone).is_err(),
+        "a removed device is given nothing"
+    );
+
+    // The key that removal ended comes to the laptop too: it holds it since its pairing, and the
+    // one made for the next device says every earlier one.
+    let desk = Device::new(&root.engine, "/home/bob/admin/desk2", true).await;
+    desk.enroll_admin(&root).await;
+    looks(&desk).await;
+    assert!(desk.holds(&old) && desk.holds(&new));
+    root.stop().await;
+}
+
+/// Earlier keys are taken from the root device of the last pairing the person confirmed, known by
+/// the bits of its key from that pairing's SUCCESS: from no other, whatever its name, nor because
+/// another pairing ended; and by a device with no such note only with the key's certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_keys_come_from_the_root_device_the_code_led_to_alone() {
+    use ndn_namespace::older::{Paired, PairedRoot};
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let old = current(&root.held());
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+
+    let tablet = Device::new(&root.engine, "/home/bob/admin/tablet", true).await;
+    tablet.enroll_admin(&root).await;
+    let desk = device_key_name(&n("/home/bob/admin/desk"));
+    let pib = FilePib::open(&root.pib, None).unwrap();
+    let bits = pib.get_signer(&desk).unwrap().public_key().unwrap();
+    let real = PairedRoot {
+        key: desk.clone(),
+        digest: ndn_security::public_key_digest(&bits),
+    };
+    let paired = |d: &Device| PibContextStore::new(&d.vault.root).paired(&ns()).unwrap();
+    assert_eq!(
+        paired(&tablet).root.as_ref(),
+        Some(&real),
+        "its first pairing"
+    );
+
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    let store = PibContextStore::new(&laptop.vault.root);
+    let other = |key: Name| Paired {
+        root: Some(PairedRoot {
+            key,
+            digest: [7; 32],
+        }),
+        last: None,
+    };
+    store
+        .keep_paired(&ns(), &other(n("/home/bob/admin/other/KEY/1")))
+        .unwrap();
+    laptop.enroll_admin(&root).await;
+    looks(&laptop).await;
+    assert!(!laptop.holds(&old), "another root device's packet");
+    assert_eq!(
+        paired(&laptop).root,
+        other(n("/home/bob/admin/other/KEY/1")).root
+    );
+    store
+        .keep_paired(
+            &ns(),
+            &Paired {
+                last: paired(&laptop).last,
+                ..other(desk)
+            },
+        )
+        .unwrap();
+    looks(&laptop).await;
+    assert!(!laptop.holds(&old), "another key under the same name");
+    assert!(
+        laptop
+            .p
+            .paired_by_code(&ns(), &device_key(&tablet))
+            .is_err()
+    );
+    laptop
+        .p
+        .paired_by_code(&ns(), &device_key(&laptop))
+        .unwrap();
+    assert_eq!(paired(&laptop).root, Some(real));
+    looks(&laptop).await;
+    assert!(laptop.holds(&old));
+
+    // A false key it held under that name gives way to the one that the certificate names.
+    let false_one = ndn_security::RecipientKey::from_bytes([9; 32]);
+    let pib = FilePib::open(&laptop.vault.root, None).unwrap();
+    pib.store_secret(&old, false_one.expose()).unwrap();
+    looks(&laptop).await;
+    assert_ne!(&pib.secret(&old).unwrap().unwrap()[..], false_one.expose());
+
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    assert_eq!(paired(&phone), Paired::default(), "nobody compared digits");
+    ndn_namespace::older::let_read_older(&root.pib, &ns(), &device_key(&phone)).unwrap();
+    root.enc.pass().await;
+    looks(&phone).await;
+    assert!(phone.holds(&old), "its certificate validates");
+    root.stop().await;
+}
+
+/// A root device recovered on an empty computer from a kit without escrow gets the earlier keys
+/// from a device paired with it again, and gives them to the next one. It takes none from a device
+/// nobody approved, and a device hands none to a root device it wasn't paired with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_hands_the_earlier_keys_up_to_a_recovered_root_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let first = current(&root.held());
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+    let kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("a kit");
+    let words = kit.words.as_ref().unwrap().to_words().to_string();
+    laptop.refresh().await;
+    phone.refresh().await;
+    let second = current(&root.held());
+    until("both devices hold the second key", || {
+        laptop.holds(&second) && phone.holds(&second)
+    })
+    .await;
+    let (held, data) = read_stored_context(dir.path(), &ns()).unwrap().unwrap();
+    root.stop().await;
+
+    let new_dir = tempfile::tempdir().unwrap();
+    let (running, _) = replacement(new_dir.path(), None).await;
+    let p = running.p.as_ref().unwrap();
+    PibContextStore::new(new_dir.path())
+        .persist(&held, &data)
+        .unwrap();
+    p.keyring().adopt(Arc::new(held)).unwrap();
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words);
+    let link = made.fingerprint_link.clone();
+    let request = recover_request(new_dir.path(), OldRoot::Destroyed, &link);
+    ndn_namespace::root::recover::recover(request, &running, &secrets)
+        .await
+        .expect("recovered");
+
+    let root = Root::start(new_dir.path()).await;
+    let root_holds = |key: &Name| {
+        let keys = EncKeys::open(Arc::new(FilePib::open(new_dir.path(), None).unwrap()));
+        keys.held().unwrap().iter().any(|(k, _)| k == key)
+    };
+    for device in [&laptop, &phone] {
+        rejoin(device.p.engine(), &root.engine, &device.identity);
+        device.refresh().await;
+    }
+    let signer = |d: &Device| d.vault.signer(&device_key(d)).unwrap();
+
+    // Another device approved there: the root device serves what hand-ups are sealed to.
+    let desk = Device::new(&root.engine, "/home/bob/admin/desk2", true).await;
+    desk.enroll_admin(&root).await;
+    root.enc.pass().await;
+    let refused = laptop.p.hand_up_older(&ns(), signer(&laptop)).await;
+    assert!(refused.unwrap_err().contains("not the root device"));
+
+    // Paired again by a code: approved there.
+    let ndn_cert::report::EnrollOutcome::Pending(pending) =
+        laptop.enroll_with(root.invite("admin"), true).await
+    else {
+        panic!("an admin waits for the approval");
+    };
+    laptop.approved(&root, pending).await;
+    let newest = laptop.vault.keys().unwrap().into_iter();
+    let newest = newest.filter(|k| k.has_prefix(&laptop.identity));
+    let readers = ndn_namespace::older::readers_of_older(&root.pib, &ns()).unwrap();
+    let key = newest
+        .into_iter()
+        .find(|k| readers.contains(k))
+        .expect("noted");
+    laptop.p.paired_by_code(&ns(), &key).unwrap();
+    let of = |d: &Device| PibContextStore::new(&d.vault.root);
+    let theirs = of(&laptop).paired(&ns()).unwrap();
+    of(&phone).keep_paired(&ns(), &theirs).unwrap();
+    assert_eq!(phone.p.hand_up_older(&ns(), signer(&phone)).await, Ok(2));
+    root.enc.pass().await;
+    assert!(!root_holds(&first), "nobody approved the phone there");
+
+    let signed = laptop.vault.signer(&key).unwrap();
+    assert_eq!(laptop.p.hand_up_older(&ns(), signed).await, Ok(2));
+    root.enc.pass().await;
+    assert!(root_holds(&first) && root_holds(&second), "handed up");
+
+    looks(&desk).await;
+    assert!(
+        desk.holds(&first) && desk.holds(&second),
+        "and given to the next one"
+    );
+    root.stop().await;
 }

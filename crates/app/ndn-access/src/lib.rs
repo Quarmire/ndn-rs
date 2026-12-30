@@ -82,6 +82,9 @@ pub struct Access {
     /// The earlier list versions looked at: `None` for one that opened here once, else with how
     /// many key packets held it didn't.
     pub(crate) looked: Mutex<HashMap<ListName, Option<usize>>>,
+    /// This person's tags for a tag key of no list, when `looked` and `older` were written: they
+    /// say which keys were held here.
+    pub(crate) held_then: Mutex<Vec<[u8; 16]>>,
     pub(crate) held: held::State,
     /// Held for the whole of every call that signs a list, a key packet or a policy change:
     /// what one of them read about the readers and the removals is still so when it signs.
@@ -122,6 +125,7 @@ impl Access {
             refreshed: Mutex::new(HashMap::new()),
             older_to: Mutex::new(BTreeSet::new()),
             looked: Mutex::new(HashMap::new()),
+            held_then: Mutex::default(),
             older: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),
@@ -362,6 +366,21 @@ impl Access {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Forget which lists didn't open, if other keys of this person's are held than then.
+    pub(crate) async fn forget_shut(&self) -> Result<(), Refused> {
+        let none = ndn_security::RecipientKey::from_bytes([1; 32]).public();
+        let mut now = self.opener.tags(&none).await?;
+        now.sort_unstable();
+        let mut then = self.held_then.lock();
+        if *then != now {
+            self.looked.lock().retain(|_, with| with.is_none());
+            let mut older = self.older.lock();
+            older.retain(|_, was| !matches!(was, Older::Shut(_)));
+            *then = now;
+        }
+        Ok(())
     }
 
     /// This device holds the person key whose X25519 public is `public`: a random tag key's

@@ -4,7 +4,7 @@
 //! the key itself has to come of something the person did on this device. That is a removal or a
 //! recovery, kept in `own-key` with what it came of, or a pairing by a code, which the agent keeps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use ndn_packet::Name;
@@ -111,6 +111,27 @@ impl Parts {
             self.own_keys.shut.lock().told = true;
             self.alerts.older_shut(&shut);
         }
+    }
+
+    /// Tell in which collections something lies under a key that is too old to be given to a device
+    /// paired with this one, and no more once nothing does.
+    pub(crate) async fn tell_too_old(&self) {
+        let keys = match self.agent.keys_not_given().await {
+            Ok(keys) => keys.into_iter().collect::<BTreeSet<Name>>(),
+            Err(e) => {
+                tracing::warn!(why = %e.why, "whether a paired device gets every key is not known");
+                return;
+            }
+        };
+        let mut of = BTreeSet::new();
+        if !keys.is_empty() {
+            for p in self.own().iter().filter(|p| !is_index(p)) {
+                if self.access.lies_under(p, &keys).await.unwrap_or(false) {
+                    of.insert(p.prefix());
+                }
+            }
+        }
+        self.alerts.too_old_to_give(of);
     }
 
     /// A removal the person made here revoked `after` and lists `key`. Not synced yet.

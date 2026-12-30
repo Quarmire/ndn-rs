@@ -136,7 +136,7 @@ manifest, which is a Data of its own, not part of the TrustContext
 `0x0404` (CutTip) and `0x0406` (CutTipDigest) sit just below the block, as
 sub-TLVs of a RevocationCut that were added after it was full; `0x040A`
 (CutLostAt) is a sub-TLV of RevocationCut too (§3.3.12). `0x0408`
-(ENC_GRANT), `0x0409` (ENC_WRAP) and `0x040C` (ENC_DELIVERY) are the
+(ENC_GRANT), `0x0409` (ENC_WRAP), `0x040C` (ENC_DELIVERY) and `0x040D` (ENC_OLDER) are the
 person encryption key's (§3.3.14); they are not TrustContext fields.
 `0x040E` (StoodBefore) is one, added after the block was full. The
 rest of `0x0403–0x040F` is free. The block is provisional and
@@ -1035,6 +1035,7 @@ Nothing but certificates is published under `…/32=enc/KEY/` or
 | `ENC_GRANT` | `0x0408` | even, non-critical | `Name` (the key granted) ‖ `ENC_WRAP` |
 | `ENC_WRAP` | `0x0409` | odd, critical | `ephemeral(32) ‖ nonce(12) ‖ tag(16) ‖ ct(32)`, exactly 92 octets, sealed to the delivery or escrow key with the grant Data's Name TLV as AAD |
 | `ENC_DELIVERY` | `0x040C` | even, non-critical | the delivery-key Data (wire), signed by the joiner's device key |
+| `ENC_OLDER` | `0x040D` | odd | `ephemeral(32) ‖ nonce(12) ‖ tag(16) ‖ ct`, sealed to a delivery key with the Data's Name TLV as AAD; the plaintext is at most 190 times the 8 octets of a key's `<id>` ‖ its secret (32) |
 
 An `ENC_WRAP` that is not 92 octets, or a `Name` that is not a code-3 or
 retired key's shape, MUST refuse the grant.
@@ -1170,6 +1171,56 @@ newest set and, when that is still older, the named set by its exact name.
 Sets made after the version by pairings add only device grants, which ride in
 SUCCESS to their device; a recovery needs only what the named set lists. A
 node that does not know KeyRole `5` ignores it.
+
+**Older keys.** A grant gives a device the current key only, so what was
+sealed to the person before the last rotation stays closed on a device paired
+after it. A device that the person let in gets the earlier keys too, in one
+packet with the content `ENC_OLDER`:
+
+| What | Name | Signed by |
+|---|---|---|
+| earlier keys for a device | `<ns>/32=enc/32=grant/32=older/<id>/v=<ms>`, `<id>` its delivery key's | the root device's admin key |
+| the root device's delivery key, for those that hand keys up | `<ns>/32=enc/32=grant/32=older/32=root/v=<ms>`, content X25519 SPKI | the root device's admin key |
+| earlier keys a device hands up | `<ns>/<role>/<device>/32=older/v=<ms>` | that device's key |
+
+Only the root device serves the first two; no other node keeps them.
+
+- *Who gets them.* The device key of a request that a person approved on the
+  root device's CA after comparing the digits; the root device writes that down
+  before the packet is made. A certificate is not enough, nor is an invite, a
+  renewal or the catch-up pass finding a device: whoever holds a copy of the
+  CA's key can certify one. For a device paired before, the person lets it read
+  older things on the root device (`older::let_read_older`). A guest or node
+  gets none. The note goes, and the packet is served no more, once a version
+  revokes the device key. Before the yes, the root device's user interface
+  MUST say: "This device will read everything this one can, also from before."
+- *What.* Every person key the root device holds, but the current one, that a
+  stored version lists or revokes or that a device handed up. The packet is made
+  again when that set changes. Over 190, the oldest are left out
+  (`older::left_out`), and the person is told on the root device in which
+  collections something lies under them (data-service.md, `TooOldToGive`).
+- *Taking.* An enrollment that a person approved ends with a grant in the CA's
+  SUCCESS, signed by the root device. The device notes that key then, by name and
+  SHA-256 of its bits, never before. A device's first enrollment in the
+  namespace counts at once; a later one only when the person has said on this
+  device that both showed the same digits (`Participant::paired_by_code`), so a
+  pairing that was stopped changes nothing. It takes older keys from the key noted
+  alone: a later version's root device, even of the same name, plants none. A key
+  whose certificate is kept with other bits is never taken; a device with no such
+  note takes only keys whose certificate is kept. A held key is replaced only when
+  no certificate kept has its bits and one has those of the new one. The current
+  key comes by a grant alone.
+- *Handing up.* A root device recovered on a computer that had nothing lacks the
+  earlier keys itself (a kit with escrow brings them). A device paired with it
+  again by a code hands its own up (`Participant::hand_up_older`), only to the
+  root device key of that pairing, after its user interface said: "This computer
+  will get every key this device has, and read everything sealed to you, also
+  from before." The root device takes them, at a pass, only from the devices it
+  noted, and gives them on.
+
+A stolen device had these keys anyway. A thief with an old backup of the root or
+with a kit gets none without a code typed on, or an approval given by, one of the
+person's own devices.
 
 **`agree`.** A held key answers `HKDF-SHA256(ss, salt, "ndn-agree-v1/" ‖
 info)`, never `ss`. It refuses a low-order or non-canonical ephemeral

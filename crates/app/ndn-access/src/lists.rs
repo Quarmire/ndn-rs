@@ -1095,6 +1095,7 @@ impl Access {
         if context.is_none_or(|c| !revokes_enc_key(&c, &p.owner)) {
             return Ok(0);
         }
+        self.forget_shut().await?;
         let mut shut = BTreeSet::new();
         for old in self.history_of(p, &list, From::History).await? {
             let with = self.objects.store().held(&old.keys_prefix()).len();
@@ -1130,6 +1131,30 @@ impl Access {
         Ok(of.len())
     }
 
+    /// Whether something that stands in this person's own `p` lies under a list version made for
+    /// one of their earlier keys `keys`, and so doesn't open on a device that has their current
+    /// key and none of `keys`.
+    pub async fn lies_under(&self, p: &PolicyId, keys: &BTreeSet<Name>) -> Result<bool, Refused> {
+        self.owner_only(p)?;
+        let KeyAnswer::Key(own) = self.keys.current(&p.owner).await else {
+            return Ok(false);
+        };
+        let stand = (self.data_heads(p).await?.into_iter()).filter_map(|(_, e)| e.acl);
+        for acl in stand.collect::<BTreeSet<Name>>() {
+            let list = ListName::parse(&acl)?;
+            let Ok(Got::Yes((_, _, rl))) = self.open_list(&list, |_| no_packet(&list)).await else {
+                continue;
+            };
+            let tag = reader_tag_for(rl.t.expose(), &own.public)?;
+            if keys.contains(&rl.own_key)
+                && self.objects.store().held(&list.key_prefix(&tag)).is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Wrap the CK of every earlier list version made for a key of this person's that is revoked
     /// now to their current key, where that has none (≤ the budget), if the host lets that key
     /// have them ([`gives_older_to`](Self::gives_older_to)): a device that got the
@@ -1151,6 +1176,7 @@ impl Access {
         if !self.older_to.lock().contains(&own.public) {
             return Ok((Vec::new(), 0));
         }
+        self.forget_shut().await?;
         let mut wrapped = Vec::new();
         let mut left = 0;
         for old in self.history_of(p, list, From::History).await? {

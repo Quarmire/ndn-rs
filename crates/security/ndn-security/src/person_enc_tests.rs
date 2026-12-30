@@ -17,9 +17,10 @@ use crate::spki::{
 };
 use crate::{
     AGREE_LABEL, AgreeKey, CertCache, Certificate, ESCROW_LABEL, Ed25519Signer, EncGrant,
-    EncHistory, EncKeys, FilePib, KeyCustody, KeyId, KeyRole, Keyring, PersonEncKey, RecipientKey,
-    RecoverySeedRef, SignedTrustContext, Signer, TrustError, ValidationResult, Validator,
-    enc_key_name, is_enc_key_name, is_escrow_key_name, resolve, verify_public_key_signature,
+    EncHistory, EncKeys, FilePib, KeyCustody, KeyId, KeyRole, Keyring, OLDER_KEYS_MAX,
+    PersonEncKey, RecipientKey, RecoverySeedRef, SignedTrustContext, Signer, TrustError,
+    ValidationResult, Validator, enc_key_name, is_enc_key_name, is_escrow_key_name, resolve,
+    verify_public_key_signature,
 };
 
 fn n(s: &str) -> Name {
@@ -1024,6 +1025,59 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
 }
 
 // ── u1–u5: the reader tag and EncKeys::unwrap (§13.4) ───────────────────
+
+/// The packet of earlier keys: the most it gives fits one Data packet, one more is refused; only a
+/// key the caller lets through is kept, a held one stays as it is, and it opens under its own name
+/// and for its own device alone.
+#[test]
+fn earlier_keys_are_given_to_one_device_in_one_packet() {
+    let (rd, dd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (root, dev) = (EncKeys::open(file_pib(&rd)), EncKeys::open(file_pib(&dd)));
+    let ns = n("/alice");
+    let keys: Vec<Name> = (0..=OLDER_KEYS_MAX)
+        .map(|_| {
+            let key = crate::enc_key_name(&ns).unwrap();
+            root.generate(&key).unwrap();
+            key
+        })
+        .collect();
+    let (to, public) = dev.make_delivery(&n("/alice/member/phone")).unwrap();
+    let name = n("/alice/32=enc/32=grant/32=older/x").append_version(1);
+    let packet = |name: &Name, content: &Bytes| {
+        Data::decode(DataBuilder::new(name.clone(), content).build()).unwrap()
+    };
+
+    let full = root.older(&keys[..OLDER_KEYS_MAX], &public, &name).unwrap();
+    assert!(packet(&name, &full).raw().len() + 512 < 8800);
+    let more = root.older(&keys, &public, &name);
+    refused(more, "enc-grant-bad", NextStep::FixRequest, 8);
+
+    let two = packet(&name, &root.older(&keys[..2], &public, &name).unwrap());
+    let given = dev
+        .apply_older(&two, &ns, &to, |k, _, _| *k == keys[0])
+        .unwrap();
+    assert_eq!(given, [(keys[0].clone(), true)]);
+    let given = dev.apply_older(&two, &ns, &to, |_, _, _| true).unwrap();
+    assert_eq!(given, [(keys[0].clone(), false), (keys[1].clone(), true)]);
+
+    // Another secret under the name of a key stays, unless the caller knows it for a false one.
+    let false_one = RecipientKey::from_bytes([9; 32]);
+    file_pib(&dd)
+        .store_secret(&keys[1], false_one.expose())
+        .unwrap();
+    let left = dev.apply_older(&two, &ns, &to, |_, _, held| held.is_none());
+    assert_eq!(left.unwrap(), [(keys[0].clone(), false)]);
+    let held = |_: &Name, _: &[u8; 32], held: Option<&[u8; 32]>| held == Some(&false_one.public());
+    let given = dev.apply_older(&two, &ns, &to, held).unwrap();
+    assert_eq!(given, [(keys[0].clone(), false), (keys[1].clone(), true)]);
+
+    let moved = packet(&name.clone().append("y"), two.content().unwrap());
+    let other = dev.make_delivery(&n("/alice/member/tv")).unwrap().0;
+    for (packet, via) in [(&moved, &to), (&two, &other)] {
+        let opened = dev.apply_older(packet, &ns, via, |_, _, _| true);
+        refused(opened, "enc-grant-bad", NextStep::FixRequest, 8);
+    }
+}
 
 use crate::confidentiality::{ContentKey, X25519_KEK_LABEL};
 use crate::person_enc::TAG_LABEL;

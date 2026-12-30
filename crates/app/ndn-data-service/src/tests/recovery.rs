@@ -155,6 +155,43 @@ async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
     }
 }
 
+/// sr8: the new computer gets the key from before the recovery itself, as the phone hands it up.
+/// What didn't open there does, though no packet of a list came, and it isn't told any more.
+#[tokio::test(start_paused = true)]
+async fn sr8_an_earlier_key_that_comes_later_opens_what_was_shut() {
+    let (mut f, new) = recovered(Sharing::Shared, false).await;
+    let _online = f.w.publishes("alice").await;
+    let kept = f.phone.kept.clone();
+    let before = kept.agent().secrets();
+    let contexts = f.w.contexts(EVERYBODY);
+    kept.agent().contexts.send_replace(contexts);
+    f.phone = kept.open().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let person = &f.w.people["alice"];
+    kept.agent().gets_key(person);
+    kept.agent().gets_certificate(person).await;
+    let shut = |what: &What| matches!(what, What::SharedMissing { .. });
+    until(3_600, async || alerts(&new).iter().any(shut)).await;
+    for (key, seed) in &before {
+        new.kept.agent().gets_secret(key, seed);
+    }
+    let theirs = Some(("laptop's".to_owned(), f.w.ns("alice"), 1));
+    until(1_800, async || at(&new, &f.p, "/laptop").await == theirs).await;
+    until(1_800, async || alerts(&new).is_empty()).await;
+
+    // That key is among those too old to be given to the next device: it is said where something
+    // lies under it, until that is saved anew.
+    let key = before[0].0.clone();
+    *new.kept.agent().not_given.lock() = vec![key];
+    let taxes = id_of(&f.w.ns("alice"), [5; 16], Sharing::Private);
+    let mut of = vec![f.p.prefix(), taxes.prefix()];
+    of.sort();
+    let too_old = What::TooOldToGive { collections: of };
+    until(3_600, async || alerts(&new) == [too_old.clone()]).await;
+    new.kept.agent().not_given.lock().clear();
+    until(3_600, async || alerts(&new).is_empty()).await;
+}
+
 /// Alice's computer is gone, and she sets up her phone with her recovery kit.
 struct Moved {
     f: Four,

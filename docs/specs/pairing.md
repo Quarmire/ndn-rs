@@ -370,7 +370,9 @@ joiner skips it. A guest or node subject's `ENC_DELIVERY` is ignored. A
 replayed request gets a grant only the genuine delivery key opens. After
 approval the fresh NEW carries `ENC_DELIVERY` again. With no field, a bad
 one, or a CA without the key, the device joins without the key and the root
-device's catch-up pass grants it later (trust-context.md §3.3.14).
+device's catch-up pass grants it later (trust-context.md §3.3.14). A device
+whose request a person approved also gets the person's earlier keys, from the
+root device its code led to (trust-context.md §3.3.14, "Older keys").
 
 ### 6.2 Verification order
 
