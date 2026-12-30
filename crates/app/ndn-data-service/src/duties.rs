@@ -397,14 +397,22 @@ impl Parts {
         Ok(late)
     }
 
-    /// Whether this device signed the list of `p`; of several, that of the lowest-named head.
+    /// Whether this device signed the list of `p`; of several, that of the lowest-named head, or
+    /// one that says nothing beside the others: who made that is here, and the others' may be gone.
     async fn signed_list(&self, p: &PolicyId) -> Result<bool, Refused> {
         let mut heads = self.policy.policy_heads(p).await?;
         heads.sort();
-        let signed = self.lists_signed(p);
         let own = self.objects.key_digest();
-        let of = heads.iter().find_map(|v| self.policy.acl_of(v));
-        Ok(of.is_some_and(|a| (signed.iter()).any(|(v, s)| *v.name() == a && s.key_digest == own)))
+        let mut signed = self.lists_signed(p);
+        signed.retain(|(_, s)| s.key_digest == own);
+        let named: Vec<Name> = heads.iter().filter_map(|v| self.policy.acl_of(v)).collect();
+        for (i, a) in named.iter().enumerate() {
+            let here = signed.iter().any(|(v, _)| v.name() == a);
+            if here && (i == 0 || self.access.is_first(a).await?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Make the list of `p` anew with who is in it.

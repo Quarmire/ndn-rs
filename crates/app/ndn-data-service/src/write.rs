@@ -564,8 +564,9 @@ impl Parts {
             // Where they name the same people one of them is made; else a person has to say who is
             // in, and nothing is made.
             let why = match self.split(p).await {
-                Ok(None) => refusal::lists_not_one_yet(&p.owner),
-                _ => refusal::lists_disagree(&p.owner, own),
+                Ok(Some(_)) => refusal::lists_disagree(&p.owner, own),
+                // Where one doesn't open here, nobody here knows that somebody has to decide.
+                _ => refusal::lists_not_one_yet(&p.owner),
             };
             return match own {
                 true => Not::Yet(why),

@@ -842,14 +842,17 @@ async fn sw13_a_list_that_counts_no_more_is_none() {
 /// everybody can save, also when the maker is gone. Whom the maker let go stays out.
 #[tokio::test(start_paused = true)]
 async fn sw13_a_list_made_apart_takes_nobody_out() {
-    for goes in [false, true] {
+    // Once where the laptop's head is not the first by name, whose device it would be anyway.
+    let mut last = false;
+    for n in 1u8.. {
+        let goes = n > 1;
         let w = World::new().await;
         let _online = (w.publishes("bob").await, w.publishes("carol").await);
         let phone = w.device("alice", "admin/phone", EVERYBODY).await;
         let laptop = w.device("alice", "member/laptop", EVERYBODY).await;
         let bob = w.device("bob", "member/phone", EVERYBODY).await;
         let carol = w.device("carol", "member/phone", EVERYBODY).await;
-        let p = begins(&phone, [1; 16], Sharing::Shared).await;
+        let p = begins(&phone, [n; 16], Sharing::Shared).await;
         let want = heads(&phone, &p).await;
         let by = phone.device();
         for d in [&phone, &laptop] {
@@ -875,8 +878,12 @@ async fn sw13_a_list_made_apart_takes_nobody_out() {
         }
         put(&phone, &p, "/a", "hers").await.unwrap();
         until(120, async || read(&carol, &p, "/a").await.is_some()).await;
+        // Whoever only reads gives nobody anything.
+        put(&carol, &p, "/hers", "z").await.unwrap();
         phone.killed().await;
 
+        // Without the network's word on the person's keys it makes no list by itself.
+        laptop.agent().offline.store(goes, Ordering::SeqCst);
         let laptop = laptop.open().await.unwrap();
         let want = heads(&carol, &p).await;
         let by = carol.device();
@@ -886,10 +893,25 @@ async fn sw13_a_list_made_apart_takes_nobody_out() {
             want.iter().all(|v| store.fetch(v).unwrap().is_some())
         })
         .await;
+        // The packets that open the other list come after it.
+        until(60, async || laptop.service.split(&p).await.is_ok()).await;
         assert!(laptop.service.split(&p).await.unwrap().is_none());
-        // The next time it saves it makes one of both, and at the latest after 10 minutes.
         if goes {
-            until(900, async || laptop.lists(&p).await.len() == 1).await;
+            // Carol can't open the laptop's. She hears of no decision, and waits for none.
+            until(60, async || carol.lists(&p).await.len() == 2).await;
+            let mut both = heads(&laptop, &p).await;
+            both.sort();
+            last = !theirs.contains(&both[0]);
+            let e = put(&carol, &p, "/c", "y").await.unwrap_err();
+            assert_eq!(e.reason, Reason::new(NextStep::RetryLater, 65));
+            assert!(e.why.contains("aren't one yet; try again soon"), "{e}");
+            let e = carol.service.members(&p).await.unwrap_err();
+            assert_eq!(e.reason.next(), NextStep::RetryLater);
+            assert!(!e.why.contains("decide"), "{e}");
+            // The laptop makes one of both by itself, for its own says nothing.
+            laptop.kept.agent().offline.store(false, Ordering::SeqCst);
+            until(90, async || put(&carol, &p, "/c", "y").await.is_ok()).await;
+            carol.service.core().parties(&p).await.unwrap();
         }
         until(60, async || match put(&laptop, &p, "/b2", "x").await {
             Ok(_) => true,
@@ -917,6 +939,10 @@ async fn sw13_a_list_made_apart_takes_nobody_out() {
             until(1_200, async || put(&bob, &p, "/d", "z").await.is_ok()).await;
         }
         assert_eq!(put(&bob, &p, "/d", "z").await.is_ok(), !goes);
+        if last {
+            return;
+        }
+        assert!(n < 20, "the laptop's head is always the first");
     }
 }
 

@@ -750,7 +750,7 @@ impl Access {
 
     /// Whether the list `a` was made from none and names nobody: what a collection for few begins
     /// with. Two devices may each make one, before either has the other's.
-    async fn is_first(&self, a: &Name) -> Result<bool, Refused> {
+    pub async fn is_first(&self, a: &Name) -> Result<bool, Refused> {
         let Some(env) = self.envelope_of(a)? else {
             return Err(refusal::not_held(std::slice::from_ref(a)));
         };

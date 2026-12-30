@@ -229,11 +229,10 @@ pub(crate) fn lists_disagree(owner: &Name, own: bool) -> Refused {
     of(NextStep::RetryLater, 65, why)
 }
 
-/// `RetryLater` 65 where nobody has to decide anything.
+/// `RetryLater` 65 where nobody has to decide anything, as far as this device can tell.
 pub(crate) fn lists_not_one_yet(owner: &Name) -> Refused {
     let why = format!(
-        "two devices of {owner} each made a list of readers, and one of them makes one of both; \
-         try again soon"
+        "the lists of readers that the devices of {owner} made aren't one yet; try again soon"
     );
     of(NextStep::RetryLater, 65, why)
 }

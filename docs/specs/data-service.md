@@ -173,10 +173,10 @@ The service is the host of `Joins` (join.md §4):
   60 s, for the device that made the collection may be gone, another own device makes one, and
   again after 60 s if it can't. The maker may have let people in that this device doesn't know of:
   its list, which names nobody, takes none of them out, and any own device makes one list of both
-  (access.md, `admit` 4), at a save or by itself within 10 minutes; whom the rules remove stays
-  out. No list is made of several while something of the collection is named that hasn't come: at
-  a save for 1 s, else for 10 minutes. A public collection has no mark in its name and never gets
-  a list (`FixRequest` 66, access.md).
+  (access.md, `admit` 4), at a save or by itself (H8): the one that made the late list at once,
+  another within 10 minutes; whom the rules remove stays out. No list is made of several while
+  something of the collection is named that hasn't come: at a save for 1 s, else for 10 minutes.
+  A public collection has no mark in its name and never gets a list (`FixRequest` 66, access.md).
 - **P1** A path has 1 to 255 octets (`FixRequest` 128), a value at most 64 MiB (130). No part of a path
   is `KEY`, in a sealed collection either (`FixRequest` 192): the agent signs no such name.
 - **P2** Who may write is decided by the rules alone: somebody let go, who can't open the list any
@@ -228,9 +228,11 @@ The service is the host of `Joins` (join.md §4):
 - **H8** An own list is made anew with the same readers when a revocation made it stale; when a
   reader who had no key has one now, and the key of nobody else it names is unknown (they would
   lose theirs); and when several current lists name the same people. The device that signed the
-  current list (of several, that of the lowest-named head) does so at once, any other after 10
-  minutes if it is still to be done. Before it signs, it fetches the own context anew. A save
-  doesn't wait for that time (P4).
+  current list does so at once, any other after 10 minutes if it is still to be done. Of several
+  lists it is the device of the lowest-named head, and one whose own names nobody and was made
+  from none (M3): it is there, and the others' may be gone. Before it signs, it fetches the own
+  context anew. A save doesn't wait for that time (P4). Who can't open one of several lists is
+  refused with `RetryLater` 65 too, which then says to try again soon and nothing of a decision.
 - **One person** other than the owner makes the owner sign at most once an hour in one
   collection; each time after that the wait doubles, to a day. It begins anew after a quiet time
   as long as the next wait. When it ends is kept in the store (`heeded`), so a restart doesn't
