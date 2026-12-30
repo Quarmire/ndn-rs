@@ -390,9 +390,10 @@ impl Parts {
                 _ => tracing::warn!(%at, "a damaged record of what was left is passed over"),
             }
         }
-        let held = self.policy.policies().into_iter();
-        for p in held.filter(|p| self.ds.get(&made_at(p)).is_some()) {
-            self.reasons.made(&p);
+        for p in self.policy.policies() {
+            if p.owner == self.me.person && self.ds.get(&made_at(&p)).is_some() {
+                self.reasons.made(&p);
+            }
         }
     }
 
