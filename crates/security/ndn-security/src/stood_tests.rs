@@ -11,6 +11,7 @@ use ndn_packet::encode::DataBuilder;
 use ndn_packet::meta_info::ContentType;
 use ndn_packet::{Data, Name, NameComponent, SignatureType};
 
+use crate::cert_name::key_name_of;
 use crate::cut_manifest::MAX_PACKET_SIZE;
 use crate::safe_data::TrustPath;
 use crate::signer::{Ed25519Signer, Signer};
@@ -311,6 +312,77 @@ async fn a_list_is_no_master_key() {
         ));
         let authentic = reader.v.authenticate_durable(&data).await.result;
         assert!(!stands(&authentic), "{authentic:?}");
+    }
+}
+
+/// Real packets, as the apps made them, asked of a list that has them all:
+/// each version counts, by the key that signed it, and no certificate.
+#[test]
+fn versions_made_by_apps_count() {
+    let mut packets: Vec<Data> = Vec::new();
+    for hex in include_str!("../tests/fixtures/app_packets.hex").split("\n\n") {
+        let hex: String = hex.lines().filter(|l| !l.starts_with('#')).collect();
+        let octets = (0..hex.len()).step_by(2);
+        let octets = octets.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+        let octets: Bytes = octets.collect();
+        if !octets.is_empty() {
+            packets.push(Data::decode(octets).unwrap());
+        }
+    }
+    let certificates: Vec<Certificate> = (packets.iter())
+        .filter_map(|d| Certificate::decode(d).ok())
+        .collect();
+    let mut counted = 0;
+    for cert in &certificates {
+        let key = key_name_of(&cert.name);
+        // Its test keys are `<ns>/<device>/KEY/1`, with no role.
+        let ns = Name::from_components(key.components()[..key.len() - 3].iter().cloned());
+        let all = Listing {
+            key: key.clone(),
+            sig_type: SignatureType::SignatureEd25519,
+            public_key: cert.public_key.clone(),
+            lost_at: LOST,
+            digests: packets.iter().map(Data::implicit_digest).collect(),
+        };
+        let list = build(&ns, 2, vec![all], vec![]).unwrap();
+        let lists = StoodLists::default();
+        for wire in &list.packets {
+            lists.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
+        }
+        let mut cut = RevocationCut::new(key.clone());
+        cut.set_key_digest(public_key_digest(&cert.public_key));
+        let ctx = SignedTrustContext::accept_all(ns)
+            .with_revocation(key.clone())
+            .with_revocation_cut(cut)
+            .with_stood_before(Some(list.root))
+            .unwrap();
+        for data in &packets {
+            let by = data.sig_info().and_then(|s| s.key_locator_name()).unwrap();
+            let its = key_name_of(&by) == key && !data.name.has_prefix(&key);
+            let counts = matches!(stood::ask(&ctx, &lists, data), stood::Stood::By(_));
+            assert_eq!(counts, its, "{}", data.name);
+            counted += usize::from(counts);
+        }
+    }
+    assert_eq!((certificates.len(), counted), (2, 3));
+}
+
+/// J2a: a verdict that asks no list refuses what is listed as revoked, and
+/// waits for no part of a list.
+#[tokio::test]
+async fn a_verdict_without_the_list_says_revoked() {
+    let list = list_of(&phone(), &[thing(1)]);
+    for held in [true, false] {
+        let mut reader = Reader::new(removed(&list), false);
+        if held {
+            reader = reader.hold(&list);
+        }
+        let (result, missing) = reader.v.validate_durable_cached_unlisted(&thing(1)).await;
+        assert!(revoked(&result), "{result:?}");
+        assert_eq!(missing, None);
+        let (result, missing) = reader.v.validate_durable_cached(&thing(1)).await;
+        assert_eq!(stands(&result), held);
+        assert_eq!(missing.is_some(), !held);
     }
 }
 

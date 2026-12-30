@@ -85,6 +85,8 @@ impl Unverified<Data> {
     /// Validate against `validator` by the **durable** rule
     /// ([`Validator::validate_durable`]), yielding [`SafeData`] for an
     /// **authenticated** packet. The safe path out of `Unverified<Data>`.
+    /// The yes is for this packet alone, never for its key: of a revoked key
+    /// single packets may count ([`TrustPath::StoodBefore`], or its cut).
     ///
     /// Data is judged as the forwarder and the data layer judge it: the
     /// whole chain to a trust anchor (missing certificates fetched when the

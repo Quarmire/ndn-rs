@@ -242,6 +242,21 @@ impl Validator {
         (result, missing)
     }
 
+    /// [`Self::validate_durable_cached`] without asking a list of what stood
+    /// before ([`crate::stood`]): what a revoked key signed is refused as if
+    /// there were none, and no part of one is ever named missing. For whoever
+    /// can't tell a yes for one packet from trust in its key.
+    pub async fn validate_durable_cached_unlisted(
+        &self,
+        data: &Data,
+    ) -> (ValidationResult, Option<Arc<Name>>) {
+        let walked = self
+            .validate_walked(data, false, Rule::Durable, &mut Report::default())
+            .await;
+        self.bump_for_result(&walked.0);
+        walked
+    }
+
     /// [`Self::validate_durable_cached`], with whether this very walk refused
     /// the copy of the certificate it names missing
     /// (`docs/specs/trust-context.md` §6.5). One that isn't held for another

@@ -1243,10 +1243,11 @@ first). Then all of these hold, checked in this order:
 1. the context governing the name (§6.1) revokes the key the KeyLocator
    names, with a cut that has a CutKeyDigest;
 2. the name is one an app may use: under `<ns>`, no keyword component but
-   `32=app` and `32=web`, no `KEY` component, not under `<ns>/CA` or a
-   CaEndpoint; the ContentType is not KEY; and the schema lets a key of that
-   name sign it (§6.4). The reader checks this itself, since a list is bare
-   digests;
+   `32=app` and `32=web`, and in the versions of file-ng's items, whose names
+   end in `32=v`, that one and, before it, `32=alias` and `32=media`; no `KEY`
+   component, not under `<ns>/CA` or a CaEndpoint; the ContentType is not KEY;
+   and the schema lets a key of that name sign it (§6.4). The reader checks
+   this itself, since a list is bare digests;
 3. the index has that key's name with a public key of the CutKeyDigest;
 4. the packet's signature holds under **that public key**;
 5. the packet's implicit digest is in the key's tree.

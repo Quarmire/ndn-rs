@@ -121,18 +121,33 @@ pub fn is_part_of(namespace: &Name, name: &Name) -> bool {
     part_digest(name).is_some() && name.has_prefix(namespace) && name.len() == namespace.len() + 5
 }
 
-/// Whether Data named `name`, in `ctx`'s namespace, may count by a list: a
-/// name an app gives what it makes. No keyword component but `32=app` and
-/// `32=web`, no `KEY`, nothing of the CA's, nothing of this host's own.
-pub fn name_allowed(ctx: &SignedTrustContext, name: &Name) -> bool {
-    let ns = ctx.namespace();
+/// Whether `name` is of the shape of the names apps give what they make,
+/// whoever's name it is under: no keyword component but `32=app` and
+/// `32=web`, and file-ng's: a version of an item is named `<item>/32=v`, and
+/// the item may have `32=alias` or `32=media` in its name. No `KEY`, nothing
+/// of this host's own.
+pub fn is_app_name(name: &Name) -> bool {
+    let (item, version) = match name.components() {
+        [item @ .., v] if v.typ == tlv_type::KEYWORD && v.value.as_ref() == b"v" => (item, true),
+        all => (all, false),
+    };
     let may = |c: &NameComponent| match c.typ {
-        tlv_type::KEYWORD => matches!(c.value.as_ref(), b"app" | b"web"),
+        tlv_type::KEYWORD => match c.value.as_ref() {
+            b"app" | b"web" => true,
+            b"alias" | b"media" => version,
+            _ => false,
+        },
         _ => !is_key_component(c),
     };
+    !name.is_host_scoped() && item.iter().all(may)
+}
+
+/// Whether Data named `name`, in `ctx`'s namespace, may count by a list: an
+/// app's ([`is_app_name`]), and nothing of the CA's.
+pub fn name_allowed(ctx: &SignedTrustContext, name: &Name) -> bool {
+    let ns = ctx.namespace();
     name.has_prefix(ns)
-        && !name.is_host_scoped()
-        && name.components().iter().all(may)
+        && is_app_name(name)
         && !name.has_prefix(&ns.clone().append("CA"))
         && !ctx.ca_endpoints().iter().any(|ca| name.has_prefix(ca))
 }

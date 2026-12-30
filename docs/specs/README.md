@@ -133,3 +133,14 @@ each with one owner. Allocate from 128–252 and add it here before using it.
 |---|---|---|---|
 | 161 (`0xA1`) | SelfCertifying: SHA-256 of a namespace's genesis root, an Ed25519 public key (32 octets), only as the second component of `/user/<h>` (`ndn_packet::tlv_type::SELF_CERTIFYING`; the type ndf-rs uses for the same names) | `161=%xx…` | [trust-context.md](trust-context.md) §4.5 |
 | 162 (`0xA2`) | VersionDigest: SHA-256( the Name TLV of a version Name without this component ‖ the Data's whole Content TLV-VALUE ), exactly 32 octets, only as the last component of a version Name (`ndn_packet::tlv_type::VERSION_DIGEST`) | `162=%xx…` | [object.md](object.md) Names |
+
+**Keywords of apps.** What an app signs counts after its device is removed
+([trust-context.md](trust-context.md) §3.3.15) only under a name whose
+keyword components (type 32) are these. An app that needs another is entered
+here first; no spec here gives one of these a meaning of its own.
+
+| Keyword | Where | Owner |
+|---|---|---|
+| `32=app`, `32=web` | anywhere | ndn-agent: an app's or a website's own place |
+| `32=v` | the last component only | file-ng: a version of the item named before it |
+| `32=alias`, `32=media` | only in a name that ends in `32=v` | file-ng's readable names; media of an earlier Crucible |
