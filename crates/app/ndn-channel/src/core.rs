@@ -55,7 +55,8 @@ pub struct Object {
 pub struct Found {
     /// The objects that have a path.
     pub objects: Vec<Object>,
-    /// Those of which the path cannot be read yet: something is still to come.
+    /// Those that hold a value and of which the path cannot be read yet: something is still to
+    /// come. Whether one lies at some path nobody can say.
     pub later: Vec<Name>,
 }
 

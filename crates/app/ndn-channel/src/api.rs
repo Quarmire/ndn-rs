@@ -71,9 +71,12 @@ pub enum Got {
 /// What stands at a path: the newest there is here when it is given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
-    /// Where in the collection.
+    /// Where in the collection. **Empty: something stands in it, and where it lies can't be read
+    /// here yet**, so it may be what was asked for. Then `version` is one such, without a value,
+    /// and once there is none any more, the empty path is told as one where nothing stands.
     pub path: Name,
-    /// The value, empty when somebody removed it. `None`: nothing stands here any more.
+    /// The value, empty when somebody removed it. `None`, with no `version`: nothing stands here
+    /// any more.
     pub value: Option<Bytes>,
     /// The version whose value it is; `None` with no value.
     pub version: Option<VersionName>,

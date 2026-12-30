@@ -34,6 +34,9 @@ const AGAIN_MAX: Duration = Duration::from_secs(60);
 /// * What is kept comes first, in the order of the paths; then a path that changed is given as it
 ///   is when its turn comes. A value that isn't here yet is given once it is, and one that can't
 ///   be read is told ([`Notice::Unreadable`]) and given if it can be later.
+/// * **What can't be opened here yet has no path.** Then [`Notice::Unreadable`] comes once with the
+///   empty path, whatever was asked for: something is there, and it may be this, so what isn't
+///   given is not to be taken for empty. When that is over, the empty path is given with no value.
 /// * [`Notice::Lagged`] tells how many messages were left out. A program that runs with the
 ///   person's login misses none by being slow, and holds up what its own connection carries; for
 ///   an app in a sandbox up to 1 MiB of messages wait, and then the oldest go.
@@ -345,6 +348,18 @@ impl Resumes {
         if kept.version.is_none() {
             if self.told.remove(&kept.path).is_some() {
                 self.out.push_back(Ok(Got::Kept(kept)));
+            }
+            return;
+        }
+        if kept.path.is_empty() {
+            let untold = !self.told.contains_key(&kept.path);
+            self.tell(&kept, false);
+            if let Some(version) = kept.version.filter(|_| untold) {
+                self.out.push_back(Err(Notice::Unreadable {
+                    path: kept.path,
+                    version,
+                    why: refusal::hidden(&self.of.owner),
+                }));
             }
             return;
         }

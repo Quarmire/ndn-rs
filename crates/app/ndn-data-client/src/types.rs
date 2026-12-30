@@ -166,7 +166,8 @@ pub enum Notice {
     /// whether there were any. What is kept and changed meanwhile comes next.
     Gap,
     /// The value that stands at `path` can't be read, and why. It is tried again now and then,
-    /// and given if it can be.
+    /// and given if it can be. With the **empty path**: something is in the collection of which
+    /// nobody here can say yet where, `version` for one (`RetryLater` 67).
     Unreadable {
         path: Name,
         version: VersionName,

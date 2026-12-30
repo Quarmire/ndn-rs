@@ -579,7 +579,7 @@ impl Items {
             turn: false,
             over: false,
         };
-        if shelf.look(Owed::default()).await {
+        if shelf.look(Owed::default()).await.is_some() {
             hub.shelves.kick.notify_one();
         }
         items
@@ -617,6 +617,9 @@ impl Items {
                         stands,
                         value,
                     });
+                }
+                Next::Unplaced(stands) => {
+                    return Poll::Ready(Some(Ok(Got::Kept(kept::of(Name::root(), &stands, None)))));
                 }
                 Next::Gone(path) => {
                     return Poll::Ready(Some(Ok(Got::Kept(Kept {

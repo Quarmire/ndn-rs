@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 
+use ndn_packet::Name;
 use ndn_refusal::{NextStep, Reason, Refused};
 
 fn of(class: NextStep, n: u8, why: String) -> Refused {
@@ -30,6 +31,18 @@ pub(crate) fn in_use() -> Refused {
     let why = "a collection of this session is still in use: let go of it, and the session closes \
                by itself";
     of(NextStep::FixRequest, 194, why.into())
+}
+
+/// `RetryLater` 67: something of the collection of `owner` stands here, and neither what nor
+/// where can be read. Nothing is known to stand at the path asked for, but it may be this.
+pub fn hidden(owner: &Name) -> Refused {
+    let why = format!(
+        "something in this collection can't be opened on this device yet, and it may be what you \
+         look for: don't take it for empty. The key is asked for, and comes once a device of \
+         {owner} that has it is on; if none has it any more, whoever can still read it has to save \
+         it again"
+    );
+    of(NextStep::RetryLater, 67, why)
 }
 
 /// `FixRequest` 200: a name that is no collection's.

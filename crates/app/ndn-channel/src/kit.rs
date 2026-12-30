@@ -482,6 +482,7 @@ pub(crate) fn told(items: &mut Items) -> Vec<String> {
             ),
             Some(Ok(Got::Kept(k))) => match k.value {
                 Some(value) => format!("{} holds {}", k.path, String::from_utf8_lossy(&value)),
+                None if k.version.is_some() => format!("{} hides something", k.path),
                 None => format!("{} is empty", k.path),
             },
             Some(Err(Notice::KeptEnded { why })) => format!("kept ended {}", why.reason.n()),

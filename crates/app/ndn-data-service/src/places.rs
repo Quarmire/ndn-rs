@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ndn_channel::{Core as _, LocalCore, Object};
 use ndn_notice::Changed;
@@ -10,9 +11,14 @@ use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::feed::Changes;
 use crate::refusal;
+
+/// How long what couldn't be read of where it lies isn't read again when somebody asks, though
+/// nothing moved: that this person's key came moves nothing.
+const AGAIN: Duration = Duration::from_secs(2);
 
 /// How many collections are remembered; the one used longest ago goes first.
 const KEPT: usize = 32;
@@ -35,8 +41,10 @@ impl Due {
 struct Index {
     at: BTreeMap<Name, BTreeSet<Name>>,
     of: HashMap<Name, Name>,
-    /// Those of which it couldn't be read yet: they are read again when the epoch moved.
+    /// Those of which it couldn't be read yet: they are read again when the epoch moved, or from
+    /// `again` on.
     later: BTreeSet<Name>,
+    again: Option<Instant>,
     epoch: Option<u64>,
 }
 
@@ -57,6 +65,13 @@ impl Index {
         self.at.entry(path.clone()).or_default().insert(oid.clone());
         self.of.insert(oid, path);
     }
+}
+
+/// What [`Places::at`] found.
+pub(crate) struct There {
+    pub(crate) objects: Vec<Object>,
+    /// Something else is in the collection of which it can't be read where it lies: maybe here.
+    pub(crate) hides: bool,
 }
 
 /// One collection written or read here in this run.
@@ -157,12 +172,14 @@ impl Places {
     }
 
     /// The objects of `p` at `path` as they stand now. `RetryLater` 128 on a hold.
-    pub(crate) async fn at(&self, p: &PolicyId, path: &Name) -> Result<Vec<Object>, Refused> {
+    pub(crate) async fn at(&self, p: &PolicyId, path: &Name) -> Result<There, Refused> {
         self.hear();
         let place = self.of(p);
         let mut index = place.index.lock().await;
         let epoch = Some(self.core.epoch_of(p)());
-        if index.epoch != epoch {
+        let now = Instant::now();
+        if index.epoch != epoch || index.again.is_some_and(|at| at <= now) {
+            index.again = None;
             let later = std::mem::take(&mut index.later);
             let mut due = place.due.lock();
             later.into_iter().for_each(|oid| due.add(oid));
@@ -178,6 +195,10 @@ impl Places {
             }
             return Err(e);
         }
+        let hides = !index.later.is_empty();
+        if hides && index.again.is_none() {
+            index.again = Some(now + AGAIN);
+        }
         let mut oids: Vec<Name> = index.at.get(path).into_iter().flatten().cloned().collect();
         drop(index);
         let plain = p.pid.components().iter().chain(path.components()).cloned();
@@ -187,7 +208,10 @@ impl Places {
         }
         let mut found = self.objects(p, Some(&oids)).await?;
         found.objects.retain(|o| o.path == *path);
-        Ok(found.objects)
+        Ok(There {
+            hides: hides || !found.later.is_empty(),
+            objects: found.objects,
+        })
     }
 
     async fn objects(

@@ -359,9 +359,15 @@ impl Parts {
         let sealed = self.policy.acl_of(&head).is_some();
         let there = self.places.at(p, path).await?;
         let removes = value.is_empty();
-        if removes && there.iter().all(|o| o.removed) {
-            return Ok(None);
+        if removes && there.objects.iter().all(|o| o.removed) {
+            return match there.hides {
+                true => Err(refusal::hidden(&p.owner).into()),
+                false => Ok(None),
+            };
         }
+        // What can't be opened here is not written over: it stands beside this, for all to see
+        // who can open both.
+        let there = there.objects;
         // What is written goes on from what stands, if that is of the collection's kind.
         let stands = standing(&there);
         let oids: Vec<Name> = stands.iter().map(|o| o.oid.clone()).collect();
@@ -648,7 +654,8 @@ impl Parts {
 }
 
 impl Parts {
-    /// What stands of all objects at `path` of `p` together; `None` for nothing.
+    /// What stands of all objects at `path` of `p` together; `None` for nothing, `RetryLater` 67
+    /// while something may be there that can't be opened here.
     pub(crate) async fn stands_at(
         &self,
         p: &PolicyId,
@@ -657,11 +664,12 @@ impl Parts {
         let core = self.feed.local();
         core.may_read(p).await?;
         let there = self.places.at(p, path).await?;
-        let live: Vec<Name> = (there.iter())
+        let live: Vec<Name> = (there.objects.iter())
             .filter(|o| !o.removed)
             .map(|o| o.oid.clone())
             .collect();
         match live.is_empty() {
+            true if there.hides => Err(refusal::hidden(&p.owner)),
             true => Ok(None),
             false => core.together(p, &live).await,
         }

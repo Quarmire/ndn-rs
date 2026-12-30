@@ -676,8 +676,7 @@ impl Hub {
         loop {
             let again = {
                 let Some(hub) = hub.upgrade() else { return };
-                let again = hub.shelves.follow(&hub.core).await;
-                again.then(|| Instant::now() + UNDECIDED_EVERY)
+                hub.shelves.follow(&hub.core).await
             };
             wait_for(&kick, &mut moved, &mut listening, again).await;
         }

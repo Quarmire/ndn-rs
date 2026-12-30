@@ -361,13 +361,17 @@ impl LocalCore {
                 Ok(Placed::At(_) | Placed::Nowhere) => {}
                 Ok(Placed::Unproven { want }) => {
                     self.notices.want(p, &want);
-                    found.later.push(oid);
+                    if !self.is_removed(&stands, &envelope).await? {
+                        found.later.push(oid);
+                    }
                 }
                 // An owner may still give this person the list, or say that it stands.
                 Err(why)
                     if matches!(why.reason.next(), NextStep::RetryLater | NextStep::AskOwner) =>
                 {
-                    found.later.push(oid);
+                    if !self.is_removed(&stands, &envelope).await? {
+                        found.later.push(oid);
+                    }
                 }
                 Err(why) => {
                     tracing::debug!(%oid, "an object's path cannot be read: {}", why.why);
@@ -386,6 +390,18 @@ impl LocalCore {
         stands: Standing,
         winner: &Envelope,
     ) -> Result<Object, Refused> {
+        let removed = self.is_removed(&stands, winner).await?;
+        Ok(Object {
+            oid,
+            path,
+            stands: Arc::new(stands),
+            removed,
+        })
+    }
+
+    /// Whether each head of what `stands` removes it, told without a key; `winner` is the
+    /// envelope of the winning one.
+    async fn is_removed(&self, stands: &Standing, winner: &Envelope) -> Result<bool, Refused> {
         let mut removed = self.removes(&stands.version, winner).await?;
         for head in stands.heads.iter().filter(|v| **v != stands.version) {
             if !removed {
@@ -396,12 +412,7 @@ impl LocalCore {
                 None => false,
             };
         }
-        Ok(Object {
-            oid,
-            path,
-            stands: Arc::new(stands),
-            removed,
-        })
+        Ok(removed)
     }
 
     /// The value of `v` as far as it is here.

@@ -595,6 +595,123 @@ async fn sw6_a_reader_never_met_who_took_a_key_back() {
     drop(bob);
 }
 
+/// sw15: a new device of hers that hasn't the key yet doesn't call a path empty while something it
+/// can't open may lie there, nor remove nothing there; what is removed hides nothing. With the key
+/// it reads what is there.
+#[tokio::test(start_paused = true)]
+async fn sw15_what_cannot_be_opened_is_not_nothing() {
+    use futures::StreamExt;
+    use ndn_channel::{Got, Select};
+    use ndn_data_client::{Notice, Options};
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.service.create([7; 16], Sharing::Private).await;
+    let p = p.unwrap();
+    put(&laptop, &p, "/settings", "hers").await.unwrap();
+    put(&laptop, &p, "/old", "x").await.unwrap();
+    remove(&laptop, &p, "/old").await.unwrap();
+    let alice = w.people.get_mut("alice").unwrap();
+    let before = alice.enc_secret();
+    alice.change_key(2).await;
+    let pad = w.device("alice", "admin/pad", EVERYBODY).await;
+    let want = heads(&laptop, &p).await;
+    pad.service
+        .follow(&p, &want, &laptop.device())
+        .await
+        .unwrap();
+    let data = pad.service.data(Options::default()).await.unwrap();
+    let c = data.open_collection(&p.prefix()).await.unwrap();
+    let below = Select::Prefix("/settings".parse().unwrap());
+    let mut items = std::pin::pin!(c.get(below).await.unwrap());
+    let hidden = async |path: &str| {
+        let got = pad.service.read(&p, &path.parse().unwrap()).await;
+        got.is_err_and(|e| e.reason == Reason::new(NextStep::RetryLater, 67))
+    };
+    until(60, async || hidden("/settings").await).await;
+    let first = tokio::time::timeout(Duration::from_secs(60), items.next()).await;
+    match first.unwrap() {
+        Some(Err(Notice::Unreadable { path, why, .. })) => {
+            assert!(path.is_empty());
+            assert!(why.why.contains("don't take it for empty"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let nothing = Bytes::new();
+    let path = "/settings".parse().unwrap();
+    let gone = pad.service.put(&p, &path, &nothing, &id(), false).await;
+    assert_eq!(
+        gone.unwrap_err().reason,
+        Reason::new(NextStep::RetryLater, 67)
+    );
+    assert_eq!(read(&laptop, &p, "/settings").await.unwrap().0, "hers");
+
+    // The key comes: what was hidden is read, and nothing is any more.
+    pad.kept.agent().gets_secret(&before.0, &before.1);
+    let hers = Some(("hers".to_owned(), 1));
+    until(10, async || !hidden("/none").await).await;
+    assert_eq!(read(&pad, &p, "/settings").await, hers);
+    assert_eq!(read(&pad, &p, "/none").await, None);
+    let mut given = Vec::new();
+    while given.len() < 2 {
+        let next = tokio::time::timeout(Duration::from_secs(60), items.next()).await;
+        if let Some(Ok(Got::Kept(k))) = next.unwrap() {
+            given.push((k.path.to_string(), k.value.is_some()));
+        }
+    }
+    given.sort();
+    let want = [("/", false), ("/settings", true)];
+    assert_eq!(given, want.map(|(path, is)| (path.to_owned(), is)));
+}
+
+/// sw15: she has a new key, and a list was made for it. A device that has only that one can write
+/// again, but not open what is older. What it saves there pushes nothing aside: the other device
+/// sees both, and its next save leaves one.
+#[tokio::test(start_paused = true)]
+async fn sw15_a_save_over_what_cannot_be_opened_stands_beside_it() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.service.create([7; 16], Sharing::Private).await;
+    let p = p.unwrap();
+    put(&laptop, &p, "/settings", "hers").await.unwrap();
+    let alice = w.people.get_mut("alice").unwrap();
+    alice.change_key(2).await;
+    alice.publish();
+    laptop.kept.agent().gets_key(&w.people["alice"]);
+    let store = laptop.service.parts().objects.store();
+    store.insert(w.people["alice"].enc_cert()).unwrap();
+    let contexts = w.contexts(EVERYBODY);
+    laptop.kept.agent().contexts.send_replace(contexts.clone());
+    let pad = w.kept("alice", "admin/pad", EVERYBODY).await;
+    pad.agent().contexts.send_replace(contexts);
+    let pad = pad.open().await.unwrap();
+    let store = pad.service.parts().objects.store();
+    store.insert(w.people["alice"].enc_cert()).unwrap();
+    let want = heads(&laptop, &p).await;
+    let by = laptop.device();
+    pad.service.follow(&p, &want, &by).await.unwrap();
+    let parts = Arc::clone(laptop.service.parts());
+    until(120, async || {
+        let made = Arc::clone(&parts).mend_list(&p).await;
+        made.is_ok() && put(&pad, &p, "/pad", "x").await.is_ok()
+    })
+    .await;
+    let path = "/settings".parse().unwrap();
+    let refused = pad.service.read(&p, &path).await.unwrap_err();
+    assert_eq!(refused.reason, Reason::new(NextStep::RetryLater, 67));
+
+    put(&pad, &p, "/settings", "pad's").await.unwrap();
+    assert_eq!(
+        read(&pad, &p, "/settings").await,
+        Some(("pad's".to_owned(), 1))
+    );
+    let both = async || read(&laptop, &p, "/settings").await.unwrap().1 == 2;
+    until(120, both).await;
+    put(&laptop, &p, "/settings", "one").await.unwrap();
+    let one = Some(("one".to_owned(), 1));
+    assert_eq!(read(&laptop, &p, "/settings").await, one);
+    until(120, async || read(&pad, &p, "/settings").await == one).await;
+}
+
 /// P4: who was let go opens nothing that is signed after that was done: not what was being sealed
 /// meanwhile, and not what another of the owner's devices let them go from.
 #[tokio::test(start_paused = true)]

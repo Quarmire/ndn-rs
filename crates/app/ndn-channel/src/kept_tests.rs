@@ -297,8 +297,8 @@ async fn an_object_that_moves_leaves_its_old_path() {
     assert_eq!(told(&mut items), ["/new is empty"]);
 }
 
-/// While the path of a new version cannot be read, what stood is not told as empty; when it can be
-/// read it is.
+/// While the path of a new version cannot be read, what stood is not told as empty, and every stream
+/// hears once that something is there; when it can be read it is given, and nothing is hidden.
 #[tokio::test(start_paused = true)]
 async fn an_object_whose_path_is_still_to_come_stays_where_it_was() {
     let solo = Solo::new().await;
@@ -310,10 +310,39 @@ async fn an_object_whose_path_is_still_to_come_stays_where_it_was() {
     solo.put("/a", 2, "two");
     solo.put("/b", 1, "b");
     after(5_000).await;
-    assert!(told(&mut items).is_empty());
+    assert_eq!(told(&mut items), ["/ hides something"]);
+    // One that begins now, and at another path, for it may be there.
+    let mut one = solo.get(Select::Path(n("/c"))).await;
+    after(10).await;
+    assert_eq!(told(&mut one), ["/ hides something"]);
+    solo.peer.core.hide(&policy(), &["/b"]);
+    after(10).await;
+    let got = in_order(&mut items);
+    assert_eq!(got.last().unwrap(), "/a holds two");
     solo.peer.core.hide(&policy(), &[]);
     after(10).await;
-    assert_eq!(in_order(&mut items), ["/a holds two", "/b holds b"]);
+    assert_eq!(in_order(&mut items), ["/ is empty", "/b holds b"]);
+    assert_eq!(told(&mut one).last().unwrap(), "/ is empty");
+}
+
+/// Who isn't known to be a reader is not told that something is there.
+#[tokio::test(start_paused = true)]
+async fn that_something_is_hidden_hears_only_who_may_read() {
+    let solo = Solo::new().await;
+    let mut items = solo.all().await;
+    after(10).await;
+    let undecided = Refused {
+        reason: Reason::new(NextStep::RetryLater, 128),
+        ..not_a_reader()
+    };
+    solo.peer.core.bar(&policy(), Some(undecided));
+    solo.peer.core.hide(&policy(), &["/b"]);
+    solo.put("/b", 1, "b");
+    after(5_000).await;
+    assert!(told(&mut items).is_empty());
+    solo.peer.core.bar(&policy(), None);
+    after(5_000).await;
+    assert_eq!(told(&mut items), ["/ hides something"]);
 }
 
 /// A value that is not here holds nothing else up and is given when it is; only what is read is

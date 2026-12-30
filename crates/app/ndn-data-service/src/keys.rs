@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ndn_access::PersonOpen;
 use ndn_access::wire::WRAPPED_LEN;
@@ -14,11 +15,16 @@ use ndn_security::{ContentKey, Keyring};
 use ndn_signer::OpenFuture;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::agent::Agent;
 
 /// The most answers kept of each kind; the oldest goes first.
 const KEPT: usize = 64;
+
+/// How long the tags for a list are kept that nothing was opened with: a device that was just
+/// paired gets its person's key later, and nobody says when.
+const UNPROVED: Duration = Duration::from_secs(2);
 
 struct Answers<K, V> {
     of: HashMap<K, V>,
@@ -48,11 +54,17 @@ impl<K: Copy + Eq + Hash, V> Answers<K, V> {
     }
 }
 
+struct Tags {
+    of: Vec<[u8; 16]>,
+    /// Until when they are kept; `None`: with one of them the list was opened.
+    until: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Held {
     /// The version of the person's trust context these are answers under.
     version: Option<u64>,
-    tags: Answers<[u8; 32], Vec<[u8; 16]>>,
+    tags: Answers<[u8; 32], Tags>,
     /// Wiped when they go.
     keys: Answers<[u8; 32], ContentKey>,
 }
@@ -114,24 +126,37 @@ impl PersonOpen for AgentKeys {
             packet.update(wrapped);
             packet.update(name.encode_to_tlv());
             let packet: [u8; 32] = packet.finalize().into();
-            if let Some(key) = self.known(|h| h.keys.of.get(&packet).cloned()) {
-                return Ok(key);
-            }
             let version = self.version();
-            let key = self.agent.unwrap(t_pub, name, wrapped).await?;
-            self.keep(version, |h| h.keys.keep(packet, key.clone()));
+            let key = match self.known(|h| h.keys.of.get(&packet).cloned()) {
+                Some(key) => key,
+                None => self.agent.unwrap(t_pub, name, wrapped).await?,
+            };
+            self.keep(version, |h| {
+                h.keys.keep(packet, key.clone());
+                if let Some(tags) = h.tags.of.get_mut(t_pub) {
+                    tags.until = None;
+                }
+            });
             Ok(key)
         })
     }
 
     fn tags<'a>(&'a self, t_pub: &'a [u8; 32]) -> OpenFuture<'a, Result<Vec<[u8; 16]>, Refused>> {
         Box::pin(async move {
-            if let Some(tags) = self.known(|h| h.tags.of.get(t_pub).cloned()) {
+            let now = Instant::now();
+            let fresh = |tags: &&Tags| tags.until.is_none_or(|at| now < at);
+            if let Some(tags) =
+                self.known(|h| h.tags.of.get(t_pub).filter(fresh).map(|t| t.of.clone()))
+            {
                 return Ok(tags);
             }
             let version = self.version();
             let tags = self.agent.tags(t_pub).await?;
-            self.keep(version, |h| h.tags.keep(*t_pub, tags.clone()));
+            let kept = Tags {
+                of: tags.clone(),
+                until: Some(now + UNPROVED),
+            };
+            self.keep(version, |h| h.tags.keep(*t_pub, kept));
             Ok(tags)
         })
     }

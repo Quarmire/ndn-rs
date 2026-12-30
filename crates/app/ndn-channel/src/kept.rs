@@ -27,6 +27,7 @@ use super::api::{Kept, Select};
 use super::core::{Core, Epoch, Object, Standing};
 use super::local::ReaderWaker;
 use super::rt::{self, Instant, Tasks};
+use super::task::UNDECIDED_EVERY;
 
 /// The most values of one collection fetched at once, and the most of them one person wrote: what she
 /// wrote and nobody has does not take the places of what others did.
@@ -34,7 +35,7 @@ const FETCHES: usize = 8;
 const FETCHES_OF_ONE: usize = 4;
 
 /// How long after a fetch that came to nothing the next is made: twice as long each time, up to the
-/// second.
+/// second. So is it with a path that couldn't be read: that the key to it came moves nothing.
 const FETCH_AGAIN: Duration = Duration::from_secs(2);
 const FETCH_AGAIN_MAX: Duration = Duration::from_secs(60);
 
@@ -79,9 +80,9 @@ impl Shelves {
         }
     }
 
-    /// Bring every shelf up to date with what changed since the last call. Whether one is to be
-    /// looked at again soon.
-    pub(crate) async fn follow(&self, core: &Arc<dyn Core>) -> bool {
+    /// Bring every shelf up to date with what changed since the last call. When one is to be
+    /// looked at again though nothing moves.
+    pub(crate) async fn follow(&self, core: &Arc<dyn Core>) -> Option<Instant> {
         // Taken whoever reads: a shelf made after this reads its collection whole.
         let mut changed: HashMap<PolicyId, Owed> = HashMap::new();
         let everything = match core.take_changed() {
@@ -94,14 +95,14 @@ impl Shelves {
             }
         };
         let shelves: Vec<Arc<Shelf>> = self.all.lock().values().cloned().collect();
-        let mut again = false;
+        let mut again = None;
         for shelf in shelves {
             let owed = if everything {
                 Owed::All
             } else {
                 changed.remove(&shelf.policy).unwrap_or_default()
             };
-            again |= shelf.look(owed).await;
+            again = again.into_iter().chain(shelf.look(owed).await).min();
         }
         again
     }
@@ -159,6 +160,8 @@ struct ShelfState {
     /// The objects of which the path could not be read, though they stand: what is missing moves the
     /// epoch when it comes.
     later: BTreeSet<Name>,
+    /// When those are read again though nothing moves, and how long after the time before.
+    reread: Option<(Instant, Duration)>,
     /// The paths of several objects of which it is not known which stands.
     unranked: BTreeSet<Name>,
     /// The epoch at which this person's right to read was last known.
@@ -263,6 +266,7 @@ impl Shelf {
                 open: false,
                 owed: Owed::All,
                 later: BTreeSet::new(),
+                reread: None,
                 unranked: BTreeSet::new(),
                 looked: None,
                 objects: HashMap::new(),
@@ -284,16 +288,33 @@ impl Shelf {
         }
     }
 
-    /// Read what is owed and `changed`, and tell the streams. Whether to look again soon though
-    /// nothing moves: something is not known yet.
-    pub(crate) async fn look(&self, changed: Owed) -> bool {
+    /// Read what is owed and `changed`, and tell the streams. When to look again though nothing
+    /// moves: something is not known yet.
+    pub(crate) async fn look(&self, changed: Owed) -> Option<Instant> {
         let _turn = self.turn.lock().await;
+        let again = self.bring(changed).await;
+        let now = Instant::now();
+        let again = again.then(|| now + UNDECIDED_EVERY);
+        let mut st = self.st.lock();
+        st.reread = match st.reread {
+            _ if st.later.is_empty() => None,
+            Some((at, pause)) if at > now => Some((at, pause)),
+            last => {
+                let pause = last.map_or(FETCH_AGAIN, |(_, p)| (p * 2).min(FETCH_AGAIN_MAX));
+                Some((now + pause, pause))
+            }
+        };
+        again.into_iter().chain(st.reread.map(|(at, _)| at)).min()
+    }
+
+    async fn bring(&self, changed: Owed) -> bool {
         let epoch = (self.epoch)();
         let moved = {
             let mut st = self.st.lock();
             st.owed.join(changed);
             let moved = st.looked != Some(epoch);
-            if moved {
+            let due = |(at, _): (Instant, Duration)| at <= Instant::now();
+            if moved || st.reread.is_some_and(due) {
                 let later = std::mem::take(&mut st.later);
                 st.owed.join(Owed::These(later));
             } else if st.owed.is_none() && st.unranked.is_empty() {
@@ -326,6 +347,7 @@ impl Shelf {
                 let mut paths = self.place(of, found.objects, found.later);
                 paths.append(&mut self.st.lock().unranked);
                 again |= self.settle(paths).await;
+                again |= self.unplaced(epoch).await;
                 let mut st = self.st.lock();
                 // One that came while it was open began at once.
                 if !std::mem::replace(&mut st.open, true) {
@@ -445,6 +467,49 @@ impl Shelf {
         again
     }
 
+    /// Say at the empty path, where nothing can lie, whether there is something whose path can't be
+    /// read: one of `later`, the same for as long as it is. Only while it is known at `epoch` that
+    /// this person may read. Whether that isn't known yet.
+    async fn unplaced(&self, epoch: u64) -> bool {
+        let root = Name::root();
+        let later: Vec<Name> = {
+            let st = self.st.lock();
+            let told = st.at.get(&root);
+            let still = |place: &Place| place.oids.iter().any(|oid| st.later.contains(oid));
+            if st.looked != Some(epoch) || told.is_some_and(still) {
+                return false;
+            }
+            if told.is_none() && st.later.is_empty() {
+                return false;
+            }
+            st.later.iter().cloned().collect()
+        };
+        let mut found = None;
+        for oid in later {
+            let one = std::slice::from_ref(&oid);
+            match self.core.together(&self.policy, one).await {
+                Ok(Some(stands)) => {
+                    found = Some(Place {
+                        stands: Some(Arc::new(stands)),
+                        oids: vec![oid],
+                    });
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => return true,
+            }
+        }
+        let mut st = self.st.lock();
+        match found {
+            Some(place) => st.at.insert(root.clone(), place),
+            None => st.at.remove(&root),
+        };
+        for reader in &st.readers {
+            reader.changed(&root);
+        }
+        false
+    }
+
     /// What the stream `reader` is to be told next.
     pub(crate) fn next(&self, reader: &Reader) -> Next {
         let st = self.st.lock();
@@ -458,6 +523,10 @@ impl Shelf {
             let stands = st.at.get(&path).and_then(|place| place.stands.as_ref());
             match (stands, r.told.get(&path)) {
                 (Some(stands), Some(told)) if stands == told => {}
+                (Some(stands), _) if path.is_empty() => {
+                    r.told.insert(path, Arc::clone(stands));
+                    return Next::Unplaced(Arc::clone(stands));
+                }
                 (Some(stands), _) => return Next::Read(path, Arc::clone(stands)),
                 (None, Some(_)) => {
                     r.told.remove(&path);
@@ -490,16 +559,7 @@ impl Shelf {
             return None;
         }
         r.told.insert(path.clone(), Arc::clone(stands));
-        Some(Kept {
-            path,
-            value: Some(value),
-            version: Some(stands.version.clone()),
-            by: stands.by.clone(),
-            device: stands.device.clone(),
-            said_again_by: stands.said_again_by.clone(),
-            heads: stands.heads.clone(),
-            omitted: stands.omitted,
-        })
+        Some(of(path, stands, Some(value)))
     }
 
     pub(crate) fn read(
@@ -627,6 +687,20 @@ impl Shelf {
     }
 }
 
+/// What `stands` at `path`, with its value.
+pub(crate) fn of(path: Name, stands: &Standing, value: Option<Bytes>) -> Kept {
+    Kept {
+        path,
+        value,
+        version: Some(stands.version.clone()),
+        by: stands.by.clone(),
+        device: stands.device.clone(),
+        said_again_by: stands.said_again_by.clone(),
+        heads: stands.heads.clone(),
+        omitted: stands.omitted,
+    }
+}
+
 /// The value of `v` can never be given.
 pub(crate) fn unreadable(path: &Name, v: &VersionName, why: &Refused) {
     tracing::warn!(%path, version = %v.name(), "a value cannot be read: {}", why.why);
@@ -645,6 +719,8 @@ fn take_from(at: &mut BTreeMap<Name, Place>, path: &Name, oid: &Name) {
 pub(crate) enum Next {
     /// This stands here, and its value is to be read.
     Read(Name, Arc<Standing>),
+    /// This stands, and where it lies can't be read.
+    Unplaced(Arc<Standing>),
     /// Nothing stands here any more.
     Gone(Name),
     /// This person may no longer read.
@@ -757,6 +833,9 @@ impl Reader {
                     .cloned()
                     .collect(),
             };
+            // It may be what is asked for.
+            st.changed
+                .extend(at.contains_key(&Name::root()).then(Name::root));
             // With nothing there it is over at the first look.
             st.first = First::Until(st.changed.last().cloned().unwrap_or_else(Name::root));
         }
@@ -764,7 +843,7 @@ impl Reader {
     }
 
     fn changed(&self, path: &Name) {
-        if self.what.matches(path) {
+        if path.is_empty() || self.what.matches(path) {
             let mut st = self.st.lock();
             st.changed.insert(path.clone());
             self.tell(st);

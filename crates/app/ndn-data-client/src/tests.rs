@@ -1002,6 +1002,63 @@ async fn a_value_that_cannot_be_read_is_told() {
     tokio::join!(service, program);
 }
 
+/// Something whose path can't be read is told once with the empty path, over a new connection too,
+/// and given as over when it is.
+#[tokio::test(start_paused = true)]
+async fn that_something_has_no_path_yet_is_told_once() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let (mut c, get) = streams(&mut connects, true).await;
+        for i in [1, 2] {
+            gives(&mut c, get, &stands_at("/", i, None)).await;
+        }
+        gives(&mut c, get, &Item::Begun).await;
+        gives(&mut c, get, &stands_at("/b", 3, Some(b"b"))).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(c);
+        let (mut c, get) = streams(&mut connects, false).await;
+        gives(&mut c, get, &stands_at("/", 1, None)).await;
+        gives(&mut c, get, &stands_at("/b", 3, Some(b"b"))).await;
+        gives(&mut c, get, &Item::Begun).await;
+        let over = Item::Kept(Kept {
+            path: Name::root(),
+            value: None,
+            version: None,
+            by: Name::root(),
+            device: Name::root(),
+            said_again_by: None,
+            heads: Vec::new(),
+            omitted: 0,
+        });
+        gives(&mut c, get, &over).await;
+        c
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Path(n("/b"))).await.unwrap();
+        match items.next().await.unwrap() {
+            Err(Notice::Unreadable { path, version, why }) => {
+                assert!(path.is_empty() && version == self::version(1));
+                assert_eq!(why.reason, Reason::new(NextStep::RetryLater, 67));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            kept.push(match items.next().await.unwrap() {
+                Ok(Got::Kept(k)) => (k.path.to_string(), k.value.is_some()),
+                Err(Notice::Gap) => ("gap".into(), true),
+                other => panic!("{other:?}"),
+            });
+        }
+        let want = [("/b", true), ("gap", true), ("/", false)];
+        assert_eq!(kept, want.map(|(path, is)| (path.to_owned(), is)));
+    };
+    tokio::join!(service, program);
+}
+
 /// A message that breaks off, as when the app lost the right to it, is nobody's; what comes
 /// instead of its rest is given.
 #[tokio::test(start_paused = true)]

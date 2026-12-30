@@ -283,6 +283,12 @@ too.
   One that nobody gave is asked for again after 2 s, then twice as long each time up to 60 s, and when
   something of the collection moves, for as long as somebody reads its path.
 - **K6** What is not known yet, though nothing moves, is looked at again after 2 s.
+- **K6a** Where an object lies can be unreadable here too: its list doesn't open yet. That something
+  is there is told once with the empty path, where nothing can lie: `version` is one such object's,
+  and there is no value. Each stream hears it, for it may be at its paths, and only while it is known
+  that this person may read. It is tried again when something moves, and after 2 s, then twice as
+  long each time up to 60 s; when none is left the empty path is given as one where nothing stands. An
+  object that is removed isn't told.
 - **K7** What stands may be somebody's value said again ([policy.md](policy.md) §7b). It is given as
   theirs, `said_again_by` naming the device that signed it, if the values are the same: plain ones
   by their octets, or their size and SHA-256 when in pieces; sealed ones opened, if both are here

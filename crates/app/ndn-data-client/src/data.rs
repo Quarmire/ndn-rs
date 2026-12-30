@@ -478,6 +478,10 @@ impl Collection {
     /// was saved once, also when the program that keeps the collections ended meanwhile. If that
     /// can't be told, it is refused `RetryLater` 196: read what stands, then decide.
     ///
+    /// What can't be opened here yet, as [`read`](Self::read) says, it doesn't replace: both stand
+    /// at the path, and whoever can open both sees two `heads`. Save there only if the person wants
+    /// to, never a default of the program's.
+    ///
     /// It waits for nobody else and not for the network. What goes into a shared collection is
     /// sealed for its readers, and where that can't be done now it is refused at once,
     /// `RetryLater`, naming who can help: 65, the owner's devices disagree about who is in, and
@@ -502,7 +506,7 @@ impl Collection {
     }
 
     /// Remove what stands at `path`, as [`put`](Self::put) saves. If nothing does, nothing is
-    /// done.
+    /// done; if that can't be told, it is refused as [`read`](Self::read) is.
     pub async fn remove(&self, path: &Name) -> Result<(), Refused> {
         let done = self.shared.put(&self.id, path, Bytes::new()).await;
         done.map(drop)
@@ -510,6 +514,10 @@ impl Collection {
 
     /// What stands at `path` now, fetched from the others if it isn't here; `None` for nothing.
     /// More than one of `heads` were saved at the same time by several; the next `put` joins them.
+    ///
+    /// **Not `None` but `RetryLater` 67** while something in the collection can't be opened here
+    /// yet, as on a new device before its keys come: it doesn't even say where it lies, so it may
+    /// be this. What the program would save where there is nothing it must not save then.
     ///
     /// **[`Kept::by`] is who wrote the value.** When a person removes one of their devices,
     /// another of theirs may save a value of somebody else's again, for it would be lost or show
