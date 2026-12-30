@@ -1160,6 +1160,30 @@ async fn kits_made_together_or_by_an_old_one_count() {
     assert!(!pib.join("other").exists());
 }
 
+/// Killed between keeping the version of a removal and making it the newest, the root
+/// signs the one after it next, not another of the same number that forgets the removal.
+#[tokio::test]
+async fn an_operation_after_a_kill_goes_on_from_the_version_kept() {
+    let (_dir, pib) = two_roots().await;
+    let secrets = Secrets::new(b"unused");
+    let remove = async |key: &Name| {
+        let planned = revoke::plan(&pib, None, key, None, None).unwrap();
+        let ending = end_keys::Ending::none();
+        let device = Device::NotRunning;
+        let removed = revoke::revoke(planned, key, ending, &pib, &device, &secrets).await;
+        removed.unwrap();
+    };
+    let newest = ndn_cert::context_file_path(&pib, &n("/a"));
+    let before = std::fs::read(&newest).unwrap();
+    let (phone, tablet) = (n("/a/member/phone/KEY/1"), n("/a/member/tablet/KEY/1"));
+    remove(&phone).await;
+    std::fs::write(&newest, before).unwrap();
+    remove(&tablet).await;
+    let (held, _) = read_stored_context(&pib, &n("/a")).unwrap().unwrap();
+    assert_eq!(held.version(), 3);
+    assert!(held.is_revoked(&phone) && held.is_revoked(&tablet));
+}
+
 #[tokio::test]
 async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
     let (_dir, pib) = two_roots().await;

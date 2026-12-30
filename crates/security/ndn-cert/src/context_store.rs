@@ -131,11 +131,22 @@ fn stored_newest_version(pib_root: &Path, namespace: &Name) -> Option<u64> {
 /// `pib_root`: as version `N` of its namespace, and as the namespace's
 /// newest version unless a newer one is stored — the newest file only moves
 /// forward, so storing the versions a node walked through, in any order,
-/// never takes it back, and is written last. Returns the newest file when this version is the
-/// newest stored, else its version file. Each write is atomic (temp file +
-/// rename) so a crash never leaves a truncated context, and owner-only like
-/// the rest of the PIB (`ndn_security::secure_fs`).
+/// never takes it back, and is written last: killed before that, the next
+/// reader does it ([`read_stored_context`]). Returns the newest file when this
+/// version is the newest stored, else its version file. Each write is atomic
+/// (temp file + rename) so a crash never leaves a truncated context, and
+/// owner-only like the rest of the PIB (`ndn_security::secure_fs`).
 pub fn persist_context(
+    pib_root: &Path,
+    context: &SignedTrustContext,
+    context_data: &Data,
+) -> Result<PathBuf, ContextStoreError> {
+    let _one = one_at_a_time();
+    persist(pib_root, context, context_data)
+}
+
+/// [`persist_context`]; the caller holds [`CHANGING`].
+fn persist(
     pib_root: &Path,
     context: &SignedTrustContext,
     context_data: &Data,
@@ -177,9 +188,16 @@ fn write_anew(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// version as its length in four octets and its signed Data, oldest first.
 const REPLACING_EXT: &str = "replacing";
 
-/// One replacement at a time: two that finish the same one could leave neither it
-/// nor what it says.
-static REPLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One change of what is stored at a time: two that finish the same replacement could
+/// leave neither it nor what it says, and a version finished while its namespace is
+/// removed would bring it back.
+static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    CHANGING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn replacing_path(pib_root: &Path, namespace: &Name) -> PathBuf {
     let stem = namespace_hex(namespace);
@@ -199,9 +217,7 @@ pub fn replace_stored_context(
     namespace: &Name,
     versions: &[Data],
 ) -> Result<Option<ContextStoreError>, ContextStoreError> {
-    let _one = REPLACING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = one_at_a_time();
     let path = replacing_path(pib_root, namespace);
     let mut all = Vec::new();
     for data in versions {
@@ -220,9 +236,7 @@ fn finish_replacing(pib_root: &Path, namespace: &Name) -> Result<(), ContextStor
     if !replacing_path(pib_root, namespace).exists() {
         return Ok(());
     }
-    let _one = REPLACING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = one_at_a_time();
     put_in_place(pib_root, namespace)
 }
 
@@ -246,7 +260,7 @@ fn finish_all_replacing(pib_root: &Path) {
     }
 }
 
-/// The caller holds [`REPLACING`]. Done again from the start after an interruption.
+/// The caller holds [`CHANGING`]. Done again from the start after an interruption.
 fn put_in_place(pib_root: &Path, namespace: &Name) -> Result<(), ContextStoreError> {
     let path = replacing_path(pib_root, namespace);
     let io = |source| ContextStoreError::Io {
@@ -282,7 +296,7 @@ fn put_in_place(pib_root: &Path, namespace: &Name) -> Result<(), ContextStoreErr
     newest.start_history();
     remove_stored(pib_root, namespace)?;
     for (ctx, data) in &versions {
-        persist_context(pib_root, ctx, data)?;
+        persist(pib_root, ctx, data)?;
     }
     remove_replacing(pib_root, namespace)
 }
@@ -438,9 +452,7 @@ fn judge_kept(
 /// ([`RemoveError::Leftover`]) leaves only files no one reads; removing
 /// again finishes them ([`unfinished_removals`]).
 pub fn remove_stored_context(pib_root: &Path, namespace: &Name) -> Result<(), RemoveError> {
-    let _one = REPLACING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = one_at_a_time();
     // Else it would come back with that.
     remove_replacing(pib_root, namespace).map_err(RemoveError::NotCommitted)?;
     remove_stored(pib_root, namespace)
@@ -1200,7 +1212,8 @@ impl VersionSource for StoredVersions<'_> {
 /// it: one entry per `*.tc` file (sorted by path) with the decoded context and
 /// its signed Data exactly as stored, or why that file was refused. A missing
 /// store directory yields an empty list. This is what a node publishes
-/// (byte-identical Data, never re-signed).
+/// (byte-identical Data, never re-signed). Versions kept after a namespace's
+/// newest one are taken as [`read_stored_context`] says.
 pub fn read_stored_contexts(
     pib_root: &Path,
 ) -> Result<Vec<(PathBuf, StoredRead)>, ContextStoreError> {
@@ -1219,7 +1232,7 @@ pub fn read_stored_contexts(
     Ok(paths
         .into_iter()
         .map(|path| {
-            let result = read_one(pib_root, &path);
+            let result = read_newest(pib_root, &path);
             (path, result)
         })
         .collect())
@@ -1227,6 +1240,13 @@ pub fn read_stored_contexts(
 
 /// The stored context of `namespace` under `pib_root`, re-verified as
 /// [`read_stored_contexts`] does; `None` when none is stored.
+///
+/// Versions kept after it, by a run that was killed before it wrote the newest
+/// file ([`persist_context`]), are taken first: each that follows by the rule of
+/// an update, as if it came now ([`adopt_stored_context`]), becomes the newest.
+/// So whoever starts from what is stored, to trust, to serve or to sign the
+/// next version, starts from the same one. One that doesn't follow is left and
+/// logged.
 pub fn read_stored_context(
     pib_root: &Path,
     namespace: &Name,
@@ -1236,7 +1256,54 @@ pub fn read_stored_context(
     if !path.exists() {
         return Ok(None);
     }
-    read_one(pib_root, &path).map(Some)
+    read_newest(pib_root, &path).map(Some)
+}
+
+/// The newest version stored at `path`, gone on to those kept after it.
+fn read_newest(pib_root: &Path, path: &Path) -> StoredRead {
+    let newest = read_one(pib_root, path)?;
+    if kept_after(pib_root, &newest.0).is_empty() {
+        return Ok(newest);
+    }
+    let _one = one_at_a_time();
+    // It may have been finished meanwhile.
+    let (held, data) = read_one(pib_root, path)?;
+    let namespace = held.namespace().clone();
+    let mut after = kept_after(pib_root, &held);
+    let keyring = Keyring::new();
+    if let Err(e) = adopt_stored_context(pib_root, &keyring, held, &data) {
+        tracing::warn!(target: "security", %namespace, error = %e, "versions of a trust context kept after the newest can't be judged; they are left where they are");
+        after.clear();
+    }
+    let mut reached = None;
+    for version in after {
+        let file = context_version_path(pib_root, &namespace, version);
+        let took = read_one_version(pib_root, &namespace, version, &file)
+            .and_then(|(ctx, data)| adopt_stored_context(pib_root, &keyring, ctx, &data));
+        match took {
+            Ok(_) => reached = Some(file),
+            Err(e) => {
+                tracing::warn!(target: "security", %namespace, version, error = %e, "a version of a trust context kept here doesn't follow the newest one; it is left where it is");
+            }
+        }
+    }
+    let Some(file) = reached else {
+        return read_one(pib_root, path);
+    };
+    let (ctx, data) = read_verified(&file)?;
+    tracing::info!(target: "security", %namespace, version = ctx.version(), "a trust context version kept before this device was stopped is its newest now");
+    // It counts all the same, and is written at the next start.
+    if let Err(e) = write_anew(path, data.raw()) {
+        tracing::error!(target: "security", %namespace, path = %path.display(), error = %e, "the newest trust context isn't written yet");
+    }
+    Ok((ctx, data))
+}
+
+/// The versions kept after `newest`, ascending.
+fn kept_after(pib_root: &Path, newest: &SignedTrustContext) -> Vec<u64> {
+    let mut kept = kept_versions(pib_root, newest.namespace());
+    kept.retain(|version| *version > newest.version());
+    kept
 }
 
 /// Every version of `namespace` stored under `pib_root`, oldest first: the
@@ -1702,5 +1769,114 @@ mod held_tests {
         let loaded = load_persisted_contexts(dir.path(), &keyring).unwrap();
         assert!(loaded[0].1.is_ok(), "{:?}", loaded[0].1);
         assert_eq!(keyring.version_of(&n("/carol")), Some(5));
+    }
+
+    /// What a process killed while it kept `versions` leaves: the first is the newest,
+    /// the others are only among the versions.
+    fn killed(versions: &[&(SignedTrustContext, Data)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, rest) = versions.split_first().unwrap();
+        persist_context(dir.path(), &first.0, &first.1).unwrap();
+        for (ctx, data) in rest {
+            let path = context_version_path(dir.path(), ctx.namespace(), ctx.version());
+            ndn_security::secure_fs::write_private(&path, data.raw()).unwrap();
+        }
+        dir
+    }
+
+    /// The version both readers give, the one a start loads, and the one in the newest file.
+    fn starts_with(dir: &Path) -> [Option<u64>; 4] {
+        let ns = n("/carol");
+        let of = |read: StoredRead| read.ok().map(|(ctx, _)| ctx.version());
+        let all = read_stored_contexts(dir).unwrap().pop().unwrap().1;
+        let one = read_stored_context(dir, &ns).unwrap().unwrap().0;
+        let keyring = Keyring::new();
+        load_persisted_contexts(dir, &keyring).unwrap();
+        [
+            of(all),
+            Some(one.version()),
+            keyring.version_of(&ns),
+            stored_newest_version(dir, &ns),
+        ]
+    }
+
+    /// A version kept when the process was killed before it became the newest becomes it
+    /// at the next start, by the rule of an update: a removal, and the two versions of a
+    /// recovery, killed after each step. Else a removed key stays trusted, and the root
+    /// signs another version of the same number.
+    #[test]
+    fn a_version_kept_before_a_kill_is_the_newest_at_the_next_start() {
+        let (keys, carol) = root();
+        let old = &carol.anchor_key;
+        let made = |name: &str| {
+            let key = n(name);
+            keys.generate_ed25519(key.clone()).unwrap();
+            let public = keys.get_signer_sync(&key).unwrap().public_key().unwrap();
+            let own = keys.issue_self_signed_async(&key, public, u64::MAX);
+            let own = futures::executor::block_on(own).unwrap();
+            (key, own)
+        };
+        let (kit, kit_cert) = made("/carol/KEY/kit");
+        let (new, new_cert) = made("/carol/KEY/new");
+        let with_kit = SignedTrustContext::decode_content(&carol.context.encode_content(), 3)
+            .unwrap()
+            .with_key_role(ndn_security::KeyRole::RECOVERY_ANCHOR, kit.clone());
+        with_kit.add_anchor(kit_cert.clone());
+        let v3 = signed(&keys, old, &with_kit, 3);
+
+        let phone = n("/carol/member/phone/KEY/1");
+        let removal = SignedTrustContext::decode_content(&v3.0.encode_content(), 4)
+            .unwrap()
+            .with_revocation(phone.clone());
+        let removal = signed(&keys, old, &removal, 4);
+        let dir = killed(&[&v3, &removal]);
+        assert_eq!(starts_with(dir.path()), [Some(4); 4]);
+        let (held, _) = read_stored_context(dir.path(), &n("/carol"))
+            .unwrap()
+            .unwrap();
+        assert!(held.is_revoked(&phone));
+
+        // A recovery: a kit names the new root, which signs the next one.
+        let renewed = SignedTrustContext::hierarchical(n("/carol"))
+            .with_key_role(ndn_security::KeyRole::RECOVERY_ANCHOR, kit.clone());
+        renewed.add_anchor(kit_cert);
+        renewed.add_anchor(new_cert);
+        let by_kit = signed(&keys, &kit, &renewed, 4);
+        let by_new = signed(&keys, &new, &renewed, 5);
+        for (left, comes_to) in [
+            (&[&v3, &by_kit][..], 4),
+            (&[&by_kit, &by_new], 5),
+            (&[&v3, &by_kit, &by_new], 5),
+        ] {
+            let dir = killed(left);
+            assert_eq!(starts_with(dir.path()), [Some(comes_to); 4]);
+        }
+    }
+
+    /// Being on the disk makes no version trusted: what doesn't follow stays where it is.
+    #[test]
+    fn a_kept_version_that_does_not_follow_is_left() {
+        let (keys, carol) = root();
+        let (others, mallory) = root();
+        let old = &carol.anchor_key;
+        let v3 = signed(&keys, old, &carol.context, 3);
+        let forged = signed(&others, &mallory.anchor_key, &mallory.context, 4);
+        let dir = killed(&[&v3, &forged]);
+        assert_eq!(starts_with(dir.path()), [Some(3); 4]);
+        assert!(context_version_path(dir.path(), &n("/carol"), 4).exists());
+        // Nor does it keep back one after it that follows.
+        let v5 = signed(&keys, old, &carol.context, 5);
+        let dir = killed(&[&v3, &forged, &v5]);
+        assert_eq!(starts_with(dir.path()), [Some(5); 4]);
+
+        // Without the newest the namespace was forgotten.
+        let dir = killed(&[&v3, &signed(&keys, old, &carol.context, 4)]);
+        std::fs::remove_file(context_file_path(dir.path(), &n("/carol"))).unwrap();
+        assert!(read_stored_contexts(dir.path()).unwrap().is_empty());
+        assert!(
+            read_stored_context(dir.path(), &n("/carol"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -919,7 +919,10 @@ checked like a first adoption.
                       (loaded at startup, re-verified, published by name
                       unless [security] serve_contexts = false)
 <pib>/contexts/*.versions/<N>.tc  every version held, served by exact name
-                      so nodes behind can follow version by version
+                      so nodes behind can follow version by version; written
+                      before the newest above, so a node killed in between
+                      goes on to it at the next start by the continuity
+                      rule, and leaves one that doesn't follow
 <pib>/ca/<hex>/       per namespace CA: CA cert, anchor cert, node cert,
                       issued/, revoked/, invites/, approvals/ (CA
                       hosts only; a PIB from before several CAs keeps its
