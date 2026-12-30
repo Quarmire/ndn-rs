@@ -98,6 +98,8 @@ pub(crate) struct Person {
     kit: (Key, Certificate),
     /// The one before it, listed too.
     first_kit: Option<(Key, Certificate)>,
+    /// They have made none yet.
+    pub(crate) no_kit: bool,
     enc: Key,
     enc_cert: Bytes,
     pub(crate) revoked: Vec<Name>,
@@ -126,6 +128,7 @@ impl Person {
             anchor,
             kit: (kit, kit_cert),
             first_kit: None,
+            no_kit: false,
             enc,
             enc_cert,
             revoked: Vec::new(),
@@ -223,7 +226,8 @@ impl Person {
             ctx = ctx.with_revocation(key).with_revocation_cut(cut.clone());
         }
         assert!(ctx.add_anchor(self.anchor.clone()));
-        for (kit, certificate) in self.first_kit.iter().chain([&self.kit]) {
+        let kits = self.first_kit.iter().chain([&self.kit]);
+        for (kit, certificate) in kits.filter(|_| !self.no_kit) {
             ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone());
             assert!(ctx.add_anchor(certificate.clone()));
         }

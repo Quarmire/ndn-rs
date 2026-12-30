@@ -120,6 +120,21 @@ impl SignedTrustContext {
         self.set_kits(Kits::first(self));
     }
 
+    /// Every kit listed here counts, for how the first came isn't known
+    /// (`ndn_cert::first_kits_after_a_gap`). Unlike
+    /// [`start_history`](Self::start_history) this isn't the person's own hand.
+    pub fn count_all_kits(&self) {
+        self.set_kits(Kits {
+            start: false,
+            ..Kits::first(self)
+        });
+    }
+
+    /// How many kits are listed and not revoked.
+    pub fn kits_listed(&self) -> usize {
+        self.kit_keys().len()
+    }
+
     /// Whether the history was said to start here.
     pub fn starts_history(&self) -> bool {
         self.kits.get().is_some_and(|kits| kits.start)

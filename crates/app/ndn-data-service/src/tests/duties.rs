@@ -164,6 +164,96 @@ async fn wy13_a_restart_makes_no_kit_count() {
     }
 }
 
+/// Alice made her recovery kit with version 2; version 3 is the newest.
+fn made_a_kit_later(w: &mut World, who: &str) {
+    let person = w.people.get_mut(who).unwrap();
+    person.contexts.clear();
+    person.no_kit = true;
+    person.publish();
+    person.no_kit = false;
+    person.publish();
+    person.publish();
+}
+
+fn new_main(person: &Name) -> Name {
+    let device = person.clone().append("member").append("new");
+    device.append("KEY").append("1")
+}
+
+/// A store that a program kept which didn't know where a history starts: the first version and a
+/// later one. The recovery is taken with the kit that came in between.
+#[tokio::test(start_paused = true)]
+async fn a_store_an_older_program_kept_follows_a_recovery() {
+    let mut w = World::new().await;
+    let alice = w.ns("alice");
+    let bob = w.device("bob", "member/phone", &["bob"]).await;
+    made_a_kit_later(&mut w, "alice");
+    let online = w.publishes("alice").await;
+    bob.service.parts().refresh(&alice).await.unwrap();
+    drop(online);
+    let kept = bob.kept.clone();
+    bob.service.close().await.unwrap();
+    drop(bob);
+    {
+        let disk = kept.disk();
+        let of = |what: &str| crate::store::record(what);
+        for (at, _) in disk.scan_under(&of("starts"), 0) {
+            disk.remove(&at);
+        }
+        let versions = disk.scan_under(&of("context"), 0);
+        let versions: Vec<_> = versions.into_iter().map(|(at, _)| at).collect();
+        // As they are kept: the one that brought the kit isn't.
+        let last = |at: &Name| {
+            u64::from_be_bytes(
+                at.components().last().unwrap().value[..]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        for at in versions.iter().filter(|at| last(at) == 2) {
+            disk.remove(at);
+        }
+        let kept: Vec<u64> = versions.iter().map(last).filter(|v| *v != 2).collect();
+        assert_eq!(kept, [1, 3]);
+        disk.sync().unwrap();
+    }
+    let person = w.people.get_mut("alice").unwrap();
+    person.recovers(&new_main(&alice), Vec::new()).await;
+    let _online = w.publishes("alice").await;
+    for _ in ["at the first start", "after another"] {
+        let bob = kept.open().await.unwrap();
+        bob.service.parts().refresh(&alice).await.unwrap();
+        let held = bob.service.parts().validator.keyring().held(&alice);
+        assert_eq!(held.unwrap().version(), 4);
+        bob.service.close().await.unwrap();
+    }
+}
+
+/// An agent may keep only the first version of a person's context and the newest. A recovery that
+/// it took is taken here on its word.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_the_agent_took_is_taken_over_a_gap() {
+    let mut w = World::new().await;
+    let (alice, bob) = (w.ns("alice"), w.ns("bob"));
+    for who in ["alice", "bob"] {
+        made_a_kit_later(&mut w, who);
+        w.people.get_mut(who).unwrap().contexts[1] = w.people[who].contexts[0].clone();
+    }
+    let laptop = w.device("alice", "admin/laptop", &["alice", "bob"]).await;
+    for (who, ns) in [("alice", &alice), ("bob", &bob)] {
+        let person = w.people.get_mut(who).unwrap();
+        person.recovers(&new_main(ns), Vec::new()).await;
+    }
+    let now = w.contexts(&["alice", "bob"]);
+    laptop.kept.agent().contexts.send_replace(now);
+    let version = |of: &Name| {
+        let keyring = laptop.service.parts().validator.keyring().clone();
+        keyring.held(of).unwrap().version()
+    };
+    until(60, async || version(&bob) == 4).await;
+    until(60, async || version(&alice) == 4).await;
+}
+
 /// Somebody who was never met is let in by a code, and both write. The links hear of it, and of
 /// all of it again when they lost it.
 #[tokio::test(start_paused = true)]

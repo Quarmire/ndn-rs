@@ -2117,6 +2117,18 @@ a thief slipped in earlier would count from then on. A node keeps every version 
 held; beside them it writes where the history starts anew, by the digest of that
 version, durably before it takes it.
 
+**A store from before nodes wrote where a history starts** has version 1 and the one the
+device was paired at, with a gap. Its kits wouldn't count, and no recovery would be
+followed. So a node settles each store once, before it takes any later version, in one
+durable write with the mark that it did, and gives every new store that mark: a gap comes
+about later too, and whoever has the stolen root can make one. If the first version kept
+that lists a kit comes right after a gap, all its kits count when the version before is
+version 1 (it was given as the device was paired), and else only if it lists a single one.
+From there on the rules above hold. This is no word of the person's: no version is taken
+by its signature alone for it. What can't be written down doesn't count.
+What is left: a device whose only version after the gap is a thief's counts his kit; one that
+lists several after a later gap must be paired again.
+
 **Before a recovery is taken from a link**, the node asks the others linked for the
 namespace, up to eight, for the newest version they have that follows from the held
 one with the same roots, for 5 s in all, whatever recovery comes after it there. Who

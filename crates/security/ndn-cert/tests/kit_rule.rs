@@ -84,8 +84,12 @@ impl Device {
 
     /// What it holds, read back from its disk.
     fn restarted(&self) -> Arc<SignedTrustContext> {
+        Self::read(&self.pib)
+    }
+
+    fn read(pib: &tempfile::TempDir) -> Arc<SignedTrustContext> {
         let keyring = Keyring::new();
-        let loaded = ndn_cert::load_persisted_contexts(self.pib.path(), &keyring).unwrap();
+        let loaded = ndn_cert::load_persisted_contexts(pib.path(), &keyring).unwrap();
         assert!(loaded.iter().all(|(_, read)| read.is_ok()), "{loaded:?}");
         keyring.held(&ns()).unwrap()
     }
@@ -250,6 +254,197 @@ async fn a_key_is_the_same_under_another_name() {
         matches!(refused, Err(UpdateRefusal::RootsWithoutKit { .. })),
         "{refused:?}"
     );
+}
+
+/// The files of a store as a program before 2026-12-29 left it: the versions
+/// `line` and the newest, and nothing that says where the history starts.
+async fn older_store(line: &[V]) -> tempfile::TempDir {
+    let pib = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ndn_cert::context_versions_dir(pib.path(), &ns())).unwrap();
+    for v in line {
+        let wire = v.sign().await.raw().clone();
+        let own = ndn_cert::context_version_path(pib.path(), &ns(), v.0);
+        std::fs::write(own, &wire).unwrap();
+        std::fs::write(ndn_cert::context_file_path(pib.path(), &ns()), &wire).unwrap();
+    }
+    pib
+}
+
+fn starts(pib: &tempfile::TempDir) -> Option<String> {
+    let dir = ndn_cert::context_versions_dir(pib.path(), &ns());
+    std::fs::read_to_string(dir.join("starts")).ok()
+}
+
+/// A device that opens the store `pib`.
+fn opens(pib: tempfile::TempDir) -> Device {
+    let held = Device::read(&pib);
+    Device { pib, held }
+}
+
+/// The versions `line` as an older program kept them, and what follows then:
+/// each version of `then`, and whether it is taken, now and after a restart.
+async fn older(what: &str, line: &[V], then: &[(V, bool)]) {
+    let mut device = opens(older_store(line).await);
+    for (v, taken) in then {
+        let told = device.takes(v.sign().await).await;
+        assert_eq!(told.is_ok(), *taken, "{what}, v{}: {told:?}", v.0);
+    }
+}
+
+/// A device paired by an older program kept version 1 and the one it was given,
+/// and nothing about the gap: the kits of the latter count, and hers alone.
+#[tokio::test]
+async fn a_store_an_older_program_kept_follows_a_recovery() {
+    let first = V(1, &[ROOT], &[], ROOT);
+    let paired = V(5, &[ROOT], &[KIT], ROOT);
+    let hers = |v| V(v, &[NEW_ROOT], &[KIT], KIT);
+    let his = |v| V(v, &[THIEF], &[THIEFS_KIT], THIEFS_KIT);
+    let slipped_in = |v| V(v, &[ROOT], &[KIT, THIEFS_KIT], ROOT);
+    let only_his = |v| V(v, &[ROOT], &[THIEFS_KIT], ROOT);
+    let after = V(70, &[NEW_ROOT], &[KIT], NEW_ROOT);
+    older("hers", &[first, paired], &[(hers(69), true), (after, true)]).await;
+    older(
+        "his slipped in after the update",
+        &[first, paired],
+        &[(slipped_in(6), true), (his(7), false), (hers(8), true)],
+    )
+    .await;
+    // The older program had taken it already.
+    older(
+        "his slipped in before",
+        &[first, paired, slipped_in(6)],
+        &[(his(7), false), (hers(7), true)],
+    )
+    .await;
+    older(
+        "his in the place of hers",
+        &[first, paired, only_his(6)],
+        &[(his(7), false)],
+    )
+    .await;
+    older(
+        "his over a second gap",
+        &[first, paired, slipped_in(9)],
+        &[(his(10), false), (hers(10), true)],
+    )
+    .await;
+    // Paired before there was a kit, then away.
+    let before = V(3, &[ROOT], &[], ROOT);
+    older(
+        "one after a later gap",
+        &[first, before, paired],
+        &[(hers(6), true)],
+    )
+    .await;
+    older(
+        "two after a later gap",
+        &[first, before, slipped_in(5)],
+        &[(his(6), false), (hers(6), false)],
+    )
+    .await;
+}
+
+/// What an older program kept is settled once. A gap that comes about later
+/// says nothing of the kits after it: whoever has the root can make one.
+#[tokio::test]
+async fn a_gap_made_later_makes_no_kit_count() {
+    let far = V(9, &[ROOT], &[THIEFS_KIT], ROOT);
+    let with_hers = V(9, &[ROOT], &[KIT, THIEFS_KIT], ROOT);
+    let his = V(10, &[THIEF], &[THIEFS_KIT], THIEFS_KIT);
+    let none = V(1, &[ROOT], &[], ROOT);
+    let first = V(5, &[ROOT], &[KIT], ROOT);
+    let then = [(far, true), (his, false)];
+    older("no kit before", &[none], &then).await;
+    older(
+        "hers before",
+        &[none, first],
+        &[(with_hers, true), (his, false)],
+    )
+    .await;
+    // Of a store that this program made.
+    let mut device = Device::follows("no kit before", &[none]).await;
+    device.takes(far.sign().await).await.unwrap();
+    device.takes(his.sign().await).await.unwrap_err();
+}
+
+/// With only the newest file the version held gets one of its own first: else
+/// the next would be the first one kept, all of whose kits count.
+#[tokio::test]
+async fn the_version_held_is_kept_too() {
+    let pib = older_store(&[V(5, &[ROOT], &[KIT], ROOT)]).await;
+    std::fs::remove_dir_all(ndn_cert::context_versions_dir(pib.path(), &ns())).unwrap();
+    let mut device = opens(pib);
+    let slipped_in = V(6, &[ROOT], &[KIT, THIEFS_KIT], ROOT);
+    device.takes(slipped_in.sign().await).await.unwrap();
+    let his = V(7, &[THIEF], &[THIEFS_KIT], THIEFS_KIT);
+    device.takes(his.sign().await).await.unwrap_err();
+    let hers = V(7, &[NEW_ROOT], &[KIT], KIT);
+    device.takes(hers.sign().await).await.unwrap();
+}
+
+/// That kits count is no word of the person's: a version after the one whose
+/// kits do is judged by the rule, also by a program that holds one before it,
+/// and by one that was killed before it wrote the newest file.
+#[tokio::test]
+async fn kits_that_count_take_no_version_by_the_signature_alone() {
+    let paired = V(5, &[ROOT], &[KIT], ROOT);
+    let taken_over = V(6, &[ROOT, THIEF], &[KIT], ROOT);
+    let pib = older_store(&[V(1, &[ROOT], &[], ROOT), paired]).await;
+    let running = Keyring::new();
+    let (v4, _) = ndn_cert::open_signed_context(&V(4, &[ROOT], &[KIT], ROOT).sign().await).unwrap();
+    running.adopt(Arc::new(v4)).unwrap();
+    // It is written while the other holds v4.
+    let device = opens(pib);
+    assert!(starts(&device.pib).unwrap().contains("kits "));
+    let wire = taken_over.sign().await;
+    let own = ndn_cert::context_version_path(device.pib.path(), &ns(), 6);
+    std::fs::write(own, wire.raw()).unwrap();
+    // Killed there.
+    assert_eq!(device.restarted().version(), 5);
+    let newest = ndn_cert::context_file_path(device.pib.path(), &ns());
+    std::fs::write(newest, wire.raw()).unwrap();
+    let loaded = ndn_cert::load_persisted_contexts(device.pib.path(), &running).unwrap();
+    assert!(loaded[0].1.is_err(), "{loaded:?}");
+    assert_eq!(running.held(&ns()).unwrap().version(), 4);
+}
+
+/// What can't be written down doesn't count, and is tried again at the next
+/// start. Reading writes nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_counts_that_is_not_written_down() {
+    use std::os::unix::fs::PermissionsExt;
+    let paired = V(5, &[ROOT], &[KIT], ROOT);
+    let pib = older_store(&[V(1, &[ROOT], &[], ROOT), paired]).await;
+    let kit = key(KIT, None).public_key().unwrap();
+
+    let (read, data) = ndn_cert::read_stored_context(pib.path(), &ns())
+        .unwrap()
+        .unwrap();
+    ndn_cert::judge_kits(pib.path(), &read, &data).unwrap();
+    assert!(!read.kits().counts(&kit) && starts(&pib).is_none());
+
+    let dir = ndn_cert::context_versions_dir(pib.path(), &ns());
+    let may = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    may(0o500).unwrap();
+    // Root may write there all the same.
+    let refused = std::fs::write(dir.join("try"), b"").is_err();
+    if refused {
+        assert!(!Device::read(&pib).kits().counts(&kit));
+        assert_eq!(starts(&pib), None);
+        let next = V(6, &[ROOT], &[KIT], ROOT).sign().await;
+        let (ctx, _) = ndn_cert::open_signed_context(&next).unwrap();
+        persist_context(pib.path(), &ctx, &next).unwrap_err();
+    }
+    may(0o700).unwrap();
+    assert!(Device::read(&pib).kits().counts(&kit));
+
+    // One that can't be read isn't none.
+    let starts = dir.join("starts");
+    std::fs::remove_file(&starts).unwrap();
+    std::fs::create_dir(&starts).unwrap();
+    let loaded = ndn_cert::load_persisted_contexts(pib.path(), &Keyring::new()).unwrap();
+    assert!(loaded[0].1.is_err(), "{loaded:?}");
 }
 
 /// What a namespace's peers serve, by version.

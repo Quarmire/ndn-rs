@@ -71,9 +71,9 @@ pub use client::{CaExchange, ChallengeExchange, ChallengeRound, EnrollmentSessio
 pub use context_store::{
     CONTEXTS_DIR, ContextStoreError, RemoveError, StoredCutManifestPacket,
     adopt_envelope_into_store, adopt_stored_context, context_file_path, context_version_path,
-    context_versions_dir, cut_manifests_dir, judge_in_order, judge_kits, kit_alone_mark_path,
-    load_persisted_contexts, offline_mark_path, persist_adoption, persist_context,
-    persist_cut_manifest_packet, persist_kit_alone_mark, persist_lists_given_up,
+    context_versions_dir, cut_manifests_dir, first_kits_after_a_gap, judge_in_order, judge_kits,
+    kit_alone_mark_path, load_persisted_contexts, offline_mark_path, persist_adoption,
+    persist_context, persist_cut_manifest_packet, persist_kit_alone_mark, persist_lists_given_up,
     persist_offline_mark, persist_recovery_adoption, persist_unfinished_list,
     read_cut_manifest_packets, read_kit_alone_marks, read_lists_given_up, read_offline_marks,
     read_stored_context, read_stored_contexts, read_stored_versions, read_unfinished_list,

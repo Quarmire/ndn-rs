@@ -1537,7 +1537,8 @@ pub enum UpdateRefusal {
     NotSignedByHeldAnchor { signer: String, held: u64 },
     #[error(
         "it adds or ends a root of the held version v{held}, and {signer}, which signed it, is no \
-         recovery kit that counts here: whoever has the root alone can't replace it"
+         recovery kit that counts here: whoever has the root alone can't replace it. If it is the \
+         person's own recovery, this device can't tell which kit is theirs: pair it again"
     )]
     RootsWithoutKit { signer: String, held: u64 },
     #[error(

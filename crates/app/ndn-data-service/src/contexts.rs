@@ -174,10 +174,33 @@ fn treated_at(key: &Name) -> Name {
     record("treated").append_component(NameComponent::generic(key.encode_to_tlv()))
 }
 
-/// `/localhost/ndn-data/starts/<person>`: the version that the history of their context starts with
-/// here, as eight octets.
+/// `/localhost/ndn-data/starts/<person>`: the version of their context whose recovery kits all
+/// count here, however they came, as eight octets.
 fn start_at(person: &Name) -> Name {
     record("starts").append_component(NameComponent::generic(person.encode_to_tlv()))
+}
+
+/// Say of the contexts kept in `store` by a program that didn't know of starts where each begins:
+/// once, before anything newer is taken ([`ndn_cert::first_kits_after_a_gap`]).
+async fn settle(store: &Arc<dyn DataStore>) -> Result<(), Refused> {
+    let settled = record("starts");
+    if store.get(&settled).is_some() {
+        return Ok(());
+    }
+    let kept = store.scan_under(&record("context"), 0);
+    let kept: Vec<Bytes> = kept.into_iter().map(|(_, wire)| wire).collect();
+    let mut ops = Vec::new();
+    for (person, versions) in by_person(&kept) {
+        let at = start_at(&person);
+        let first = ndn_cert::first_kits_after_a_gap(versions.values().map(|(ctx, _)| &**ctx));
+        if let Some(version) = first.filter(|_| store.get(&at).is_none()) {
+            let version = Bytes::copy_from_slice(&version.to_be_bytes());
+            ops.push(StoreOp::Insert(at, version));
+        }
+    }
+    ops.push(StoreOp::Insert(settled, Bytes::from_static(&[1])));
+    store.apply(ops);
+    crate::store::sync(store).await
 }
 
 /// At least which version is wanted, and who may have it.
@@ -227,6 +250,7 @@ impl Persons {
         expected: Vec<Name>,
         stop: CancellationToken,
     ) -> Result<Arc<Persons>, Refused> {
+        settle(&store).await?;
         let mut treated: BTreeSet<Name> = expected.into_iter().collect();
         for (at, _) in store.scan_under(&record("treated"), 0) {
             let key = at.components().last().map(|c| c.value.clone());

@@ -145,7 +145,8 @@ pub fn persist_context(
     persist(pib_root, context, context_data)
 }
 
-/// [`persist_context`]; the caller holds [`CHANGING`].
+/// [`persist_context`]; the caller holds [`CHANGING`]. In a store that isn't
+/// [`settled`](settle) nothing is kept.
 fn persist(
     pib_root: &Path,
     context: &SignedTrustContext,
@@ -158,11 +159,12 @@ fn persist(
     };
     let versions = context_versions_dir(pib_root, namespace);
     ndn_security::secure_fs::create_private_dir_all(&versions).map_err(io(&versions))?;
+    settle(pib_root, namespace)?;
     let newest = context_file_path(pib_root, namespace);
     let is_newest =
         stored_newest_version(pib_root, namespace).is_none_or(|stored| stored <= context.version());
     if is_newest && context.starts_history() && !kept_versions(pib_root, namespace).is_empty() {
-        start_history(pib_root, namespace, context_data)?;
+        write_start(pib_root, namespace, context_data)?;
     }
     // Among the versions first: what is the newest is replaced by the next, and a version kept
     // nowhere else would be gone, with a kit that only it lists.
@@ -314,8 +316,118 @@ fn remove_replacing(pib_root: &Path, namespace: &Name) -> Result<(), ContextStor
 }
 
 /// The file beside a namespace's kept versions that says where its history
-/// starts anew ([`start_history`]).
+/// starts, a line each: the digest of a version it starts anew with
+/// ([`start_history`]); `kits` and the digest of one whose kits all count
+/// ([`settle`]); and [`SETTLED`]. Older programs know only the first kind.
 const STARTS_FILE: &str = "starts";
+
+/// Says that a program wrote or settled this store that knows of starts.
+const SETTLED: &str = "settled";
+
+/// Before the word and the space of a line ([`STARTS_FILE`]).
+const KITS_LINE: &str = "kits ";
+
+/// Settle what is stored of `namespace`, once: programs before 2026-12-29 kept
+/// a device's first version and the one it was paired at, and nothing that says
+/// so. By the rule the kits of the latter don't count then, as a version
+/// between may have brought them, and a recovery is never followed. So the
+/// first that lists kits after such a gap is written down as the one whose kits
+/// count ([`first_kits_after_a_gap`]). Only once, and before any later version
+/// is kept, since a gap comes about in later programs too, and whoever has a
+/// stolen root can make one. The caller holds [`CHANGING`].
+///
+/// The version held gets a file among the versions first: older programs wrote
+/// that last, and without it the next version would be the first one kept, all
+/// of whose kits count.
+fn settle(pib_root: &Path, namespace: &Name) -> Result<(), ContextStoreError> {
+    let dir = context_versions_dir(pib_root, namespace);
+    let path = dir.join(STARTS_FILE);
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| ContextStoreError::Io { path, source }
+    };
+    if is_settled(pib_root, namespace)? {
+        return Ok(());
+    }
+    let mut starts = starts_of(pib_root, namespace)?;
+    ndn_security::secure_fs::create_private_dir_all(&dir).map_err(io(&dir))?;
+    if let Ok((held, data)) = read_one(pib_root, &context_file_path(pib_root, namespace)) {
+        let own = context_version_path(pib_root, namespace, held.version());
+        write_anew(&own, data.raw()).map_err(io(&own))?;
+        let kept: Vec<(SignedTrustContext, Data)> = read_stored_versions(pib_root, namespace)?
+            .into_iter()
+            .filter_map(|(_, read)| read.ok())
+            .filter(|(ctx, _)| ctx.version() <= held.version())
+            .collect();
+        let first = first_kits_after_a_gap(kept.iter().map(|(ctx, _)| ctx));
+        if let Some((ctx, data)) = kept.iter().find(|(ctx, _)| Some(ctx.version()) == first) {
+            tracing::info!(target: "security", %namespace, version = ctx.version(), "this trust context was kept by an older program: the recovery kits of the version this device was given count");
+            starts.push_str(KITS_LINE);
+            starts.push_str(&digest_hex(data.raw()));
+            starts.push('\n');
+        }
+    }
+    starts.push_str(SETTLED);
+    starts.push('\n');
+    ndn_security::secure_fs::write_private(&path, starts).map_err(io(&path))
+}
+
+fn is_settled(pib_root: &Path, namespace: &Name) -> Result<bool, ContextStoreError> {
+    let starts = starts_of(pib_root, namespace)?;
+    Ok(starts.lines().any(|line| line == SETTLED))
+}
+
+/// The version among `kept`, oldest first, whose recovery kits all count though
+/// how they came isn't known: the first that lists any, if the one right before
+/// it is missing. For a store that nobody said where it starts, kept by a
+/// program that didn't know of that. Right after version 1 it is the one the
+/// device was given when it was paired, where every kit counts. After a later
+/// one only a single kit does: of several one may be a thief's, slipped in
+/// beside the person's, and none counts.
+pub fn first_kits_after_a_gap<'a>(
+    kept: impl IntoIterator<Item = &'a SignedTrustContext>,
+) -> Option<u64> {
+    let mut before: Option<u64> = None;
+    for ctx in kept {
+        let version = ctx.version();
+        let mut listed = ctx.keys_with_role(ndn_security::KeyRole::RECOVERY_ANCHOR);
+        if listed.next().is_some() {
+            let gap = before.filter(|before| before + 1 < version)?;
+            return (gap == 1 || ctx.kits_listed() == 1).then_some(version);
+        }
+        before = Some(version);
+    }
+    None
+}
+
+/// [`settle`] every namespace stored. One that can't be stays as it is: no kit
+/// counts anew there, and the next start tries again.
+fn settle_all(pib_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(pib_root.join(CONTEXTS_DIR)) else {
+        return;
+    };
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        if path.extension().is_none_or(|ext| ext != CONTEXT_FILE_EXT) {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str());
+        let Some(namespace) = stem.and_then(namespace_from_hex) else {
+            continue;
+        };
+        let _one = one_at_a_time();
+        // A damaged one is none: what is kept beside it says nothing yet. Or it
+        // was forgotten meanwhile.
+        let settled = is_settled(pib_root, &namespace).and_then(|settled| {
+            match settled || read_one(pib_root, &path).is_err() {
+                true => Ok(()),
+                false => settle(pib_root, &namespace),
+            }
+        });
+        if let Err(e) = settled {
+            tracing::error!(target: "security", %namespace, error = %e, "which recovery kits count in a trust context kept by an older program can't be written down yet");
+        }
+    }
+}
 
 /// Say that the history of `namespace` starts anew with `data`, its signed
 /// version: every recovery kit it lists counts ([`ndn_security::Kits`]), whatever
@@ -329,30 +441,44 @@ pub fn start_history(
     namespace: &Name,
     data: &Data,
 ) -> Result<(), ContextStoreError> {
-    let dir = context_versions_dir(pib_root, namespace);
-    let path = dir.join(STARTS_FILE);
-    let io = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| ContextStoreError::Io { path, source }
-    };
-    ndn_security::secure_fs::create_private_dir_all(&dir).map_err(io(&dir))?;
-    let mut starts = starts_of(pib_root, namespace).map_err(io(&path))?;
+    let _one = one_at_a_time();
+    settle(pib_root, namespace)?;
+    write_start(pib_root, namespace, data)
+}
+
+/// [`start_history`] in a settled store; the caller holds [`CHANGING`].
+fn write_start(pib_root: &Path, namespace: &Name, data: &Data) -> Result<(), ContextStoreError> {
+    let mut starts = starts_of(pib_root, namespace)?;
     let this = digest_hex(data.raw());
     if starts.lines().any(|line| line == this) {
         return Ok(());
     }
     starts.push_str(&this);
     starts.push('\n');
-    ndn_security::secure_fs::write_private(&path, starts).map_err(io(&path))
+    let path = context_versions_dir(pib_root, namespace).join(STARTS_FILE);
+    ndn_security::secure_fs::write_private(&path, starts)
+        .map_err(|source| ContextStoreError::Io { path, source })
 }
 
-/// The digests of the versions that a history starts anew with, one a line.
-fn starts_of(pib_root: &Path, namespace: &Name) -> std::io::Result<String> {
+/// What [`STARTS_FILE`] says; nothing where there is none. One that can't be
+/// read is an error.
+fn starts_of(pib_root: &Path, namespace: &Name) -> Result<String, ContextStoreError> {
     let path = context_versions_dir(pib_root, namespace).join(STARTS_FILE);
-    match std::fs::read_to_string(path) {
+    match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        read => read,
+        read => read.map_err(|source| ContextStoreError::Io { path, source }),
     }
+}
+
+/// How the recovery kits a kept version lists came to be there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// As the versions before it say.
+    No,
+    /// Every one counts; that isn't known ([`settle`]).
+    Kits,
+    /// Every one counts: the history starts here.
+    History,
 }
 
 /// Which recovery kits count at `ctx`, stored as `data`, and whether its
@@ -365,13 +491,19 @@ fn read_history(
     since: u64,
 ) -> Result<bool, ContextStoreError> {
     let namespace = ctx.namespace();
-    let starts = starts_of(pib_root, namespace).map_err(|source| ContextStoreError::Io {
-        path: context_versions_dir(pib_root, namespace).join(STARTS_FILE),
-        source,
-    })?;
-    let is_start = |wire: &[u8]| {
+    let starts = starts_of(pib_root, namespace)?;
+    let start = |wire: &[u8]| {
         let digest = digest_hex(wire);
-        starts.lines().any(|line| line == digest)
+        let mut start = Start::No;
+        for line in starts.lines() {
+            if line == digest {
+                return Start::History;
+            }
+            if line.strip_prefix(KITS_LINE) == Some(&digest) {
+                start = Start::Kits;
+            }
+        }
+        start
     };
     let mut anew = false;
     let mut before: Option<SignedTrustContext> = None;
@@ -380,12 +512,14 @@ fn read_history(
     let kept = kept.into_iter().filter_map(|(_, read)| read.ok());
     let older = kept.filter(|(v, _)| v.version() < ctx.version());
     for (version, wire) in older {
-        judge_kept(before.as_ref(), &version, &wire, is_start(wire.raw()));
-        anew |= version.version() > since && is_start(wire.raw());
+        let start = start(wire.raw());
+        judge_kept(before.as_ref(), &version, &wire, start);
+        anew |= version.version() > since && start == Start::History;
         before = Some(version);
     }
-    judge_kept(before.as_ref(), ctx, data, is_start(data.raw()));
-    Ok(anew || is_start(data.raw()))
+    let start = start(data.raw());
+    judge_kept(before.as_ref(), ctx, data, start);
+    Ok(anew || start == Start::History)
 }
 
 /// Say which recovery kits count at `ctx`, read from under `pib_root` as `data`
@@ -401,8 +535,8 @@ pub fn judge_kits(
 
 /// Say which kits count at each of `versions`, oldest first, which a store of its own
 /// kept after `before`: before the last is adopted, or its history would start there
-/// and every kit it lists count, however it came. `start`: the version the history
-/// starts with, if it isn't the first of them.
+/// and every kit it lists count, however it came. `start`: the version whose kits all
+/// count, if it isn't the first of them.
 pub fn judge_in_order<'a>(
     before: Option<&'a SignedTrustContext>,
     versions: impl IntoIterator<Item = (&'a SignedTrustContext, &'a Data)>,
@@ -410,7 +544,11 @@ pub fn judge_in_order<'a>(
 ) {
     let mut before = before;
     for (version, wire) in versions {
-        judge_kept(before, version, wire, start == Some(version.version()));
+        let start = match start == Some(version.version()) {
+            true => Start::Kits,
+            false => Start::No,
+        };
+        judge_kept(before, version, wire, start);
         before = Some(version);
     }
 }
@@ -420,11 +558,12 @@ fn judge_kept(
     before: Option<&SignedTrustContext>,
     version: &SignedTrustContext,
     wire: &Data,
-    starts: bool,
+    start: Start,
 ) {
-    let Some(before) = before.filter(|_| !starts) else {
-        version.set_kits(version.kits());
-        return;
+    let before = match (start, before) {
+        (Start::No, Some(before)) => before,
+        (Start::Kits, _) => return version.count_all_kits(),
+        (Start::History, _) | (Start::No, None) => return version.set_kits(version.kits()),
     };
     let signer = open_signed_context(wire).ok().map(|(_, signer)| signer);
     let signer = signer.map(|signer| signer.public_key).filter(|key| {
@@ -977,11 +1116,15 @@ type StoredRead = Result<(SignedTrustContext, Data), ContextStoreError>;
 /// each one ([`adopt_stored_context`]: a namespace held already moves on to
 /// the stored version only by the continuity rule). Returns one entry per
 /// `*.tc` file (sorted by path) with the adopted context or why that file
-/// was refused; a missing store directory yields an empty list.
+/// was refused; a missing store directory yields an empty list. A store that an
+/// older program kept is settled first: which recovery kits count there is
+/// written down, once.
 pub fn load_persisted_contexts(
     pib_root: &Path,
     keyring: &Keyring,
 ) -> Result<Vec<(PathBuf, AdoptedRead)>, ContextStoreError> {
+    finish_all_replacing(pib_root);
+    settle_all(pib_root);
     Ok(read_stored_contexts(pib_root)?
         .into_iter()
         .map(|(path, stored)| {
@@ -1547,11 +1690,8 @@ mod tests {
             assert_eq!(wires(root), raw(&new), "step {step}");
             assert!(!replacing_path(root, &ns).exists());
             let starts = starts_of(root, &ns).unwrap();
-            assert_eq!(
-                starts.trim(),
-                digest_hex(new[1].raw()),
-                "its history starts here"
-            );
+            let here = digest_hex(new[1].raw());
+            assert_eq!(starts, format!("{SETTLED}\n{here}\n"), "it starts here");
         }
     }
 
