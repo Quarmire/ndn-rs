@@ -29,6 +29,7 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `instance` | 16 random octets, drawn once and synced before they are used: `Access`'s claims (signer.md) |
 | `heeded/<collection>/<person>` | §7: when that person's revocations count again, and the next wait, 8 octets each, in ms |
 | `making/<collection>` | §6b: this collection lacks its first list |
+| `made/<collection>` | §7e: this device made it, whatever its key was then |
 | `own` | §7c: the own person's trust context as it was held last |
 | `revoking` | §7c: the keys an operation of the agent's is about to revoke, when each was lost, and the new encryption key's certificate |
 | `treated/<key>` | §7c: what the loss of this key tore is mended |
@@ -503,7 +504,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 | 16 | create | 16 random octets, for whom (0 private, 1 shared, 2 public): the collection |
 | 17 | join | the code: the collection, the role (0 read, 1 write), for whom |
 | 18 | collections | those it may use |
-| 19 | open | for whom; `FixRequest` 200 for one not kept here |
+| 19 | open | for whom; `FixRequest` 200 for one not kept here, once that is certain, before it `RetryLater` 192 |
 | 24 | put | path, 16 random octets of this write, whether it was asked before, the value: its version, or nothing when nothing was there to remove |
 | 25 | read | path: what stands there and its value, or nothing |
 | 27 | members | owner, writers, readers, whether settled, the version of the rules |
@@ -591,9 +592,10 @@ TLV ‖ `ndn-data/index/1`)[..16].
   enters only what it made or joined itself, with no `FROM`.**
   That it holds a collection, or that its rules name the person, says nothing: a stolen device may
   have entered it, joined it by a code, or be the reason why this one changed its rules. What it
-  made it knows by the first version of the rules, what it joined by the join it wrote down. It
-  compares that with the list at each change, so a crash loses nothing; one entry is written again
-  after 60 s, doubling to an hour.
+  made it knows by the record `made/<collection>`, synced before the first version of the rules,
+  so also after a recovery gave it another key and name (§7f); what it joined by the join it wrote
+  down. It compares that with the list at each change, so a crash loses nothing; one entry is
+  written again after 60 s, doubling to an hour.
 - **Written again** is an entry of which none is sealed for the list of readers in force: a device
   paired after the person's key changed could never open it. Who made or joined the collection
   does so at once; 60 s later any other device that can still read an entry, which it names in
@@ -676,7 +678,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 
 | Reason | When, and what to do |
 |---|---|
-| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, the forwarder takes no name, or the person's identity is being recovered here (§7f); ask again |
+| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, the forwarder takes no name, the person's identity is being recovered here (§7f), or it isn't known yet which collections there are: the person's list is here and can't be read, or a revocation waits for what it tears (§7c), as right after a recovery; ask again |
 | `RetryLater` 195 | the service ended before a code could be shown; close it in the list, make a new one |
 | `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
 | `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams; read or close some, then ask again |
@@ -745,6 +747,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw6`, `sw7` | P4, P2, P7 |
 | `sw12` | P4: an owner saves at once under a stale list, on two devices, without a network |
 | `sw8` | M1, M2: killed at every write; one too many |
+| `sw14` | §7e, §7f: asked all along from the start after a recovery: a collection the list names, one made just before the recovery that it doesn't, one there never was; and after a restart |
 | `sw13` | M3: only the first rules are there: of a private one, a shared one, the list of collections |
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
 | `sr1`, `sr2` | §7c V: signed; given up, and killed before that was heard |

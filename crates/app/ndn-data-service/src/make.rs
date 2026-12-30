@@ -17,6 +17,7 @@ use ndn_signer::StreamKey;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::index::made_at;
 use crate::refusal;
 use crate::service::Parts;
 use crate::store::{self, record};
@@ -101,8 +102,9 @@ impl Parts {
             self.has_room(&group_of(&p)).await?;
             if sharing != Sharing::Public {
                 self.ds.insert(making(&p), Bytes::from_static(&[1]));
-                store::sync(&self.ds).await?;
             }
+            self.ds.insert(made_at(&p), Bytes::from_static(&[1]));
+            store::sync(&self.ds).await?;
             let claim = self.claim(&p).await?;
             let body = PolicyBody {
                 scope: vec![Name::root()],

@@ -93,6 +93,11 @@ struct Said {
     from: Vec<Name>,
 }
 
+/// Where it says that this device made `p`.
+pub(crate) fn made_at(p: &PolicyId) -> Name {
+    record("made").append_component(NameComponent::generic(p.prefix().encode_to_tlv()))
+}
+
 /// Where the last word said on this device about `p` is.
 fn word_at(p: &PolicyId) -> Name {
     record("word").append_component(NameComponent::generic(p.prefix().encode_to_tlv()))
@@ -370,8 +375,9 @@ impl Parts {
         all.into_iter().map(|j| j.joined.collection).collect()
     }
 
-    /// Find those this device made in earlier runs: their first rules are its own. That it
-    /// changed the rules of one says nothing.
+    /// Find those this device made in earlier runs, whatever its key and name were then: after a
+    /// recovery they are others, and what it signed before is gone. That it changed the rules of
+    /// one says nothing.
     pub(crate) fn find_made(&self) {
         for (at, kept) in self.ds.scan_under(&record("word"), 0) {
             let last = at.components().last();
@@ -384,20 +390,22 @@ impl Parts {
                 _ => tracing::warn!(%at, "a damaged record of what was left is passed over"),
             }
         }
-        for p in self.policy.policies() {
-            if p.owner != self.me.person {
-                continue;
-            }
-            let first = |v: &VersionName| {
-                let wire = self.objects.store().fetch(v.name()).ok().flatten();
-                let read = wire.and_then(|wire| envelope(&wire).ok());
-                read.is_some_and(|e| e.parents.is_empty())
-            };
-            let mut rules = self.policy.versions(&p, Some(&p.pid)).into_iter();
-            if rules.any(|(v, s)| v.keyword() == b"pol" && s.device == self.me.device && first(&v))
-            {
-                self.reasons.made(&p);
-            }
+        let held = self.policy.policies().into_iter();
+        for p in held.filter(|p| self.ds.get(&made_at(p)).is_some()) {
+            self.reasons.made(&p);
+        }
+    }
+
+    /// Why nothing is done with a collection that isn't kept here. That there is none is said only
+    /// once the person's list was read, if there is one, and no revocation waits for what it
+    /// tears: whoever asked forgets it then.
+    pub(crate) fn unknown(&self) -> Refused {
+        let read = self.reasons.listed.lock().is_some();
+        let index = self.index();
+        let none = index.is_none_or(|p| !self.policy.policies().contains(&p));
+        match (read || none) && self.persons.held_back().is_none() {
+            true => refusal::not_a_collection(),
+            false => refusal::not_all_read(),
         }
     }
 
@@ -465,7 +473,7 @@ impl Parts {
             });
         }
         if !self.kept().contains(p) && !self.joined_here().contains(p) {
-            return Err(refusal::not_a_collection());
+            return Err(self.unknown());
         }
         // How often it was joined again: a word below that would count nowhere.
         self.read_index().await?;

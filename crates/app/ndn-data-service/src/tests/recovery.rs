@@ -17,6 +17,7 @@ use super::heads;
 use super::is;
 use super::revoke::{Four, alerts, asks, at, four, put, says};
 use super::world::{Dev, Kept, clock, hours_pass, until};
+use crate::apps::Caller;
 use crate::make::id_of;
 use crate::recovering::also_stood;
 use crate::{Event, LostKey, Sharing, Told, What};
@@ -537,6 +538,64 @@ async fn sr24_what_comes_in_the_middle_is_not_said_again() {
     m.stands(&phone, 1_800).await;
     for p in &m.all {
         assert_eq!(at(&phone, p, "/thief").await, None);
+    }
+}
+
+/// sw14: from the moment the phone is opened as its new self, none of her collections is ever
+/// said to be none, nor missing in a list of them, for an app would forget it: neither one that
+/// the list of the person's names, nor one she made there just before the recovery, which it
+/// doesn't name yet. That one is entered then, and still there after a restart.
+#[tokio::test(start_paused = true)]
+async fn sw14_no_collection_is_denied_after_a_recovery() {
+    for sharing in [Sharing::Public, Sharing::Shared] {
+        let a = away(sharing).await;
+        let old = Arc::clone(a.f.phone.service.parts());
+        let list = old.places.of(&old.index().unwrap());
+        // It enters nothing more.
+        let turn = list.turn.lock().await;
+        let late = a.f.phone.service.create([9; 16], sharing).await.unwrap();
+        put(&a.f.phone, &late, "/a", "x").await.unwrap();
+        let m = a.recovers().await;
+        assert!(!old.reasons.lists(&late));
+        drop(turn);
+        drop((list, old));
+
+        let _online = m.f.w.publishes("alice").await;
+        let mut phone = m.phone.open().await.unwrap();
+        for again in [false, true] {
+            if again {
+                phone = phone.killed().await.open().await.unwrap();
+            }
+            let nobody = id_of(&m.f.w.ns("alice"), [77; 16], sharing);
+            for n in 0..700 {
+                let parts = phone.service.parts();
+                // Of one she never had it isn't said either before all of it is taken up again.
+                if parts.persons.held_back().is_some() {
+                    let e = parts.opens(&nobody).await.unwrap_err();
+                    assert!(is(&e, NextStep::RetryLater, 192), "{e}");
+                    let e = parts.leave(&nobody).await.unwrap_err();
+                    assert!(!is(&e, NextStep::FixRequest, 200), "{e}");
+                }
+                for p in m.all.iter().chain([&late]) {
+                    let e = parts.opens(p).await.err();
+                    let later = e
+                        .as_ref()
+                        .is_none_or(|e| e.reason.next() == NextStep::RetryLater);
+                    assert!(later, "{again} {n}: {} {e:?}", p.pid);
+                    let listed = parts.collections_of(&Caller::Person).contains(p);
+                    assert!(listed, "{again} {n}: {}", p.pid);
+                }
+                let ms = if n < 200 { 20 } else { 500 };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            for p in m.all.iter().chain([&late]) {
+                phone.service.parts().opens(p).await.unwrap();
+                assert!(phone.service.parts().reasons.lists(p));
+            }
+            assert_eq!(at(&phone, &late, "/a").await.unwrap().0, "x");
+            let e = phone.service.parts().opens(&nobody).await.unwrap_err();
+            assert!(is(&e, NextStep::FixRequest, 200), "{e}");
+        }
     }
 }
 

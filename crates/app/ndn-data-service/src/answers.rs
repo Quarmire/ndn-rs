@@ -295,9 +295,12 @@ impl Asker {
 
 impl Parts {
     /// Who `p` is for, if it is kept here.
-    async fn opens(&self, p: &PolicyId) -> Result<Sharing, Refused> {
-        if is_index(p) || !self.kept().contains(p) {
+    pub(crate) async fn opens(&self, p: &PolicyId) -> Result<Sharing, Refused> {
+        if is_index(p) {
             return Err(refusal::not_a_collection());
+        }
+        if !self.kept().contains(p) {
+            return Err(self.unknown());
         }
         self.sharing(p).await
     }

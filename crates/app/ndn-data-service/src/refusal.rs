@@ -82,6 +82,12 @@ pub(crate) fn recovering() -> Refused {
     of(NextStep::RetryLater, 192, why.into())
 }
 
+/// `RetryLater` 192: which collections there are isn't all known here yet.
+pub(crate) fn not_all_read() -> Refused {
+    let why = "the list of your collections is not all read here yet; ask again soon";
+    of(NextStep::RetryLater, 192, why.into())
+}
+
 /// The day of `ms` in UTC.
 fn day(ms: u64) -> String {
     let at = ndn_security::iso8601::format_iso_basic(ms.saturating_mul(1_000_000));
