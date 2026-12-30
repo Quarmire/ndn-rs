@@ -894,7 +894,7 @@ pub fn load_persisted_contexts(
 /// changes nothing. A held namespace moves on to it only by the continuity
 /// rule, as a refresh does: `ctx` signed by an anchor of the held version,
 /// or reached through the versions stored in between, each signed by an
-/// anchor of the one before (a recovery: [`follow_versions`]) — adopted
+/// anchor of the one before (a recovery: [`crate::follow_versions`]) — adopted
 /// over exactly the version it was checked against. A stored copy never
 /// replaces a held namespace's anchors otherwise
 /// ([`AdoptError::NotContinuous`]); an older one is a rollback.

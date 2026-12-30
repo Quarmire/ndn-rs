@@ -5,9 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::path::Path;
 
-pub(crate) use ndn_data_client::refusal::{
-    hidden, not_a_collection, not_known_if_saved, upgrade,
-};
+pub(crate) use ndn_data_client::refusal::{hidden, not_a_collection, not_known_if_saved, upgrade};
 use ndn_packet::Name;
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::FOLLOWED_GROUPS_MAX;
