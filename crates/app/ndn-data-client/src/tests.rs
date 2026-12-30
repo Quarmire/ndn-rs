@@ -1185,7 +1185,6 @@ async fn cl20_nothing_newer_ends_a_session_or_a_stream() {
         }
         let value = stands_at("/a", 1, Some(b"a")).encode();
         says(wire::ITEM, get, &and(&value, 0xCC)).await;
-        says(wire::ITEM, get, &and(&value, 0xCB)).await;
         says(wire::ITEM, get, &Item::Begun.encode()).await;
         let (request, ask) = asked(&mut c).await;
         assert!(matches!(ask, Ask::Members(_)), "{ask:?}");
@@ -1227,6 +1226,50 @@ async fn cl20_nothing_newer_ends_a_session_or_a_stream() {
         );
     };
     tokio::join!(service, program);
+}
+
+/// cl20: an item whose kind is known and that says more that matters isn't left out: it may be the
+/// stream's end, or that something was removed. The stream ends, for good, and says so, and the
+/// session goes on.
+#[tokio::test(start_paused = true)]
+async fn cl20_what_takes_something_away_is_never_left_out() {
+    let ends = Item::Notice(Told::KeptEnded { why: no(1) }).encode();
+    let removes = by_hand(&[(0xBD, &[1]), (0x99, &n("/a").encode_to_tlv()), (0x9D, b"")]);
+    let begun = Item::Begun.encode();
+    for says in [ends, removes, stands_at("/a", 2, None).encode(), begun] {
+        let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+        let service = async move {
+            let (mut c, get) = streams(&mut connects, true).await;
+            gives(&mut c, get, &stands_at("/a", 1, Some(b"a"))).await;
+            let newer = wire::record(wire::ITEM, get, &and(&says, 0xCB));
+            c.write_all(&newer).await.unwrap();
+            // It is given up here too, and nothing of it is heard any more.
+            gives(&mut c, get, &stands_at("/b", 3, Some(b"b"))).await;
+            let stop = next_of(&mut c).await;
+            assert_eq!((stop.typ, stop.request), (wire::STOP, get));
+            let (request, _) = asked(&mut c).await;
+            answers(&mut c, request, wire::encode_codes(&[])).await;
+            c
+        };
+        let program = async {
+            let session = Arc::new(Scripted(tell));
+            let data = Data::open(session, Options::default()).await.unwrap();
+            let c = data.create(Sharing::Shared).await.unwrap();
+            let mut items = c.get(Select::Prefix(Name::root())).await.unwrap();
+            assert!(matches!(items.next().await, Some(Ok(Got::Kept(_)))));
+            let next = tokio::time::timeout(Duration::from_secs(60), items.next()).await;
+            match next.expect("the stream says nothing").unwrap() {
+                Err(Notice::KeptEnded { cause, why }) => {
+                    assert_eq!(cause, Cause::Outdated);
+                    assert!(is_old_app(&why), "{why}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(items.next().await, None);
+            assert!(c.codes().await.unwrap().is_empty());
+        };
+        tokio::join!(service, program);
+    }
 }
 
 /// A message that breaks off, as when the app lost the right to it, is nobody's; what comes

@@ -522,11 +522,21 @@ impl Link {
         }
         let (item, weight) = match (record.typ, flow.parts.take()) {
             // Another item: the rest of a message that didn't come whole won't.
-            (wire::ITEM, _) => match Item::decode(&record.body)? {
-                Item::Live {
+            (wire::ITEM, _) => match Item::decode(&record.body) {
+                // It may be that something was taken away: whoever isn't told of it believes the
+                // stream no more.
+                Err(e @ FieldError::Unknown(_)) => {
+                    flow.skips = true;
+                    let stop = wire::record(wire::STOP, record.request, &[]);
+                    self.out.send(stop, None);
+                    let why = refusal::unread(e);
+                    (Item::Notice(Notice::KeptEnded { why }), weight)
+                }
+                Err(e) => return Err(e),
+                Ok(Item::Live {
                     message,
                     load: Load::InParts(size),
-                } => {
+                }) => {
                     if size > wire::ANSWER_MAX {
                         return Err(wrong("a message longer than any"));
                     }
@@ -536,7 +546,7 @@ impl Link {
                     flow.skips = false;
                     return Ok(());
                 }
-                item => {
+                Ok(item) => {
                     flow.skips = matches!(item, Item::Newer(_));
                     (item, weight)
                 }

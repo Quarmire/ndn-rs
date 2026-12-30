@@ -461,9 +461,13 @@ now 1, either may be the newer one, and a number is never used for something els
 | a record told without being asked | left out: what a person must hear is an alert | left out |
 | a request | | it alone is `Upgrade` 192 |
 | an alert | `What::Newer`, with the words it came with, for a person to read | |
-| an item of a stream | left out with its parts, and `Notice::Newer` once in a connection | |
-| a value of a field, or a field of an odd type | in an answer: that request is `Upgrade` 192. In a list of collections that one is missing; a code is given as open, for writing, `waiting` with `Upgrade` 192. In epochs, changes, keys and rights: the session ends, and begins again | that request is `Upgrade` 192 |
+| a kind of item in a stream | left out with its parts, and `Notice::Newer` once in a connection | |
+| a value of a field, or a field of an odd type | in an answer: that request is `Upgrade` 192. In a list of collections that one is missing; a code is given as open, for writing, `waiting` with `Upgrade` 192. In an item of a known kind: the stream ends for good, `KeptEnded` with the cause `Outdated`. In epochs, changes, keys and rights: the session ends, and every stream of it so; the next request begins another | that request is `Upgrade` 192 |
 | a reason | its class counts, a class that isn't known as `Upgrade`; its words are shown | |
+
+**A new kind or record may only add something.** Whatever takes something away is said with those
+there are: an item without a value, `KeptEnded`, `ended` (69), `stands` (66), `epoch` (64). An older
+program would leave out a new one and go on showing what is gone.
 
 Another version is for what can't be told so. Then nothing else is spoken: `Upgrade` 192 in answer
 to the hello, of which only the version is read. Its words say which of the two is to be updated,
@@ -654,7 +658,7 @@ is asked for again at once, then after 2 s, up to 60 s, for ever.
   two `heads`, and their next save joins them. A program saves no default of its own there.
 - It ends with `Notice::KeptEnded` and its `cause`: `NotAllowed` for `FixLocal` 199 and any
   `AskOwner`, `Gone` for `FixRequest` 200, `Closed` once the program closed its `Data`
-  (`FixRequest` 207).
+  (`FixRequest` 207), `Outdated` for `Upgrade` 192.
 
 **Whose a value is** (`Kept::by`): [policy.md](policy.md) §7b. The library's documentation says
 to apps what they can and can't build on it.

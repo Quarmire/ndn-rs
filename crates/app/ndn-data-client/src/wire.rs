@@ -10,6 +10,12 @@
 //! ends neither a list nor a stream nor the session. What is told without being asked and isn't
 //! known is left out: what a person must hear is an alert. Another [`VERSION`] is for what can't be
 //! done so.
+//!
+//! **A new kind or record may only add something.** Whatever takes something away is said with the
+//! kinds and records there are: an [`Item::Kept`] without a value, a `KeptEnded`, [`Push::Ended`],
+//! [`Push::Stands`], [`Push::Epoch`]. An older program would leave out a new one, and go on
+//! believing in what is gone. So where one of these says more that isn't known and has to be, it
+//! isn't left out either: the stream ends, or the session.
 
 use std::collections::BTreeSet;
 use std::io;

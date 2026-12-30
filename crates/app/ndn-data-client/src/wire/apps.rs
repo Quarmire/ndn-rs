@@ -395,7 +395,7 @@ pub enum Item {
     Notice(Notice),
     /// What was kept at the beginning was all given: from now on come changes and messages.
     Begun,
-    /// Something of this kind that isn't known, or says more that has to be: of a newer service.
+    /// Something of this kind that isn't known, of a newer service: it only adds something.
     Newer(u8),
 }
 
@@ -463,11 +463,20 @@ impl Item {
         })
     }
 
+    /// One of a kind that is known and that says more that has to be known is an error: it may
+    /// take something away.
     pub fn decode(b: &Bytes) -> Result<Item, FieldError> {
         let why = |f: &mut Fields| {
             maybe_refused(f)?.ok_or_else(|| shape("something ended and it isn't said why"))
         };
-        let item = read(b, |f| {
+        // The kind comes first.
+        if let Some(kind) = Fields::read(b.clone())?.maybe(KIND)
+            && let [kind] = array(KIND, &kind)?
+            && !(1..=7).contains(&kind)
+        {
+            return Ok(Item::Newer(kind));
+        }
+        read(b, |f| {
             Ok(match f.array(KIND)? {
                 [1] => {
                     let path = f.name(PATH)?;
@@ -512,18 +521,8 @@ impl Item {
                 }),
                 [6] => Item::Notice(Notice::KeptEnded { why: why(f)? }),
                 [7] => Item::Begun,
-                [_] => return newer(KIND),
+                [n] => return Ok(Item::Newer(n)),
             })
-        });
-        match item {
-            Err(FieldError::Unknown(_)) => {
-                let kinds = |(typ, v): (u64, Bytes)| (typ == KIND).then(|| array(KIND, &v));
-                let mut f = Fields::read(b.clone())?;
-                let kind = std::iter::from_fn(|| f.any()).find_map(kinds);
-                let [kind] = kind.unwrap_or(Ok([0]))?;
-                Ok(Item::Newer(kind))
-            }
-            item => item,
-        }
+        })
     }
 }

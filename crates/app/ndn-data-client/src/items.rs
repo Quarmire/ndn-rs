@@ -221,6 +221,7 @@ fn for_good(why: &Refused) -> Option<Cause> {
         NOT_ALLOWED => Some(Cause::NotAllowed),
         r if r.next() == NextStep::AskOwner => Some(Cause::NotAllowed),
         r if r == Reason::new(NextStep::FixRequest, 200) => Some(Cause::Gone),
+        r if r == Reason::new(NextStep::Upgrade, 192) => Some(Cause::Outdated),
         _ => None,
     }
 }

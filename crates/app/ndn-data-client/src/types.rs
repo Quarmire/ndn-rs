@@ -215,6 +215,9 @@ pub enum Cause {
     /// The service this program runs itself could not go on: `why` says what to do before the
     /// collections are opened again.
     Failed,
+    /// This program and ndn-agent are of different versions, and one of them said something that
+    /// can't be left out: `why` says which to update.
+    Outdated,
 }
 
 impl Notice {
