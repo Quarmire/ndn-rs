@@ -1084,14 +1084,15 @@ async fn js5_three_devices_that_merged_different_heads() {
     let all = [&laptop, &tablet, &third];
     let signed = all.map(|d| d.signed(&p));
     all.iter().for_each(|d| w.hub.online(&d.name(), true));
+    // Before a device has fetched what the others signed it says that this is missing.
     until("each says so", Duration::from_secs(120), async || {
-        all.iter().all(|d| waits(d) == [true])
+        all.iter().all(|d| {
+            let codes = d.joins.codes();
+            let why = codes[0].waiting.as_ref();
+            why.is_some_and(|w| w.why.contains("in different ways"))
+        })
     })
     .await;
-    for d in &all {
-        let why = d.joins.codes()[0].waiting.clone().unwrap().why;
-        assert!(why.contains("in different ways"), "{why}");
-    }
     secs(900).await;
     assert_eq!(all.map(|d| d.signed(&p)), signed);
     drop(joined);
