@@ -132,7 +132,8 @@ path is local to the CA and has no wire format.
    does nothing anew: no token is redeemed and no certificate issued twice.
    A NEW repeated opens a session of its own, and the other lapses. The
    ndn-rs requester asks again, after pauses of 0.25 s to 2 s, where it gets
-   no route or no answer, for 20 s over all exchanges of an enrollment.
+   no route or no answer, for 20 s over all exchanges of an enrollment, with the
+  fetch of the trust context on its way and a pairing's steps before it (pairing.md §6.1).
 6. A CA built on ndn-rs signs every NEW, CHALLENGE, STATUS, PENDING and
    APPROVAL answer with its CA key, failure answers (§3.5) included. The
    KeyLocator is the CA certificate name, and the answer has no
