@@ -284,6 +284,86 @@ async fn wy13_a_line_that_doesn_t_follow_asks_the_person() {
     assert_eq!(his.joins.codes()[0].state, CodeState::Open);
 }
 
+/// A recovery takes two versions: a kit signs the first, the new root the second. A code made with
+/// the first alone names the kit, and is as good once the second is there, whatever was heard.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_code_from_the_middle_of_a_recovery_works_after_it() {
+    for heard in [false, true] {
+        let mut w = World::new().await;
+        let kit = Key::new(w.ns("alice").append("KEY").append("kit"));
+        let listed = kit.clone();
+        w.publish("alice", |p| p.kit = Some(listed));
+        let phone = w.device("bob", "phone").await;
+        let keyring = &phone.kept.keyring;
+        take_in(keyring, &w.p("alice").contexts).await;
+        w.recovers("alice", kit).await;
+        let last = w.people.get_mut("alice").unwrap().contexts.pop().unwrap();
+        w.hub.publish(w.p("alice"));
+        let (laptop, p) = w.alice().await;
+        let made = code(&laptop, &p).await;
+        if heard {
+            take_in(keyring, &w.p("alice").contexts).await;
+        }
+        w.people.get_mut("alice").unwrap().contexts.push(last);
+        let alice = w.p("alice");
+        w.hub.publish(alice);
+        take_in(&laptop.kept.keyring, &alice.contexts).await;
+        *laptop.host.shows.lock() = Some(crate::Anchor {
+            context: alice.contexts.last().unwrap().clone(),
+            lineage: alice.lineage(),
+        });
+        phone.joins.join(&made.text).await.unwrap();
+        assert!(phone.told(|t| t.questions.is_empty()));
+    }
+}
+
+/// Who holds nothing of hers can't tell what the kit signed last from what it signed before a
+/// root was stolen, so such a code is no good to him, and he is told to ask for a new one.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_code_from_the_middle_is_no_good_to_who_holds_nothing_of_hers() {
+    let mut w = World::new().await;
+    let kit = Key::new(w.ns("alice").append("KEY").append("kit"));
+    let listed = kit.clone();
+    w.publish("alice", |p| p.kit = Some(listed));
+    let phone = w.device("bob", "phone").await;
+    w.recovers("alice", kit.clone()).await;
+    let (laptop, p) = w.alice().await;
+    let mut c = ShortCode::parse(&code(&laptop, &p).await.text, true).unwrap();
+    c.fingerprint = kit.digest().to_vec();
+    let refused = phone.joins.join(&c.encode().unwrap()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("ask for a new one"),
+        "{refused}"
+    );
+    assert_reason(Err::<(), _>(refused), AskInviter, 163);
+    assert!(phone.told(|t| t.adopted.is_empty()));
+}
+
+/// A kit that the root alone added, as who has a stolen device can, stands for nobody: a code that
+/// names it is refused also where her real line is held here.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_code_that_names_a_kit_that_doesn_t_count_is_refused() {
+    let mut w = World::new().await;
+    let key = |id: &str, w: &World| Key::new(w.ns("alice").append("KEY").append(id));
+    let (first, added) = (key("first", &w), key("added", &w));
+    w.publish("alice", |p| p.kit = Some(first));
+    let phone = w.device("bob", "phone").await;
+    let (alice, keyring) = (w.ns("alice"), &phone.kept.keyring);
+    take_in(keyring, &w.p("alice").contexts).await;
+    let listed = added.clone();
+    w.publish("alice", |p| p.kit = Some(listed));
+    let held = keyring.held(&alice).unwrap();
+    let next = Data::decode(w.p("alice").contexts[2].clone()).unwrap();
+    let (next, _) = ndn_cert::open_context_update(&held, &next).await.unwrap();
+    keyring.adopt_update_from(&held, Arc::new(next)).unwrap();
+    let (laptop, p) = w.alice().await;
+    let mut c = ShortCode::parse(&code(&laptop, &p).await.text, true).unwrap();
+    c.fingerprint = added.digest().to_vec();
+    let text = c.encode().unwrap();
+    assert_reason(phone.joins.join(&text).await, AskInviter, 164);
+    assert_eq!(asks(&phone), 0);
+}
+
 /// A code that names a kit, by which the last version was signed, says nothing of who recovered
 /// with it. Where the kit counts, what it did is followed; where the root alone added it, as
 /// who has a stolen device can, the person is asked, and hears which app brought the code.
@@ -481,7 +561,7 @@ async fn jj2_a_guest_device_lets_nobody_in() {
         ));
         let answer = key.data(ndn_pair_code::intro_prefix(&key.device()).append("x"), &[]);
         let answer = Data::decode(answer).unwrap();
-        let checked = check(&code, who, Role::Write, version, answer).await;
+        let checked = check(&code, None, who, Role::Write, version, answer).await;
         checked.map(|let_in| assert!(let_in.is_some()))
     };
     let e = assert_reason(said("tv").await, AskInviter, 163);
@@ -651,7 +731,7 @@ async fn jj2_an_answer_changed_on_the_way_is_none() {
             panic!("{answer:?}")
         };
         let who = Opened::open(&credentials, &lineage).await;
-        let checked = check(&c, who, role, version, data).await;
+        let checked = check(&c, None, who, role, version, data).await;
         checked.expect("nothing sealed is changed")
     };
     assert!(heard(wire.to_vec(), &name).await.is_some());

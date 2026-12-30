@@ -149,8 +149,11 @@ closed begins nothing.
   that somebody recovered with it, and whether it counts here is still to be seen. The link has an
   empty hello, and before `D` hears who asks, the host fetches that person's trust contexts over
   this link alone and takes what follows by the rule for roots (`Host::line_of`;
-  trust-context.md §5.2). The last of them MUST be signed by the anchor the code names, else
-  `AskInviter` 164: somebody shows the person's real, public line beside a context of his own.
+  trust-context.md §5.2). The last of them MUST be signed by the anchor the code names.
+  Or it is what is held here then, and the code names a recovery kit that counts in it: that code
+  was made between two versions, of which the kit signs the first and the root it names the
+  second, and in the answer (IJ7) that root stands for the kit. Else `AskInviter` 164: somebody
+  shows the person's real, public line beside a context of his own.
   - It is what is held then: the join goes on, and nobody is asked anything.
   - It is a version held here before a newer one: `AskInviter` 164.
   - It doesn't follow: this device's person is asked by the host (`Host::ask_about`), never by an
@@ -159,6 +162,9 @@ closed begins nothing.
     brought the code, if one did. No is the default.
     The join ends with `AskOwner` 161 and has changed nothing. After a yes the host forgets the
     line it held and takes exactly the one shown; the same code then goes on.
+  - Who holds nothing of the person can't tell the last version a kit signed from an earlier one,
+    whose root may be stolen by now: a code that names a kit is good there only while the last
+    version is that kit's (else `AskInviter` 163), and a new one is needed.
 - **IJ5** Asks for 30 s in all: the same Interest while nothing comes; after `RetryLater` 162 a
   new one, 1, 2, 4, then 8 s apart. Then `RetryLater` 161, or 162 if the inviter said so.
 - **IJ6** What a stranger on the way can bring about MUST NOT end a join. An answer that doesn't

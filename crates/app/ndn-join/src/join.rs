@@ -148,10 +148,11 @@ impl Inner {
         };
         let _reached = Reached::new(self, &code.device);
         self.reach(&code.device, at, until).await?;
-        if let Some(from) = stranger {
-            self.line_of_code(code, &from, until).await?;
-        }
-        let let_in = self.ask(code, &keys, &body, relay, until).await?;
+        let root = match stranger {
+            Some(from) => self.line_of_code(code, &from, until).await?,
+            None => None,
+        };
+        let let_in = self.ask(code, &keys, &body, relay, root, until).await?;
         let rec = self.take_in(code, &keys, let_in).await?;
         self.until_usable(rec).await
     }
@@ -219,14 +220,15 @@ impl Inner {
 
     /// Before the inviter hears who asks: what its device has as the last trust context of its
     /// person must be signed by the code's root key, or somebody shows their real, public line
-    /// beside a context of his own. If it follows from what is known here, the join goes on;
-    /// else this device's person is asked.
+    /// beside a context of his own; or it is held here, and the key is a kit's that counts. If it
+    /// follows from what is known here, the join goes on; else this device's person is asked. The
+    /// root key that answers for a kit's, if that is so.
     async fn line_of_code(
         &self,
         code: &ShortCode,
         from: &Stranger,
         until: Instant,
-    ) -> Result<(), Refused> {
+    ) -> Result<Option<[u8; 32]>, Refused> {
         let line = loop {
             match rt::timeout(left(until), self.parts.host.line_of(from)).await {
                 Ok(Ok(line)) => break line,
@@ -240,19 +242,24 @@ impl Inner {
                 return Err(refusal::no_answer(&from.device));
             }
         };
-        if !code.matches(&line.anchor) {
+        let held = self.parts.validator.keyring().held(&from.person);
+        let named = held.as_ref().and_then(|ctx| {
+            let mut anchors = ctx.anchors().iter().map(|a| a.value().clone());
+            let named = anchors.find(|a| code.matches(&anchor_fingerprint(a)))?;
+            Some(ctx.kits().counts(&named.public_key))
+        });
+        let known = named.is_some();
+        // Made halfway through a recovery: the new root has signed the second version since.
+        let halfway = line.stands == Stands::Held && named == Some(true);
+        if !code.matches(&line.anchor) && !halfway {
             return Err(refusal::inviter_conflicts(format_args!(
                 "{} is trusted here under another key than the code names, and the last trust \
                  context its device has isn't signed by the code's key either",
                 from.person
             )));
         }
-        let held = self.parts.validator.keyring().held(&from.person);
-        let known = held.is_some_and(|ctx| {
-            (ctx.anchors().iter()).any(|a| code.matches(&anchor_fingerprint(a.value())))
-        });
         match line.stands {
-            Stands::Held if known => Ok(()),
+            Stands::Held if known => Ok(halfway.then_some(line.anchor)),
             Stands::Apart => {
                 self.parts.host.ask_about(from, &line);
                 Err(refusal::another_line(&from.person))
@@ -331,6 +338,7 @@ impl Inner {
         keys: &CodeKeys,
         body: &[u8],
         relay: Option<Name>,
+        root: Option<[u8; 32]>,
         until: Instant,
     ) -> Result<LetIn, Refused> {
         let mut pause = Duration::from_secs(1);
@@ -391,7 +399,9 @@ impl Inner {
                             lineage,
                         } => {
                             let who = Opened::open(&credentials, &lineage).await;
-                            if let Some(let_in) = check(code, who, role, version, data).await? {
+                            if let Some(let_in) =
+                                check(code, root, who, role, version, data).await?
+                            {
                                 return Ok(let_in);
                             }
                             tracing::debug!(device = %code.device, "an answer isn't signed by it");
@@ -659,20 +669,29 @@ pub(crate) fn read(
     }
 }
 
-/// What lets this person in, if it comes from the device `code` names; `None` when only its
+/// What lets this person in, if it comes from the device `code` names, of the person whose root
+/// key it names, or `root` in the place of that; `None` when only its
 /// packet's signature doesn't hold, which anybody on the way can bring about. Refused is what is
 /// sealed in it alone: only who holds the code can have made that.
 pub(crate) async fn check(
     code: &ShortCode,
+    root: Option<[u8; 32]>,
     who: Option<Opened>,
     role: Role,
     version: Name,
     data: Data,
 ) -> Result<Option<LetIn>, Refused> {
     let who = who.ok_or_else(|| refusal::not_the_inviter("its trust context doesn't hold"))?;
-    if !code.device.has_prefix(who.person()) || !code.matches(&who.fingerprint()) {
+    let shown = who.fingerprint();
+    if !code.device.has_prefix(who.person()) {
         return Err(refusal::not_the_inviter(format_args!(
             "{} isn't the person of the code",
+            who.person()
+        )));
+    }
+    if !code.matches(&shown) && root != Some(shown) {
+        return Err(refusal::not_the_inviter(format_args!(
+            "{} has another key than the code names, as after a recovery",
             who.person()
         )));
     }
