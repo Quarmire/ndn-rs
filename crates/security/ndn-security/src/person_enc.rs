@@ -161,6 +161,15 @@ pub fn is_enc_key_name(ns: &Name, key: &Name) -> bool {
     enc_prefix(key, KEY_COMPONENT).is_some_and(|p| p == ns.components())
 }
 
+/// Where another secret handed in for the person key `key` is kept, by the SHA-256 of its public
+/// key: `<key>/<64 hex>`.
+fn beside(key: &Name, public: &[u8; 32]) -> Name {
+    let hex: String = (Sha256::digest(public).iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    key.clone().append(hex.as_str())
+}
+
 /// The octets of the `<id>` of a person encryption key's name.
 fn key_id_of(key: &Name) -> Option<[u8; 8]> {
     enc_prefix(key, KEY_COMPONENT)?;
@@ -624,6 +633,11 @@ pub enum AgreeKey<'a> {
 /// kept by name in the PIB's secret store: sealed by the keychain when the
 /// PIB's new keys go there, else owner-only files; `protect_all` moves them.
 /// No method returns one.
+///
+/// Nothing in a key's name says which bits are the true ones, so what another device gives under
+/// the name of a person key held with other bits is kept beside it: none held is ever lost by it.
+/// The one held under the name itself is granted and used for [`AgreeKey::Named`];
+/// [`Self::unwrap`] and [`AgreeKey::Id`] find each of them.
 pub struct EncKeys {
     pib: Arc<FilePib>,
 }
@@ -668,6 +682,65 @@ impl EncKeys {
         }
     }
 
+    /// Keep `secret` for the person key `key`, beside others held for it; whether it is new here.
+    fn keep_also(&self, key: &Name, secret: &RecipientKey) -> Result<bool, Refused> {
+        let keep = |name: &Name| {
+            self.pib
+                .store_new_secret(name, secret.expose())
+                .map_err(store_failed)
+        };
+        match keep(key)? {
+            None => Ok(true),
+            Some(held) if held.as_slice() == secret.expose() => Ok(false),
+            Some(_) => Ok(keep(&beside(key, &secret.public()))?.is_none()),
+        }
+    }
+
+    /// Hold `secret` under the name of `key` itself, and what was held there beside it. Each is
+    /// beside before the name changes hands, so none is lost to a crash or to another who does
+    /// this at the same time.
+    fn put_first(&self, key: &Name, secret: &RecipientKey) -> Result<(), Refused> {
+        let held = self.secret(key)?;
+        for one in held.iter().chain([secret]) {
+            self.pib
+                .store_new_secret(&beside(key, &one.public()), one.expose())
+                .map_err(store_failed)?;
+        }
+        self.pib
+            .store_secret(key, secret.expose())
+            .map_err(store_failed)
+    }
+
+    /// Every secret held for a person key of `ns`, by key; the one under its own name first.
+    fn secrets_of(&self, ns: &Name) -> Result<Vec<(Name, RecipientKey)>, Refused> {
+        let mut names = self.pib.list_secrets().map_err(store_failed)?;
+        names.sort();
+        let mut out: Vec<(Name, RecipientKey)> = Vec::new();
+        for name in names {
+            let c = name.components();
+            let key = match is_enc_key_name(ns, &name) {
+                true => name.clone(),
+                false => Name::from_components(c[..c.len().saturating_sub(1)].iter().cloned()),
+            };
+            if !is_enc_key_name(ns, &key) {
+                continue;
+            }
+            if let Some(secret) = self.secret(&name)?
+                && !(out.iter()).any(|(k, s)| *k == key && s.expose() == secret.expose())
+            {
+                out.push((key, secret));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every person key of `ns` held, with the id of its bits: one name comes several times when
+    /// devices gave different bits for it, those under the name itself first.
+    pub fn person_keys(&self, ns: &Name) -> Result<Vec<(Name, KeyId)>, Refused> {
+        let all = self.secrets_of(ns)?.into_iter();
+        Ok(all.map(|(k, s)| (k, KeyId::of(&s.public()))).collect())
+    }
+
     /// A new person encryption key `<ns>/32=enc/KEY/<id>`, kept before `Ok`;
     /// answers its public key.
     pub fn generate(&self, key: &Name) -> Result<[u8; 32], Refused> {
@@ -705,7 +778,7 @@ impl EncKeys {
     ) -> Result<Vec<Name>, Refused> {
         let mut kept = Vec::new();
         for (key, secret) in Self::escrow_secrets(seed, escrow_key, grants)? {
-            self.keep_new(&key, &secret)?;
+            self.keep_also(&key, &secret)?;
             if !kept.contains(&key) {
                 kept.push(key);
             }
@@ -802,18 +875,26 @@ impl EncKeys {
         EncGrant::seal(key, secret.expose(), to, grant_name)
     }
 
-    /// The content of the Data `packet` that gives the held `keys` (at most
-    /// [`OLDER_KEYS_MAX`]) to the delivery key `to`, under an ephemeral key
-    /// of its own.
-    pub fn older(&self, keys: &[Name], to: &[u8; 32], packet: &Name) -> Result<Bytes, Refused> {
+    /// The content of the Data `packet` that gives `keys`, of [`Self::person_keys`] of `ns` (at
+    /// most [`OLDER_KEYS_MAX`]), to the delivery key `to`, under an ephemeral key of its own.
+    pub fn older(
+        &self,
+        ns: &Name,
+        keys: &[(Name, KeyId)],
+        to: &[u8; 32],
+        packet: &Name,
+    ) -> Result<Bytes, Refused> {
         let bad = |why: &str| refuse(ENC_GRANT_BAD, format_args!("{packet}: {why}"));
         if keys.len() > OLDER_KEYS_MAX {
             return Err(bad("more keys than one packet gives"));
         }
         let mut plain = Zeroizing::new(Vec::with_capacity(keys.len() * OLDER_KEY_LEN));
-        for key in keys {
+        let held = self.secrets_of(ns)?;
+        for (key, bits) in keys {
             let id = key_id_of(key).ok_or_else(|| bad("not a person encryption key's name"))?;
-            let Some(secret) = self.secret(key)? else {
+            let is_it =
+                |(k, s): &&(Name, RecipientKey)| k == key && KeyId::of(&s.public()) == *bits;
+            let Some((_, secret)) = held.iter().find(is_it) else {
                 return Err(refuse(
                     AGREE_KEY_NOT_HELD,
                     format_args!("{key} is not held on this device, so it cannot give it"),
@@ -831,19 +912,19 @@ impl EncKeys {
         Ok(w.finish())
     }
 
-    /// Keep the earlier keys of `ns` that the verified Data `packet` gives
-    /// to the held delivery key `via`: each that isn't held yet and of
-    /// which `may(name, public, held)` is true, `held` being the public
-    /// key of another secret held under that name, which it replaces.
-    /// Every key it gives that is held
-    /// here then, and whether it was kept now.
+    /// Keep the earlier keys of `ns` that the verified Data `packet` gives to the held delivery
+    /// key `via`: each that isn't held yet and of which `may(name, public)` is true. Under the
+    /// name of one held with other bits it is kept beside it; one that is `certified(name,
+    /// public)` takes the name when what has it isn't. Every key it gives that is held here
+    /// then, the id of its bits, and whether it was kept now.
     pub fn apply_older(
         &self,
         packet: &Data,
         ns: &Name,
         via: &Name,
-        may: impl Fn(&Name, &[u8; 32], Option<&[u8; 32]>) -> bool,
-    ) -> Result<Vec<(Name, bool)>, Refused> {
+        may: impl Fn(&Name, &[u8; 32]) -> bool,
+        certified: impl Fn(&Name, &[u8; 32]) -> bool,
+    ) -> Result<Vec<(Name, KeyId, bool)>, Refused> {
         let bad = |why: &str| refuse(ENC_GRANT_BAD, format_args!("{}: {why}", packet.name));
         let mut r = TlvReader::new(packet.content().cloned().unwrap_or_default());
         let (typ, content) = (r.read_tlv()).map_err(|_| bad("it holds no older keys"))?;
@@ -864,6 +945,7 @@ impl EncKeys {
         if !plain.len().is_multiple_of(OLDER_KEY_LEN) {
             return Err(bad("it is damaged"));
         }
+        let mut held = self.secrets_of(ns)?;
         let mut out = Vec::with_capacity(plain.len() / OLDER_KEY_LEN);
         for one in plain.chunks_exact(OLDER_KEY_LEN) {
             let (id, secret) = one.split_at(8);
@@ -874,19 +956,21 @@ impl EncKeys {
                 .append(KEY_COMPONENT)
                 .append(hex);
             let secret = RecipientKey::from_bytes(secret.try_into().expect("32 octets"));
-            match self.secret(&name)? {
-                Some(held) if held.public() == secret.public() => out.push((name, false)),
-                Some(held) if may(&name, &secret.public(), Some(&held.public())) => {
-                    self.pib
-                        .store_secret(&name, secret.expose())
-                        .map_err(store_failed)?;
-                    out.push((name, true));
-                }
-                None if may(&name, &secret.public(), None) => {
-                    self.keep_new(&name, &secret)?;
-                    out.push((name, true));
-                }
-                _ => {}
+            let public = secret.public();
+            let have = held.iter().any(|(k, s)| *k == name && s.public() == public);
+            if !have && !may(&name, &public) {
+                continue;
+            }
+            let new = !have && self.keep_also(&name, &secret)?;
+            if certified(&name, &public)
+                && let Some(first) = self.secret(&name)?
+                && !certified(&name, &first.public())
+            {
+                self.put_first(&name, &secret)?;
+            }
+            out.push((name.clone(), KeyId::of(&public), new));
+            if new {
+                held.push((name, secret));
             }
         }
         Ok(out)
@@ -913,11 +997,14 @@ impl EncKeys {
         Ok(cert.key.clone())
     }
 
-    /// The names and ids of the person and delivery keys held.
+    /// The names and ids of the person and delivery keys held, each name once
+    /// ([`Self::person_keys`]: whatever is held for one).
     pub fn held(&self) -> Result<Vec<(Name, KeyId)>, Refused> {
         let mut out = Vec::new();
         for name in self.pib.list_secrets().map_err(store_failed)? {
-            if !name.components().contains(&enc_component()) {
+            let c = name.components();
+            if !c.contains(&enc_component()) || (c.len() >= 4 && c[c.len() - 4] == enc_component())
+            {
                 continue;
             }
             if let Some(s) = self.secret(&name)? {
@@ -1066,13 +1153,9 @@ impl EncKeys {
             // received here has no public key to take an id from.
             AgreeKey::Id(id) => {
                 if let Some(ns) = &history.namespace {
-                    for (k, held) in self.held()? {
-                        if held == id
-                            && is_enc_key_name(ns, &k)
-                            && let Some(s) = self.secret(&k)?
-                        {
-                            return Ok((k, s));
-                        }
+                    let mut held = self.secrets_of(ns)?.into_iter();
+                    if let Some(it) = held.find(|(_, s)| KeyId::of(&s.public()) == id) {
+                        return Ok(it);
                     }
                 }
                 let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
@@ -1252,10 +1335,7 @@ impl EncKeys {
         }
         // U4: candidates in order, person keys of the namespace only.
         let mut found = None;
-        for k in self.candidates(history)? {
-            let Some(secret) = self.secret(&k)? else {
-                continue;
-            };
+        for (k, secret) in self.candidates(history)? {
             let shared = MontgomeryPoint(*t_pub).mul_clamped(*secret.expose());
             let Some(tag) = tag_of(&shared, t_pub, &secret.public()) else {
                 return Err(bad_point("the list version's tag key"));
@@ -1291,19 +1371,17 @@ impl EncKeys {
     }
 
     /// U4's candidates, in order: `history.current`, `history.known`, then any other held key
-    /// `<history.namespace>/32=enc/KEY/<id>`; never a delivery or escrow key.
-    fn candidates(&self, history: &EncHistory) -> Result<Vec<Name>, Refused> {
-        let mut out: Vec<Name> = Vec::new();
-        if let Some(ns) = &history.namespace {
-            let listed = history.current.iter().chain(&history.known).cloned();
-            let held = self.held()?.into_iter().map(|(k, _)| k);
-            for k in listed.chain(held) {
-                if is_enc_key_name(ns, &k) && !out.contains(&k) {
-                    out.push(k);
-                }
-            }
-        }
-        Ok(out)
+    /// `<history.namespace>/32=enc/KEY/<id>`, each with every secret held for it; never a
+    /// delivery or escrow key.
+    fn candidates(&self, history: &EncHistory) -> Result<Vec<(Name, RecipientKey)>, Refused> {
+        let Some(ns) = &history.namespace else {
+            return Ok(Vec::new());
+        };
+        let mut all = self.secrets_of(ns)?;
+        let listed: Vec<&Name> = history.current.iter().chain(&history.known).collect();
+        let place = |key: &Name| listed.iter().position(|k| *k == key);
+        all.sort_by_key(|(key, _)| place(key).unwrap_or(usize::MAX));
+        Ok(all)
     }
 
     /// The reader tags (D4.5) of U4's held candidates under the list version's tag key
@@ -1319,10 +1397,7 @@ impl EncKeys {
             return Err(bad_point("the list version's tag key"));
         }
         let mut out = Vec::new();
-        for k in self.candidates(history)? {
-            let Some(secret) = self.secret(&k)? else {
-                continue;
-            };
+        for (_, secret) in self.candidates(history)? {
             let shared = MontgomeryPoint(*t_pub).mul_clamped(*secret.expose());
             out.push(
                 tag_of(&shared, t_pub, &secret.public())

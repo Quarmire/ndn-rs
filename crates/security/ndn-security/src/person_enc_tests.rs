@@ -1047,36 +1047,112 @@ fn earlier_keys_are_given_to_one_device_in_one_packet() {
         Data::decode(DataBuilder::new(name.clone(), content).build()).unwrap()
     };
 
-    let full = root.older(&keys[..OLDER_KEYS_MAX], &public, &name).unwrap();
+    let all = root.person_keys(&ns).unwrap();
+    let of = |key: &Name| all.iter().find(|(k, _)| k == key).unwrap().clone();
+    let full = root
+        .older(&ns, &all[..OLDER_KEYS_MAX], &public, &name)
+        .unwrap();
     assert!(packet(&name, &full).raw().len() + 512 < 8800);
-    let more = root.older(&keys, &public, &name);
+    let more = root.older(&ns, &all, &public, &name);
     refused(more, "enc-grant-bad", NextStep::FixRequest, 8);
 
-    let two = packet(&name, &root.older(&keys[..2], &public, &name).unwrap());
+    let [one, other] = [of(&keys[0]), of(&keys[1])];
+    let pair = [one.clone(), other.clone()];
+    let two = packet(&name, &root.older(&ns, &pair, &public, &name).unwrap());
     let given = dev
-        .apply_older(&two, &ns, &to, |k, _, _| *k == keys[0])
+        .apply_older(&two, &ns, &to, |k, _| *k == keys[0], |_, _| false)
         .unwrap();
-    assert_eq!(given, [(keys[0].clone(), true)]);
-    let given = dev.apply_older(&two, &ns, &to, |_, _, _| true).unwrap();
-    assert_eq!(given, [(keys[0].clone(), false), (keys[1].clone(), true)]);
-
-    // Another secret under the name of a key stays, unless the caller knows it for a false one.
-    let false_one = RecipientKey::from_bytes([9; 32]);
-    file_pib(&dd)
-        .store_secret(&keys[1], false_one.expose())
+    assert_eq!(given, [(one.0.clone(), one.1, true)]);
+    let given = dev
+        .apply_older(&two, &ns, &to, |_, _| true, |_, _| false)
         .unwrap();
-    let left = dev.apply_older(&two, &ns, &to, |_, _, held| held.is_none());
-    assert_eq!(left.unwrap(), [(keys[0].clone(), false)]);
-    let held = |_: &Name, _: &[u8; 32], held: Option<&[u8; 32]>| held == Some(&false_one.public());
-    let given = dev.apply_older(&two, &ns, &to, held).unwrap();
-    assert_eq!(given, [(keys[0].clone(), false), (keys[1].clone(), true)]);
+    assert_eq!(given, [(one.0, one.1, false), (other.0, other.1, true)]);
 
     let moved = packet(&name.clone().append("y"), two.content().unwrap());
     let other = dev.make_delivery(&n("/alice/member/tv")).unwrap().0;
     for (packet, via) in [(&moved, &to), (&two, &other)] {
-        let opened = dev.apply_older(packet, &ns, via, |_, _, _| true);
+        let opened = dev.apply_older(packet, &ns, via, |_, _| true, |_, _| false);
         refused(opened, "enc-grant-bad", NextStep::FixRequest, 8);
     }
+}
+
+/// Two devices give different bits for one key, in either order: both are held, over a new start
+/// too, and what is sealed to either opens; the one that a certificate vouches for takes the name.
+#[test]
+fn bits_given_for_a_held_key_stand_beside_it() {
+    let ns = n("/alice");
+    let key = crate::enc_key_name(&ns).unwrap();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [true_one, false_one] = [&dirs[0], &dirs[1]].map(|d| {
+        let keys = EncKeys::open(file_pib(d));
+        let public = keys.generate(&key).unwrap();
+        (keys, public)
+    });
+    let dev = EncKeys::open(file_pib(&dirs[2]));
+    let (to, delivery) = dev.make_delivery(&n("/alice/member/phone")).unwrap();
+    let give = |to_dev: &EncKeys, of: &(EncKeys, [u8; 32]), v: u64, certified: bool| {
+        let name = n("/alice/32=enc/32=grant/32=older/x").append_version(v);
+        let what = of.0.person_keys(&ns).unwrap();
+        let content = of.0.older(&ns, &what, &delivery, &name).unwrap();
+        let data = Data::decode(DataBuilder::new(name, &content).build()).unwrap();
+        let is_true = |_: &Name, p: &[u8; 32]| certified && *p == true_one.1;
+        to_dev
+            .apply_older(&data, &ns, &to, |_, _| true, is_true)
+            .unwrap()
+    };
+    let history = EncHistory {
+        namespace: Some(ns.clone()),
+        current: None,
+        known: vec![key.clone()],
+    };
+    let eph = RecipientKey::from_bytes([7; 32]).public();
+    let named = |keys: &EncKeys| {
+        keys.agree(AgreeKey::Named(&key), &history, &eph, b"", b"")
+            .unwrap()
+            .0
+    };
+    let false_id = KeyId::of(&false_one.1);
+    assert_eq!(
+        give(&dev, &false_one, 1, false),
+        [(key.clone(), false_id, true)]
+    );
+    assert_eq!(give(&dev, &true_one, 2, false).len(), 1);
+    assert_eq!(
+        give(&dev, &false_one, 3, false),
+        [(key.clone(), false_id, false)]
+    );
+    assert_eq!(
+        named(&dev),
+        false_one.1,
+        "nothing tells which is the true one"
+    );
+
+    let dev = EncKeys::open(file_pib(&dirs[2]));
+    for public in [true_one.1, false_one.1] {
+        let by_id = AgreeKey::Id(KeyId::of(&public));
+        let used = dev.agree(by_id, &history, &eph, b"", b"").unwrap().0;
+        assert_eq!(used, public);
+        let t = [5; 32];
+        let tags = dev
+            .reader_tags(&history, &RecipientKey::from_bytes(t).public())
+            .unwrap();
+        assert!(tags.contains(&reader_tag_for(&t, &public).unwrap()));
+    }
+    assert_eq!(
+        dev.held()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k == key)
+            .count(),
+        1
+    );
+
+    give(&dev, &true_one, 4, true);
+    assert_eq!(named(&dev), true_one.1);
+    give(&dev, &false_one, 5, true);
+    assert_eq!(named(&dev), true_one.1);
+    let ids: Vec<KeyId> = dev.person_keys(&ns).unwrap().iter().map(|k| k.1).collect();
+    assert_eq!(ids, [KeyId::of(&true_one.1), false_id], "none is lost");
 }
 
 use crate::confidentiality::{ContentKey, X25519_KEK_LABEL};

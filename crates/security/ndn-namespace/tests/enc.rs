@@ -4079,28 +4079,11 @@ async fn earlier_keys_come_from_the_root_device_the_code_led_to_alone() {
             key,
             digest: [7; 32],
         }),
-        settled: false,
+        taken: 0,
         last: None,
     };
-    store
-        .keep_paired(&ns(), &other(n("/home/bob/admin/other/KEY/1")))
-        .unwrap();
+    store.keep_paired(&ns(), &other(desk)).unwrap();
     laptop.enroll_admin(&root).await;
-    looks(&laptop).await;
-    assert!(!laptop.holds(&old), "another root device's packet");
-    assert_eq!(
-        paired(&laptop).root,
-        other(n("/home/bob/admin/other/KEY/1")).root
-    );
-    store
-        .keep_paired(
-            &ns(),
-            &Paired {
-                last: paired(&laptop).last,
-                ..other(desk)
-            },
-        )
-        .unwrap();
     looks(&laptop).await;
     assert!(!laptop.holds(&old), "another key under the same name");
     assert!(
@@ -4124,25 +4107,13 @@ async fn earlier_keys_come_from_the_root_device_the_code_led_to_alone() {
     looks(&laptop).await;
     assert_ne!(&pib.secret(&old).unwrap().unwrap()[..], false_one.expose());
 
-    // One that somebody with the root key certified under that name stays, whatever the root
-    // device gives later, until the person pairs the device again: then the first packet mends it.
-    let planted = ndn_packet::encode::DataBuilder::new(
-        old.clone().append("NDNCERT").append_version(u64::MAX),
-        &ndn_security::wrap_x25519(&false_one.public()),
-    );
-    store.persist_enc_packet(&ns(), &planted.build()).unwrap();
-    let is_false = || &pib.secret(&old).unwrap().unwrap()[..] == false_one.expose();
-    for _ in 0..2 {
-        pib.store_secret(&old, false_one.expose()).unwrap();
-        looks(&laptop).await;
-        assert!(is_false(), "a certified key is not replaced");
-        laptop
-            .p
-            .paired_by_code(&ns(), &device_key(&laptop))
-            .unwrap();
-        looks(&laptop).await;
-        assert!(!is_false(), "the pairing mends it");
-    }
+    // Neither is lost, whatever comes first: both are there to be tried.
+    let ids = |keys: &EncKeys| -> Vec<ndn_security::KeyId> {
+        let of = keys.person_keys(&ns()).unwrap().into_iter();
+        of.filter(|(k, _)| *k == old).map(|(_, id)| id).collect()
+    };
+    let false_id = ndn_security::KeyId::of(&false_one.public());
+    assert!(ids(&laptop.keys).contains(&false_id) && ids(&laptop.keys).len() == 2);
 
     let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
     phone.enroll(root.invite("member")).await;
@@ -4247,15 +4218,129 @@ async fn a_device_hands_the_earlier_keys_up_to_a_recovered_root_device() {
     root.enc.pass().await;
     assert!(!root_holds(&first), "nobody approved the phone there");
 
-    let signed = laptop.vault.signer(&key).unwrap();
-    assert_eq!(laptop.p.hand_up_older(&ns(), signed).await, Ok(2));
+    // Whoever hands something up first keeps nobody out: these bits are false.
+    let ids = |keys: &EncKeys| -> Vec<ndn_security::KeyId> {
+        let of = keys.person_keys(&ns()).unwrap().into_iter();
+        of.filter(|(k, _)| *k == first).map(|(_, id)| id).collect()
+    };
+    let root_keys = EncKeys::open(Arc::new(FilePib::open(new_dir.path(), None).unwrap()));
+    let real = ids(&laptop.keys);
+    let pib = FilePib::open(&desk.vault.root, None).unwrap();
+    pib.store_secret(&first, &[9; 32]).unwrap();
+    assert_eq!(desk.p.hand_up_older(&ns(), signer(&desk)).await, Ok(1));
     root.enc.pass().await;
+    assert_eq!(ids(&root_keys), ids(&desk.keys));
+
+    let signed = laptop.vault.signer(&key).unwrap();
+    // It may have been given the false ones meanwhile, and hands them up too.
+    assert!(laptop.p.hand_up_older(&ns(), signed).await.unwrap() >= 2);
+    root.enc.pass().await;
+    assert_eq!(ids(&root_keys).len(), 2, "both stand");
+    assert!(ids(&root_keys).contains(&real[0]));
     assert!(root_holds(&first) && root_holds(&second), "handed up");
 
     looks(&desk).await;
     assert!(
-        desk.holds(&first) && desk.holds(&second),
+        ids(&desk.keys).contains(&real[0]) && desk.holds(&second),
         "and given to the next one"
     );
+
+    // A device let in by mistake hands up more: other bits for the first key, and keys it made
+    // up. No key is lost by it, on the root device or on one paired later, before it is removed
+    // or after.
+    let thief = Device::new(&root.engine, "/home/bob/admin/thief", true).await;
+    thief.enroll_admin(&root).await;
+    let pib = FilePib::open(&thief.vault.root, None).unwrap();
+    pib.store_secret(&first, &[8; 32]).unwrap();
+    for _ in 0..5 {
+        let made_up = ndn_security::enc_key_name(&ns()).unwrap();
+        thief.keys.generate(&made_up).unwrap();
+    }
+    let handed = thief.p.hand_up_older(&ns(), signer(&thief)).await.unwrap();
+    assert!(handed >= 6);
+    root.enc.pass().await;
+    assert_eq!(ids(&root_keys).len(), 3);
+    assert!(ids(&root_keys).contains(&real[0]));
+
+    let all_of = |d: &Device| d.keys.person_keys(&ns()).unwrap().len();
+    let tablet = Device::new(&root.engine, "/home/bob/admin/tablet", true).await;
+    tablet.enroll_admin(&root).await;
+    root.enc.pass().await;
+    looks(&tablet).await;
+    assert!(ids(&tablet.keys).contains(&real[0]) && tablet.holds(&second));
+    assert!(all_of(&tablet) > 5, "with what the other made up");
+
+    revoke(&root, &thief.identity, &root.running()).await;
+    root.enc.pass().await;
+    assert!(ids(&root_keys).contains(&real[0]));
+    let tv = Device::new(&root.engine, "/home/bob/admin/tv", true).await;
+    tv.enroll_admin(&root).await;
+    root.enc.pass().await;
+    looks(&tv).await;
+    assert!(ids(&tv.keys).contains(&real[0]) && tv.holds(&second));
+    root.stop().await;
+}
+
+/// Bits put in first by a device let in by mistake: the true key handed up later stands beside
+/// them on the root device and comes to the next one. A device back without a code, whose noted
+/// root device is gone, takes what a certificate vouches for from the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_false_earlier_key_keeps_no_true_one_out() {
+    use ndn_namespace::older::{Paired, PairedRoot};
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let old = current(&root.held());
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+    let signer = |d: &Device| d.vault.signer(&device_key(d)).unwrap();
+    let ids = |keys: &EncKeys| -> Vec<ndn_security::KeyId> {
+        let of = keys.person_keys(&ns()).unwrap().into_iter();
+        of.filter(|(k, _)| *k == old).map(|(_, id)| id).collect()
+    };
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    looks(&laptop).await;
+    let real = ids(&laptop.keys)[0];
+
+    // The root device has other bits under that name, as after an empty recovery it took them
+    // from the first device that had any.
+    let pib = FilePib::open(&root.pib, None).unwrap();
+    pib.store_secret(&old, &[9; 32]).unwrap();
+    let root_keys = EncKeys::open(Arc::new(pib));
+    root.enc.pass().await;
+    assert!(!ids(&root_keys).contains(&real));
+    laptop
+        .p
+        .hand_up_older(&ns(), signer(&laptop))
+        .await
+        .unwrap();
+    root.enc.pass().await;
+    assert_eq!(ids(&root_keys).len(), 2);
+    assert!(ids(&root_keys).contains(&real));
+    let phone = Device::new(&root.engine, "/home/bob/admin/phone", true).await;
+    phone.enroll_admin(&root).await;
+    root.enc.pass().await;
+    looks(&phone).await;
+    assert!(ids(&phone.keys).contains(&real));
+
+    // Its first packet may bring false bits, over a true one held: that one stays.
+    let desk = Device::new(&root.engine, "/home/bob/member/desk2", true).await;
+    desk.enroll(root.invite("member")).await;
+    let gone = PairedRoot {
+        key: n("/home/bob/admin/gone/KEY/1"),
+        digest: [7; 32],
+    };
+    let store = PibContextStore::new(&desk.vault.root);
+    let noted = Paired {
+        root: Some(gone),
+        ..Paired::default()
+    };
+    store.keep_paired(&ns(), &noted).unwrap();
+    ndn_namespace::older::let_read_older(&root.pib, &ns(), &device_key(&desk)).unwrap();
+    root.enc.pass().await;
+    looks(&desk).await;
+    assert_eq!(ids(&desk.keys), [real], "the certified one alone");
     root.stop().await;
 }

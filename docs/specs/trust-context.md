@@ -1192,32 +1192,41 @@ Only the root device serves the first two; no other node keeps them.
   gets none. The note goes, and the packet is served no more, once a version
   revokes the device key. Before the yes, the root device's user interface
   MUST say: "This device will read everything this one can, also from before."
+- *Side by side.* A key's name says nothing of its bits, and after an empty
+  recovery no certificate may be there to say it. So what a device gives under
+  the name of a key held with other bits is kept beside it: **no secret held is
+  ever lost by what somebody else sends**, and a true one is taken whoever came
+  first. Every one is tried on what is sealed to the person (`EncKeys::unwrap`,
+  `AgreeKey::Id`), so a false one opens nothing and spoils nothing. The one under
+  the name itself is granted and used where a key is asked for by name alone; one
+  that a kept certificate has the bits of takes its place, and the other stays
+  beside it (`EncKeys::person_keys`).
 - *What.* Every person key the root device holds, but the current one, that a
-  stored version lists or revokes or that a device handed up. The packet is made
-  again when that set changes. Over 190, the oldest are left out
-  (`older::left_out`), and the person is told on the root device in which
-  collections something lies under them (data-service.md, `TooOldToGive`).
+  stored version lists or revokes or that a device handed up, with all bits held
+  for it. The packet is made again when that set changes. It holds 190: those of a
+  name some version lists or revokes come first, one of each name before a second,
+  newest first; what only devices removed since handed up comes last. It isn't
+  thrown away, since a lost device may have given the true ones. What doesn't fit
+  is left out (`older::left_out`), and the person is told on the root device in
+  which collections something lies under them (data-service.md, `TooOldToGive`).
 - *Taking.* An enrollment that a person approved ends with a grant in the CA's
   SUCCESS, signed by the root device. The device notes that key then, by name and
   SHA-256 of its bits, never before. A device's first enrollment in the
   namespace counts at once; a later one only when the person has said on this
   device that both showed the same digits (`Participant::paired_by_code`), so a
   pairing that was stopped changes nothing. It takes older keys from the key noted
-  alone: a later version's root device, even of the same name, plants none. A key
-  whose certificate is kept with other bits is never taken; a device with no such
-  note takes only keys whose certificate is kept. A held key is replaced only when
-  no certificate kept has its bits and one has those of the new one. Only the first
-  packet after a pairing replaces whatever is held, so pairing again mends a device
-  on which somebody with the root's key planted a key of theirs under the name of an
-  earlier one; no later packet does, or a stolen copy of the root device's keys could
-  spoil good ones. The current key comes by a grant alone.
+  alone: a later version's root device, even of the same name, plants none. A
+  device with no such note, or whose noted key is no root device any more in the
+  version it holds, takes from a root device of that version only keys whose
+  certificate is kept with the same bits. From one pairing it takes 760 keys at
+  most; pairing again counts anew. The current key comes by a grant alone.
 - *Handing up.* A root device recovered on a computer that had nothing lacks the
   earlier keys itself (a kit with escrow brings them). A device paired with it
   again by a code hands its own up (`Participant::hand_up_older`), only to the
   root device key of that pairing, after its user interface said: "This computer
   will get every key this device has, and read everything sealed to you, also
   from before." The root device takes them, at a pass, only from the devices it
-  noted, and gives them on.
+  noted, at most 380 from each, notes which device gave each, and gives them on.
 
 A stolen device had these keys anyway. A thief with an old backup of the root or
 with a kit gets none without a code typed on, or an approval given by, one of the

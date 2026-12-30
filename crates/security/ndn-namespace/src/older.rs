@@ -10,14 +10,17 @@
 //!   (`approve`), and those the person let read older things afterwards ([`let_read_older`]).
 //!   `give` makes the packet of each noted device whose key still counts.
 //! - The device notes the root device a pairing ended with ([`Participant::paired_by_code`]), and
-//!   takes older keys from that one alone (`take`): another one that a later version names can
-//!   put no false key in the place of a true one, and neither can one that takes its name. A device paired before there was such a note
-//!   takes a key only if its certificate validates.
+//!   takes older keys from that one alone (`take`). One with no such note, or whose noted root
+//!   device is none any more, takes a key only with the bits its certificate says.
 //! - After a recovery on a computer that had nothing, the root device lacks them itself. A device
 //!   paired with it again by a code hands them up when the person says so
 //!   ([`Participant::hand_up_older`]); the root device takes them from the devices it noted
 //!   (`take_handed_up`), and gives them on.
+//! - No key held is lost by what another device sends: other bits for its name stand beside it.
 
+use std::cell::Cell;
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +30,8 @@ use ndn_packet::{Data, Name};
 use ndn_refusal::Refused;
 use ndn_security::cert_name::key_name_of;
 use ndn_security::{
-    EncKeys, FilePib, KeyRole, OLDER_KEYS_MAX, SignedTrustContext, ValidationResult, secure_fs,
+    EncKeys, FilePib, KeyId, KeyRole, OLDER_KEYS_MAX, SignedTrustContext, ValidationResult,
+    secure_fs,
 };
 
 use crate::publish::enc::{keyword, ns_dir, prefix};
@@ -37,6 +41,14 @@ use crate::{ContextStore, Participant};
 
 /// `<pib>/enc/older/<namespace>/`: the devices that get older keys.
 const OLDER: &str = "older";
+
+/// The most keys one device hands up to the root device, all its packets together: two full ones.
+/// Each such device was approved by the person, so this bounds what one let in by mistake can fill.
+const HANDED_MAX: usize = 2 * OLDER_KEYS_MAX;
+
+/// The most keys a device takes from the root device of one pairing: four full packets. Past it
+/// that root device gives this one no more until the person pairs the two again.
+const TAKEN_MAX: usize = 4 * OLDER_KEYS_MAX;
 
 /// `<ns>/32=enc/32=grant/32=older/<id>`, `<id>` the last component of the delivery key `delivery`:
 /// what the versions of the packet sealed to it lie under. The schema's rule for grants covers it.
@@ -82,7 +94,42 @@ struct Note {
 struct Given {
     packet: Name,
     to: Name,
-    keys: Vec<Name>,
+    /// Each with the id of its bits; none where an earlier build noted the names alone.
+    keys: Vec<(Name, KeyId)>,
+}
+
+/// How many keys may still be taken from one device.
+struct Room {
+    left: Cell<usize>,
+    /// Whether one was left for want of room.
+    full: Cell<bool>,
+}
+
+impl Room {
+    fn of(most: usize, taken: usize) -> Room {
+        Room {
+            left: Cell::new(most.saturating_sub(taken)),
+            full: Cell::new(false),
+        }
+    }
+
+    fn takes(&self) -> bool {
+        let left = self.left.get();
+        self.left.set(left.saturating_sub(1));
+        self.full.set(self.full.get() || left == 0);
+        left > 0
+    }
+}
+
+fn id_text(id: &KeyId) -> String {
+    id.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn id_of(text: &str) -> Option<KeyId> {
+    let bits = u64::from_str_radix(text, 16)
+        .ok()
+        .filter(|_| text.len() == 16)?;
+    Some(KeyId(bits.to_be_bytes()))
 }
 
 impl Note {
@@ -90,22 +137,25 @@ impl Note {
         let mut text = format!("{}\n", self.device);
         if let Some(given) = &self.given {
             text.push_str(&format!("{}\n{}\n", given.packet, given.to));
-            for key in &given.keys {
-                text.push_str(&format!("{key}\n"));
+            for (key, id) in &given.keys {
+                text.push_str(&format!("{key} {}\n", id_text(id)));
             }
         }
         text
     }
 
     fn decode(text: &str) -> Option<Note> {
-        let mut names = text.lines().map(|l| l.parse::<Name>().ok());
-        let device = names.next()??;
-        let given = match names.next() {
+        let mut lines = text.lines();
+        let device = lines.next()?.parse().ok()?;
+        let given = match lines.next() {
             None => None,
             Some(packet) => Some(Given {
-                packet: packet?,
-                to: names.next()??,
-                keys: names.collect::<Option<_>>()?,
+                packet: packet.parse().ok()?,
+                to: lines.next()?.parse().ok()?,
+                keys: lines
+                    .filter_map(|l| l.split_once(' '))
+                    .map(|(key, id)| Some((key.parse().ok()?, id_of(id)?)))
+                    .collect::<Option<_>>()?,
             }),
         };
         Some(Note { device, given })
@@ -194,54 +244,122 @@ pub fn left_out(
     let Some(newest) = versions.last() else {
         return Ok(Vec::new());
     };
-    let (mut keys, fit) = older_keys(&crate::root::open_pib(pib_dir, keeper)?, newest)?;
-    Ok(keys.split_off(fit))
+    let pib = crate::root::open_pib(pib_dir, keeper)?;
+    let (keys, fit) = older_keys(&pib, newest)?;
+    let mut out: Vec<Name> = (keys.into_iter().skip(fit))
+        .filter(|k| !k.doubted)
+        .map(|k| k.key)
+        .collect();
+    out.dedup();
+    Ok(out)
 }
 
 fn handed_path(pib_dir: &Path, ns: &Name) -> PathBuf {
     ns_dir(pib_dir, OLDER, ns).join("handed")
 }
 
+/// A key that a device handed up to this one. Nothing says that it is a true one: whatever else
+/// is held or comes under its name stays beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Handed {
+    key: Name,
+    /// The id of its bits and the device key that signed it; an earlier build noted neither.
+    bits: Option<(KeyId, Name)>,
+}
+
+impl Handed {
+    fn encode(&self) -> String {
+        match &self.bits {
+            Some((id, by)) => format!("{} {} {by}\n", self.key, id_text(id)),
+            None => format!("{}\n", self.key),
+        }
+    }
+
+    fn decode(line: &str) -> Option<Handed> {
+        let mut parts = line.split(' ');
+        let key = parts.next()?.parse().ok()?;
+        let bits = match parts.next() {
+            Some(id) => Some((id_of(id)?, parts.next()?.parse().ok()?)),
+            None => None,
+        };
+        Some(Handed { key, bits })
+    }
+
+    fn is(&self, key: &Name, id: &KeyId) -> bool {
+        self.key == *key && self.bits.as_ref().is_none_or(|(of, _)| of == id)
+    }
+}
+
 /// The keys the person's devices handed up to this one, which no version kept here may name.
-fn handed(pib_dir: &Path, ns: &Name) -> io::Result<Vec<Name>> {
+fn handed(pib_dir: &Path, ns: &Name) -> io::Result<Vec<Handed>> {
     match std::fs::read_to_string(handed_path(pib_dir, ns)) {
-        Ok(text) => Ok(text.lines().filter_map(|l| l.parse().ok()).collect()),
+        Ok(text) => Ok(text.lines().filter_map(Handed::decode).collect()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
 
-/// `keys`, those a later version lists first, and how many of them one packet holds.
+/// An earlier key held, by the id of its bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Older {
+    key: Name,
+    id: KeyId,
+    /// Only devices that were removed since handed it up: it goes last, so that what one of them
+    /// made up takes no room in a packet. It may be true all the same, so it stays.
+    doubted: bool,
+}
+
+/// `keys` (those of one name together, the first the best known), in the order they are given
+/// in: those of a name that a version lists or revokes before any other, one of each name before
+/// a second, a later version's first; the `doubted` last. And how many of them one packet holds.
+/// So neither many bits for one name nor made-up names crowd out the rest.
 fn newest_first<'a>(
-    keys: impl Iterator<Item = Name>,
+    keys: impl Iterator<Item = Older>,
     versions: impl IntoIterator<Item = &'a SignedTrustContext> + Clone,
-) -> (Vec<Name>, usize) {
-    let mut keys: Vec<(u64, Name)> = keys
-        .map(|key| {
-            let lists = |v: &&SignedTrustContext| v.has_key_role(&key, KeyRole::PERSON_ENCRYPTION);
+) -> (Vec<Older>, usize) {
+    let mut seen: HashMap<(Name, bool), usize> = HashMap::new();
+    let mut keys: Vec<_> = keys
+        .map(|k| {
+            let lists =
+                |v: &&SignedTrustContext| v.has_key_role(&k.key, KeyRole::PERSON_ENCRYPTION);
             let at = versions.clone().into_iter().filter(lists);
-            (at.map(|v| v.version()).max().unwrap_or(0), key)
+            let at = at.map(|v| v.version()).max().unwrap_or(0);
+            let nth = seen.entry((k.key.clone(), k.doubted)).or_default();
+            *nth += 1;
+            let unnamed = !enc::names_key(versions.clone(), &k.key);
+            let place = (k.doubted, unnamed, *nth, Reverse((at, k.key.clone())));
+            (place, k)
         })
         .collect();
-    keys.sort_by(|a, b| b.cmp(a));
+    keys.sort_by(|(a, _), (b, _)| a.cmp(b));
     let fit = keys.len().min(OLDER_KEYS_MAX);
-    (keys.into_iter().map(|(_, key)| key).collect(), fit)
+    (keys.into_iter().map(|(_, k)| k).collect(), fit)
 }
 
 /// The person keys held at `pib` beside the current one that a stored version names or a device
 /// handed up. Any other was made for a version that is not signed yet: a device removed by that
 /// version must not have it.
-fn older_keys(pib: &FilePib, ctx: &SignedTrustContext) -> Result<(Vec<Name>, usize), RootError> {
+fn older_keys(pib: &FilePib, ctx: &SignedTrustContext) -> Result<(Vec<Older>, usize), RootError> {
     let ns = ctx.namespace();
     let versions = enc::stored_versions(pib.root(), ns)?;
     let handed = handed(pib.root(), ns)
         .map_err(|e| enc::local("the keys that were handed up cannot be read", e))?;
     let current = listed(ctx);
-    let held = enc::enc_keys(pib).held().map_err(enc::refused)?;
-    let keys = (held.into_iter().map(|(key, _)| key))
-        .filter(|key| ndn_security::is_enc_key_name(ns, key) && Some(key) != current.as_ref())
-        .filter(|key| enc::names_key(&versions, key) || handed.contains(key));
+    let held = enc::enc_keys(pib).person_keys(ns).map_err(enc::refused)?;
+    let keys = held.into_iter().filter_map(|(key, id)| {
+        let by: Vec<&Handed> = handed.iter().filter(|h| h.is(&key, &id)).collect();
+        let earlier =
+            Some(&key) != current.as_ref() && (enc::names_key(&versions, &key) || !by.is_empty());
+        let removed = |h: &&Handed| (h.bits.as_ref()).is_some_and(|(_, by)| ctx.is_revoked(by));
+        let doubted = !by.is_empty() && by.iter().all(removed);
+        earlier.then_some(Older { key, id, doubted })
+    });
     Ok(newest_first(keys, &versions))
+}
+
+/// `keys` as [`EncKeys::older`] takes them.
+fn in_packet(keys: Vec<Older>) -> Vec<(Name, KeyId)> {
+    keys.into_iter().map(|k| (k.key, k.id)).collect()
 }
 
 /// The root device's own delivery key.
@@ -275,8 +393,9 @@ async fn publish_own(pib: &FilePib, ns: &Name) -> Result<(), RootError> {
         .map_err(|e| enc::local("the root device's delivery key was not kept", e))
 }
 
-/// Take the earlier keys that the noted devices whose key counts by `ctx` hand up. Those of a
-/// certificate kept here with other bits are left.
+/// Take the earlier keys that the noted devices whose key counts by `ctx` hand up, each beside
+/// whatever is held under its name: one that was let in by mistake can put in false ones, but
+/// takes the place of none. No device puts in more than [`HANDED_MAX`].
 pub(crate) async fn take_handed_up(
     pib: &FilePib,
     ctx: &SignedTrustContext,
@@ -313,26 +432,35 @@ pub(crate) async fn take_handed_up(
             }
         }
     });
+    let current = listed(ctx);
     for (device, packet) in futures::future::join_all(asked).await.into_iter().flatten() {
-        let may = |key: &Name, public: &[u8; 32], held: Option<&[u8; 32]>| {
-            fits(&store, ns, key, public, held, true)
-        };
-        let given = match enc::enc_keys(pib).apply_older(&packet, ns, &own.name, may) {
+        let mut all = handed(pib_dir, ns).map_err(failed)?;
+        let before = all.len();
+        let by_it = |h: &&Handed| h.bits.as_ref().is_some_and(|(_, by)| *by == device);
+        let room = Room::of(HANDED_MAX, all.iter().filter(by_it).count());
+        let may = |key: &Name, _: &[u8; 32]| current.as_ref() != Some(key) && room.takes();
+        let certified = |key: &Name, public: &[u8; 32]| is_certified(&store, ns, key, public);
+        let given = match enc::enc_keys(pib).apply_older(&packet, ns, &own.name, may, certified) {
             Ok(given) => given,
             Err(e) => {
                 tracing::warn!(target: "security", %device, error = %e, "the keys a device handed up don't open here: pair it with this device again");
                 continue;
             }
         };
-        let mut all = handed(pib_dir, ns).map_err(failed)?;
-        let before = all.len();
-        for (key, _) in given {
-            if !all.contains(&key) {
-                all.push(key);
+        if room.full.get() {
+            tracing::warn!(target: "security", %device, most = HANDED_MAX, "a device hands up more earlier encryption keys than one may; the rest of its keys are not taken: remove it if you don't know it, or pair another device with this one");
+        }
+        for (key, id, new) in given {
+            // One that this device had by itself needs nobody's word.
+            let known: Vec<&Handed> = all.iter().filter(|h| h.is(&key, &id)).collect();
+            let says = |h: &&Handed| h.bits.as_ref().is_none_or(|(_, by)| *by == device);
+            if (new || !known.is_empty()) && !known.iter().any(says) {
+                let bits = Some((id, device.clone()));
+                all.push(Handed { key, bits });
             }
         }
         if all.len() > before {
-            let text: String = all.iter().map(|k| format!("{k}\n")).collect();
+            let text: String = all.iter().map(Handed::encode).collect();
             secure_fs::write_private(&handed_path(pib_dir, ns), text).map_err(failed)?;
             tracing::info!(target: "security", %device, keys = all.len() - before, "took the earlier encryption keys a device handed up");
         }
@@ -354,6 +482,7 @@ pub(crate) async fn give(pib: &FilePib, ctx: &SignedTrustContext) -> Result<Vec<
     publish_own(pib, ns).await?;
     let (mut keys, fit) = older_keys(pib, ctx)?;
     keys.truncate(fit);
+    let keys = in_packet(keys);
     let (known, targets) = (enc::directory(pib_dir)?, enc::targets(pib, ctx, &[])?);
     for note in all {
         if ctx.is_revoked(&note.device) {
@@ -374,7 +503,7 @@ pub(crate) async fn give(pib: &FilePib, ctx: &SignedTrustContext) -> Result<Vec<
         };
         let packet = of.append_version(enc::now_ms());
         let content = enc::enc_keys(pib)
-            .older(&keys, &to.public, &packet)
+            .older(ns, &keys, &to.public, &packet)
             .map_err(enc::refused)?;
         let device = enc::device_signer(pib, ns)?;
         let wire = enc::sign_packet(&device, DataBuilder::new(packet.clone(), &content)).await?;
@@ -411,10 +540,8 @@ pub struct PairedRoot {
 pub struct Paired {
     /// The root device that this one takes earlier keys from, and may hand its own to.
     pub root: Option<PairedRoot>,
-    /// Earlier keys were taken from it since that pairing. The first time they replace whatever is
-    /// held: another may have certified a key of their own under the name of one of these. Never
-    /// after that: a copy of the root device's keys, stolen later, spoils nothing here.
-    pub settled: bool,
+    /// How many keys it gave that were new here since that pairing, at most 760: four full packets.
+    pub taken: usize,
     /// That of the last pairing that ended, and the device key it certified. It counts for nothing
     /// until the person has said that both devices showed the same digits.
     pub last: Option<(Name, PairedRoot)>,
@@ -425,8 +552,8 @@ impl Paired {
         let of = |r: &PairedRoot| format!("{} {}", crate::hex(&r.digest), r.key);
         let root = self.root.iter().map(|r| format!("root {}\n", of(r)));
         let last = (self.last.iter()).map(|(device, r)| format!("last {}\n{device}\n", of(r)));
-        let settled = self.settled.then(|| "settled\n".to_owned());
-        root.chain(settled).chain(last).collect()
+        let taken = (self.taken > 0).then(|| format!("taken {}\n", self.taken));
+        root.chain(taken).chain(last).collect()
     }
 
     pub(crate) fn decode(text: &str) -> Option<Paired> {
@@ -440,11 +567,12 @@ impl Paired {
         let mut paired = Paired::default();
         let mut lines = text.lines();
         while let Some(line) = lines.next() {
+            // An earlier build noted that the first packet had come.
             if line == "settled" {
-                paired.settled = true;
                 continue;
             }
             match line.split_once(' ')? {
+                ("taken", n) => paired.taken = n.parse().ok()?,
                 ("root", rest) => paired.root = Some(of(rest)?),
                 ("last", rest) => paired.last = Some((lines.next()?.parse().ok()?, of(rest)?)),
                 _ => return None,
@@ -521,7 +649,7 @@ impl Participant {
         match &paired.last {
             Some((of, root)) if of == device && stands(root) => {
                 paired.root = Some(root.clone());
-                paired.settled = false;
+                paired.taken = 0;
             }
             _ => {
                 return Err(format!(
@@ -580,9 +708,13 @@ impl Participant {
             .filter_map(|s| s.read.as_ref().ok().map(|(c, _)| c))
             .collect();
         let current = listed(&ctx);
-        let held = keys.held().map_err(|e| e.why)?;
-        let older = (held.into_iter().map(|(key, _)| key))
-            .filter(|key| ndn_security::is_enc_key_name(ns, key) && Some(key) != current.as_ref());
+        let held = keys.person_keys(ns).map_err(|e| e.why)?.into_iter();
+        let older =
+            (held.filter(|(key, _)| Some(key) != current.as_ref())).map(|(key, id)| Older {
+                key,
+                id,
+                doubted: false,
+            });
         let (mut older, fit) = newest_first(older, versions.iter().copied());
         older.truncate(fit);
         if older.is_empty() {
@@ -590,7 +722,10 @@ impl Participant {
         }
         let under = handed_up_by(&enc::identity_of(signer.key_name()));
         let packet = under.clone().append_version(enc::now_ms());
-        let content = keys.older(&older, &public, &packet).map_err(|e| e.why)?;
+        let older = in_packet(older);
+        let content = keys
+            .older(ns, &older, &public, &packet)
+            .map_err(|e| e.why)?;
         let wire = enc::sign_packet(&signer, DataBuilder::new(packet, &content))
             .await
             .map_err(|e| e.refusal.reason)?;
@@ -634,8 +769,9 @@ pub(crate) async fn take(
         tracing::warn!(target: "security", error = %e, "which root device this one was paired with cannot be read");
         Paired::default()
     });
-    let paired = &note.root;
-    let mends = paired.is_some() && !note.settled;
+    // One that is no root device any more gives nothing: whoever is it now, this device wasn't
+    // paired with, and gives only what a certificate vouches for.
+    let paired = &(note.root.clone()).filter(|r| ctx.has_key_role(&r.key, KeyRole::ROOT_DEVICE));
     let held = keys.held()?;
     // A device paired later may know no version that names an earlier key: it asks each time.
     if paired.is_none() && holds_all(store, ctx, &held) {
@@ -669,18 +805,27 @@ pub(crate) async fn take(
             continue;
         }
         // The current key comes by a grant, whose secret is checked against its certificate.
-        let may = |key: &Name, public: &[u8; 32], held: Option<&[u8; 32]>| {
+        let certified = |key: &Name, public: &[u8; 32]| is_certified(store, ns, key, public);
+        let room = Room::of(TAKEN_MAX, note.taken + taken);
+        let may = |key: &Name, public: &[u8; 32]| {
             current.as_ref() != Some(key)
-                && (mends || fits(store, ns, key, public, held, paired.is_some()))
+                && match paired {
+                    Some(_) => room.takes(),
+                    None => certified(key, public),
+                }
         };
-        let given = keys.apply_older(&packet, ns, via, may)?;
-        taken += given.iter().filter(|(_, new)| *new).count();
-        if mends {
+        let given = keys.apply_older(&packet, ns, via, may, certified)?;
+        if room.full.get() {
+            tracing::warn!(target: "security", namespace = %ns, most = TAKEN_MAX, "the root device gives more earlier encryption keys than one pairing brings; the rest are not taken: pair this device with it again by a code");
+        }
+        let new = given.iter().filter(|(.., new)| *new).count();
+        taken += new;
+        if paired.is_some() && new > 0 {
             let mut now = store.paired(ns).unwrap_or_default();
             if now.root == note.root {
-                now.settled = true;
+                now.taken = now.taken.saturating_add(new);
                 if let Err(e) = store.keep_paired(ns, &now) {
-                    tracing::warn!(target: "security", error = %e, "that earlier encryption keys were taken since the pairing was not written down");
+                    tracing::warn!(target: "security", error = %e, "how many earlier encryption keys were taken since the pairing was not written down");
                 }
             }
         }
@@ -706,33 +851,13 @@ fn holds_all(
             .all(|(v, _)| v.keys_with_role(KeyRole::PERSON_ENCRYPTION).all(holds))
 }
 
-/// Whether the earlier key `key` may be kept with the bits `public`: those of a certificate kept
-/// here, in the place of others that no certificate has; with no certificate kept, only if it may
-/// come `without` one and nothing is `held`.
-fn fits(
-    store: &dyn ContextStore,
-    ns: &Name,
-    key: &Name,
-    public: &[u8; 32],
-    held: Option<&[u8; 32]>,
-    without: bool,
-) -> bool {
-    match certified(store, ns, key) {
-        Some(of) => of.contains(public) && held.is_none_or(|h| !of.contains(h)),
-        None => without && held.is_none(),
-    }
-}
-
-/// The public keys that the certificates kept here, each validated, say `key` has; none kept:
-/// `None`.
-fn certified(store: &dyn ContextStore, ns: &Name, key: &Name) -> Option<Vec<[u8; 32]>> {
+/// Whether a certificate kept here, each validated, says that `key` has the bits `public`.
+fn is_certified(store: &dyn ContextStore, ns: &Name, key: &Name, public: &[u8; 32]) -> bool {
     let kept = store.stored_enc_packets(ns).unwrap_or_default();
-    let of: Vec<[u8; 32]> = (kept.into_iter())
+    (kept.into_iter())
         .filter_map(|wire: Bytes| Data::decode(wire).ok())
         .filter(|d| d.name.has_prefix(key))
-        .filter_map(|d| ndn_security::unwrap_x25519(d.content()?))
-        .collect();
-    (!of.is_empty()).then_some(of)
+        .any(|d| d.content().and_then(|c| ndn_security::unwrap_x25519(c)) == Some(*public))
 }
 
 #[cfg(test)]
@@ -750,9 +875,22 @@ mod tests {
         note.given = Some(Given {
             packet: n("/home/bob/32=enc/32=grant/32=older/x").append_version(7),
             to: n("/home/bob/member/phone/32=enc/x"),
-            keys: vec![n("/home/bob/32=enc/KEY/0011223344556677")],
+            keys: vec![(
+                n("/home/bob/32=enc/KEY/0011223344556677"),
+                KeyId([1, 2, 3, 4, 5, 6, 7, 0x80]),
+            )],
         });
         assert_eq!(Note::decode(&note.encode()).as_ref(), Some(&note));
+        // An earlier build's note of names alone: the packet is made anew.
+        let bare = note.encode().replace(" 0102030405060780", "");
+        assert_eq!(Note::decode(&bare).unwrap().given.unwrap().keys, []);
+        let mut one = Handed {
+            key: n("/home/bob/32=enc/KEY/0011223344556677"),
+            bits: Some((KeyId([9; 8]), n("/home/bob/member/phone/KEY/1"))),
+        };
+        assert_eq!(Handed::decode(one.encode().trim_end()), Some(one.clone()));
+        one.bits = None;
+        assert_eq!(Handed::decode(one.encode().trim_end()), Some(one));
         assert_eq!(Note::decode("/home/bob\n/x\n"), None);
 
         let root = PairedRoot {
@@ -764,7 +902,7 @@ mod tests {
         paired.last = Some((n("/home/bob/member/phone/KEY/1"), root.clone()));
         assert_eq!(Paired::decode(&paired.encode()).as_ref(), Some(&paired));
         paired.root = Some(root);
-        paired.settled = true;
+        paired.taken = 7;
         assert_eq!(Paired::decode(&paired.encode()).as_ref(), Some(&paired));
         assert_eq!(Paired::decode("root 07 /x\n"), None);
     }
@@ -781,8 +919,41 @@ mod tests {
                     .with_version(v)
             })
             .collect();
-        let (mut keys, fit) = newest_first((1..=most + 2).map(key), &versions);
-        assert_eq!(keys.split_off(fit), [key(2), key(1)]);
-        assert_eq!((keys.len(), &keys[0]), (OLDER_KEYS_MAX, &key(most + 2)));
+        let older = |i: u64, id: u8, doubted: bool| Older {
+            key: key(i),
+            id: KeyId([id; 8]),
+            doubted,
+        };
+        let all = (1..=most + 2).map(|i| older(i, 1, false));
+        let (mut keys, fit) = newest_first(all, &versions);
+        assert_eq!(
+            keys.split_off(fit),
+            [older(2, 1, false), older(1, 1, false)]
+        );
+        assert_eq!((keys.len(), &keys[0].key), (OLDER_KEYS_MAX, &key(most + 2)));
+
+        // One of each name before a second; what only removed devices said is last of all.
+        let mixed = [
+            older(1, 1, false),
+            older(1, 2, false),
+            older(2, 3, true),
+            older(2, 4, false),
+            older(3, 5, true),
+        ];
+        let (keys, _) = newest_first(mixed.into_iter(), &versions);
+        let ids: Vec<u8> = keys.iter().map(|k| k.id.0[0]).collect();
+        assert_eq!(ids, [4, 1, 2, 5, 3]);
+
+        // A full packet of made-up names takes no room of a key that a version names, nor do
+        // other bits for one; a device takes no more than it may, and says that it was full.
+        let made_up = (0..most).map(|i| older(1000 + i, 6, false));
+        let all = made_up.chain([older(1, 1, false), older(1, 2, false)]);
+        let (keys, fit) = newest_first(all, &versions);
+        assert_eq!(keys[..2], [older(1, 1, false), older(1, 2, false)]);
+        assert_eq!((fit, keys.len()), (OLDER_KEYS_MAX, OLDER_KEYS_MAX + 2));
+        let room = Room::of(3, 1);
+        assert!(room.takes() && room.takes() && !room.full.get());
+        assert!(!room.takes() && room.full.get());
+        assert!(!Room::of(3, 9).takes());
     }
 }
