@@ -267,6 +267,14 @@ fn contexts() -> Vec<(&'static str, Data)> {
             "v4-destroyed-recovery",
             context(4, &both, &[KIT], KIT, "desk"),
         ),
+        // Ordinary versions: two of one number, and one by the kit, which
+        // brings another.
+        ("v4-one", context(4, &[FIRST], &[KIT], FIRST, "tablet")),
+        ("v4-two", context(4, &[FIRST], &[KIT], FIRST, "laptop")),
+        (
+            "v4-second-kit",
+            context(4, &[FIRST], &[KIT, SECOND_KIT], KIT, "phone"),
+        ),
         // Two kits, each with a recovery of its own; the first ends the other.
         (
             "v2-two-kits",
@@ -448,7 +456,8 @@ fn context_cases() -> Vec<ContextCase> {
         ),
         case(
             "first-version-and-recovery-missing",
-            "His line is the only one. v=1 is missing, so no kit of it is known to count.",
+            "His line is the only one there. A known limit, no mistake: that she recovered can't \
+             be seen here. v=1 is missing, so no kit of it is known to count.",
             &["v3", "thief-v1000"],
             None,
             counts("thief-v1000"),
@@ -548,6 +557,46 @@ fn context_cases() -> Vec<ContextCase> {
             None,
         ),
     ];
+    let dropped = || Some(memory("thief-v1000-drops-kit", &[], true, 0));
+    let v3 = || Some(memory("v3", &[KIT], true, 0));
+    cases.extend([
+        case(
+            "ordinary-fork-remembered",
+            "Two versions go on from the remembered one, neither is a recovery: whose is whose \
+             can't be told, so what was remembered goes on counting.",
+            &["v4-one", "v4-two"],
+            v3(),
+            counts("v3"),
+            v3(),
+        ),
+        case(
+            "destroyed-recovery-remembered",
+            "Her recovery left the old root in force, so it doesn't win over v=1000, though \
+             nothing is missing.",
+            &["v1", "v2-kit", "v3", "v4-destroyed-recovery"],
+            far(),
+            nothing_counts(),
+            far(),
+        ),
+        case(
+            "remembered-line-dropped-the-kit",
+            "A known limit, no mistake: who followed a version that dropped her kit stays with \
+             it, until an agent or she herself says otherwise.",
+            &HERS,
+            dropped(),
+            counts("thief-v1000-drops-kit"),
+            dropped(),
+        ),
+        case(
+            "kit-signs-an-ordinary-version",
+            "Signed by the kit, but with the same roots: no recovery. The new kit counts, for one \
+             that counts signed it.",
+            &["v1", "v2-kit", "v3", "v4-second-kit"],
+            None,
+            counts("v4-second-kit"),
+            Some(memory("v4-second-kit", &[KIT, SECOND_KIT], true, 0)),
+        ),
+    ]);
     cases.push(ContextCase {
         strangers: Some(Strangers {
             like: "stranger",
@@ -605,7 +654,8 @@ fn context_cases() -> Vec<ContextCase> {
         ..case(
             "forged-recovery-naming-a-p256-kit",
             "Anybody can name her hardware kit as the signer: a bad signature is no recovery, \
-             whatever its number.",
+             whatever its number. A reader that can't check P-256 must take it for one, so \
+             anybody can switch that reader off without any key: check P-256.",
             &["forged-v90-by-p256"],
             p256(),
             counts("v80-p256-kit"),
@@ -681,18 +731,36 @@ fn signed(name: Name, content: &[u8], by: &Ed25519Signer) -> Data {
     Data::decode(wire).unwrap()
 }
 
-fn list(version: u64, by: &Ed25519Signer, things: &[&Data], others: u32) -> BuiltList {
+fn listing(by: &Ed25519Signer, things: &[&Data], others: u32) -> Listing {
     let mut digests: Vec<[u8; 32]> = things.iter().map(|d| d.implicit_digest()).collect();
     digests.extend((0..others).map(|i| public_key_digest(&i.to_be_bytes())));
-    let listing = Listing {
+    Listing {
         key: by.key_name().clone(),
         sig_type: SignatureType::SignatureEd25519,
         public_key: Bytes::copy_from_slice(&by.public_key_bytes()),
         lost_at: 1_790_000_000_000,
         digests,
-    };
+    }
+}
+
+fn list(version: u64, keys: Vec<Listing>) -> BuiltList {
     let fill = Fill::new([1; 32]);
-    build(&n("/home/bob"), version, vec![listing], vec![], &fill).unwrap()
+    build(&n("/home/bob"), version, keys, vec![], &fill).unwrap()
+}
+
+/// `list` of two keys with their entries in the wrong order.
+fn out_of_order(mut list: BuiltList) -> BuiltList {
+    let index = Data::decode(list.packets[0].clone()).unwrap();
+    let content = index.content().unwrap().clone();
+    let mut r = ndn_tlv::TlvReader::new(content.clone());
+    r.read_tlv().unwrap();
+    let (first, second) = content.split_at(content.len() - r.remaining());
+    r.read_tlv().unwrap();
+    assert_eq!(r.remaining(), 0, "two entries");
+    let wire = DataBuilder::new((*index.name).clone(), &[second, first].concat());
+    list.packets[0] = wire.sign_digest_sha256();
+    list.root = full_name(&list.packets[0]);
+    list
 }
 
 /// Version `version` of `/home/bob`, which ended the key of `by` and names
@@ -719,11 +787,13 @@ fn bobs(version: u64, by: &Ed25519Signer, list: Option<&BuiltList>) -> Data {
     ctx.sign_into_data(&root).unwrap()
 }
 
-/// The key that signed is revoked in every case. `outcome` is one of four:
+/// `outcome` is one of five:
 /// - `this-packet-only`: the packet counts, and nothing else its key signs;
 /// - `listed-elsewhere`: the same for a name under another person's: the
 ///   app's own rule on who may write there must follow, no schema does;
-/// - `revoked`: it doesn't count;
+/// - `revoked`: its key is, and it doesn't count;
+/// - `not-by-the-list`: its key isn't revoked. The list says nothing, and the
+///   packet is judged as any other;
 /// - `cant-be-told`: not before the list packet `missing` is there.
 #[derive(Serialize)]
 struct ListCase {
@@ -809,16 +879,62 @@ async fn whether_a_packet_is_listed() {
         );
     let key_packet = Data::decode(key_packet).unwrap();
 
-    let old = [&listed, &alices, &of_an_alias, &forged, &log, &key_packet];
+    let fng = || n("/home/bob/shared/fng");
+    let in_the_middle = signed(
+        fng()
+            .append("k3f9t2m8q1zc")
+            .append_component(keyword("v"))
+            .append("more"),
+        b"32=v isn't last",
+        &phone,
+    );
+    let bare_alias = signed(
+        fng().append_component(keyword("alias")).append("trip-plan"),
+        b"32=alias, and no version",
+        &phone,
+    );
+    let key_in_name = signed(
+        fng()
+            .append("KEY")
+            .append("1")
+            .append_component(keyword("v")),
+        b"KEY in the name",
+        &phone,
+    );
+    let under_ca = signed(
+        n("/home/bob/CA/x").append_component(keyword("v")),
+        b"under the CA",
+        &phone,
+    );
+
+    let old = [
+        &listed,
+        &alices,
+        &of_an_alias,
+        &forged,
+        &log,
+        &key_packet,
+        &in_the_middle,
+        &bare_alias,
+        &key_in_name,
+        &under_ca,
+    ];
     // More than a leaf holds, so that the tree has a root of its own.
-    let first = list(2, &phone, &old, 250);
+    let first = list(2, vec![listing(&phone, &old, 250)]);
     let more: Vec<&Data> = old.iter().copied().chain([&later]).collect();
-    let second = list(3, &phone, &more, 250);
+    let second = list(3, vec![listing(&phone, &more, 250)]);
+    let both = vec![listing(&phone, &[&listed], 0), listing(&tablet, &[], 0)];
+    let broken = out_of_order(list(7, both));
     let contexts = vec![
         ("bob-v2", bobs(2, &phone, Some(&first))),
         ("bob-v3", bobs(3, &phone, Some(&second))),
         ("bob-v4-no-list", bobs(4, &phone, None)),
         ("bob-v5-ends-another", bobs(5, &tablet, Some(&second))),
+        (
+            "bob-v6-ends-another-public-key",
+            bobs(6, &thief, Some(&first)),
+        ),
+        ("bob-v7-broken-index", bobs(7, &phone, Some(&broken))),
     ];
     let packets = vec![
         ("listed", listed),
@@ -829,8 +945,13 @@ async fn whether_a_packet_is_listed() {
         ("forged", forged),
         ("no-apps-name", log),
         ("key-packet", key_packet),
+        ("v-in-the-middle", in_the_middle),
+        ("alias-without-v", bare_alias),
+        ("key-in-the-name", key_in_name),
+        ("under-the-ca", under_ca),
     ];
-    let all: Vec<&Bytes> = first.packets.iter().chain(&second.packets).collect();
+    let lists = [&first, &second, &broken];
+    let all: Vec<&Bytes> = lists.iter().flat_map(|l| &l.packets).collect();
 
     // The packets from a tree's root to the leaf of `listed`.
     let public = public_key_digest(&phone.public_key_bytes());
@@ -845,10 +966,8 @@ async fn whether_a_packet_is_listed() {
         opened.unwrap().0
     };
     let whole = StoodLists::default();
-    for wire in &all {
-        whole
-            .insert(&Data::decode((*wire).clone()).unwrap())
-            .unwrap();
+    for wire in &first.packets {
+        whole.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
     }
     let shown = whole.shown(&context_of("bob-v2"), &[asked(&packets[0].1)]);
     let ShownDigest::Listed(path) = &shown.answers[0] else {
@@ -992,6 +1111,72 @@ async fn whether_a_packet_is_listed() {
             "revoked",
             None,
         ),
+        (
+            "v-in-the-middle",
+            "Listed, but 32=v is not the last component.",
+            "bob-v2",
+            "v-in-the-middle",
+            names(&first),
+            "revoked",
+            None,
+        ),
+        (
+            "alias-without-v",
+            "Listed, but 32=alias stands only in the name of a version.",
+            "bob-v2",
+            "alias-without-v",
+            names(&first),
+            "revoked",
+            None,
+        ),
+        (
+            "key-in-the-name",
+            "Listed, but KEY is in its name.",
+            "bob-v2",
+            "key-in-the-name",
+            names(&first),
+            "revoked",
+            None,
+        ),
+        (
+            "under-the-ca",
+            "Listed, but under the CA's name.",
+            "bob-v2",
+            "under-the-ca",
+            names(&first),
+            "revoked",
+            None,
+        ),
+        (
+            "living-key",
+            "The packet is listed, but this context doesn't end its key: a list vouches for no \
+             living key.",
+            "bob-v5-ends-another",
+            "listed",
+            names(&second),
+            "not-by-the-list",
+            None,
+        ),
+        (
+            "cut-names-another-public-key",
+            "The context ends that key's name with a cut naming another public key than the \
+             list's entry.",
+            "bob-v6-ends-another-public-key",
+            "listed",
+            names(&first),
+            "revoked",
+            None,
+        ),
+        (
+            "index-out-of-order",
+            "The index has two keys in the wrong order: it lists nothing at all, and nothing is \
+             missing.",
+            "bob-v7-broken-index",
+            "listed",
+            names(&broken),
+            "revoked",
+            None,
+        ),
     ];
 
     for (name, _, context, packet, there, outcome, missing) in &cases {
@@ -1000,7 +1185,8 @@ async fn whether_a_packet_is_listed() {
         let certs = Arc::new(CertCache::new());
         for wire in all.iter().filter(|w| there.contains(&full_name(w))) {
             let part = Data::decode((*wire).clone()).unwrap();
-            certs.stood().insert(&part).unwrap();
+            // The broken one is refused, and held as what its digest names.
+            let _ = certs.stood().insert(&part);
         }
         if *outcome == "listed-elsewhere" {
             let shown = certs.stood().shown(&ctx, &[asked(data)]);
@@ -1061,8 +1247,12 @@ async fn whether_a_packet_is_listed() {
                  reader-contexts.json is about.",
                 "outcome: this-packet-only (it counts, and nothing else of its key), \
                  listed-elsewhere (the same under another person's name: the app's own rule on \
-                 who may write there must follow), revoked, cant-be-told (missing: the list \
+                 who may write there must follow), revoked (it doesn't count), not-by-the-list \
+                 (its key isn't revoked: judge it as any other), cant-be-told (missing: the list \
                  packet that would say).",
+                "What binds is whether the list lets the packet count: yes, no, or can't be told. \
+                 Which reason a reader gives for a no (revoked, a bad signature, the name) is its \
+                 own.",
             ],
             contexts: as_packets(&contexts),
             list_packets,
