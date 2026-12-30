@@ -284,6 +284,52 @@ async fn wy13_a_line_that_doesn_t_follow_asks_the_person() {
     assert_eq!(his.joins.codes()[0].state, CodeState::Open);
 }
 
+/// A code that names a kit, by which the last version was signed, says nothing of who recovered
+/// with it. Where the kit counts, what it did is followed; where the root alone added it, as
+/// who has a stolen device can, the person is asked, and hears which app brought the code.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_code_that_names_a_kit_is_no_known_one() {
+    for counts in [true, false] {
+        let mut w = World::new().await;
+        let phone = w.device("bob", "phone").await;
+        let (alice, keyring) = (w.ns("alice"), &phone.kept.keyring);
+        let key = |id: &str| Key::new(alice.clone().append("KEY").append(id));
+        // The first kit there is counts, whoever adds it.
+        w.publish("alice", |p| p.kit = Some(key("first")));
+        take_in(keyring, &w.p("alice").contexts).await;
+        let kit = key("kit");
+        let listed = kit.clone();
+        w.publish("alice", |p| p.kit = Some(listed));
+        if counts {
+            keyring.forget(&alice);
+            take_in(keyring, &w.p("alice").contexts).await;
+        } else {
+            let held = keyring.held(&alice).unwrap();
+            let next = Data::decode(w.p("alice").contexts[2].clone()).unwrap();
+            let (next, _) = ndn_cert::open_context_update(&held, &next).await.unwrap();
+            keyring.adopt_update_from(&held, Arc::new(next)).unwrap();
+        }
+        w.recovers("alice", kit.clone()).await;
+        // The last one by the kit too.
+        w.publish("alice", |p| {
+            p.contexts.pop();
+            p.by = Some(kit);
+        });
+        let (laptop, p) = w.alice().await;
+        let made = code(&laptop, &p).await;
+        let done = phone.joins.join_for(&made.text, Some("org.notes")).await;
+        let questions = phone.told(|t| t.questions.clone());
+        if counts {
+            done.unwrap();
+            assert!(questions.is_empty());
+        } else {
+            assert_reason(done, AskOwner, 161);
+            assert_eq!(questions[0].0.app.as_deref(), Some("org.notes"));
+            assert_eq!(phone.kept.keyring.version_of(&alice), Some(3));
+        }
+    }
+}
+
 /// The code of somebody who shows the person's real line: the last of it isn't his.
 #[tokio::test(start_paused = true)]
 async fn wy13_a_real_line_beside_another_s_code_is_refused() {

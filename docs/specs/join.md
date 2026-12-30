@@ -144,7 +144,9 @@ closed begins nothing.
   (`UseOtherDevice` 160) and holds its person's encryption key.
 - **IJ4** `Host::reach` until the join ends, however it ends; a failed dial is tried again. A
   relay's name is the ask's ForwardingHint.
-- **IJ4a** The code of a person trusted here under another anchor than the code's. The link has an
+- **IJ4a** The code of a person trusted here under another anchor than the code's. A recovery kit
+  counts as another anchor also where it is listed here: that a kit signed the last version says
+  that somebody recovered with it, and whether it counts here is still to be seen. The link has an
   empty hello, and before `D` hears who asks, the host fetches that person's trust contexts over
   this link alone and takes what follows by the rule for roots (`Host::line_of`;
   trust-context.md §5.2). The last of them MUST be signed by the anchor the code names, else
@@ -153,7 +155,8 @@ closed begins nothing.
   - It is a version held here before a newer one: `AskInviter` 164.
   - It doesn't follow: this device's person is asked by the host (`Host::ask_about`), never by an
     app, since the answer changes whom every app trusts: both fingerprints, to be compared by voice
-    or in person, and whether the signatures alone tie it to a version kept here. No is the default.
+    or in person, whether the signatures alone tie it to a version kept here, and the app that
+    brought the code, if one did. No is the default.
     The join ends with `AskOwner` 161 and has changed nothing. After a yes the host forgets the
     line it held and takes exactly the one shown; the same code then goes on.
 - **IJ5** Asks for 30 s in all: the same Interest while nothing comes; after `RetryLater` 162 a

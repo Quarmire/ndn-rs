@@ -302,7 +302,8 @@ rule 7), if each knows the other person and has an address to dial.
   would be lost. A removed device's ends with its key: nobody writes it anew.
 - **AD5 Members dial, owners accept.** Nobody is told a member's address. The agent is told the
   whole set at each change (`Agent::known`), at most 16 devices, first those of owners from whom
-  nothing came longest. Somebody let go, or who left, dials nobody for that collection.
+  nothing came longest; of one owner more than 4 only in places that others' devices leave.
+  Somebody let go, or who left, dials nobody for that collection.
 - **AD6 Whom the agent must know.** A collection that is here by the person's list alone (§7e) is
   told to the joins (`Joins::index_says`), and the agent takes in its owner; at an owner's device
   it takes in each member another own device let in. Only once rules are held here that name both;

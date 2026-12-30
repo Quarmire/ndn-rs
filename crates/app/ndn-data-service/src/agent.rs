@@ -343,7 +343,7 @@ pub trait Agent: Send + Sync {
     fn line_of<'a>(&'a self, from: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>>;
 
     /// Ask the person whether `line` of `from`, which wasn't kept, is theirs, showing both
-    /// fingerprints; the answer is the agent's to take, and never an app's. After a yes
+    /// fingerprints and the app that brought the code, if one did; the answer is the agent's to take, and never an app's. After a yes
     /// exactly that line is kept in the place of the old one
     /// (`ndn_namespace::another_line::take`).
     fn ask_about(&self, from: &Stranger, line: &Line);

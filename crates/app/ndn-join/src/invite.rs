@@ -566,6 +566,7 @@ impl Inner {
                 person: person.clone(),
                 device: by.device().ok_or(Stop::Silent("its key's name"))?,
                 key: Some(by.digest),
+                app: None,
             };
             match rt::timeout(LINE_WITHIN, parts.host.line_of(&from)).await {
                 Ok(Ok(line)) if line.stands == Stands::Held => {}

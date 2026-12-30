@@ -5,7 +5,7 @@
 //! says so for itself alone, in one object it writes over, and only of the newest version the
 //! octets are kept.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -37,6 +37,8 @@ const ADDRESSES: usize = 4;
 const EVERY_MS: u64 = 3_600_000;
 /// The devices the agent is told of.
 const KNOWN: usize = 16;
+/// Of one owner, while others' would have no place.
+const OF_ONE_OWNER: usize = 4;
 /// How long nothing of others comes before a person hears that there may be no way (ms).
 const QUIET_MS: u64 = 7 * 24 * 3_600_000;
 /// How long after something failed it is tried again.
@@ -151,6 +153,23 @@ fn merged(now: &LinkHint, before: Option<&LinkHint>) -> LinkHint {
     }
 }
 
+/// The first [`KNOWN`] of `all`, [`OF_ONE_OWNER`] of each owner's before any more of one: who
+/// has many devices, or makes them up, takes nobody else's place.
+fn in_turn<T>(all: Vec<(Name, T)>) -> Vec<(Name, T)> {
+    let mut of: BTreeMap<Name, usize> = BTreeMap::new();
+    let (mut first, more): (Vec<_>, Vec<_>) = all.into_iter().partition(|(device, _)| {
+        // `<person>/<role>/<name>`.
+        let c = device.components();
+        let owner = Name::from_components(c[..c.len().saturating_sub(2)].iter().cloned());
+        let n = of.entry(owner).or_default();
+        *n += 1;
+        *n <= OF_ONE_OWNER
+    });
+    first.extend(more);
+    first.truncate(KNOWN);
+    first
+}
+
 /// Whether one of the present addresses is among those told.
 fn says_one(told: &LinkHint, now: &LinkHint) -> bool {
     let told: BTreeSet<_> = told.candidates.iter().map(|c| c.addr).collect();
@@ -246,8 +265,8 @@ impl Parts {
             }
         }
         known.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
-        known.truncate(KNOWN);
-        let mut now: Vec<(Name, LinkHint)> = known.into_iter().map(|(_, _, d, h)| (d, h)).collect();
+        let known = known.into_iter().map(|(_, _, d, h)| (d, h)).collect();
+        let mut now: Vec<(Name, LinkHint)> = in_turn(known);
         // In whatever order: only another set is told.
         now.sort_by(|a, b| a.0.cmp(&b.0));
         if told.as_ref().map_or(now.is_empty(), |t| *t == now) {
@@ -449,5 +468,26 @@ impl Parts {
         let (parties, _) = self.feed.local().parties(p).await?;
         let mut all = parties.writers.iter().chain(&parties.readers);
         Ok(all.any(|x| *x != self.me.person))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An owner with as many devices as there are places, all silent longest, leaves some to the
+    /// others; alone they have them all.
+    #[test]
+    fn who_has_many_devices_takes_nobodys_place() {
+        let of = |who: &str, n: usize| {
+            let device = move |i| (format!("/{who}/member/d{i:02}").parse().unwrap(), i);
+            (0..n).map(device).collect::<Vec<(Name, usize)>>()
+        };
+        assert_eq!(in_turn(of("mallory", 20)), of("mallory", KNOWN));
+        let told = in_turn([of("mallory", 20), of("ann", 2), of("bob", 1)].concat());
+        assert_eq!(told.len(), KNOWN);
+        let ann: Name = "/ann".parse().unwrap();
+        assert_eq!(told.iter().filter(|(d, _)| d.has_prefix(&ann)).count(), 2);
+        assert!(told.contains(&of("bob", 1)[0]));
     }
 }

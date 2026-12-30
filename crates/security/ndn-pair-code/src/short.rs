@@ -109,14 +109,14 @@ pub enum ShortError {
     )]
     Checksum,
     /// A first contact that is neither an address nor a relay's name, or one that
-    /// no device can dial (port 0, the unspecified or a multicast address).
-    /// Carries the token as written.
+    /// no device can dial (port 0, the unspecified or a multicast address). It isn't
+    /// repeated: what was typed may be no code but a secret.
     #[error(
-        "the code's first contact `{0}` is neither a dialable address (`192.0.2.7:4433`, \
+        "the code's first contact is neither a dialable address (`192.0.2.7:4433`, \
          `[2001:db8::7]:4433`) nor a relay's name (starting with /): check it against what \
          you were given"
     )]
-    Contact(String),
+    Contact,
     /// `161=*` (the whole fingerprint) with the 20 words of a named code, which
     /// carry only part of it.
     #[error(
@@ -135,12 +135,12 @@ pub enum ShortError {
     )]
     Local(SocketAddr),
     /// A device name that is not an absolute NDN name (it must start with / and be
-    /// a valid URI). Carries the token as written.
+    /// a valid URI). It isn't repeated: what was typed may be no code but a secret.
     #[error(
-        "the code's device name `{0}` is not an NDN name (starting with /, not the root): \
+        "the code's device name is not an NDN name (starting with /, not the root): \
          check it against what you were given, or copy the code again whole"
     )]
-    Device(String),
+    Device,
     /// Writing: a fingerprint that is neither [`SHORT_FINGERPRINT_LEN`] nor
     /// [`ANCHOR_FINGERPRINT_LEN`] octets.
     #[error("a short code carries 10 or 32 octets of fingerprint, not {0}")]
@@ -211,7 +211,7 @@ impl ShortCode {
         star: impl Fn(&NameComponent) -> bool + Copy,
     ) -> Result<String, ShortError> {
         let mut text = String::with_capacity(96);
-        write_name(&mut text, device, star).map_err(|()| ShortError::Device(device.to_string()))?;
+        write_name(&mut text, device, star).map_err(|()| ShortError::Device)?;
         match contact {
             None => {}
             Some(Contact::Address(addr)) => {
@@ -220,8 +220,7 @@ impl ShortCode {
             }
             Some(Contact::Relay(relay)) => {
                 text.push(' ');
-                write_name(&mut text, relay, star)
-                    .map_err(|()| ShortError::Contact(relay.to_string()))?;
+                write_name(&mut text, relay, star).map_err(|()| ShortError::Contact)?;
             }
         }
         Ok(text)
@@ -245,7 +244,7 @@ impl ShortCode {
         });
         for name in names {
             if name.components().iter().any(is_placeholder) {
-                return Err(ShortError::Device(name.to_string()));
+                return Err(ShortError::Device);
             }
         }
         let star = |c: &NameComponent| {
@@ -288,17 +287,16 @@ impl ShortCode {
         let Some(first) = tokens.next() else {
             return Err(ShortError::Words(0));
         };
-        let device = parse_name(first).ok_or_else(|| ShortError::Device(first.to_owned()))?;
+        let device = parse_name(first).ok_or(ShortError::Device)?;
         let rest: Vec<&str> = tokens.collect();
         let contact_token = rest.first().copied().filter(|t| looks_like_contact(t));
         let contact = match contact_token {
             None => None,
-            Some(t) if t.starts_with('/') => Some(Contact::Relay(
-                parse_name(t).ok_or_else(|| ShortError::Contact(t.to_owned()))?,
-            )),
+            Some(t) if t.starts_with('/') => {
+                Some(Contact::Relay(parse_name(t).ok_or(ShortError::Contact)?))
+            }
             Some(t) => Some(Contact::Address(
-                t.parse::<SocketAddr>()
-                    .map_err(|_| ShortError::Contact(t.to_owned()))?,
+                t.parse::<SocketAddr>().map_err(|_| ShortError::Contact)?,
             )),
         };
         let words = &rest[usize::from(contact.is_some())..];
@@ -327,13 +325,13 @@ impl ShortCode {
         } else {
             (device, contact)
         };
-        if let (Some(Contact::Address(addr)), Some(token)) = (&contact, contact_token) {
+        if let Some(Contact::Address(addr)) = &contact {
             let candidate = HintCandidate {
                 kind: HintKind::Host,
                 addr: *addr,
             };
             if !candidate.dialable(true) {
-                return Err(ShortError::Contact(token.to_owned()));
+                return Err(ShortError::Contact);
             }
             if !candidate.dialable(include_local) {
                 return Err(ShortError::Local(*addr));

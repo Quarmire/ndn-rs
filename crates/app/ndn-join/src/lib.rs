@@ -147,8 +147,12 @@ impl Adoption {
 pub struct Stranger {
     pub person: Name,
     pub device: Name,
-    /// The digest of the key its link proves; `None`: the link that [`Host::reach`] made.
+    /// The digest of the key its link proves: it asks here by a code of this device, and
+    /// nobody here is ever asked for it. `None`: its code was typed here, and the link is the
+    /// one that [`Host::reach`] made.
     pub key: Option<[u8; 32]>,
+    /// The app that brought the code ([`Joins::join_for`]).
+    pub app: Option<String>,
 }
 
 /// The last trust context of a [`Stranger`]'s person, as that device has it.
@@ -515,7 +519,12 @@ impl Joins {
     /// something is still missing here (`RetryLater` 161–163), and what only a new code or a
     /// word with the inviter mends (`AskInviter` 160–165).
     pub async fn join(&self, code: &str) -> Result<Joined, Refused> {
-        self.inner.join(code).await
+        self.inner.join(code, None).await
+    }
+
+    /// [`join`](Self::join) by a code that `app` brought: a question to the person names it.
+    pub async fn join_for(&self, code: &str, app: Option<&str>) -> Result<Joined, Refused> {
+        self.inner.join(code, app).await
     }
 
     /// The person whose device made `code`: who owns the collection it lets in to. Refused is a

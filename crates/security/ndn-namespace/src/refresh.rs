@@ -2097,6 +2097,10 @@ mod tests {
             for (shows, stays) in [(&lines.fork_v2, true), (&lines.v2, false)] {
                 crate::another_line::settle(&p, &link_of(&lines, shows)).await;
                 assert_eq!(!p.store().offline_marks().unwrap().is_empty(), stays);
+                // What is served after it is told anew.
+                let mut events = p.events();
+                p.lines.tell(&lines.ns, 2, None);
+                assert_eq!(events.try_recv().is_err(), stays);
             }
             p.store().mark_offline(&mark).unwrap();
             crate::keep::forget(&p, &lines.ns, &[]).await.unwrap();

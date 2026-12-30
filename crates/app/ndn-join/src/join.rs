@@ -116,7 +116,7 @@ impl From<Refused> for Missing {
 }
 
 impl Inner {
-    pub(crate) async fn join(&self, text: &str) -> Result<Joined, Refused> {
+    pub(crate) async fn join(&self, text: &str, app: Option<&str>) -> Result<Joined, Refused> {
         let code = self.read(text)?;
         let code = &code.0;
         let keys = CodeKeys::new(&code.secret, &code.device);
@@ -134,7 +134,7 @@ impl Inner {
             self.joined.lock().remove(&rec.collection);
         }
 
-        let stranger = self.judge_code(code)?;
+        let stranger = self.judge_code(code, app)?;
         self.writing_device()?;
         let shown = Shown::new(&self.parts).await?;
         let enc = self.own_enc_certificate(&shown).await?;
@@ -185,13 +185,17 @@ impl Inner {
     }
 
     /// Whether `code` may be another person's, and one known here if its device is. With the
-    /// device, if its person is known here under another root key than the code's.
-    fn judge_code(&self, code: &ShortCode) -> Result<Option<Stranger>, Refused> {
+    /// device, if its person is known here under another root key than the code's. A kit is none:
+    /// that one signed says that somebody recovered with it, and whether it counts here is
+    /// still to be seen.
+    fn judge_code(&self, code: &ShortCode, app: Option<&str>) -> Result<Option<Stranger>, Refused> {
         if code.device.has_prefix(&self.person) {
             return Err(refusal::own_code(&code.device));
         }
         for ctx in self.parts.validator.keyring().contexts() {
-            let named = |a: &ndn_security::Certificate| code.matches(&anchor_fingerprint(a));
+            let named = |a: &ndn_security::Certificate| {
+                code.matches(&anchor_fingerprint(a)) && !ctx.lists_kit(&a.public_key)
+            };
             if code.device.has_prefix(ctx.namespace())
                 && !ctx.anchors().iter().any(|a| named(a.value()))
             {
@@ -202,6 +206,7 @@ impl Inner {
                         person: person.clone(),
                         device: code.device.clone(),
                         key: None,
+                        app: app.map(Into::into),
                     }));
                 }
                 return Err(refusal::inviter_conflicts(format_args!(
@@ -242,7 +247,10 @@ impl Inner {
                 from.person
             )));
         }
-        let known = self.judge_code(code)?.is_none();
+        let held = self.parts.validator.keyring().held(&from.person);
+        let known = held.is_some_and(|ctx| {
+            (ctx.anchors().iter()).any(|a| code.matches(&anchor_fingerprint(a.value())))
+        });
         match line.stands {
             Stands::Held if known => Ok(()),
             Stands::Apart => {

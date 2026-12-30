@@ -287,7 +287,7 @@ fn a_typo_in_the_device_the_address_or_the_words_is_refused() {
 /// A first contact that is neither an address nor a relay's name, and a device
 /// that is not a name, are named by their token.
 #[test]
-fn a_garbled_contact_or_device_is_named() {
+fn a_garbled_contact_or_device_is_said_to_be_so() {
     let text = named().encode().unwrap();
     let words = words_of(&text).join(" ");
     for bad in [
@@ -300,14 +300,14 @@ fn a_garbled_contact_or_device_is_named() {
     ] {
         assert_eq!(
             ShortCode::parse(&format!("/alice/member/laptop {bad} {words}"), false),
-            Err(ShortError::Contact(bad.to_owned())),
+            Err(ShortError::Contact),
             "{bad}"
         );
     }
     for bad in ["alice/member/laptop", "laptop", "/a%ZZ/b"] {
         assert_eq!(
             ShortCode::parse(&format!("{bad} 192.0.2.7:4433 {words}"), false),
-            Err(ShortError::Device(bad.to_owned())),
+            Err(ShortError::Device),
             "{bad}"
         );
     }
@@ -365,20 +365,15 @@ fn refusals_say_what_is_wrong_and_what_to_do() {
             &["does not read", "device name", "address", "check each"],
         ),
         (
-            ShortError::Contact("x".into()),
-            &[
-                "`x`",
-                "192.0.2.7:4433",
-                "[2001:db8::7]:4433",
-                "starting with /",
-            ],
+            ShortError::Contact,
+            &["192.0.2.7:4433", "[2001:db8::7]:4433", "starting with /"],
         ),
         (ShortError::Placeholder, &["161=*", "36-word"]),
         (
             ShortError::Local(local),
             &["127.0.0.1:4433", "local_candidates", "this machine"],
         ),
-        (ShortError::Device("y".into()), &["`y`", "starting with /"]),
+        (ShortError::Device, &["starting with /"]),
     ] {
         let text = error.to_string();
         for part in must {

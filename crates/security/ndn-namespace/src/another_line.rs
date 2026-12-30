@@ -208,7 +208,8 @@ fn judge(
 
 /// The person typed a code of a device of the namespace of `link`, which what is held here
 /// certifies. If it shows exactly what is held, that is the line they mean: that somebody
-/// served another ([`ndn_cert::OfflineMark::contested`]) is told no more.
+/// served another ([`ndn_cert::OfflineMark::contested`]) is over, and one served from now on
+/// is told anew.
 pub async fn settle(p: &Participant, link: &AnchorLink) {
     let _one_change = p.context_change.lock().await;
     let namespace = &link.namespace;
@@ -220,6 +221,7 @@ pub async fn settle(p: &Participant, link: &AnchorLink) {
     };
     if p.held_context(namespace).is_some_and(same) {
         clear_marks(p, namespace, |mark| mark.contested);
+        p.lines.forgotten(namespace);
     }
 }
 
