@@ -25,8 +25,9 @@ use crate::{Event, LostKey, Sharing, Told, What};
 const EVERYBODY: &[&str] = &["alice", "bob"];
 
 /// Alice's laptop is lost, and her tablet long gone. Her new computer follows the collection;
-/// Bob's phone and it hold the trust context made in the recovery, her phone is off.
-async fn recovered(sharing: Sharing) -> (Four, Dev) {
+/// Bob's phone and it hold the trust context made in the recovery, her phone is off. `opens`:
+/// her kit had the key that opens what was shared before.
+async fn recovered(sharing: Sharing, opens: bool) -> (Four, Dev) {
     let mut f = four(sharing).await;
     let taxes = f.phone.service.create([5; 16], Sharing::Private).await;
     put(&f.phone, &taxes.unwrap(), "/a", "hers").await.unwrap();
@@ -52,9 +53,10 @@ async fn recovered(sharing: Sharing) -> (Four, Dev) {
     alice.recovers(&main, vec![cut]).await;
     hours_pass(1);
     let new = f.w.kept("alice", "admin/new", EVERYBODY).await;
-    // The kit had the key that opens what was shared before.
-    let (name, seed) = &before;
-    new.agent().gets_secret(name, seed);
+    if opens {
+        let (name, seed) = &before;
+        new.agent().gets_secret(name, seed);
+    }
     let new = new.open().await.unwrap();
     let certificate = f.w.people["alice"].enc_cert();
     let objects = &new.service.parts().objects;
@@ -85,11 +87,16 @@ async fn writers(d: &Dev, p: &PolicyId) -> Vec<Name> {
 
 /// sr8: her phone comes on later. The collection stands again everywhere, with what each of them
 /// wrote, Bob goes on in it, and the new computer follows it and writes in it. What the phone
-/// writes counts again once it has a certificate of the new root.
+/// writes counts again once it has a certificate of the new root. The new computer reads it all
+/// though only the phone has the key that opened it.
 #[tokio::test(start_paused = true)]
 async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
-    for sharing in [Sharing::Public, Sharing::Shared] {
-        let (mut f, new) = recovered(sharing).await;
+    for (sharing, opens) in [
+        (Sharing::Public, true),
+        (Sharing::Shared, true),
+        (Sharing::Shared, false),
+    ] {
+        let (mut f, new) = recovered(sharing, opens).await;
         let _online = f.w.publishes("alice").await;
         let p = f.p.clone();
         let (alice, bob) = (f.w.ns("alice"), f.w.ns("bob"));
@@ -831,7 +838,7 @@ async fn sr24_killed_on_the_way_nothing_is_lost() {
 #[tokio::test(start_paused = true)]
 async fn sr9_a_recovery_with_no_other_device_says_what_is_lost() {
     for sharing in [Sharing::Public, Sharing::Shared] {
-        let (f, new) = recovered(sharing).await;
+        let (f, new) = recovered(sharing, true).await;
         let p = f.p.clone();
         for d in [&f.bob, &new] {
             assert_eq!(at(d, &p, "/bob").await, None);

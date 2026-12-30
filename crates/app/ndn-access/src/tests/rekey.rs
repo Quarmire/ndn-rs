@@ -151,7 +151,26 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
         a.revoked.push(old.key.clone());
         a.listed = 1;
     });
+    assert!(
+        own_packet(&phone, &by_new, kc.version.name())
+            .await
+            .is_none()
+    );
     phone.adopt(&ctx);
+    // A device that only ever has E′ opens what was sealed before, and E what is new never.
+    let photos_p = PolicyIdOf(&photos.policy);
+    phone.access.wrap_pending(&photos_p).await.unwrap();
+    let (_, wire) = own_packet(&phone, &by_new, kc.version.name())
+        .await
+        .unwrap();
+    unwrapped(&by_new, &wire).await;
+    for c in &out {
+        assert!(
+            own_packet(&phone, &by_old, c.version.name())
+                .await
+                .is_none()
+        );
+    }
     // O's laptop opens a re-signed packet with its retired key.
     laptop.adopt(&ctx);
     // A K-signed list version arriving before an in-force packet naming it is a tombstone

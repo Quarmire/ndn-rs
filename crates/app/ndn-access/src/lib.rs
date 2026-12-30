@@ -63,6 +63,9 @@ pub struct Access {
     unfinished: Mutex<HashMap<Name, Claim>>,
     /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
     pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
+    /// The tag of a key of this person's under a list version, so that a list is opened once to
+    /// know it.
+    pub(crate) own_tags: Mutex<HashMap<(ListName, Name), [u8; 16]>>,
     pub(crate) held: held::State,
     /// Held for the whole of every call that signs a list, a key packet or a policy change:
     /// what one of them read about the readers and the removals is still so when it signs.
@@ -101,6 +104,7 @@ impl Access {
             instance,
             unfinished: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
+            own_tags: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),
         }

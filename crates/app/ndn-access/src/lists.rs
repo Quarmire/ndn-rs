@@ -7,7 +7,9 @@ use ndn_object::{Draft, KIND_ACL, KIND_KEY, ObjectRoot, Oid, Value, VersionName,
 use ndn_packet::{Name, NameComponent};
 use ndn_policy::{CutBound, Fetching, FromPos, PolicyBody, PolicyId, Readmit, Removal, Verdict};
 use ndn_refusal::{NextStep, Refused};
-use ndn_security::{ContentKey, PersonEncKey, RecipientKey, reader_tag_for};
+use ndn_security::{
+    ContentKey, PersonEncKey, RecipientKey, SignedTrustContext, is_enc_key_name, reader_tag_for,
+};
 use ndn_signer::OpenedKey;
 
 use crate::keys::{KeyAnswer, Reader};
@@ -897,6 +899,16 @@ impl Access {
         let mut history_pending = 0u32;
         let mut stopped: Option<Refused> = None;
         let mut history = Vec::new();
+        match self.wrap_own(p, &policy, &list, &mut budget).await {
+            Ok((made, left)) => {
+                history = made;
+                history_pending += left;
+            }
+            Err(why) => {
+                pending.push((p.owner.clone(), why.clone()));
+                stopped = Some(why);
+            }
+        }
         for e in &plan.entries {
             if e.from == From::Now || previous.contains(&e.person) || e.key.is_empty() {
                 continue;
@@ -1033,14 +1045,7 @@ impl Access {
         let mut drafts = Vec::new();
         let mut left = 0u32;
         for old in self.history_of(p, list, e.from).await? {
-            let got = self
-                .open_list(&old, |_| {
-                    refusal::other_device(format_args!(
-                        "no person key held on this device opens {}",
-                        old.name()
-                    ))
-                })
-                .await;
+            let got = self.open_list(&old, |_| no_packet(&old)).await;
             let (ck, _, rl) = match got {
                 Ok(Got::Yes(x)) => x,
                 Ok(Got::Want(w)) => {
@@ -1066,6 +1071,63 @@ impl Access {
         }
         made.extend(self.put(drafts).await?);
         Ok(left)
+    }
+
+    /// Wrap the CK of every earlier list version made for a key of this person's that is revoked
+    /// now to their current key, where that has none (≤ the budget): a device that got the
+    /// current key alone has no other way to what lies under them. One made for a key that isn't
+    /// revoked may be of a revocation under way, which leaves the current key out. What is put,
+    /// for [`show`](Self::show), and the count left.
+    async fn wrap_own(
+        &self,
+        p: &PolicyId,
+        pv: &VersionName,
+        list: &ListName,
+        budget: &mut usize,
+    ) -> Result<(Vec<VersionName>, u32), Refused> {
+        let revoked = |context: &SignedTrustContext, key: &Name| {
+            is_enc_key_name(&p.owner, key) && context.is_revoked(key)
+        };
+        let context = (self.keys.held(&p.owner))
+            .filter(|c| c.revocations().iter().any(|key| revoked(c, key)));
+        let (Some(context), KeyAnswer::Key(own)) = (context, self.keys.current(&p.owner).await)
+        else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut wrapped = Vec::new();
+        let mut left = 0;
+        for old in self.history_of(p, list, From::History).await? {
+            let at = (old.clone(), own.key.clone());
+            let has = |tag: &[u8; 16]| !self.objects.store().held(&old.key_prefix(tag)).is_empty();
+            let known = self.own_tags.lock().get(&at).copied();
+            if known.is_some_and(|tag| has(&tag)) {
+                continue;
+            }
+            // What only another device can open, that one gives.
+            let Ok(Got::Yes((ck, _, rl))) = self.open_list(&old, |_| no_packet(&old)).await else {
+                continue;
+            };
+            let tag = reader_tag_for(rl.t.expose(), &own.public)?;
+            self.own_tags.lock().insert(at, tag);
+            if has(&tag) || !revoked(&context, &rl.own_key) {
+                continue;
+            }
+            if *budget == 0 {
+                left += 1;
+                continue;
+            }
+            let w = ck.wrap_to(&own.public, &old.key_prefix(&tag).encode_to_tlv())?;
+            wrapped.push((old, tag, w));
+            *budget -= 1;
+        }
+        if wrapped.is_empty() {
+            return Ok((Vec::new(), left));
+        }
+        let claim = self.claim(&pv.pid()).await?;
+        let drafts = (wrapped.iter())
+            .map(|(old, tag, w)| key_draft(old, old.lid, tag, w, pv, &claim))
+            .collect();
+        Ok((self.put(drafts).await?, left))
     }
 
     /// Record that `person`'s context was fetched with MustBeFresh, beginning at `began`
@@ -1174,7 +1236,8 @@ impl Access {
         drop(ck);
         let mut made = self.put(drafts).await?;
         let mut budget = HISTORY_MAX;
-        let mut history_pending = 0;
+        let (own, mut history_pending) = self.wrap_own(p, &pv, &list, &mut budget).await?;
+        made.extend(own);
         for e in listed {
             if e.from == From::Now || e.key.is_empty() {
                 continue;
@@ -1490,6 +1553,14 @@ pub(crate) fn intersect(sets: &[BTreeMap<Name, From>], added: &BTreeSet<Name>) -
         confirm,
         elsewhere,
     }
+}
+
+/// No packet of this person's keys held here is under `old`.
+fn no_packet(old: &ListName) -> Refused {
+    refusal::other_device(format_args!(
+        "no person key held on this device opens {}",
+        old.name()
+    ))
 }
 
 /// A key packet draft at `/<O>/32=key/<lid>/<A vd>/<B>`.
