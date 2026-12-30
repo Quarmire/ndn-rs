@@ -30,5 +30,10 @@ terminate-after = 2
 filter = "package(ndn-access) and test(al3_history_current_and_whole)"
 slow-timeout = { period = "240s", terminate-after = 2 }
 
+# Whole recoveries, killed at each step, and thousands of names: the same.
+[[profile.ci.overrides]]
+filter = "package(ndn-data-service) and (test(sr24_) or test(sx5_))"
+slow-timeout = { period = "240s", terminate-after = 2 }
+
 [profile.ci.junit]
 path = "junit.xml"
