@@ -1892,7 +1892,64 @@ update only if all of these hold:
    now (§4.3);
 2. the namespace of `D` equals the namespace of `H`;
 3. the version of `D` is greater than `N`;
-4. some anchor of `H` has a public key byte-equal to `A`'s public key (§3.3.2).
+4. some anchor of `H` has a public key byte-equal to `A`'s public key (§3.3.2);
+5. if `D` lists another set of roots than `H`, `A` is a recovery kit that
+   **counts** at `H`.
+
+A **root** is every anchor without KeyRole `1` whose certificate isn't revoked,
+a **kit** every one with it; a key that is both is a root. Both are told by their
+public key, so a root under a new certificate or name is the same root, and a kit
+that loses its KeyRole is a new root.
+
+Rule 5 is there since whoever has a stolen root could otherwise sign a version
+with a root of his own, and every holder would follow him for good. A kit is an
+anchor too, and a root adds it, so asking only for a kit that `H` lists would not
+do: he would add one first. **Which kits count** is worked out from the versions
+a node held, in their order:
+
+- Where the node's history of the namespace starts, all that version lists.
+- A kit that a later version **adds** counts if a counting kit signed that
+  version, or if no kit was ever listed before it; it may add several at once.
+- One that is only carried on stays what it was, whoever signed.
+- One that is removed or revoked counts no more. That the person had one stays.
+- Where versions are missing before the one that lists a kit first, one of them
+  may have added it: the node asks for them (§5.4), and if they can't be had, the
+  kit doesn't count. The version is taken all the same.
+
+A history starts with the version a node adopts while it holds none (a link, a
+code, by name: the walk from a genesis goes by rules 1 to 4, since whoever has
+the stolen root can make a whole line that keeps rule 5). It starts anew with a
+version the person hands over **on the device itself** which only rule 5 refuses:
+there the root or a kit is in hand, and a recovery with a kit that doesn't count
+must work. A version that rule 5 takes MUST NOT start anything anew, or a kit that
+a thief slipped in earlier would count from then on. A node keeps every version it
+held; beside them it writes where the history starts anew, by the digest of that
+version, durably before it takes it.
+
+**Before a recovery is taken from a link**, the node asks the others linked for the
+namespace, up to eight, for the newest version they have that follows from the held
+one with the same roots, for 5 s in all, whatever recovery comes after it there. Who
+doesn't answer doesn't count. If one of those versions no longer lists the kit that
+signed the recovery, the recovery is refused: the kit was stolen, and the owner
+removed it. Of two recoveries by kits nobody removed, the first to come is taken.
+
+**What doesn't follow** is refused, and what is held stands. Where rule 5 refuses it, or
+where an anchor of an earlier version kept here signed it, the person is told, once per
+namespace (`other-line`), that its owner may have recovered in a way this node can't
+check, and to ask them for a new code. No link leads to a question: strangers could nag.
+
+**What it can't prevent.** Whoever has the old root can still sign a version that drops
+the owner's kit. It follows, and on every node that takes it before her recovery, that
+recovery doesn't follow any more, also one she made already: she is known there again by
+a code of hers and the person's yes, and on a Hub by hand. And a node that holds nothing
+of her yet can be given his whole line.
+
+**What it costs.** A second kit made with the root alone doesn't count for others
+while there is or was a first. A recovery with it works on the device where it is
+done; every other holder must adopt the namespace anew. Two ways avoid that: all
+kits in one version at the start, or a new kit in a version that the old one signs,
+which the root removes after (who signs a version is an anchor in it, so a kit can't
+sign its own removal).
 
 So version `N+1` is authorized by version `N`. A version may add anchors,
 for a root rotation or a new recovery anchor, but those anchors carry trust

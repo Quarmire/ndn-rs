@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 
 use super::people::{Key, Person, cert, open};
-use crate::{Adoption, Anchor, Config, Host, Joins, Parts};
+use crate::{Adoption, Anchor, Config, Host, Joins, Line, Parts, Stands, Stranger};
 
 thread_local! {
     static NOW: Cell<u64> = const { Cell::new(0) };
@@ -341,6 +341,8 @@ pub(crate) struct Told {
     pub(crate) refresh_hangs: bool,
     /// The links are told nothing until this is cleared.
     pub(crate) links_wait: bool,
+    /// What the person was asked about.
+    pub(crate) questions: Vec<(Stranger, Line)>,
 }
 
 /// A signer that waits, as a real one does.
@@ -537,6 +539,49 @@ impl Host for TestHost {
         })
     }
 
+    fn line_of<'a>(&'a self, from: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async move {
+            sleep(Duration::from_millis(20)).await;
+            if self.hub.st.lock().hidden.contains(&from.person) {
+                return Err(unwilling("no context comes"));
+            }
+            // Of somebody the network doesn't know: who poses as them has a line of his own.
+            let Some(of) = self.hub.context(&from.person) else {
+                return Ok(Line {
+                    version: 1,
+                    anchor: [0; 32],
+                    stands: Stands::Apart,
+                });
+            };
+            let of: Vec<Data> = of
+                .iter()
+                .map(|w| Data::decode(w.clone()).unwrap())
+                .collect();
+            let held = || self.keyring.held(&from.person).unwrap();
+            for data in &of {
+                if let Ok((next, _)) = ndn_cert::open_context_update(&held(), data).await {
+                    let next = Arc::new(next);
+                    self.keyring.adopt_update_from(&held(), next).unwrap();
+                }
+            }
+            let (last, signer) = ndn_cert::open_signed_context(of.last().unwrap()).unwrap();
+            let held = held();
+            Ok(Line {
+                version: last.version(),
+                anchor: anchor_fingerprint(&signer),
+                stands: match held.version().cmp(&last.version()) {
+                    _ if held.encode_content() == last.encode_content() => Stands::Held,
+                    std::cmp::Ordering::Greater => Stands::Older,
+                    _ => Stands::Apart,
+                },
+            })
+        })
+    }
+
+    fn ask_about(&self, from: &Stranger, line: &Line) {
+        self.told.lock().questions.push((from.clone(), *line));
+    }
+
     fn follow<'a>(
         &'a self,
         p: &'a PolicyId,
@@ -706,6 +751,13 @@ impl World {
     pub(crate) fn publish(&mut self, p: &str, edit: impl FnOnce(&mut Person)) {
         let person = self.people.get_mut(p).unwrap();
         person.publish(edit);
+        self.hub.publish(person);
+    }
+
+    /// `p` has a new root key, by a version that `by` signs and one of its own.
+    pub(crate) async fn recovers(&mut self, p: &str, by: Key) {
+        let person = self.people.get_mut(p).unwrap();
+        person.new_root(by).await;
         self.hub.publish(person);
     }
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_access::wire::WRAPPED_LEN;
 use ndn_app::Connection;
-use ndn_join::{Adoption, Anchor};
+use ndn_join::{Adoption, Anchor, Line, Stranger};
 use ndn_packet::Name;
 use ndn_pair_code::LinkHint;
 use ndn_refusal::Refused;
@@ -323,6 +323,17 @@ pub trait Agent: Send + Sync {
     /// Fetch `person`'s trust context anew, past the agent's own publisher and every cache, and
     /// keep it. The version the network gave. Only of a person the agent keeps.
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<u64, Refused>>;
+
+    /// Fetch the trust contexts of `from`'s person over that device's link alone, keep what
+    /// follows from the one kept by the rule for roots, and say what the last one is
+    /// (`ndn_namespace::another_line::look`); then [`contexts`](Self::contexts) has it.
+    fn line_of<'a>(&'a self, from: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>>;
+
+    /// Ask the person whether `line` of `from`, which wasn't kept, is theirs, showing both
+    /// fingerprints; the answer is the agent's to take, and never an app's. After a yes
+    /// exactly that line is kept in the place of the old one
+    /// (`ndn_namespace::another_line::take`).
+    fn ask_about(&self, from: &Stranger, line: &Line);
 
     /// Let the forwarder and the links carry these groups and these persons' names: the whole
     /// set, in place of the last one.

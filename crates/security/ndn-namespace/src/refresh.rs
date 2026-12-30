@@ -139,16 +139,24 @@ async fn look(
 }
 
 /// The links asked for one namespace in one look, at most.
-const LINKS_ASKED: usize = 8;
+pub(crate) const LINKS_ASKED: usize = 8;
+
+fn ways(p: &Participant, namespace: &Name) -> Vec<(FaceId, u32)> {
+    let own = p.publisher().map(|publisher| publisher.face());
+    links_to(p.engine(), own, namespace)
+}
 
 /// The faces that lead to others who may have the trust context of
 /// `namespace`, and what each costs, the cheapest first: by its own route, or by
 /// one for the names of trust contexts alone.
-fn ways(p: &Participant, namespace: &Name) -> Vec<(FaceId, u32)> {
-    let own = p.publisher().map(|publisher| publisher.face());
+pub(crate) fn links_to(
+    engine: &ForwarderEngine,
+    own: Option<FaceId>,
+    namespace: &Name,
+) -> Vec<(FaceId, u32)> {
     let mut hops: Vec<(u32, FaceId)> = [namespace.clone(), ndn_cert::rdr_prefix(namespace)]
         .iter()
-        .filter_map(|name| p.engine().fib().lpm(name))
+        .filter_map(|name| engine.fib().lpm(name))
         .flat_map(|e| {
             e.nexthops
                 .iter()
@@ -156,7 +164,7 @@ fn ways(p: &Participant, namespace: &Name) -> Vec<(FaceId, u32)> {
                 .collect::<Vec<_>>()
         })
         .filter(|(cost, _)| *cost < crate::publish::HELD_ROUTE_COST)
-        .filter(|(_, face)| Some(*face) != own && p.engine().faces().get(*face).is_some())
+        .filter(|(_, face)| Some(*face) != own && engine.faces().get(*face).is_some())
         .collect();
     hops.sort_unstable_by_key(|(cost, face)| (*cost, face.0));
     let mut seen = HashSet::new();
@@ -1198,6 +1206,8 @@ mod tests {
         Silent,
         /// Names a version nobody has, and answers for none.
         Lies,
+        /// Answers nothing.
+        Mute,
     }
 
     /// One more way to `ns`, to somebody who has `versions`, oldest first.
@@ -1236,8 +1246,8 @@ mod tests {
                             .find(|v| *v.name == *interest.name)
                             .map(|v| v.raw().clone()),
                     };
-                    let silent =
-                        matches!(says, Says::Silent | Says::Lies) && *interest.name != newest;
+                    let silent = matches!(says, Says::Mute)
+                        || matches!(says, Says::Silent | Says::Lies) && *interest.name != newest;
                     let kept = Arc::clone(&kept);
                     async move {
                         match answer {
@@ -1314,6 +1324,285 @@ mod tests {
             assert!(said && told.detail.text.contains("adopted v2"));
             assert_eq!((told.held_version, told.version), (1, 2));
             assert_eq!(p.keyring().version_of(&ns), Some(2));
+            shutdown.shutdown().await;
+        }
+    }
+
+    /// A stolen kit that was removed: its recovery is refused while anybody linked knows of the
+    /// removal, whoever is asked first, and one device that says nothing changes nothing. The
+    /// real kit's is taken. What the old root does alone is told once.
+    #[tokio::test]
+    async fn a_recovery_waits_for_what_the_others_know() {
+        use ndn_cert::report::TrustEvent;
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_security::{Ed25519Signer, KeyRole, Keyring, SecurityManager, Signer};
+
+        let ns: Name = "/home/bob".parse().unwrap();
+        let key = |seed: u8| {
+            let name = format!("/home/bob/KEY/k{seed}").parse().unwrap();
+            Ed25519Signer::from_seed(&[seed; 32], name)
+        };
+        let version = async |v: u64, by: u8, roots: &[u8], kits: &[u8]| {
+            let mut ctx = SignedTrustContext::hierarchical(ns.clone()).with_version(v);
+            for seed in kits {
+                ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, key(*seed).key_name().clone());
+            }
+            for seed in roots.iter().chain(kits) {
+                let anchor = ndn_cert::recovery_anchor(Arc::new(key(*seed)))
+                    .await
+                    .unwrap();
+                assert!(ctx.add_anchor(anchor));
+            }
+            ctx.sign_into_data(&key(by)).unwrap()
+        };
+        let (root, kit, other, thief, new) = (1, 2, 3, 8, 4);
+        let v1 = version(1, root, &[root], &[kit, other]).await;
+        let removed = version(2, root, &[root], &[other]).await;
+        let stolen = version(3, kit, &[root, thief], &[kit]).await;
+        let real = version(3, other, &[root, new], &[other]).await;
+        let alone = version(3, root, &[root, thief], &[kit, other]).await;
+        // She recovered herself, after she removed it.
+        let bumped = version(3, root, &[root], &[other]).await;
+        let hers = version(4, other, &[root, new], &[other]).await;
+
+        // Who answers with what, the cheapest first, what is held then, and whether it is told.
+        type Case<'a> = (Vec<(Says, Vec<&'a ndn_packet::Data>)>, u64, bool);
+        let cases: Vec<Case> = vec![
+            (
+                vec![
+                    (Says::Newest, vec![&v1, &stolen]),
+                    (Says::Newest, vec![&v1, &removed]),
+                ],
+                2,
+                true,
+            ),
+            (
+                vec![(Says::Newest, vec![&v1, &stolen]), (Says::Lies, vec![&v1])],
+                3,
+                false,
+            ),
+            (
+                vec![
+                    (Says::Newest, vec![&v1, &real]),
+                    (Says::Newest, vec![&v1, &removed]),
+                ],
+                3,
+                false,
+            ),
+            (
+                vec![(Says::Newest, vec![&v1, &alone]), (Says::Newest, vec![&v1])],
+                1,
+                true,
+            ),
+            (
+                vec![
+                    (Says::Newest, vec![&v1, &stolen]),
+                    (Says::Newest, vec![&v1, &removed, &bumped, &hers]),
+                ],
+                4,
+                true,
+            ),
+            (
+                vec![
+                    (Says::Newest, vec![&v1, &stolen]),
+                    (Says::Mute, vec![]),
+                    (Says::Newest, vec![&v1, &removed]),
+                ],
+                2,
+                true,
+            ),
+        ];
+        for (at, (links, held, told)) in cases.into_iter().enumerate() {
+            let device = tempfile::tempdir().unwrap();
+            let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+                .security_profile(ndn_security::SecurityProfile::Default)
+                .security(Arc::new(SecurityManager::new()))
+                .build()
+                .await
+                .unwrap();
+            for (n, (says, versions)) in links.into_iter().enumerate() {
+                let versions = versions.into_iter().map(copy).collect();
+                let way = (engine.faces().alloc_id(), n as u32 * 10);
+                one_more_way(&engine, &ns, way, says, versions);
+            }
+            let keyring = Arc::new(Keyring::new());
+            let first = ndn_cert::open_signed_context(&v1).unwrap().0;
+            keyring.adopt(Arc::new(first)).unwrap();
+            let p = Participant::new(ParticipantParts {
+                engine,
+                keyring,
+                store: Arc::new(crate::PibContextStore::new(device.path())),
+                publisher: None,
+                own_certs: None,
+                sync: None,
+                cas: Vec::new(),
+                words: Default::default(),
+            });
+            let mut events = p.events();
+            // Refused twice, told once.
+            for _ in 0..if held == 1 { 2 } else { 1 } {
+                refresh_contexts(&p, None).await.unwrap();
+            }
+            assert_eq!(p.keyring().version_of(&ns), Some(held), "case {at}");
+            let mut times = 0;
+            while let Ok(event) = events.try_recv() {
+                times += usize::from(matches!(event, TrustEvent::OtherLine { .. }));
+            }
+            assert_eq!(times, usize::from(told), "case {at}");
+            shutdown.shutdown().await;
+        }
+    }
+
+    /// What a code's device has and doesn't follow is told with what ties it to the versions
+    /// kept here, and changes nothing; after the person's yes it is held in their place, from its
+    /// first version on where the name proves the key, and the old line's next is refused. A
+    /// version from before the one held is no other line.
+    #[tokio::test]
+    async fn another_line_is_taken_only_after_a_yes() {
+        use crate::another_line::{Look, look, shown, take};
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_security::self_certifying::self_certifying_name;
+        use ndn_security::{Ed25519Signer, Keyring, SecurityManager};
+
+        let proven = self_certifying_name(
+            &Ed25519Signer::from_seed(&[1; 32], Name::root()).public_key_bytes(),
+        );
+        for ns in ["/home/bob".parse::<Name>().unwrap(), proven.clone()] {
+            let key = |seed: u8| {
+                let name = ns.clone().append("KEY").append(format!("k{seed}"));
+                Ed25519Signer::from_seed(&[seed; 32], name)
+            };
+            let version = async |v: u64, by: u8, roots: &[u8]| {
+                let ctx = SignedTrustContext::hierarchical(ns.clone()).with_version(v);
+                for seed in roots {
+                    let anchor = ndn_cert::recovery_anchor(Arc::new(key(*seed)))
+                        .await
+                        .unwrap();
+                    assert!(ctx.add_anchor(anchor));
+                }
+                ctx.sign_into_data(&key(by)).unwrap()
+            };
+            let fingerprint = async |seed: u8| {
+                let anchor = ndn_cert::recovery_anchor(Arc::new(key(seed)))
+                    .await
+                    .unwrap();
+                ndn_security::anchor_fingerprint(&anchor)
+            };
+            let v1 = version(1, 1, &[1]).await;
+            let v2 = version(2, 1, &[1]).await;
+            let (other2, other3) = (version(2, 1, &[1, 5]).await, version(3, 5, &[5]).await);
+            let stranger = version(4, 7, &[7]).await;
+
+            let device = tempfile::tempdir().unwrap();
+            let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+                .security_profile(ndn_security::SecurityProfile::Default)
+                .security(Arc::new(SecurityManager::new()))
+                .build()
+                .await
+                .unwrap();
+            let link = |versions: Vec<&ndn_packet::Data>| {
+                let id = engine.faces().alloc_id();
+                let versions = versions.into_iter().map(copy).collect();
+                one_more_way(&engine, &ns, (id, 10), Says::Newest, versions);
+                id
+            };
+            let behind = link(vec![&v1]);
+            let recovered = link(vec![&v1, &other2, &other3]);
+            let poses = link(vec![&stranger]);
+            let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store = crate::PibContextStore::new(device.path());
+            let p = Participant::new(ParticipantParts {
+                engine: engine.clone(),
+                keyring: Arc::new(Keyring::new()),
+                store: Arc::new(Failing(store, Some(Arc::clone(&full)))),
+                publisher: None,
+                own_certs: None,
+                sync: None,
+                cas: Vec::new(),
+                words: Default::default(),
+            });
+            let link_to = |newest: &ndn_packet::Data| ndn_cert::AnchorLink {
+                namespace: ns.clone(),
+                expected_fingerprint: ndn_security::anchor_fingerprint(
+                    &ndn_cert::open_signed_context(newest).unwrap().1,
+                ),
+                min_version: None,
+                context_data: Some(copy(newest)),
+            };
+            let lineage: Vec<bytes::Bytes> = match ns == proven {
+                true => vec![v1.raw().clone()],
+                false => Vec::new(),
+            };
+            let held = crate::keep::adopt_introduced(&p, &link_to(&v1), &[]).await;
+            held.unwrap();
+            crate::keep::adopt_introduced(&p, &link_to(&v2), &lineage)
+                .await
+                .unwrap();
+            assert_eq!(p.keyring().version_of(&ns), Some(2));
+
+            assert!(matches!(
+                look(&p, &ns, behind).await.unwrap(),
+                Look::Older { version: 1, .. }
+            ));
+            match look(&p, &ns, poses).await {
+                // Its first version, which the name proves, isn't there to lead to it.
+                Err(_) => assert_eq!(ns, proven),
+                Ok(Look::Another(line)) => {
+                    assert!(ns != proven && !line.tied && !line.names_its_key);
+                }
+                Ok(other) => panic!("{other:?}"),
+            }
+            let Look::Another(line) = look(&p, &ns, recovered).await.unwrap() else {
+                panic!("another line follows");
+            };
+            assert!(line.tied && line.names_its_key == (ns == proven));
+            let says = (line.version, line.known, line.offered);
+            assert_eq!(says, (3, fingerprint(1).await, fingerprint(5).await));
+            assert_eq!(p.keyring().version_of(&ns), Some(2), "nothing changed");
+
+            // The disk is full just then: what was held is held again, and asks again.
+            full.store(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(take(&p, *line).await.is_err());
+            assert_eq!(p.keyring().version_of(&ns), Some(2), "held still");
+            assert_eq!(p.store().stored_versions(&ns).unwrap().len(), 2, "and kept");
+            let Look::Another(line) = look(&p, &ns, recovered).await.unwrap() else {
+                panic!("no question");
+            };
+            // The same without a link, as a pairing code brings it.
+            let given = |all: &[&ndn_packet::Data]| -> Vec<bytes::Bytes> {
+                all.iter().map(|d| d.raw().clone()).collect()
+            };
+            let next = version(3, 1, &[1]).await;
+            let told = shown(&p, next, &given(&[&v1, &v2])).await.unwrap();
+            assert!(matches!(told, Look::Follows { version: 3, .. }));
+            let told = shown(&p, copy(&v1), &[]).await.unwrap();
+            assert!(matches!(told, Look::Older { version: 1, .. }));
+            let told = shown(&p, copy(&v2), &given(&[&v1])).await.unwrap();
+            assert!(matches!(told, Look::Held { version: 2, .. }));
+            let told = shown(&p, copy(&other3), &given(&[&v1, &other2]))
+                .await
+                .unwrap();
+            assert!(matches!(told, Look::Another(l) if l.tied && l.version == 3));
+            // A first version that the name proves false leads to no question.
+            let forged = shown(&p, version(1, 7, &[7]).await, &[]).await;
+            assert_eq!(forged.is_err(), ns == proven, "{forged:?}");
+            assert_eq!(p.keyring().version_of(&ns), Some(2), "nothing is taken");
+
+            take(&p, *line).await.unwrap();
+            assert!(matches!(
+                look(&p, &ns, recovered).await.unwrap(),
+                Look::Held { version: 3, .. }
+            ));
+            let next = version(4, 1, &[1]).await;
+            let held = p.keyring().held(&ns).unwrap();
+            assert!(ndn_cert::open_context_update(&held, &next).await.is_err());
+            // As after a restart.
+            let kept = p.store().stored_versions(&ns).unwrap();
+            let kept = kept.into_iter().filter_map(|k| k.read.ok());
+            assert!(
+                kept.into_iter().all(|(_, d)| d.raw() != v2.raw()),
+                "forgotten"
+            );
             shutdown.shutdown().await;
         }
     }
@@ -1748,11 +2037,15 @@ mod tests {
         shutdown.shutdown().await;
     }
 
-    /// A store that cannot forget: a fork found is dropped from the keyring
-    /// and the publisher all the same (fail closed), and its record stays.
-    struct NoForget(crate::PibContextStore);
+    /// A store that fails: it cannot forget (a fork found is dropped from the
+    /// keyring and the publisher all the same, fail closed, and its record
+    /// stays), or not keep the next so many versions.
+    struct Failing(
+        crate::PibContextStore,
+        Option<Arc<std::sync::atomic::AtomicUsize>>,
+    );
 
-    impl crate::ContextStore for NoForget {
+    impl crate::ContextStore for Failing {
         fn location(&self) -> String {
             self.0.location()
         }
@@ -1761,7 +2054,10 @@ mod tests {
             ctx: &SignedTrustContext,
             data: &ndn_packet::Data,
         ) -> Result<String, String> {
-            self.0.persist(ctx, data)
+            match self.full() {
+                true => Err("the disk is full".into()),
+                false => self.0.persist(ctx, data),
+            }
         }
         fn stored_contexts(&self) -> Result<Vec<crate::StoredContext>, String> {
             self.0.stored_contexts()
@@ -1791,11 +2087,35 @@ mod tests {
         fn clear_offline_mark(&self, mark: &ndn_cert::OfflineMark) -> Result<bool, String> {
             self.0.clear_offline_mark(mark)
         }
-        fn forget(&self, _namespace: &Name) -> Result<Option<String>, String> {
-            Err("the test's store forgets nothing".into())
+        fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
+            match &self.1 {
+                Some(_) => self.0.forget(namespace),
+                None => Err("the test's store forgets nothing".into()),
+            }
         }
         fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {
             self.0.unfinished_forgets()
+        }
+        fn replace(
+            &self,
+            namespace: &Name,
+            versions: &[ndn_packet::Data],
+        ) -> Result<Option<String>, String> {
+            match self.full() {
+                true => Err("the disk is full".into()),
+                false => self.0.replace(namespace, versions),
+            }
+        }
+    }
+
+    impl Failing {
+        /// Whether what is kept now fails.
+        fn full(&self) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            (self.1.as_ref()).is_some_and(|left| {
+                left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            })
         }
     }
 
@@ -1808,7 +2128,7 @@ mod tests {
             &lines.v2,
             &[&lines.thief_v1],
             upstream.path(),
-            Arc::new(NoForget(crate::PibContextStore::new(device.path()))),
+            Arc::new(Failing(crate::PibContextStore::new(device.path()), None)),
         )
         .await;
         let results = refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();

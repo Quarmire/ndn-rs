@@ -15,7 +15,7 @@ use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
 use ndn_surface::{
     Collection, InviterRoutes, Routes, Row, Shared, Surfaced, Taking, bare, departure_carries,
-    is_ask,
+    stranger_may_ask,
 };
 
 use crate::credentials::routable;
@@ -136,8 +136,8 @@ impl Surfaced for Surface {
     }
 
     fn carries(&self, name: &Name) -> bool {
-        let device = self.inner.upgrade().map(|i| i.parts.device.clone());
-        device.is_some_and(|d| is_ask(&d, name)) && self.open()
+        (self.inner.upgrade()).is_some_and(|i| stranger_may_ask(&i.parts.device, &i.person, name))
+            && self.open()
     }
 
     fn grant_carries(&self, folder: &Name, name: &Name) -> bool {

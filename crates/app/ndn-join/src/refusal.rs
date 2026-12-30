@@ -245,6 +245,29 @@ pub(crate) fn inviter_conflicts(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `AskOwner` 161: the code's root key isn't the one known here for its person.
+pub(crate) fn another_line(person: &Name) -> Refused {
+    of(
+        NextStep::AskOwner,
+        161,
+        format!(
+            "{person} is known here under another key than the code's. This device asks you \
+             whether they recovered their identity or have a new device; once you said yes there, \
+             use the same code again"
+        ),
+    )
+}
+
+/// `FixRequest` 163, as the inviter sees it: `person` came under another root key, by a line that
+/// can't be checked here.
+pub(crate) fn type_theirs(person: &Name) -> Refused {
+    conflict(format_args!(
+        "{person} is known here under another key than the one they came with. If they recovered \
+         their identity, ask them for a code of theirs and type it here: this device then asks \
+         you whether it is them"
+    ))
+}
+
 /// `AskInviter` 165, as the inviter sees it: `person` tried and was let go.
 pub(crate) fn let_go_tried(person: &Name) -> Refused {
     refused(
@@ -303,8 +326,9 @@ pub(crate) fn from_wire(device: &Name, r: Reason) -> Refused {
         LATER => format!("{device} can't let anyone in just now; the same code works later"),
         CONFLICT => format!(
             "{device} doesn't take in your person: its name lies above, below or beside one \
-             trusted there under another key, or this device's credentials are older than what is \
-             known there. Refresh or renew this device, or join as another person"
+             trusted there, it is known there under another key, or this device's credentials are \
+             older than what is known there. If you recovered your identity, make a code of yours \
+             and ask them to type it; else refresh or renew this device, or join as another person"
         ),
         NO_WRITING_DEVICE => {
             "this is a guest or node device; join from an admin or member device of yours".into()

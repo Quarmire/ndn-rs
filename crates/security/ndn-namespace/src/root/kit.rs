@@ -9,6 +9,12 @@
 //! ([`super::device::hand_over`]). [`list`] and [`check`] read the held
 //! context only and sign nothing.
 //!
+//! A kit recovers for everybody who follows the namespace only if it counts
+//! (`docs/specs/trust-context.md` §5.2): one that the root adds beside another, or
+//! after another, doesn't. So several are made at once ([`create_several`]), and a
+//! new one is made with the old one in hand ([`KitsRequest::signed_by`]), which is
+//! revoked after. [`list`] says which count and whether a new one would.
+//!
 //! A YubiKey kit is never made on the root's own token, nor over an
 //! occupied slot unless the person says the slot's key is not needed
 //! ([`ndn_cert::SlotGuard`]).
@@ -18,7 +24,7 @@ use std::sync::Arc;
 
 use ndn_cert::report::code;
 use ndn_cert::{
-    FileKit, KitFormat, RecoverySeed, RootStore, SlotGuard, YubikeyKit, add_recovery_anchor,
+    FileKit, KitFormat, RecoverySeed, RootStore, SlotGuard, YubikeyKit, add_recovery_anchors,
     anchor_fingerprint, held_context, kit_anchor, recovery_anchor, remove_recovery_anchor,
     seal_file_kit,
 };
@@ -225,6 +231,58 @@ pub struct KitCreated {
     pub enc: Option<super::enc::EncRotated>,
 }
 
+/// One kit of [`create_several`]; its fields are [`KitRequest`]'s.
+#[derive(Debug, Clone)]
+pub struct NewKit {
+    pub format: KitFormat,
+    pub out: Option<PathBuf>,
+    pub yubikey: YubikeyKit,
+    pub replace_slot: bool,
+    /// At most one, the first, may be.
+    pub escrow: bool,
+}
+
+/// What [`create_several`] makes.
+pub struct KitsRequest {
+    pub pib_dir: PathBuf,
+    /// As [`KitRequest::keeper`].
+    pub keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    /// As [`KitRequest::namespace`].
+    pub namespace: Option<Name>,
+    pub kits: Vec<NewKit>,
+    /// A kit there is already, which signs the version in the root's place, so
+    /// that the new ones count as it does. `None`: the root signs.
+    pub signed_by: Option<KitSpec>,
+}
+
+/// One of the kits made; its fields are [`KitCreated`]'s.
+pub struct MadeKit {
+    pub format: KitFormat,
+    pub key: Name,
+    pub fingerprint: [u8; 32],
+    pub kit: KitLocation,
+    pub words: Option<RecoverySeed>,
+    pub escrow: Option<Name>,
+}
+
+/// Recovery kits made, and the one version listing them; its fields are
+/// [`KitCreated`]'s.
+pub struct KitsCreated {
+    pub namespace: Name,
+    pub kits: Vec<MadeKit>,
+    /// Whether they recover for everybody who follows the namespace. If not, a
+    /// recovery with one works on the device it is done on, and everybody else
+    /// needs a new code or link after it.
+    pub count: bool,
+    pub held_version: u64,
+    pub version: u64,
+    /// The key that signed: the root's, or the kit's.
+    pub signer: Name,
+    pub ended: Ending,
+    pub handed: Result<(HandedOver, usize), RootError>,
+    pub enc: Option<super::enc::EncRotated>,
+}
+
 /// Make a recovery kit of the namespace `request` names (else of the only
 /// one whose root the PIB of `request` holds), and a version listing it,
 /// ending `ending` ([`super::end_keys::plan`]; checked before the kit is
@@ -238,17 +296,71 @@ pub async fn create(
     device: &dyn RunningDevice,
     secrets: &dyn SecretSource,
 ) -> Result<KitCreated, RootError> {
-    let KitRequest {
+    let one = NewKit {
+        format: request.format,
+        out: request.out,
+        yubikey: request.yubikey,
+        replace_slot: request.replace_slot,
+        escrow: request.escrow,
+    };
+    let request = KitsRequest {
+        pib_dir: request.pib_dir,
+        keeper: request.keeper,
+        namespace: request.namespace,
+        kits: vec![one],
+        signed_by: None,
+    };
+    let mut made = create_several(request, ending, device, secrets).await?;
+    let kit = made.kits.remove(0);
+    Ok(KitCreated {
+        namespace: made.namespace,
+        format: kit.format,
+        key: kit.key,
+        fingerprint: kit.fingerprint,
+        kit: kit.kit,
+        words: kit.words,
+        held_version: made.held_version,
+        version: made.version,
+        root_key: made.signer,
+        ended: made.ended,
+        handed: made.handed,
+        escrow: kit.escrow,
+        enc: made.enc,
+    })
+}
+
+/// A kit whose key is made, before it is listed.
+struct Fresh {
+    format: KitFormat,
+    seed: Option<RecoverySeed>,
+    kit: KitLocation,
+    anchor: ndn_security::Certificate,
+}
+
+/// [`create`] several kits in one version, or with a kit there is already as
+/// its signer.
+pub async fn create_several(
+    request: KitsRequest,
+    ending: Ending,
+    device: &dyn RunningDevice,
+    secrets: &dyn SecretSource,
+) -> Result<KitsCreated, RootError> {
+    let KitsRequest {
         pib_dir,
         keeper,
         namespace,
-        format,
-        out,
-        yubikey,
-        replace_slot,
-        escrow,
+        kits,
+        signed_by,
     } = request;
-    if escrow && format == KitFormat::Yubikey {
+    let bad = |why: &str| RootError::new(code::ROOT_BAD_REQUEST, why.to_owned()).with("error", why);
+    if kits.is_empty() {
+        return Err(bad("no kit is asked for"));
+    }
+    if kits.iter().skip(1).any(|k| k.escrow) {
+        return Err(bad("only the first kit may be one with escrow"));
+    }
+    let escrow = kits[0].escrow;
+    if escrow && kits[0].format == KitFormat::Yubikey {
         return Err(RootError::new(
             code::ESCROW_UNSUPPORTED_KIT,
             "a YubiKey kit holds no seed an escrow key derives from: make a word or file kit \
@@ -256,26 +368,24 @@ pub async fn create(
         )
         .with("format", "yubikey"));
     }
-    let out = match format {
-        KitFormat::File => {
-            let out = out.ok_or_else(|| {
-                RootError::new(
-                    code::ROOT_BAD_REQUEST,
-                    "a file kit needs a path to write it to",
-                )
-                .with("error", "no kit file path")
-            })?;
-            if out.exists() {
-                return Err(RootError::new(
-                    code::KIT_FILE_EXISTS,
-                    "a file exists where the kit would be written",
-                )
-                .with("path", out.display()));
-            }
-            Some(out)
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for kit in kits.iter().filter(|k| k.format == KitFormat::File) {
+        let out = kit.out.as_ref().ok_or_else(|| {
+            RootError::new(
+                code::ROOT_BAD_REQUEST,
+                "a file kit needs a path to write it to",
+            )
+            .with("error", "no kit file path")
+        })?;
+        if out.exists() || files.contains(&out) {
+            return Err(RootError::new(
+                code::KIT_FILE_EXISTS,
+                "a file exists where the kit would be written",
+            )
+            .with("path", out.display()));
         }
-        _ => None,
-    };
+        files.push(out);
+    }
     let pib = open_pib(&pib_dir, keeper)?;
     let root = ndn_cert::root_device(&pib, namespace.as_ref(), KIT_WORK)?;
     let mut to_end = prepare(&pib_dir, &root, &ending)?;
@@ -285,6 +395,7 @@ pub async fn create(
         data: held_data,
     } = root;
     let namespace = store.namespace().clone();
+    ndn_cert::judge_kits(&pib_dir, &ctx, &held_data)?;
     if escrow {
         if let Some(listed) = ctx.keys_with_role(KeyRole::ESCROW).next() {
             return Err(RootError::new(
@@ -305,52 +416,39 @@ pub async fn create(
     }
     let rotation = super::enc::rotation_for(&pib, &ctx, &to_end.keys).await?;
 
-    // The recovery key: in memory (words, file) or on the token.
-    let (seed, signer, kit): (Option<RecoverySeed>, Arc<dyn Signer>, KitLocation) = match format {
-        KitFormat::Words | KitFormat::File => {
-            let seed = RecoverySeed::generate()?;
-            let signer = Arc::new(seed.signer(&namespace));
-            let kit = match &out {
-                Some(out) => KitLocation::File(out.clone()),
-                None => KitLocation::Words,
-            };
-            (Some(seed), signer, kit)
-        }
-        KitFormat::Yubikey => {
-            let pin = kit_secret(
-                secrets,
-                SecretKind::KitPin,
-                SecretPurpose::CreateKit {
+    // The old kit is opened first: with none of the new ones made if it can't be.
+    let old_kit = match &signed_by {
+        None => None,
+        Some(spec) => {
+            let purpose = SecretPurpose::SignVersion {
+                change: VersionChange::AddKit {
                     namespace: namespace.clone(),
                 },
-                false,
-            )
-            .await?;
-            // Never on the root's own token (one lost token would lose both),
-            // never over a slot's key unless it is said to be unneeded.
-            let guard = SlotGuard {
-                replace: replace_slot,
-                not_on: store
-                    .yubikey()
-                    .map(|y| (y.serial, format!("the root of {namespace}"))),
+                ending: ending.keys().iter().map(|(e, _)| e.key.clone()).collect(),
             };
-            let (signer, serial) = yubikey.generate(&namespace, &pin, &guard).await?;
-            (
-                None,
-                signer,
-                KitLocation::Yubikey {
-                    serial,
-                    slot: yubikey.slot.clone(),
-                },
-            )
+            let kit = open_kit(spec, &namespace, purpose, secrets).await?;
+            kit_anchor(&ctx, &kit_public_key(&kit)?)?;
+            Some(kit)
         }
     };
-    let anchor = recovery_anchor(Arc::clone(&signer)).await?;
-    drop(signer);
-    let key = anchor.key_name();
+    let signer_public = match &old_kit {
+        Some(kit) => Some(kit_public_key(kit)?),
+        None => {
+            let root = ctx.anchor_for(store.key_name());
+            root.map(|anchor| anchor.public_key)
+        }
+    };
+    let count = signer_public.is_some_and(|by| ctx.kits().new_one_counts(&by));
+
+    // Each recovery key: in memory (words, file) or on the token.
+    let mut fresh: Vec<Fresh> = Vec::with_capacity(kits.len());
+    for new in &kits {
+        fresh.push(make_key(new, &namespace, &store, secrets).await?);
+    }
     // The version names the grant set sealing the person key it lists to
     // the escrow key: after the rotation's first set, when it rotates.
-    let escrowed = match (&seed, escrow) {
+    let anchor = &fresh[0].anchor;
+    let escrowed = match (&fresh[0].seed, escrow) {
         (Some(seed), true) => {
             let (listed, after) = match &rotation {
                 Some(r) => (
@@ -374,28 +472,31 @@ pub async fn create(
     // written once the version listing it is signed — its lineage ends there
     // — before that version is handed over; removed again if the version
     // does not land: no anchor without its kit.
-    let passphrase = match (&out, &seed) {
-        (Some(_), Some(_)) => Some(
-            kit_secret(
-                secrets,
-                SecretKind::KitPassphrase,
-                SecretPurpose::SealKit,
-                true,
-            )
-            .await?,
-        ),
-        _ => None,
-    };
+    let mut passphrases = Vec::with_capacity(fresh.len());
+    for kit in &fresh {
+        passphrases.push(match &kit.kit {
+            KitLocation::File(_) => Some(
+                kit_secret(
+                    secrets,
+                    SecretKind::KitPassphrase,
+                    SecretPurpose::SealKit,
+                    true,
+                )
+                .await?,
+            ),
+            _ => None,
+        });
+    }
     let not_added = |e: RootError| {
         let mut refused = RootError::wrapping(
             code::KIT_NOT_ADDED,
             "no recovery kit was added; the trust context is unchanged",
             e,
         );
-        if let Some(out) = &out
-            && std::fs::remove_file(out).is_ok()
-        {
-            refused = refused.with("removed", out.display());
+        let removed = files.iter().filter(|out| std::fs::remove_file(out).is_ok());
+        let removed: Vec<String> = removed.map(|out| out.display().to_string()).collect();
+        if !removed.is_empty() {
+            refused = refused.with("removed", removed.join(","));
         }
         refused
     };
@@ -405,38 +506,46 @@ pub async fn create(
         .await
         .map_err(not_added)?;
     let signed = async {
-        let root = unlock_root(
-            &store,
-            secrets,
-            VersionChange::AddKit {
-                namespace: namespace.clone(),
-            },
-            &ending,
-        )
-        .await?;
-        let bump = add_recovery_anchor(
-            root.as_ref(),
+        let signer = match old_kit {
+            Some(kit) => kit.signer,
+            None => {
+                let change = VersionChange::AddKit {
+                    namespace: namespace.clone(),
+                };
+                unlock_root(&store, secrets, change, &ending).await?
+            }
+        };
+        let anchors: Vec<_> = fresh.iter().map(|kit| &kit.anchor).collect();
+        let bump = add_recovery_anchors(
+            signer.as_ref(),
             &held_data,
-            &anchor,
+            &anchors,
             escrowed.as_ref().map(|e| &e.listing),
             &to_end,
             rotation.as_ref().map(|r| &r.rotation),
         )
         .await;
-        drop(root);
-        Ok::<_, RootError>(bump?)
+        let by = signer.key_name().clone();
+        drop(signer);
+        Ok::<_, RootError>((bump?, by))
     }
     .await;
-    let bump = signed.map_err(not_added)?;
-    if let (Some(out), Some(seed), Some(passphrase)) = (&out, &seed, &passphrase) {
+    let (bump, signer) = signed.map_err(not_added)?;
+    for (new, passphrase) in fresh.iter().zip(&passphrases) {
+        let (KitLocation::File(out), Some(seed), Some(passphrase)) =
+            (&new.kit, &new.seed, passphrase)
+        else {
+            continue;
+        };
+        let anchor = &new.anchor;
         let written = ndn_cert::kit_public(
             &pib_dir,
             &namespace,
             Some(&bump.data),
-            &key,
+            &anchor.key_name(),
             &anchor.public_key,
         )
-        .and_then(|public| seal_file_kit(seed, &anchor, &namespace, &public, passphrase))
+        .and_then(|public| seal_file_kit(seed, anchor, &namespace, &public, passphrase))
         .map_err(RootError::from)
         .and_then(|uri| {
             ndn_security::secure_fs::write_private(out, format!("{uri}\n")).map_err(|e| {
@@ -451,7 +560,7 @@ pub async fn create(
         });
         written.map_err(not_added)?;
     }
-    drop(passphrase);
+    drop(passphrases);
     let version = bump.context.version();
     let enc = match rotation {
         Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
@@ -473,25 +582,75 @@ pub async fn create(
         // The version listing the kit may still be taken: the kit is kept,
         // so no anchor is left without its kit.
         Err(unknown) => {
-            let mut params = vec![("key", key.to_string())];
+            let keys = fresh.iter().map(|kit| kit.anchor.key_name().to_string());
+            let mut params = vec![("key", keys.collect::<Vec<_>>().join(","))];
             params.extend(ended_param(&ending));
             Err(not_taken(unknown, version, ctx.version(), &params))
         }
     };
-    Ok(KitCreated {
+    let mut escrow = escrowed.map(|e| e.listing.key);
+    let kits = fresh.into_iter().map(|new| MadeKit {
+        format: new.format,
+        key: new.anchor.key_name(),
+        fingerprint: anchor_fingerprint(&new.anchor),
+        kit: new.kit,
+        words: new.seed.filter(|_| new.format == KitFormat::Words),
+        escrow: escrow.take(),
+    });
+    Ok(KitsCreated {
         namespace,
-        format,
-        key,
-        fingerprint: anchor_fingerprint(&anchor),
-        kit,
-        words: seed.filter(|_| format == KitFormat::Words),
+        kits: kits.collect(),
+        count,
         held_version: ctx.version(),
         version,
-        root_key: store.key_name().clone(),
+        signer,
         ended: ending,
         handed,
-        escrow: escrowed.map(|e| e.listing.key),
         enc,
+    })
+}
+
+/// Make the key of the kit `new`: in memory, or on its token.
+async fn make_key(
+    new: &NewKit,
+    namespace: &Name,
+    store: &RootStore,
+    secrets: &dyn SecretSource,
+) -> Result<Fresh, RootError> {
+    let (seed, signer, kit): (Option<RecoverySeed>, Arc<dyn Signer>, KitLocation) = match new.format
+    {
+        KitFormat::Words | KitFormat::File => {
+            let seed = RecoverySeed::generate()?;
+            let signer = Arc::new(seed.signer(namespace));
+            let kit = match (&new.out, new.format) {
+                (Some(out), KitFormat::File) => KitLocation::File(out.clone()),
+                _ => KitLocation::Words,
+            };
+            (Some(seed), signer, kit)
+        }
+        KitFormat::Yubikey => {
+            let purpose = SecretPurpose::CreateKit {
+                namespace: namespace.clone(),
+            };
+            let pin = kit_secret(secrets, SecretKind::KitPin, purpose, false).await?;
+            // Never on the root's own token (one lost token would lose both),
+            // never over a slot's key unless it is said to be unneeded.
+            let guard = SlotGuard {
+                replace: new.replace_slot,
+                not_on: store
+                    .yubikey()
+                    .map(|y| (y.serial, format!("the root of {namespace}"))),
+            };
+            let (signer, serial) = new.yubikey.generate(namespace, &pin, &guard).await?;
+            let slot = new.yubikey.slot.clone();
+            (None, signer, KitLocation::Yubikey { serial, slot })
+        }
+    };
+    Ok(Fresh {
+        format: new.format,
+        seed,
+        kit,
+        anchor: recovery_anchor(signer).await?,
     })
 }
 
@@ -502,6 +661,8 @@ pub struct ListedAnchor {
     /// A recovery kit's key, else a root's.
     pub recovery_kit: bool,
     pub fingerprint: [u8; 32],
+    /// A recovery kit that recovers for everybody who follows the namespace.
+    pub counts: bool,
 }
 
 /// The anchors of one held trust context.
@@ -514,6 +675,9 @@ pub struct ListedContext {
     /// The keys of the namespace's root device.
     pub root_device_keys: Vec<Name>,
     pub recovery_kits: usize,
+    /// Whether a new kit would count that the root signs alone: only if there was
+    /// none ever. Else the old one has to sign ([`KitsRequest::signed_by`]).
+    pub new_kit_counts: bool,
 }
 
 /// The kits of the contexts a PIB holds.
@@ -529,7 +693,7 @@ pub struct KitList {
 pub fn list(pib_dir: &Path, namespace: Option<&Name>) -> Result<KitList, RootError> {
     let mut listed = KitList::default();
     for (path, read) in ndn_cert::read_stored_contexts(pib_dir)? {
-        let (ctx, _) = match read {
+        let (ctx, data) = match read {
             Ok(held) => held,
             Err(e) => {
                 listed.skipped.push((path, e.to_string()));
@@ -539,6 +703,8 @@ pub fn list(pib_dir: &Path, namespace: Option<&Name>) -> Result<KitList, RootErr
         if namespace.is_some_and(|ns| ns != ctx.namespace()) {
             continue;
         }
+        ndn_cert::judge_kits(pib_dir, &ctx, &data)?;
+        let kits = ctx.kits();
         let mut anchors: Vec<ListedAnchor> = ctx
             .anchors()
             .iter()
@@ -547,6 +713,7 @@ pub fn list(pib_dir: &Path, namespace: Option<&Name>) -> Result<KitList, RootErr
                 let key = anchor.key_name();
                 ListedAnchor {
                     recovery_kit: ctx.has_key_role(&key, KeyRole::RECOVERY_ANCHOR),
+                    counts: kits.counts(&anchor.public_key),
                     fingerprint: anchor_fingerprint(anchor),
                     key,
                 }
@@ -559,6 +726,7 @@ pub fn list(pib_dir: &Path, namespace: Option<&Name>) -> Result<KitList, RootErr
             recovery_kits: anchors.iter().filter(|a| a.recovery_kit).count(),
             anchors,
             root_device_keys: ctx.keys_with_role(KeyRole::ROOT_DEVICE).cloned().collect(),
+            new_kit_counts: kits.new_one_counts(&[]),
         });
     }
     Ok(listed)

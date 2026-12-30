@@ -34,7 +34,9 @@ use ndn_tlv::TlvReader;
 use ndn_trust_envelope::TrustEnvelope;
 
 use crate::client::CaExchange;
-use crate::context_update::{ContextStep, UpdateRefusal, open_context_update};
+use crate::context_update::{
+    ContextStep, Follow, UpdateRefusal, check_recoveries, open_context_update,
+};
 use crate::error::CertError;
 
 /// The RDR keyword component naming a published context: `/<ns>/32=trust-context`.
@@ -885,14 +887,15 @@ async fn walk_lineage(
                 from.version(),
             )));
         }
+        // Not held: by the signatures alone (`Follow::Signatures`).
         let (context, signer) =
-            open_context_update(&from, next)
-                .await
-                .map_err(|refusal| AdoptError::NotReached {
+            (Follow::Signatures.open(&from, next).await).map_err(|refusal| {
+                AdoptError::NotReached {
                     namespace: namespace.to_string(),
                     version: presented.version(),
                     refusal: Box::new(refusal),
-                })?;
+                }
+            })?;
         steps.push(ContextStep {
             context: Arc::new(context),
             data: copy(next)?,
@@ -1063,7 +1066,20 @@ pub(crate) async fn adopt_checked_as(
                 offered: ctx.version(),
             });
         };
-        if let Err(refusal) = open_context_update(&held, data).await {
+        let opened = match open_context_update(&held, data).await {
+            Ok((opened, signer)) => {
+                ctx.set_kits(opened.kits());
+                let data = Data::decode(data.raw().clone()).expect("decoded before");
+                let step = ContextStep {
+                    context: Arc::clone(&ctx),
+                    data,
+                    signer,
+                };
+                check_recoveries(keyring, &held, &[], &step).await
+            }
+            Err(refusal) => Err(refusal),
+        };
+        if let Err(refusal) = opened {
             return Err(not_continuous(&ctx, &held, refusal));
         }
         if keyring.adopt_update_from(&held, Arc::clone(&ctx)).is_ok() {

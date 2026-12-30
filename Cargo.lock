@@ -2002,6 +2002,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
+ "futures",
  "getrandom 0.2.17",
  "hkdf 0.13.0",
  "ndn-access",

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ndn_join::{Adoption, Anchor, Host, Surface, Telling};
+use ndn_join::{Adoption, Anchor, Host, Line, Stands, Stranger, Surface, Telling};
 use ndn_notice::Changed;
 use ndn_packet::Name;
 use ndn_pair_code::LinkHint;
@@ -251,6 +251,23 @@ impl Host for Hosting {
 
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move { self.parts()?.refresh(person).await })
+    }
+
+    fn line_of<'a>(&'a self, from: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async move {
+            let parts = self.parts()?;
+            let line = parts.agent.line_of(from).await?;
+            if line.stands == Stands::Held {
+                parts.persons.arrived(&from.person, line.version).await;
+            }
+            Ok(line)
+        })
+    }
+
+    fn ask_about(&self, from: &Stranger, line: &Line) {
+        if let Some(parts) = self.0.upgrade() {
+            parts.agent.ask_about(from, line);
+        }
     }
 
     fn follow<'a>(

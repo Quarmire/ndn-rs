@@ -80,6 +80,7 @@
 //! `TaskTracker` it closes and waits on after the cancel.
 
 pub mod admin;
+pub mod another_line;
 pub mod approval_wait;
 pub mod approver;
 pub mod ca_host;
@@ -90,6 +91,7 @@ pub mod enroll;
 mod events;
 pub mod host;
 pub mod keep;
+mod lines;
 pub mod membership;
 pub mod pair;
 pub mod publish;
@@ -183,6 +185,8 @@ pub struct Participant {
     /// What is asked for goes before the looks for newer versions this device
     /// makes by itself.
     pub(crate) turns: turns::Turns,
+    /// Asked and told by the keyring's adoptions, which hold it weakly.
+    pub(crate) lines: Arc<lines::Lines>,
     /// One certificate renewal at a time.
     pub(crate) renewing: tokio::sync::Mutex<()>,
     /// Per key, the last renewal of it that failed: of which certificate,
@@ -223,6 +227,15 @@ impl Participant {
         keep::finish_forgets(store.as_ref());
         keep::settle_marks(store.as_ref(), &keyring, publisher.as_ref());
         let carried = sync_group::carry_held(&engine, &keyring);
+        let events = tokio::sync::broadcast::channel(EVENTS_CAP).0;
+        let lines = Arc::new(lines::Lines::new(
+            engine.clone(),
+            publisher.as_ref().map(|publisher| publisher.face()),
+            Arc::clone(&store),
+            events.clone(),
+        ));
+        let watch: std::sync::Weak<lines::Lines> = Arc::downgrade(&lines);
+        keyring.set_line_watch(watch);
         Self {
             engine,
             keyring: Arc::clone(&keyring),
@@ -235,11 +248,12 @@ impl Participant {
             carried,
             enroll_locks: parking_lot::Mutex::new(std::collections::HashMap::new()),
             installing: parking_lot::Mutex::new(()),
-            events: tokio::sync::broadcast::channel(EVENTS_CAP).0,
+            events,
             seen: parking_lot::Mutex::new(membership::seen_now(&keyring)),
             keeping: std::sync::Mutex::new(()),
             context_change: tokio::sync::Mutex::new(()),
             turns: Default::default(),
+            lines,
             renewing: tokio::sync::Mutex::new(()),
             renewal_failures: parking_lot::Mutex::new(std::collections::HashMap::new()),
             certificates_changed: tokio::sync::Notify::new(),

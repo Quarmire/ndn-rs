@@ -70,22 +70,25 @@ pub use client::{CaExchange, ChallengeExchange, ChallengeRound, EnrollmentSessio
 pub use context_store::{
     ContextStoreError, RemoveError, StoredCutManifestPacket, adopt_envelope_into_store,
     adopt_stored_context, context_file_path, context_version_path, context_versions_dir,
-    cut_manifests_dir, kit_alone_mark_path, load_persisted_contexts, offline_mark_path,
-    persist_adoption, persist_context, persist_cut_manifest_packet, persist_kit_alone_mark,
-    persist_offline_mark, persist_recovery_adoption, read_cut_manifest_packets,
-    read_kit_alone_marks, read_offline_marks, read_stored_context, read_stored_contexts,
-    read_stored_versions, recovery_adoption_kept, remove_kit_alone_mark, remove_offline_mark,
-    remove_recovery_adoption, remove_stored_context, unfinished_removals,
+    cut_manifests_dir, judge_in_order, judge_kits, kit_alone_mark_path, load_persisted_contexts,
+    offline_mark_path, persist_adoption, persist_context, persist_cut_manifest_packet,
+    persist_kit_alone_mark, persist_offline_mark, persist_recovery_adoption,
+    read_cut_manifest_packets, read_kit_alone_marks, read_offline_marks, read_stored_context,
+    read_stored_contexts, read_stored_versions, recovery_adoption_kept, remove_kit_alone_mark,
+    remove_offline_mark, remove_recovery_adoption, remove_stored_context, replace_stored_context,
+    start_history, unfinished_removals,
 };
 pub use context_update::{
     BumpError, CatchUpStop, ContextBump, ContextRefresh, ContextStep, ContextUpdate, EncRotation,
-    KeysToEnd, MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, RefreshError,
-    RefusedVersion, SchemaBump, SchemaChange, Unfetched, UpdateRefusal, VersionSource, Walk,
-    adopt_by_name, adopt_scoped, bump_context_data_requires_cut, bump_context_readmitting,
-    bump_context_revoking, bump_context_schema, check_cut, check_cuts, confirm_lineage,
-    device_log_of, follow_versions, key_name_of, link_narrowing, open_context_update, orphan_cuts,
-    readmissions_to_add, refresh_context, refresh_context_within, relay_narrowing,
-    revocations_to_add, schema_change, split_full_name, with_loss_times,
+    KeysToEnd, MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, OfferedLine,
+    RefreshError, RefusedVersion, SchemaBump, SchemaChange, Unfetched, UpdateRefusal,
+    VersionSource, Walk, adopt_by_name, adopt_scoped, asks_between, bump_context_data_requires_cut,
+    bump_context_readmitting, bump_context_revoking, bump_context_schema, check_cut, check_cuts,
+    check_recoveries, confirm_lineage, device_log_of, follow_versions, judge_line, key_name_of,
+    last_of_these_roots, link_narrowing, open_context_by_hand, open_context_update, orphan_cuts,
+    read_line, read_versions, readmissions_to_add, refresh_context, refresh_context_within,
+    relay_narrowing, revocations_to_add, schema_change, split_full_name, tell_refused,
+    with_loss_times,
 };
 pub use cut_file::{CutFile, CutFileError};
 pub use devices::{DeviceEntry, DeviceState, DeviceStates, RevokedBy};
@@ -133,11 +136,11 @@ pub use protocol::{
 pub use recovery::{
     BeforeRecovery, CutKeyCertificates, CutsAsked, DroppedCut, EscrowListing, FileKit, KitFormat,
     KitPublic, KitRefreshed, LostKeys, OldRoot, RecoveredNamespace, RecoveryError, RecoveryPlan,
-    RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor, kit_anchor, kit_lineage,
-    kit_public, kit_written_date, one_key_digest, own_device_keys, recertify_cut_keys,
-    recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_key_name,
-    recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor, revoked_cuts,
-    seal_file_kit,
+    RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor, add_recovery_anchors,
+    kit_anchor, kit_lineage, kit_public, kit_written_date, one_key_digest, own_device_keys,
+    recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor,
+    recovery_key_name, recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor,
+    revoked_cuts, seal_file_kit,
 };
 pub use renewal::{
     RENEWAL_CHALLENGE, RenewalError, issuing_ca_prefix, renew_certificate, renewal_proof_message,

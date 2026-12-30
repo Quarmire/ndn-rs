@@ -502,13 +502,22 @@ pub async fn adopt_introduced(
     link: &AnchorLink,
     lineage: &[Bytes],
 ) -> Result<AdoptedContextInfo, TrustRefusal> {
+    let _first = p.turns.first().await;
+    let _one_change = p.context_change.lock().await;
+    adopt_introduced_alone(p, link, lineage).await
+}
+
+/// [`adopt_introduced`], the caller holding `context_change`.
+pub(crate) async fn adopt_introduced_alone(
+    p: &Participant,
+    link: &AnchorLink,
+    lineage: &[Bytes],
+) -> Result<AdoptedContextInfo, TrustRefusal> {
     let lineage = lineage
         .iter()
         .map(|wire| Data::decode(wire.clone()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
-    let _first = p.turns.first().await;
-    let _one_change = p.context_change.lock().await;
     let not_stored = |e: String| {
         refuse(
             code::CONTEXT_NOT_STORED,
@@ -607,8 +616,10 @@ pub fn keep_update(
 
 /// Adopt `wire` (a signed trust-context Data) as the next version of the
 /// context this device holds for its namespace — only if it is strictly
-/// newer and signed by an anchor of the held version, as a refresh requires
-/// — then keep it ([`keep`]).
+/// newer and signed by an anchor of the held version — then keep it
+/// ([`keep`]). It is the person's own act on this device, so a root may
+/// change the roots here, which a refresh takes from a kit only
+/// ([`ndn_cert::open_context_by_hand`]).
 ///
 /// The answer says what became of the version, so the tool that made it
 /// may undo its own work only on a refusal: `200` once it is adopted (even
@@ -657,21 +668,29 @@ pub async fn apply_update(
             .with("stored", location),
         });
     }
-    let (ctx, signer) = ndn_cert::open_context_update(&held, &data)
+    let refused = |e: String| {
+        TrustRefusal::new(
+            code::UPDATE_REFUSED,
+            format!(
+                "refused a trust-context update for {namespace}: {e}; the held version v{} \
+                 stays in force",
+                held.version()
+            ),
+        )
+        .with("namespace", &namespace)
+        .with("held_version", held.version())
+        .with("error", e)
+    };
+    let (ctx, signer, anew) = ndn_cert::open_context_by_hand(&held, &data)
         .await
-        .map_err(|e| {
-            TrustRefusal::new(
-                code::UPDATE_REFUSED,
-                format!(
-                    "refused a trust-context update for {namespace}: {e}; the held version v{} \
-                     stays in force",
-                    held.version()
-                ),
-            )
-            .with("namespace", &namespace)
-            .with("held_version", held.version())
-            .with("error", e)
+        .map_err(|e| refused(e.to_string()))?;
+    if anew {
+        p.store().start_history(&namespace, &data).map_err(|e| {
+            refused(format!(
+                "it can't be kept that its history starts anew: {e}"
+            ))
         })?;
+    }
     let context = Arc::new(ctx);
     p.keyring()
         .adopt_update_from(&held, Arc::clone(&context))
@@ -863,6 +882,8 @@ pub async fn forget(
 pub(crate) enum Dropped {
     /// [`forget`]: refused, changing nothing, when the store cannot forget.
     Forgotten,
+    /// Another line is in its place in the store already ([`crate::another_line`]).
+    Replaced,
     /// A fork found ([`crate::refresh`]): dropped from this run whatever
     /// the store says (fail closed); its forked mark, kept, drops it again
     /// at the next start when the store still holds it.
@@ -896,13 +917,17 @@ pub(crate) fn drop_namespace(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let version = p.keyring().version_of(namespace);
-        let leftover = match (p.store().forget(namespace), why) {
+        let forgotten = match why {
+            Dropped::Replaced => Ok(None),
+            _ => p.store().forget(namespace),
+        };
+        let leftover = match (forgotten, why) {
             (Ok(leftover), _) => leftover,
             (Err(e), Dropped::Fork) => Some(format!(
                 "not removed from {} ({e}): the fork record drops it again at the next start",
                 p.store().location()
             )),
-            (Err(e), Dropped::Forgotten) => {
+            (Err(e), Dropped::Forgotten | Dropped::Replaced) => {
                 return Err(TrustRefusal::new(
                     code::CONTEXT_NOT_FORGOTTEN,
                     format!(
@@ -924,6 +949,7 @@ pub(crate) fn drop_namespace(
         (version, leftover)
     };
     p.seen.lock().remove(namespace);
+    p.lines.forgotten(namespace);
     if let Some(sync) = p.sync() {
         sync.forgotten(namespace);
     }
@@ -940,6 +966,7 @@ pub(crate) fn drop_namespace(
         namespace: namespace.to_string(),
         cause: match why {
             Dropped::Forgotten => "forgotten",
+            Dropped::Replaced => "replaced",
             Dropped::Fork => "genesis-fork",
         }
         .to_owned(),

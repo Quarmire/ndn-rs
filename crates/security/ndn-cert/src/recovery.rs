@@ -83,7 +83,7 @@ use zeroize::Zeroizing;
 
 use crate::ca::{deserialize_cert, serialize_cert};
 use crate::context_update::{
-    BumpError, ContextBump, EncRotation, KeysToEnd, UpdateRefusal, check_cut, open_context_update,
+    BumpError, ContextBump, EncRotation, KeysToEnd, UpdateRefusal, check_cut, open_context_by_hand,
     with_enc_rotation, with_revocations,
 };
 use crate::error::CertError;
@@ -1124,7 +1124,8 @@ async fn finish(
     next: SignedTrustContext,
 ) -> Result<ContextBump, RecoveryError> {
     let data = next.sign_into_data_async(signer).await?;
-    open_context_update(held, &data).await?;
+    // Whoever signs it here has the root or a kit in hand.
+    open_context_by_hand(held, &data).await?;
     let added = next
         .revocations()
         .iter()
@@ -1172,14 +1173,34 @@ pub async fn add_recovery_anchor(
     ending: &KeysToEnd,
     enc: Option<&EncRotation>,
 ) -> Result<ContextBump, RecoveryError> {
-    let (ctx, next) = open_next(signer, held, None).await?;
-    if is_anchor_key(&ctx, &anchor.public_key) {
-        return Err(RecoveryError::AlreadyAnAnchor(
-            anchor.key_name().to_string(),
-        ));
+    add_recovery_anchors(signer, held, &[anchor], escrow, ending, enc).await
+}
+
+/// [`add_recovery_anchor`] of several kits at once, `escrow` the first one's.
+/// For who follows the namespace they count only if there was no kit ever, or if
+/// `signer` is one that counts ([`ndn_security::Kits`]): all are made at the start,
+/// or a new one with the old one in hand.
+pub async fn add_recovery_anchors(
+    signer: &dyn Signer,
+    held: &Data,
+    anchors: &[&Certificate],
+    escrow: Option<&EscrowListing>,
+    ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
+) -> Result<ContextBump, RecoveryError> {
+    let (ctx, mut next) = open_next(signer, held, None).await?;
+    for anchor in anchors {
+        if is_anchor_key(&ctx, &anchor.public_key) || is_anchor_key(&next, &anchor.public_key) {
+            return Err(RecoveryError::AlreadyAnAnchor(
+                anchor.key_name().to_string(),
+            ));
+        }
+        next = next.with_key_role(KeyRole::RECOVERY_ANCHOR, anchor.key_name());
+        if !next.add_anchor((*anchor).clone()) {
+            return Err(RecoveryError::AnchorNotValid(anchor.name.to_string()));
+        }
     }
-    let mut next = next.with_key_role(KeyRole::RECOVERY_ANCHOR, anchor.key_name());
-    if let Some(EscrowListing { key: escrow, .. }) = escrow {
+    if let (Some(EscrowListing { key: escrow, .. }), Some(anchor)) = (escrow, anchors.first()) {
         if let Some(listed) = ctx.keys_with_role(KeyRole::ESCROW).next() {
             return Err(RecoveryError::Escrow(format!(
                 "{} lists the escrow key {listed} already (at most one): revoke its kit first",
@@ -1200,9 +1221,6 @@ pub async fn add_recovery_anchor(
             )));
         }
         next = next.with_key_role(KeyRole::ESCROW, escrow.clone());
-    }
-    if !next.add_anchor(anchor.clone()) {
-        return Err(RecoveryError::AnchorNotValid(anchor.name.to_string()));
     }
     let ended = ending.to_add(&ctx).map_err(RecoveryError::Cut)?;
     let mut next = ending

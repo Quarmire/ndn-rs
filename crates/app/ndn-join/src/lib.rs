@@ -108,6 +108,35 @@ impl Adoption {
     }
 }
 
+/// A device that shows its person by a root key other than those known here for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stranger {
+    pub person: Name,
+    pub device: Name,
+    /// The digest of the key its link proves; `None`: the link that [`Host::reach`] made.
+    pub key: Option<[u8; 32]>,
+}
+
+/// The last trust context of a [`Stranger`]'s person, as that device has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub version: u64,
+    /// The fingerprint of the root key that signed it.
+    pub anchor: [u8; 32],
+    pub stands: Stands,
+}
+
+/// How a [`Line`] stands to what is held here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// It is what is held, now if not before: it followed.
+    Held,
+    /// It is a version held here before a newer one.
+    Older,
+    /// It doesn't follow, and what is held stands.
+    Apart,
+}
+
 /// What the host does for codes and joins.
 pub trait Host: Send + Sync {
     /// This device's person, to show; `None` while the device is not enrolled.
@@ -119,6 +148,15 @@ pub trait Host: Send + Sync {
     /// Fetch `person`'s trust context fresh, and the certificate of the encryption key it lists
     /// if that isn't held; then tell `Policy::refreshed` and `Access::refreshed`.
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<(), Refused>>;
+    /// Fetch the trust contexts of `from`'s person over that device's link alone, and take
+    /// what follows from the one held by the rule for roots (`docs/specs/trust-context.md`
+    /// §5.2). Given up on when the call is dropped.
+    fn line_of<'a>(&'a self, from: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>>;
+    /// Ask this device's person whether `line`, which [`line_of`](Self::line_of) gave for
+    /// `from` and didn't take, is to be believed in the place of what is known here; after a
+    /// yes the host takes exactly that. Never blocks. Asked again while the question stands it
+    /// is one question.
+    fn ask_about(&self, from: &Stranger, line: &Line);
     /// Follow `p`: mark its group on the forwarder, `Notices::join`, and `Notices::want_from` of
     /// `want`, which the device `by` told of. May be called again and again.
     fn follow<'a>(

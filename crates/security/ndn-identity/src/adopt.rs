@@ -13,10 +13,11 @@
 use bytes::Bytes;
 use ndn_app::{FaceId, ForwarderEngine};
 use ndn_cert::{
-    AdoptError, AnchorLink, CaExchange, CertError, ContextRefresh, LinkAdoption, RefreshError,
+    AdoptError, AnchorLink, CaExchange, CertError, ContextRefresh, FetchContextError, LinkAdoption,
+    OfferedLine, RefreshError,
 };
 use ndn_packet::{Data, Name};
-use ndn_security::{Keyring, ScopedContext};
+use ndn_security::{Keyring, ScopedContext, SignedTrustContext};
 
 use crate::engine_exchange::EngineExchange;
 
@@ -110,6 +111,34 @@ pub async fn refresh_context_over_link(
     let (newest, patience) = (LINK_WAITS, LINK_PATIENCE);
     ndn_cert::refresh_context_within(keyring, validator, exchange, namespace, newest, patience)
         .await
+}
+
+/// [`ndn_cert::last_of_these_roots`], asking whoever is behind the face `link` alone.
+pub async fn last_of_these_roots(
+    engine: &ForwarderEngine,
+    own: Option<FaceId>,
+    link: FaceId,
+    held: &SignedTrustContext,
+    within: std::time::Duration,
+) -> Option<std::sync::Arc<SignedTrustContext>> {
+    let validator = engine.validator();
+    let mut exchange = EngineExchange::fetching_over(engine, own, link);
+    ndn_cert::last_of_these_roots(validator.as_deref(), &mut exchange, held, within).await
+}
+
+/// The trust contexts of `namespace` that whoever is behind the face `link` has, to judge
+/// them by, `kept` the ones this node has, oldest first ([`ndn_cert::read_line`]). Adopts
+/// nothing.
+pub async fn read_line_over_link(
+    engine: &ForwarderEngine,
+    own: Option<FaceId>,
+    link: FaceId,
+    namespace: &Name,
+    kept: &[(SignedTrustContext, Data)],
+) -> Result<OfferedLine, FetchContextError> {
+    let validator = engine.validator();
+    let mut exchange = EngineExchange::fetching_over(engine, own, link);
+    ndn_cert::read_line(validator.as_deref(), &mut exchange, namespace, kept).await
 }
 
 /// Confirm by name, through `engine`, every version a node took offline

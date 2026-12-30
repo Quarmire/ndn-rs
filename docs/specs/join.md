@@ -106,7 +106,11 @@ In this order; from step 3 on one ask at a time, whatever its code (the **turn**
 5. **The person** is not the root, a reserved or shared name, this person or above or below it,
    nor above or below one trusted here or about to be (a standing claim's, or one the host was
    asked to take in and hasn't answered of), nor one trusted under another anchor
-   (`FixRequest` 163). This is asked again once the person is taken in. A code that brings
+   (`FixRequest` 163). For the last of these the joiner's device is asked first for its person's
+   trust contexts, over its link alone and before the turn, for 15 s at most (`Host::line_of`): if
+   what it has follows from what is held here, it is taken, and they are known again. If not, the
+   code's `waiting` says to type a code of theirs here: a code of this device never leads to a
+   question. This step is asked again once the person is taken in. A code that brings
    somebody back is theirs (`AskInviter` 166). No head removes them by a removal the code doesn't
    undo (`AskInviter` 165). None of these spends the code, and the code's `waiting` says who tried.
 6. **Claim**, synced: the key's name and digest, the person, whether they were held here before.
@@ -133,12 +137,25 @@ closed begins nothing.
 
 - **IJ1** A code that doesn't read, or names a device under `/localhost` or `/localhop`:
   `FixRequest` 160.
-- **IJ2** Before anything is sent: a device of this person's own is `FixRequest` 161; one of a
-  person trusted here under another anchor than the code's is `AskInviter` 164.
+- **IJ2** Before anything is sent: a device of this person's own is `FixRequest` 161; one whose
+  name lies deeper under a person trusted here by another anchor than the code's is `AskInviter`
+  164.
 - **IJ3** This device can show who it is (`FixLocal` 161), is an admin or member device
   (`UseOtherDevice` 160) and holds its person's encryption key.
 - **IJ4** `Host::reach` until the join ends, however it ends; a failed dial is tried again. A
   relay's name is the ask's ForwardingHint.
+- **IJ4a** The code of a person trusted here under another anchor than the code's. The link has an
+  empty hello, and before `D` hears who asks, the host fetches that person's trust contexts over
+  this link alone and takes what follows by the rule for roots (`Host::line_of`;
+  trust-context.md §5.2). The last of them MUST be signed by the anchor the code names, else
+  `AskInviter` 164: somebody shows the person's real, public line beside a context of his own.
+  - It is what is held then: the join goes on, and nobody is asked anything.
+  - It is a version held here before a newer one: `AskInviter` 164.
+  - It doesn't follow: this device's person is asked by the host (`Host::ask_about`), never by an
+    app, since the answer changes whom every app trusts: both fingerprints, to be compared by voice
+    or in person, and whether the signatures alone tie it to a version kept here. No is the default.
+    The join ends with `AskOwner` 161 and has changed nothing. After a yes the host forgets the
+    line it held and takes exactly the one shown; the same code then goes on.
 - **IJ5** Asks for 30 s in all: the same Interest while nothing comes; after `RetryLater` 162 a
   new one, 1, 2, 4, then 8 s apart. Then `RetryLater` 161, or 162 if the inviter said so.
 - **IJ6** What a stranger on the way can bring about MUST NOT end a join. An answer that doesn't
@@ -247,8 +264,9 @@ The names under the peer's own device are the link layer's to add.
 - **Transit.** `Host::carry` names, of all persons of all collections here, those named by their own
   key: a name like `/` in a policy would cover everybody's. It is empty once the joins are closed.
 - **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
-  24 h ago, and carries only `/<D>/32=intro/<digest>`. A used code counts until its time is over,
-  and 24 h more.
+  24 h ago, and carries only `/<D>/32=intro/<digest>`, and of the trust context of `D`'s person the
+  versions by name and the pointer to the newest, for who knows them by another root key (IJ4a).
+  A used code counts until its time is over, and 24 h more.
 - **Let go.** The link carries only the policy version that says so, its pieces and `O`'s trust
   context and certificates. The person's device takes it as any version
   (`Surfaced::take_departure`) if the teller is a device of `O` and the version is one of a
@@ -331,6 +349,7 @@ join is mended by joining again.
 | `RetryLater` 163 | let in, and not usable here yet: what is missing | |
 | `RetryLater` 164 | a part of this device (its service, the keeper of its key) didn't answer in time, its joins are closed, or a version told of hasn't come | |
 | `AskOwner` 160 | the collection is another person's | |
+| `AskOwner` 161 | the inviter is known here under another anchor, by a line that doesn't follow; this device's person is asked | |
 | `AskInviter` 160, 161, 162 | the code was used, expired, closed | yes |
 | `AskInviter` 163 | what answered isn't the person the code names | |
 | `AskInviter` 164 | the inviter's name conflicts with one trusted here | |

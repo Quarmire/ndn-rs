@@ -14,7 +14,10 @@
 //! other stacks refuse it ([`lvs_compile`](crate::lvs_compile)). See
 //! `docs/wiki/src/reference/trust-policies.md`.
 
+mod kits;
 pub mod tlv;
+
+pub use kits::Kits;
 
 use std::sync::{Arc, RwLock};
 
@@ -1404,6 +1407,9 @@ pub struct SignedTrustContext {
     /// an anchor added); 0 while never edited. Local, never on the wire:
     /// the keyring's [`generation`](crate::Keyring::generation) reads it.
     edited: std::sync::atomic::AtomicU64,
+    /// Which recovery kits count at this version, by the versions held before
+    /// it ([`Kits`]); unset where the history starts. Local, never on the wire.
+    kits: std::sync::OnceLock<Kits>,
 }
 
 /// A fresh stamp, greater than every one taken before in this process:
@@ -1434,6 +1440,7 @@ impl SignedTrustContext {
             relays: Vec::new(),
             data_requires_cut: Vec::new(),
             edited: Default::default(),
+            kits: Default::default(),
         }
     }
 
@@ -2346,6 +2353,7 @@ impl SignedTrustContext {
             relays,
             data_requires_cut,
             edited: Default::default(),
+            kits: Default::default(),
         })
     }
 

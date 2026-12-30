@@ -18,13 +18,15 @@ use ndn_security::self_certifying::self_certifying_digest;
 use ndn_surface::Grant;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::credentials::{Opened, Shown, SignedBy, overlaps, signs_versions, unreached};
+use crate::credentials::{
+    Opened, Shown, SignedBy, another_key, overlaps, signs_versions, unreached,
+};
 use crate::keys::CodeKeys;
 use crate::records::{Back, Claim, CodeRecord};
 use crate::refusal::{self, is};
 use crate::rt::{self, Instant};
 use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, encode_answer};
-use crate::{Code, CodeEntry, CodeState, HeldCode, Inner, Offer, Role};
+use crate::{Code, CodeEntry, CodeState, HeldCode, Inner, Offer, Role, Stands, Stranger};
 
 const DAY_MS: u64 = 24 * 3_600_000;
 /// How long the holder of a code that ended unused is told why.
@@ -37,6 +39,8 @@ const VALID: std::ops::RangeInclusive<Duration> =
 const OPEN_MAX: usize = 64;
 /// How long the host may take to take in a person.
 pub(crate) const ADOPT_WITHIN: Duration = Duration::from_secs(5);
+/// How long the trust contexts of an asker known under another root key may take.
+const LINE_WITHIN: Duration = Duration::from_secs(15);
 /// How often something that may change by itself is looked at again.
 pub(crate) const LOOK: Duration = Duration::from_millis(250);
 
@@ -545,7 +549,8 @@ impl Inner {
         let adoption = who.adoption().ok_or(Stop::Silent("its lineage"))?;
         let person = who.person().clone();
         // On what is shown alone, before anything is done for them.
-        if unreached(keyring, &adoption).await.is_some() {
+        let another = another_key(parts, &person, &who.fingerprint());
+        if !another && unreached(keyring, &adoption).await.is_some() {
             return Err(Stop::Told(refusal::CONFLICT));
         }
         if !who.may_sign(&who.ctx, &by) {
@@ -553,6 +558,30 @@ impl Inner {
         }
         if who.check_enc(enc, self.now()).await.is_err() {
             return Err(Stop::Told(refusal::CONFLICT));
+        }
+        // They may have recovered: what their device has then follows from what is held here. A
+        // code of this device never leads to a question; one of theirs, typed here, does.
+        if another {
+            let from = Stranger {
+                person: person.clone(),
+                device: by.device().ok_or(Stop::Silent("its key's name"))?,
+                key: Some(by.digest),
+            };
+            match rt::timeout(LINE_WITHIN, parts.host.line_of(&from)).await {
+                Ok(Ok(line)) if line.stands == Stands::Held => {}
+                Ok(Ok(_)) => {
+                    let why = refusal::type_theirs(&person);
+                    return Err(self.no(token, refusal::CONFLICT, why));
+                }
+                Ok(Err(e)) => return Err(self.later(token, e)),
+                Err(_) => {
+                    let why = format!("the trust contexts of {person} didn't come");
+                    return Err(self.later(token, refusal::local_wait(why)));
+                }
+            }
+            if unreached(keyring, &adoption).await.is_some() {
+                return Err(Stop::Told(refusal::CONFLICT));
+            }
         }
 
         let _turn = self.turn().await.map_err(|_| Stop::Silent("closing"))?;

@@ -25,7 +25,7 @@ use crate::credentials::Opened;
 use crate::join::{check, read as opens};
 use crate::keys::CodeKeys;
 use crate::wire::{Answer, decode_answer, encode_answer};
-use crate::{Code, CodeState, Offer, Role};
+use crate::{Code, CodeState, Offer, Role, Stands};
 
 async fn code(dev: &Dev, p: &PolicyId) -> Code {
     dev.joins.invite(p, Offer::default()).await.unwrap()
@@ -204,6 +204,103 @@ async fn jj_whoever_joined_writes_or_reads_at_once() {
     assert_eq!(laptop.writers(&plain).await, [w.ns("erin")]);
 }
 
+/// A new code after a recovery that this device can check: nobody is asked anything, whoever
+/// of the two types it.
+#[tokio::test(start_paused = true)]
+async fn wy13_who_recovered_is_known_again_by_a_code() {
+    let mut w = World::new().await;
+    let kit = Key::new(n("/alice/KEY/kit"));
+    w.publish("alice", |a| a.kit = Some(kit.clone()));
+    let (phone, his) = (
+        w.device("bob", "phone").await,
+        w.device("bob", "laptop").await,
+    );
+    for dev in [&phone, &his] {
+        take_in(&dev.kept.keyring, &w.p("alice").contexts).await;
+    }
+    w.recovers("alice", kit).await;
+
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    phone.joins.join(&made.text).await.unwrap();
+    let theirs = his.sealed("notes", &[]).await;
+    let tablet = w.device("alice", "tablet").await;
+    let made = code(&his, &theirs).await;
+    tablet.joins.join(&made.text).await.unwrap();
+    for dev in [&phone, &his] {
+        assert!(dev.told(|t| t.questions.is_empty()));
+        assert_eq!(dev.kept.keyring.version_of(&w.ns("alice")), Some(4));
+    }
+}
+
+/// One that the old root alone made leads to a question, once a code of theirs is typed here,
+/// before anybody hears who asks. Nothing changes until the person says yes. By a code of this
+/// device's own nobody is asked.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_line_that_doesn_t_follow_asks_the_person() {
+    let mut w = World::new().await;
+    let (phone, his) = (
+        w.device("bob", "phone").await,
+        w.device("bob", "laptop").await,
+    );
+    for dev in [&phone, &his] {
+        take_in(&dev.kept.keyring, &w.p("alice").contexts).await;
+    }
+    let old = w.p("alice").root.clone();
+    w.recovers("alice", old).await;
+    let alice = w.ns("alice");
+
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    for asked in 1..=2 {
+        let e = assert_reason(phone.joins.join(&made.text).await, AskOwner, 161);
+        assert!(e.why.contains("another key"), "{}", e.why);
+        let questions = phone.told(|t| t.questions.clone());
+        assert_eq!(questions.len(), asked);
+        let (from, line) = &questions[0];
+        assert_eq!((&from.person, &from.device), (&alice, &laptop.name()));
+        assert_eq!((line.version, line.stands), (3, Stands::Apart));
+        assert_eq!(line.anchor, w.p("alice").root.digest());
+        assert_eq!((asks(&phone), phone.told(|t| t.adopted.len())), (0, 0));
+        assert_eq!(phone.kept.keyring.version_of(&alice), Some(1));
+    }
+    // They said yes.
+    phone.kept.keyring.forget(&alice);
+    take_in(&phone.kept.keyring, &w.p("alice").contexts).await;
+    phone.joins.join(&made.text).await.unwrap();
+
+    let theirs = his.sealed("notes", &[]).await;
+    let tablet = w.device("alice", "tablet").await;
+    let made = code(&his, &theirs).await;
+    let e = assert_reason(tablet.joins.join(&made.text).await, FixRequest, 163);
+    assert!(e.why.contains("make a code of yours"), "{}", e.why);
+    let waiting = his.joins.codes()[0].waiting.clone().unwrap();
+    assert!(waiting.why.contains("type it here"), "{}", waiting.why);
+    assert!(his.told(|t| t.questions.is_empty()));
+    assert_eq!(his.kept.keyring.version_of(&alice), Some(1));
+    assert_eq!(his.joins.codes()[0].state, CodeState::Open);
+}
+
+/// The code of somebody who shows the person's real line: the last of it isn't his.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_real_line_beside_another_s_code_is_refused() {
+    let mut w = World::new().await;
+    let phone = w.device("bob", "phone").await;
+    take_in(&phone.kept.keyring, &w.p("alice").contexts).await;
+    let (laptop, p) = w.alice().await;
+    let made = code(&laptop, &p).await;
+    let mut false_one = ShortCode::parse(&made.text, true).unwrap();
+    false_one.fingerprint = w.p("mallory").root.digest().to_vec();
+    let false_one = false_one.encode().unwrap();
+    let old = w.p("alice").root.clone();
+    for _ in 0..2 {
+        assert_reason(phone.joins.join(&false_one).await, AskInviter, 164);
+        assert!(phone.told(|t| t.questions.is_empty()) && asks(&phone) == 0);
+        // Also where her line doesn't follow.
+        w.recovers("alice", old.clone()).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn jj1_nothing_is_sent_for_a_code_that_can_t_be_joined_by() {
     let w = World::new().await;
@@ -232,15 +329,16 @@ async fn jj1_nothing_is_sent_for_a_code_that_can_t_be_joined_by() {
     for own in ["/bob/member/laptop", "/bob/member/phone"] {
         assert_reason(phone.joins.join(&of(n(own))).await, FixRequest, 161);
     }
-    // Somebody else's Erin is known here.
+    quiet(&phone);
+    // Somebody else's Erin is known here: this device's person is asked, and she isn't.
     let erin = w.device("erin", "d").await;
     let theirs = erin.plain("notes", &[]).await;
     let hers = code(&erin, &theirs).await;
     let other = Person::posing("/erin", &["member/d"]).await;
     take_in(&phone.kept.keyring, &other.contexts).await;
-    let e = assert_reason(phone.joins.join(&hers.text).await, AskInviter, 164);
+    let e = assert_reason(phone.joins.join(&hers.text).await, AskOwner, 161);
     assert!(e.why.contains("/erin"), "{}", e.why);
-    quiet(&phone);
+    assert_eq!((asks(&phone), phone.told(|t| t.questions.len())), (0, 1));
 
     let tv = w.device("bob", "tv").await;
     assert_reason(tv.joins.join(&made.text).await, UseOtherDevice, 160);

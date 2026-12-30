@@ -16,7 +16,7 @@ use ndn_refusal::Refused;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 
-use crate::rows::{Mark, Row, departure_carries, is_ask, mark_of};
+use crate::rows::{Mark, Row, departure_carries, mark_of, stranger_may_ask};
 use crate::wire::{self, RESET};
 use crate::{
     Collection, Entry, LinkChange, Routes, Shared, Shares, Surfaced, Taking, refusal, shares,
@@ -251,7 +251,7 @@ impl Surfaced for Table {
     }
 
     fn carries(&self, name: &Name) -> bool {
-        is_ask(&self.device, name) && self.open()
+        stranger_may_ask(&self.device, &self.person, name) && self.open()
     }
 
     fn grant_carries(&self, folder: &Name, name: &Name) -> bool {

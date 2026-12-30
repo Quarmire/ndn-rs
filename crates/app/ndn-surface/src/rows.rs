@@ -118,6 +118,22 @@ pub fn is_ask(device: &Name, name: &Name) -> bool {
     matches!(after(&intro_prefix(device), name), Some([d]) if is_digest(d))
 }
 
+/// Whether a stranger may ask for `name` while a code of `device` is open: an ask, or a version of
+/// `person`'s trust context or the pointer to the newest, for who knows them by another root key.
+/// Nothing of its sync group.
+pub fn stranger_may_ask(device: &Name, person: &Name, name: &Name) -> bool {
+    let context = |rest: &[NameComponent]| {
+        let of = rest
+            .split_first()
+            .filter(|(c, _)| is_kw(c, TRUST_CONTEXT_KEYWORD));
+        of.is_some_and(|(_, rest)| match rest.first() {
+            Some(c) => c.typ == tlv_type::VERSION || is_kw(c, b"metadata"),
+            None => false,
+        })
+    };
+    is_ask(device, name) || after(person, name).is_some_and(context)
+}
+
 fn first_half(c: &NameComponent) -> Option<Mark> {
     let whole: &[u8; 32] = c.value.as_ref().try_into().ok()?;
     whole.first_chunk().copied()

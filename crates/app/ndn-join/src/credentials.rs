@@ -380,12 +380,17 @@ const SHARED: [&str; 16] = [
 /// it is no one person's name, or it lies above, below or in the place of one this device
 /// trusts, for whom it would then speak. Completes "`ns` …".
 pub(crate) fn overlaps(parts: &Parts, ns: &Name, fingerprint: &[u8; 32]) -> Option<String> {
-    let trusted = parts.validator.keyring().held(ns);
-    let same = |a: &Certificate| anchor_fingerprint(a) == *fingerprint;
-    if trusted.is_some_and(|c| !c.anchors().iter().any(|a| same(a.value()))) {
+    if another_key(parts, ns, fingerprint) {
         return Some("is trusted here under another key".into());
     }
     in_the_way(parts, ns)
+}
+
+/// Whether `ns` itself is trusted here, and by none of its roots the one of `fingerprint`.
+pub(crate) fn another_key(parts: &Parts, ns: &Name, fingerprint: &[u8; 32]) -> bool {
+    let same = |a: &Certificate| anchor_fingerprint(a) == *fingerprint;
+    let trusted = parts.validator.keyring().held(ns);
+    trusted.is_some_and(|c| !c.anchors().iter().any(|a| same(a.value())))
 }
 
 /// Whether a path to all of `ns` may be laid over another's link: it is one person's name, who

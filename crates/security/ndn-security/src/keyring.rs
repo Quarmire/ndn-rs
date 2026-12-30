@@ -17,6 +17,7 @@ use dashmap::DashMap;
 use ndn_packet::Name;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use ndn_packet::Data;
 
 use crate::cert_cache::CertCache;
@@ -246,6 +247,27 @@ fn from_genesis(genesis: &Genesis, newest: &SignedTrustContext) -> bool {
 /// rarely and read on every judge.
 const HELD_SHARDS: usize = 4;
 
+/// What the host of a keyring does where a newer version of a held namespace
+/// changes its roots, or doesn't follow (`docs/specs/trust-context.md` §5.2).
+pub trait LineWatch: Send + Sync {
+    /// The last version of each of the others linked for the namespace that
+    /// follows from `held` with the same roots, whatever recovery comes after it.
+    /// Who takes long doesn't count.
+    fn known_to_others<'a>(
+        &'a self,
+        held: &'a Arc<SignedTrustContext>,
+    ) -> BoxFuture<'a, Vec<Arc<SignedTrustContext>>>;
+
+    /// `offered` came as a newer version than `held`, and isn't taken.
+    /// `another_line`: it came by who may sign, but not by the rule for roots.
+    fn did_not_follow(
+        &self,
+        held: &Arc<SignedTrustContext>,
+        offered: Option<&Data>,
+        another_line: bool,
+    );
+}
+
 /// What the views of one keyring share: the held contexts, the listeners,
 /// the revocation epoch, and the context that judges a person's names
 /// whose namespace is not held.
@@ -268,9 +290,29 @@ struct Held {
     /// The caches of the validators judging by this keyring: what a walk
     /// vouched for there in a namespace is unverified once its context comes.
     caches: RwLock<Vec<Weak<CertCache>>>,
+    lines: RwLock<Option<Weak<dyn LineWatch>>>,
     /// No anchors, an empty schema: judges every name in a person's
     /// namespace not held, and accepts none of them.
     unheld: Arc<SignedTrustContext>,
+}
+
+impl Keyring {
+    /// Have `watch` asked and told ([`LineWatch`]), in the place of the one before.
+    pub fn set_line_watch(&self, watch: Weak<dyn LineWatch>) {
+        *(self.held.lines.write()).unwrap_or_else(PoisonError::into_inner) = Some(watch);
+    }
+
+    /// Hold `ctx`, which another keyring took from its first version on, unless this
+    /// one holds a version of that namespace.
+    pub fn hold(&self, ctx: Arc<SignedTrustContext>) {
+        let _ = self.adopt_entry(ctx, false);
+    }
+
+    /// The host's [`LineWatch`], while it lives.
+    pub fn line_watch(&self) -> Option<Arc<dyn LineWatch>> {
+        let lines = (self.held.lines.read()).unwrap_or_else(PoisonError::into_inner);
+        lines.as_ref()?.upgrade()
+    }
 }
 
 impl std::fmt::Debug for Keyring {
@@ -337,6 +379,7 @@ impl Keyring {
                 revocation_listeners: RwLock::new(Vec::new()),
                 adoption_listeners: RwLock::new(Vec::new()),
                 caches: RwLock::new(Vec::new()),
+                lines: RwLock::new(None),
                 revocation_epoch: AtomicU64::new(0),
                 changed: AtomicU64::new(0),
                 unheld: Arc::new(SignedTrustContext::deny_all()),
@@ -495,6 +538,8 @@ impl Keyring {
             }
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 let revoked = newly_refused(None, &ctx);
+                // Unless it was read back with its history.
+                ctx.start_history();
                 slot.insert(Arc::clone(&ctx));
                 revoked
             }
@@ -533,6 +578,8 @@ impl Keyring {
             None => return Err(None),
             Some(held) if held.version() >= ctx.version() => return Err(Some(held.version())),
             Some(mut held) => {
+                // Unless its opener said so already: nobody knows who signed it.
+                ctx.set_kits(held.kits_after(&ctx, None));
                 let revoked = newly_refused(Some(held.as_ref()), &ctx);
                 self.keep_stamp(&held);
                 *held = Arc::clone(&ctx);
@@ -565,6 +612,8 @@ impl Keyring {
                 return Err(Some(held.version()));
             }
             Some(mut held) => {
+                // As in `adopt_update`.
+                ctx.set_kits(held.kits_after(&ctx, None));
                 let revoked = newly_refused(Some(held.as_ref()), &ctx);
                 self.keep_stamp(&held);
                 *held = Arc::clone(&ctx);

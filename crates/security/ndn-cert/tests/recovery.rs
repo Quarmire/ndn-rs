@@ -1079,15 +1079,12 @@ async fn versions_of_the_replaced_root_are_passed_over() {
         thief.push(resigned(&with_kit, version, old_root.as_ref()).await);
     }
     let second = resigned(tablet, v + 80, new_root.as_ref()).await;
-    // Another root, which `second` would have to install: the newest follows from `second` alone.
+    // Another root, which the kit brings with `second`: the newest follows from that alone.
     let third: Arc<dyn Signer> =
         Arc::new(Ed25519Signer::from_seed(&[9; 32], n("/home/bob/KEY/third")));
     let installing = SignedTrustContext::decode_content(second.content().unwrap(), v + 80).unwrap();
     installing.add_anchor(recovery_anchor(Arc::clone(&third)).await.unwrap());
-    let second = installing
-        .sign_into_data_async(new_root.as_ref())
-        .await
-        .unwrap();
+    let second = installing.sign_into_data(&seed.signer(&ns)).unwrap();
     let newest = resigned(&second, v + 82, third.as_ref()).await;
     let between = resigned(&second, v + 81, third.as_ref()).await;
 

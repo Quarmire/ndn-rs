@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_cert::{CaExchange, CertError, ContextRefresh, Unfetched, VersionSource, follow_versions};
+use ndn_cert::{CaExchange, CertError, ContextRefresh, Unfetched, VersionSource, read_versions};
 use ndn_notice::Contexts;
 use ndn_object::Net;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
@@ -66,15 +66,22 @@ fn by_person(wires: &[Bytes]) -> BTreeMap<Name, BTreeMap<u64, (Arc<SignedTrustCo
 }
 
 /// Take the newest of `versions`, which this device or its agent checked, unless a newer one is
-/// held.
+/// held. Which recovery kits count there is told by how each came, in the order of the versions,
+/// `start` the one the history starts with if it isn't the first.
 async fn take(
     keyring: &Keyring,
     versions: &BTreeMap<u64, (Arc<SignedTrustContext>, Data)>,
+    start: Option<u64>,
 ) -> Result<(), String> {
     let Some((version, (newest, _))) = versions.last_key_value() else {
         return Ok(());
     };
     let person = newest.namespace();
+    let before = keyring.held(person);
+    let later = |v: &u64| before.as_ref().is_none_or(|h| h.version() < *v);
+    let new = versions.iter().filter(|(v, _)| later(v));
+    let new = new.map(|(_, (ctx, data))| (&**ctx, data));
+    ndn_cert::judge_in_order(before.as_deref(), new, start);
     while let Some(held) = keyring.held(person).filter(|h| h.version() < *version) {
         match keyring.adopt_update_from(&held, Arc::clone(newest)) {
             Ok(()) => return Ok(()),
@@ -167,6 +174,12 @@ fn treated_at(key: &Name) -> Name {
     record("treated").append_component(NameComponent::generic(key.encode_to_tlv()))
 }
 
+/// `/localhost/ndn-data/starts/<person>`: the version that the history of their context starts with
+/// here, as eight octets.
+fn start_at(person: &Name) -> Name {
+    record("starts").append_component(NameComponent::generic(person.encode_to_tlv()))
+}
+
 /// At least which version is wanted, and who may have it.
 type Wanted = (Option<u64>, Vec<Name>);
 
@@ -225,7 +238,7 @@ impl Persons {
             let mut versions = of(&[kept]);
             if let Some(last) = versions.keys().next().copied() {
                 versions.extend(of(agents).into_iter().filter(|(v, _)| *v < last));
-                if let Err(why) = take(&keyring, &versions).await {
+                if let Err(why) = take(&keyring, &versions, None).await {
                     tracing::warn!(
                         why,
                         "the own trust context as it was held last is not taken"
@@ -256,7 +269,9 @@ impl Persons {
         let kept = persons.store.scan_under(&record("context"), 0);
         let kept: Vec<Bytes> = kept.into_iter().map(|(_, wire)| wire).collect();
         for (person, versions) in by_person(&kept) {
-            if let Err(why) = take(&persons.keyring, &versions).await {
+            let start = persons.store.get(&start_at(&person));
+            let start = start.and_then(|v| Some(u64::from_be_bytes(v[..].try_into().ok()?)));
+            if let Err(why) = take(&persons.keyring, &versions, start).await {
                 tracing::warn!(%person, why, "a kept trust context is not taken; it is asked for again when it is needed");
             }
         }
@@ -276,6 +291,30 @@ impl Persons {
             Some((person.clone(), data.raw().clone()))
         });
         self.firsts.lock().extend(firsts);
+        // The agent's versions of a person only go on, unless they said that another line is
+        // theirs: what is held of the old one goes, whoever brought it.
+        for (person, versions) in all.iter().filter(|(person, _)| **person != self.own) {
+            let before = self.agents.lock().get(person).cloned().unwrap_or_default();
+            let last = |wires: &[Bytes]| {
+                let data = wires.last().and_then(|w| Data::decode(w.clone()).ok())?;
+                Some((person_of(&data.name)?.1?, data.raw().clone()))
+            };
+            let now = versions.last_key_value();
+            let replaced = last(&before)
+                .zip(now)
+                .is_some_and(|((v, wire), (n, (_, data)))| {
+                    v > *n || (v == *n && wire != *data.raw())
+                });
+            if replaced {
+                let kept = record("context");
+                let kept = kept.append_component(NameComponent::generic(person.encode_to_tlv()));
+                for (at, _) in self.store.scan_under(&kept, 0) {
+                    self.store.remove(&at);
+                }
+                self.store.remove(&start_at(person));
+                self.keyring.forget(person);
+            }
+        }
         *self.agents.lock() = (all.iter())
             .map(|(person, v)| {
                 let wires = v.values().map(|(_, data)| data.raw().clone());
@@ -285,7 +324,7 @@ impl Persons {
         for (person, versions) in all {
             let taken = match person == self.own {
                 true => self.take_own(versions).await,
-                false => take(&self.keyring, &versions).await,
+                false => take(&self.keyring, &versions, None).await,
             };
             if let Err(why) = taken {
                 tracing::warn!(%person, why, "a trust context of the agent's is not taken");
@@ -319,7 +358,7 @@ impl Persons {
             self.comes.notify_one();
             return Ok(());
         }
-        take(&self.keyring, &versions).await?;
+        take(&self.keyring, &versions, None).await?;
         if self.keyring.held(&self.own).map(|c| c.version()) == Some(newest.version()) {
             self.store.insert(record("own"), wire);
         }
@@ -385,7 +424,7 @@ impl Persons {
         };
         let versions = of.held.version() + 1..=of.newest.version();
         let mut out = Revokers::default();
-        let walk = follow_versions(&of.held, versions, &mut between);
+        let walk = read_versions(&of.held, versions, &mut between);
         let steps = match self.stop.run_until_cancelled(walk).await {
             Some(Ok(walk)) => walk.steps,
             Some(Err(e)) => {
@@ -471,6 +510,11 @@ impl Persons {
                 at(person, ctx.version()),
                 data.raw().clone(),
             ));
+            // Those before it lead to it, and say nothing of the kits.
+            if ctx.starts_history() {
+                let version = Bytes::copy_from_slice(&ctx.version().to_be_bytes());
+                ops.push(StoreOp::Insert(start_at(person), version));
+            }
         }
         self.store.apply(ops);
         self.moved.send_modify(|n| *n += 1);

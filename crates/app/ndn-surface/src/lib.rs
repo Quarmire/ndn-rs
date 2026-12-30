@@ -17,7 +17,7 @@ use ndn_packet::Name;
 use ndn_refusal::Refused;
 use tokio::sync::watch;
 
-pub use rows::{Mark, Row, bare, departure_carries, is_ask, mark_of};
+pub use rows::{Mark, Row, bare, departure_carries, is_ask, mark_of, stranger_may_ask};
 pub use table::{Sink, Table};
 pub use wire::encode;
 

@@ -130,6 +130,10 @@ pub(crate) struct Person {
     pub(crate) revoked: Vec<Name>,
     pub(crate) relays: Vec<AdvertisedRelay>,
     pub(crate) cuts: Vec<RevocationCut>,
+    /// A recovery kit, listed from the next version on.
+    pub(crate) kit: Option<Key>,
+    /// Who signs the next version in the root's place; an anchor of it too.
+    pub(crate) by: Option<Key>,
     /// Every version of the context, signed, oldest first.
     pub(crate) contexts: Vec<Bytes>,
 }
@@ -174,6 +178,8 @@ impl Person {
             revoked: Vec::new(),
             relays: Vec::new(),
             cuts: Vec::new(),
+            kit: None,
+            by: None,
             contexts: Vec::new(),
         };
         for d in devices {
@@ -192,6 +198,22 @@ impl Person {
         p.new_enc().await;
         p.publish(|_| ());
         p
+    }
+
+    /// Another root key from the next two versions on: the first is signed by `by`, the second
+    /// by the new root. The devices' certificates and a new encryption key's are by it.
+    pub(crate) async fn new_root(&mut self, by: Key) {
+        let id = format!("{}", self.contexts.len());
+        self.root = Key::new(self.ns.clone().append("KEY").append(id));
+        self.anchor = cert(&self.root.certified(&self.root, 1).await);
+        for (dev, key) in &self.devices {
+            let chain = vec![key.certified(&self.root, 2).await];
+            self.chains.insert(dev.clone(), chain);
+        }
+        self.new_enc().await;
+        self.by = Some(by);
+        self.publish(|_| ());
+        self.publish(|_| ());
     }
 
     /// One more encryption key, which the next version lists.
@@ -223,9 +245,17 @@ impl Person {
         if let Some(k) = self.devices.values().next() {
             ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, k.name.clone());
         }
+        let by = self.by.take();
+        if let Some(kit) = &self.kit {
+            ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone());
+        }
+        for key in self.kit.iter().chain(&by) {
+            ctx.add_anchor(cert(&futures::executor::block_on(key.certified(key, 1))));
+        }
         assert!(ctx.add_anchor(self.anchor.clone()));
         ctx.set_schema(schema(&self.ns));
-        let signed = ctx.sign_into_data(&self.root.signer()).unwrap();
+        let signer = by.as_ref().unwrap_or(&self.root).signer();
+        let signed = ctx.sign_into_data(&signer).unwrap();
         self.contexts.push(signed.raw().clone());
     }
 

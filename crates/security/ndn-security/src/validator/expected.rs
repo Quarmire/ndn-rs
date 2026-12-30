@@ -68,6 +68,8 @@ enum Purpose {
     Adoption,
     /// An update of a held context: the fingerprints are its anchors'.
     Update { held_version: u64 },
+    /// Whatever its anchor is, for who asked to judge.
+    Reading,
 }
 
 /// Source of [`Expectation::id`].
@@ -192,6 +194,18 @@ impl Validator {
         )
     }
 
+    /// Expect any trust context of `namespace` that is signed by an anchor it lists itself,
+    /// for whoever asked to judge: what a device has whose root key isn't the one known
+    /// here. That it is admitted says nothing of whose it is, as with every trust context.
+    /// One expectation per namespace, as [`expect_context`](Self::expect_context).
+    pub fn expect_any_context(
+        &self,
+        namespace: Name,
+        ttl: Duration,
+    ) -> Result<ContextExpectation<'_>, ExpectContextError> {
+        self.register_expectation(namespace, Vec::new(), Purpose::Reading, ttl)
+    }
+
     fn register_expectation(
         &self,
         namespace: Name,
@@ -291,8 +305,10 @@ impl Validator {
             }
             Err(e) => return refused(e.to_string()),
         };
-        if !expected.contains(&anchor_fingerprint(&anchor)) {
+        if !matches!(purpose, Purpose::Reading) && !expected.contains(&anchor_fingerprint(&anchor))
+        {
             return refused(match purpose {
+                Purpose::Reading => unreachable!("any is read"),
                 Purpose::Adoption => format!(
                     "it is signed by {}, whose fingerprint is not the expected fingerprint \
                      from the invite/QR",

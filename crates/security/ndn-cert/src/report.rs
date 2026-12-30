@@ -2277,6 +2277,15 @@ pub enum TrustEvent {
         offered: u64,
         code: String,
     },
+    /// Somebody may have recovered `namespace` in a way this device can't check:
+    /// `offered`, a newer version than the one held, came over a link and was
+    /// refused, since no recovery kit that counts here changed its roots. Told once;
+    /// only a new code or link of theirs changes it.
+    OtherLine {
+        namespace: String,
+        held: u64,
+        offered: u64,
+    },
     /// The root device took `version`, which removes keys (`removed`: a
     /// revocation, a rotation, a recovery, a kit removed): a recovery kit
     /// file made before it carries a stale copy of the namespace. The host

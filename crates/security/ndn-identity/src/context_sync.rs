@@ -135,7 +135,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_cert::{
     ContextStep, ContextUpdate, MAX_CATCH_UP_TIME, Unfetched, UpdateRefusal, VersionSource, Walk,
-    follow_versions, open_context_update,
+    check_recoveries, follow_versions, open_context_update,
 };
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_security::{Keyring, SignedTrustContext, context_namespace_of};
@@ -308,8 +308,12 @@ async fn check_and_adopt(
         return ContextSyncOutcome::NotHeld { namespace };
     };
 
-    let (newest, walk) = match open_context_update(&held, &data).await {
-        Ok((context, signer)) => (
+    let direct = open_context_update(&held, &data).await;
+    let opened = direct.as_ref().map(|(context, _)| context);
+    // One in between may have brought the key that signed it, or the kit it lists.
+    let asks_between = ndn_cert::asks_between(&held, update.high_seq, opened);
+    let (newest, walk) = match direct {
+        Ok((context, signer)) if !asks_between => (
             ContextStep {
                 context: Arc::new(context),
                 data,
@@ -317,15 +321,16 @@ async fn check_and_adopt(
             },
             Walk::default(),
         ),
-        Err(refusal @ UpdateRefusal::NotSignedByHeldAnchor { .. }) => {
+        Err(refusal) if !asks_between => {
+            ndn_cert::tell_refused(keyring, &held, Some(&data), &refusal);
+            return ContextSyncOutcome::Refused(refusal);
+        }
+        direct => {
             // The sequence numbers are the versions republished: walk every
             // one newer than the held version, as a refresh does. An
             // earlier announcement of this member that was dropped or
             // refused may have carried the version that links them.
             let first = held.version() + 1;
-            if first >= update.high_seq {
-                return ContextSyncOutcome::Refused(refusal);
-            }
             if !may_walk {
                 return ContextSyncOutcome::WalkLater;
             }
@@ -335,10 +340,11 @@ async fn check_and_adopt(
                 .last()
                 .and_then(NameComponent::as_version)
                 .unwrap_or(update.high_seq);
+            let again = Data::decode(data.raw().clone()).expect("decoded before");
             let mut group = GroupVersions {
                 fetcher,
                 group: &update.name,
-                newest: Some((update.high_seq, data)),
+                newest: Some((update.high_seq, again)),
                 reached: held.version(),
                 deadline: Instant::now() + MAX_CATCH_UP_TIME,
             };
@@ -347,22 +353,36 @@ async fn check_and_adopt(
             if group.reached > held.version() {
                 *verified = Some(group.reached);
             }
-            match walk {
-                Ok(mut walk) => match walk.steps.pop() {
-                    Some(newest) => (newest, walk),
-                    None => return ContextSyncOutcome::Refused(refusal),
-                },
-                Err(stop) => {
-                    return ContextSyncOutcome::Refused(UpdateRefusal::CatchUp {
+            match (walk, direct) {
+                (Ok(mut walk), _) => {
+                    let newest = walk.steps.pop();
+                    (newest.expect("a walk ends at its last position"), walk)
+                }
+                // It follows all the same; its new kits don't count.
+                (Err(_), Ok((context, signer))) => (
+                    ContextStep {
+                        context: Arc::new(context),
+                        data,
+                        signer,
+                    },
+                    Walk::default(),
+                ),
+                (Err(stop), Err(_)) => {
+                    let refusal = UpdateRefusal::CatchUp {
                         held: held.version(),
                         offered,
                         stop,
-                    });
+                    };
+                    ndn_cert::tell_refused(keyring, &held, Some(&data), &refusal);
+                    return ContextSyncOutcome::Refused(refusal);
                 }
             }
         }
-        Err(refusal) => return ContextSyncOutcome::Refused(refusal),
     };
+    if let Err(refusal) = check_recoveries(keyring, &held, &walk.steps, &newest).await {
+        ndn_cert::tell_refused(keyring, &held, Some(&newest.data), &refusal);
+        return ContextSyncOutcome::Refused(refusal);
+    }
     let ContextStep {
         context,
         data,
@@ -836,20 +856,30 @@ mod tests {
             ctx.sign_into_data(signer.as_ref()).unwrap()
         }
 
-        /// Version `at`, signed by this root's key and naming another, and version `then`, signed
-        /// by that one.
-        async fn moved(&self, at: u64, then: u64) -> (Data, Data) {
-            let other: Arc<dyn Signer> =
-                Arc::new(Ed25519Signer::from_seed(&[7; 32], n("/home/bob/KEY/other")));
-            let anchor = ndn_cert::recovery_anchor(Arc::clone(&other)).await.unwrap();
-            let content = self.init.context.encode_content();
-            let names = SignedTrustContext::decode_content(&content, at).unwrap();
-            assert!(names.add_anchor(anchor));
+        /// Version 1 with a recovery kit, version `at`, signed by that and naming another root,
+        /// and version `then`, signed by the other root.
+        async fn moved(&self, at: u64, then: u64) -> [Data; 3] {
+            let key = |seed, name| -> Arc<dyn Signer> {
+                Arc::new(Ed25519Signer::from_seed(&[seed; 32], n(name)))
+            };
+            let (kit, other) = (key(8, "/home/bob/KEY/kit"), key(7, "/home/bob/KEY/other"));
+            let anchor = async |of: &Arc<dyn Signer>| {
+                ndn_cert::recovery_anchor(Arc::clone(of)).await.unwrap()
+            };
+            let next = |of: &SignedTrustContext, version| {
+                SignedTrustContext::decode_content(&of.encode_content(), version).unwrap()
+            };
+            let role = ndn_security::KeyRole::RECOVERY_ANCHOR;
+            let with_kit = next(&self.init.context, 1).with_key_role(role, kit.key_name().clone());
+            assert!(with_kit.add_anchor(anchor(&kit).await));
+            let names = next(&with_kit, at);
+            assert!(names.add_anchor(anchor(&other).await));
             let root = self.mgr.get_signer_sync(&self.init.anchor_key).unwrap();
-            let first = names.sign_into_data(root.as_ref()).unwrap();
-            let newest = SignedTrustContext::decode_content(&names.encode_content(), then);
-            let newest = newest.unwrap().sign_into_data_async(other.as_ref()).await;
-            (first, newest.unwrap())
+            [
+                with_kit.sign_into_data(root.as_ref()).unwrap(),
+                names.sign_into_data(kit.as_ref()).unwrap(),
+                next(&names, then).sign_into_data(other.as_ref()).unwrap(),
+            ]
         }
     }
 
@@ -1160,7 +1190,10 @@ mod tests {
         fetcher.publish(5, &forged.unwrap());
         let third: Arc<dyn Signer> =
             Arc::new(Ed25519Signer::from_seed(&[9; 32], n("/home/bob/KEY/third")));
-        let v6 = again(&v4.data, 6);
+        let v6 = again(&v4.data, 6).with_key_role(
+            ndn_security::KeyRole::RECOVERY_ANCHOR,
+            third.key_name().clone(),
+        );
         v6.add_anchor(ndn_cert::recovery_anchor(Arc::clone(&third)).await.unwrap());
         let v6 = v6.sign_into_data_async(new_root.as_ref()).await.unwrap();
         let v7 = again(&v6, 7);
@@ -1554,13 +1587,14 @@ mod tests {
     /// end, not after each number that isn't there.
     #[tokio::test]
     async fn a_walk_over_a_gap_begins_at_its_far_side() {
-        let root = Root::new();
-        let keyring = Arc::new(node_holding(&root));
+        let [with_kit, follows, newest] = Root::new().moved(66, 67).await;
+        let (held, _) = ndn_cert::open_signed_context(&with_kit).unwrap();
+        let keyring = Arc::new(Keyring::new());
+        keyring.adopt(Arc::new(held)).unwrap();
         let fetcher = Flaky::new(0);
         let kept = Arc::default();
         let cancel = CancellationToken::new();
         let (updates, _) = subscribe(&keyring, &fetcher, &kept, &cancel);
-        let (follows, newest) = root.moved(66, 67).await;
         fetcher.serve("device-b", 66, &follows);
         fetcher.serve("device-b", 67, &newest);
         updates.send(update_from("device-b", 67, 67)).await.unwrap();

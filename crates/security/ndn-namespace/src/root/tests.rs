@@ -1068,6 +1068,70 @@ async fn a_recovery_kit_changes_only_its_namespace() {
     assert_eq!(versions(&pib), (1, 3));
 }
 
+/// Two kits in one version, then a third that the first signs, and the first revoked: each
+/// recovers for who follows, and the list says so. One that the root adds alone doesn't.
+#[tokio::test]
+async fn kits_made_together_or_by_an_old_one_count() {
+    let (_dir, pib) = two_roots().await;
+    let secrets = Secrets::new(b"a passphrase");
+    let device = Device::NotRunning;
+    let new = |file: Option<&str>| {
+        let one = word_kit(None);
+        kit::NewKit {
+            format: file.map_or(KitFormat::Words, |_| KitFormat::File),
+            out: file.map(|f| pib.join(f)),
+            yubikey: one.yubikey,
+            replace_slot: false,
+            escrow: false,
+        }
+    };
+    let make = async |kits, signed_by| {
+        let request = kit::KitsRequest {
+            pib_dir: pib.clone(),
+            keeper: None,
+            namespace: Some(n("/c")),
+            kits,
+            signed_by,
+        };
+        kit::create_several(request, end_keys::Ending::none(), &device, &secrets).await
+    };
+    let counting = || {
+        let listed = kit::list(&pib, Some(&n("/c"))).unwrap().contexts.remove(0);
+        let kits = listed.anchors.into_iter().filter(|a| a.recovery_kit);
+        let counting = kits.filter(|a| a.counts).map(|a| a.key);
+        (
+            counting.collect::<std::collections::BTreeSet<_>>(),
+            listed.new_kit_counts,
+        )
+    };
+    assert!(counting().1, "the first ones do");
+    let both = make(vec![new(None), new(Some("kit"))], None).await.unwrap();
+    assert!(both.count && both.kits.len() == 2 && pib.join("kit").exists());
+    assert_eq!((both.held_version, both.version), (1, 2));
+    let keys: Vec<Name> = both.kits.iter().map(|k| k.key.clone()).collect();
+    assert_eq!(counting(), (keys.iter().cloned().collect(), false));
+
+    let alone = make(vec![new(None)], None).await.unwrap();
+    assert!(!alone.count);
+    assert_eq!(counting().0.len(), 2);
+
+    *secrets.words.lock() = Some(both.kits[0].words.as_ref().unwrap().to_words().to_string());
+    let third = make(vec![new(None)], Some(KitSpec::Words)).await.unwrap();
+    assert!(third.count && third.signer == keys[0]);
+    let ending = end_keys::Ending::none();
+    kit::revoke(&pib, None, &keys[0], None, ending, &device, &secrets)
+        .await
+        .unwrap();
+    let left = [keys[1].clone(), third.kits[0].key.clone()];
+    assert_eq!(counting(), (left.into_iter().collect(), false));
+
+    // A kit that isn't one of the namespace signs nothing, and none is made.
+    *secrets.words.lock() = Some(both.kits[0].words.as_ref().unwrap().to_words().to_string());
+    let gone = make(vec![new(Some("other"))], Some(KitSpec::Words)).await;
+    assert_code(&gone.err().unwrap(), code::KIT_NOT_AN_ANCHOR);
+    assert!(!pib.join("other").exists());
+}
+
 #[tokio::test]
 async fn moving_a_root_asks_its_secrets_and_leaves_the_other_root() {
     let (_dir, pib) = two_roots().await;

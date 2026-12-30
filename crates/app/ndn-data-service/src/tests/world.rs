@@ -14,7 +14,7 @@ use ndn_access::{From, HeldPersonKeys, PersonOpen, Reader};
 use ndn_app::{Connection, EngineAppExt, Node, ServeGuard};
 use ndn_cert::{AnchorLink, namespace_schema};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine};
-use ndn_join::{Adoption, Anchor};
+use ndn_join::{Adoption, Anchor, Line, Stranger};
 use ndn_object::{Draft, KIND_DATA_MIN, ObjectRoot, Oid, Value, VersionName};
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Name, NameComponent};
@@ -96,6 +96,8 @@ pub(crate) struct Person {
     anchor: Certificate,
     /// The key of their recovery kit, and its certificate.
     kit: (Key, Certificate),
+    /// The one before it, listed too.
+    first_kit: Option<(Key, Certificate)>,
     enc: Key,
     enc_cert: Bytes,
     pub(crate) revoked: Vec<Name>,
@@ -123,6 +125,7 @@ impl Person {
             root,
             anchor,
             kit: (kit, kit_cert),
+            first_kit: None,
             enc,
             enc_cert,
             revoked: Vec::new(),
@@ -164,6 +167,13 @@ impl Person {
         self.cuts.extend(lost);
         // Nobody who held the version before knows the new root.
         self.publish_by(self.kit.0.signer());
+    }
+
+    /// One more recovery kit from the next version on, which [`recovers`](Self::recovers) uses.
+    pub(crate) async fn another_kit(&mut self) {
+        let key = Key::new(self.ns.clone().append("KEY").append("kit2"));
+        let certificate = cert(&key.certified(&key).await);
+        self.first_kit = Some(std::mem::replace(&mut self.kit, (key, certificate)));
     }
 
     pub(crate) fn enc_cert(&self) -> Bytes {
@@ -209,9 +219,10 @@ impl Person {
             ctx = ctx.with_revocation(key).with_revocation_cut(cut.clone());
         }
         assert!(ctx.add_anchor(self.anchor.clone()));
-        let (kit, certificate) = &self.kit;
-        ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone());
-        assert!(ctx.add_anchor(certificate.clone()));
+        for (kit, certificate) in self.first_kit.iter().chain([&self.kit]) {
+            ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone());
+            assert!(ctx.add_anchor(certificate.clone()));
+        }
         let signed = ctx.sign_into_data(&signer).unwrap();
         self.contexts.push(signed.raw().clone());
     }
@@ -600,6 +611,10 @@ impl Agent for TestAgent {
         self.ways.lock().push(false);
         Box::pin(async { Ok(()) })
     }
+    fn line_of<'a>(&'a self, _: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async { Err(no(8, "nobody answers")) })
+    }
+    fn ask_about(&self, _: &Stranger, _: &Line) {}
     fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<u64, Refused>> {
         Box::pin(async move {
             self.refreshed.lock().push(person.clone());

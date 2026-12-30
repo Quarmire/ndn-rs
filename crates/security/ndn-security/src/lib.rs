@@ -90,7 +90,7 @@ pub use cut_manifest::{BuiltManifest, CutManifestError, CutManifests, ManifestLo
 pub use error::TrustError;
 pub use keeper::{KeeperEntry, KeeperError, KeyStore, KeyStoreRefusal, SecretKeeper};
 pub use keychain::{KeyAlgorithm, KeyChain};
-pub use keyring::{AdoptRefusal, Keyring, ScopedContext};
+pub use keyring::{AdoptRefusal, Keyring, LineWatch, ScopedContext};
 pub use lvs::{LvsError, LvsModel, LvsUserFn, UserFnRegistry};
 pub use lvs_compile::{
     LvsCompileError, compile as compile_lvs, compile_to_binary as compile_lvs_to_binary,
@@ -121,7 +121,7 @@ pub use suspect::{
 };
 pub use trust_context::{
     AdvertisedRelay, ContextExplanation, CutRange, CutTip, EnrollmentHint, FOLLOWED_GROUPS_MAX,
-    FOLLOWED_OCTETS_MAX, KeyRole, LinkPolicy, OpenContextError, RevocationCut, SchemaBlob,
+    FOLLOWED_OCTETS_MAX, KeyRole, Kits, LinkPolicy, OpenContextError, RevocationCut, SchemaBlob,
     SchemaFormat, SignedTrustContext, SignedTrustContextError, SigningPair, anchor_fingerprint,
     context_namespace_of, dryrun_orphans, public_key_digest, signed_region_digest, sync_group,
 };

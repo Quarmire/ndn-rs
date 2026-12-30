@@ -46,6 +46,29 @@ pub trait ContextStore: Send + Sync {
     /// Returns where it is kept.
     fn persist(&self, ctx: &SignedTrustContext, data: &Data) -> Result<String, String>;
 
+    /// Say, durably, that the history of `namespace` starts anew with its
+    /// version `data` ([`ndn_cert::start_history`]), before that is taken. A
+    /// store that can't takes no version whose roots the person changed by hand.
+    fn start_history(&self, namespace: &Name, data: &Data) -> Result<(), String> {
+        let _ = data;
+        Err(format!(
+            "{} keeps no history of {namespace}",
+            self.location()
+        ))
+    }
+
+    /// Keep `versions`, oldest first, in the place of every version of `namespace`, in one
+    /// step that nothing can interrupt halfway ([`ndn_cert::replace_stored_context`]). `Err`:
+    /// nothing changed. A text: it stands, and what is left to do for it. A store that can't
+    /// replaces none.
+    fn replace(&self, namespace: &Name, versions: &[Data]) -> Result<Option<String>, String> {
+        let _ = versions;
+        Err(format!(
+            "{} can't put another line of {namespace} in the place of the one it keeps",
+            self.location()
+        ))
+    }
+
     /// The newest stored version of every namespace.
     fn stored_contexts(&self) -> Result<Vec<StoredContext>, String>;
 
@@ -224,6 +247,22 @@ fn stored(list: Vec<StoredRead>) -> Vec<StoredContext> {
         .collect()
 }
 
+impl PibContextStore {
+    /// Remove the encryption packets served of `namespace` (an outbox a root operation filled
+    /// stays: the root device publishes it). What is left of them, if any.
+    fn forget_served(&self, namespace: &Name) -> Option<String> {
+        let served =
+            crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
+        match std::fs::remove_dir_all(&served) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!(
+                "its encryption packets at {}: {e}",
+                served.display()
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl ContextStore for PibContextStore {
     fn location(&self) -> String {
         self.root.display().to_string()
@@ -233,6 +272,18 @@ impl ContextStore for PibContextStore {
         ndn_cert::persist_context(&self.root, ctx, data)
             .map(|path| path.display().to_string())
             .map_err(|e| e.to_string())
+    }
+
+    fn start_history(&self, namespace: &Name, data: &Data) -> Result<(), String> {
+        ndn_cert::start_history(&self.root, namespace, data).map_err(|e| e.to_string())
+    }
+
+    fn replace(&self, namespace: &Name, versions: &[Data]) -> Result<Option<String>, String> {
+        let left = ndn_cert::replace_stored_context(&self.root, namespace, versions)
+            .map_err(|e| e.to_string())?;
+        let left = left.map(|e| e.to_string());
+        // Those of the old line go with it, as when it is forgotten.
+        Ok(self.forget_served(namespace).or(left))
     }
 
     fn stored_contexts(&self) -> Result<Vec<StoredContext>, String> {
@@ -434,17 +485,7 @@ impl ContextStore for PibContextStore {
             Err(ndn_cert::RemoveError::Leftover(e)) => Some(e.to_string()),
             Err(ndn_cert::RemoveError::NotCommitted(e)) => return Err(e.to_string()),
         };
-        // The namespace's encryption packets go with it (an outbox a root
-        // operation filled stays: the root device publishes it).
-        let served =
-            crate::publish::enc::ns_dir(&self.root, crate::publish::enc::SERVED, namespace);
-        match std::fs::remove_dir_all(&served) {
-            Ok(()) => Ok(left),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(left),
-            Err(e) => Ok(Some(left.unwrap_or_else(|| {
-                format!("its encryption packets at {}: {e}", served.display())
-            }))),
-        }
+        Ok(left.or_else(|| self.forget_served(namespace)))
     }
 
     fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {

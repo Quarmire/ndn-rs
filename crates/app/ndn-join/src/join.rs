@@ -26,7 +26,7 @@ use crate::records::JoinedRecord;
 use crate::refusal;
 use crate::rt::{self, Instant};
 use crate::wire::{Answer, Ask, AskBody, Fault, PACKET_MAX, binding, decode_answer, proof_name};
-use crate::{HeldJoin, Inner, Joined, JoinedEntry, Role};
+use crate::{HeldJoin, Inner, Joined, JoinedEntry, Role, Stands, Stranger};
 
 /// The lifetime of one ask.
 const ASK_FOR: Duration = Duration::from_secs(4);
@@ -134,7 +134,7 @@ impl Inner {
             self.joined.lock().remove(&rec.collection);
         }
 
-        self.judge_code(code)?;
+        let stranger = self.judge_code(code)?;
         self.writing_device()?;
         let shown = Shown::new(&self.parts).await?;
         let enc = self.own_enc_certificate(&shown).await?;
@@ -148,6 +148,9 @@ impl Inner {
         };
         let _reached = Reached::new(self, &code.device);
         self.reach(&code.device, at, until).await?;
+        if let Some(from) = stranger {
+            self.line_of_code(code, &from, until).await?;
+        }
         let let_in = self.ask(code, &keys, &body, relay, until).await?;
         let rec = self.take_in(code, &keys, let_in).await?;
         self.until_usable(rec).await
@@ -181,8 +184,9 @@ impl Inner {
         Ok(of.map(|j| j.rec.collection.clone()))
     }
 
-    /// Whether `code` may be another person's, and one known here if its device is.
-    fn judge_code(&self, code: &ShortCode) -> Result<(), Refused> {
+    /// Whether `code` may be another person's, and one known here if its device is. With the
+    /// device, if its person is known here under another root key than the code's.
+    fn judge_code(&self, code: &ShortCode) -> Result<Option<Stranger>, Refused> {
         if code.device.has_prefix(&self.person) {
             return Err(refusal::own_code(&code.device));
         }
@@ -191,13 +195,67 @@ impl Inner {
             if code.device.has_prefix(ctx.namespace())
                 && !ctx.anchors().iter().any(|a| named(a.value()))
             {
+                let person = ctx.namespace();
+                // `<P>/<role>/<name>`: else a name that lies under theirs.
+                if code.device.len() == person.len() + 2 {
+                    return Ok(Some(Stranger {
+                        person: person.clone(),
+                        device: code.device.clone(),
+                        key: None,
+                    }));
+                }
                 return Err(refusal::inviter_conflicts(format_args!(
-                    "{} is trusted here under another key than the code names",
-                    ctx.namespace()
+                    "{person} is trusted here under another key than the code names"
                 )));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Before the inviter hears who asks: what its device has as the last trust context of its
+    /// person must be signed by the code's root key, or somebody shows their real, public line
+    /// beside a context of his own. If it follows from what is known here, the join goes on;
+    /// else this device's person is asked.
+    async fn line_of_code(
+        &self,
+        code: &ShortCode,
+        from: &Stranger,
+        until: Instant,
+    ) -> Result<(), Refused> {
+        let line = loop {
+            match rt::timeout(left(until), self.parts.host.line_of(from)).await {
+                Ok(Ok(line)) => break line,
+                Ok(Err(e)) => {
+                    tracing::debug!(why = %e, "the inviter's trust contexts didn't come");
+                    pause_for(REDIAL, until).await;
+                }
+                Err(_) => {}
+            }
+            if left(until).is_zero() {
+                return Err(refusal::no_answer(&from.device));
+            }
+        };
+        if !code.matches(&line.anchor) {
+            return Err(refusal::inviter_conflicts(format_args!(
+                "{} is trusted here under another key than the code names, and the last trust \
+                 context its device has isn't signed by the code's key either",
+                from.person
+            )));
+        }
+        let known = self.judge_code(code)?.is_none();
+        match line.stands {
+            Stands::Held if known => Ok(()),
+            Stands::Apart => {
+                self.parts.host.ask_about(from, &line);
+                Err(refusal::another_line(&from.person))
+            }
+            // A device of theirs from before a recovery, or whoever has it now.
+            Stands::Older | Stands::Held => Err(refusal::inviter_conflicts(format_args!(
+                "{} is known here by a newer trust context than the device of the code has, and \
+                 its key is none of theirs any more",
+                from.person
+            ))),
+        }
     }
 
     /// The certificate of this person's encryption key, which this device holds: without the

@@ -184,9 +184,10 @@ async fn newest_context(
     match stored {
         Some((location, stored, data)) if stored.version() > held.version() => {
             // Its own anchors vouch for any file; only the held version's
-            // anchors make it the namespace's next version.
-            match ndn_cert::open_context_update(&held, &data).await {
-                Ok((ctx, _)) => Ok(Arc::new(ctx)),
+            // anchors make it the namespace's next version. It was taken here,
+            // by the rule or by hand.
+            match ndn_cert::open_context_by_hand(&held, &data).await {
+                Ok((ctx, ..)) => Ok(Arc::new(ctx)),
                 Err(refusal) => {
                     let error = refusal.to_string();
                     Err(TrustRefusal::new(

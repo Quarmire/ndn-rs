@@ -118,6 +118,52 @@ async fn sd1_a_person_the_agent_does_not_keep_is_asked_of_the_network() {
     assert_eq!(held.map(|c| c.version()), Some(2));
 }
 
+/// A kit that the root alone added beside another counts no more after a restart than before it,
+/// so no recovery with it is taken; where the version that lists it is the first one held here it
+/// counts, after a restart too.
+#[tokio::test(start_paused = true)]
+async fn wy13_a_restart_makes_no_kit_count() {
+    for first_held in [1, 2] {
+        let mut w = World::new().await;
+        let alice = w.ns("alice");
+        let bob = w.device("bob", "member/phone", &["bob"]).await;
+        let person = w.people.get_mut("alice").unwrap();
+        person.another_kit().await;
+        if first_held == 1 {
+            let online = w.publishes("alice").await;
+            bob.service.parts().refresh(&alice).await.unwrap();
+            drop(online);
+        }
+        w.people.get_mut("alice").unwrap().publish();
+        let online = w.publishes("alice").await;
+        bob.service.parts().refresh(&alice).await.unwrap();
+        drop(online);
+        let kept = bob.kept.clone();
+        bob.service.close().await.unwrap();
+        drop(bob);
+        let bob = kept.open().await.unwrap();
+        let held = bob.service.parts().validator.keyring().held(&alice);
+        assert_eq!(held.map(|c| c.version()), Some(2), "it is kept");
+
+        let main = alice
+            .clone()
+            .append("member")
+            .append("new")
+            .append("KEY")
+            .append("1");
+        let person = w.people.get_mut("alice").unwrap();
+        person.recovers(&main, Vec::new()).await;
+        let _online = w.publishes("alice").await;
+        let taken = bob.service.parts().refresh(&alice).await;
+        let held = bob.service.parts().validator.keyring().held(&alice);
+        let held = held.unwrap().version();
+        match first_held {
+            1 => assert!(taken.is_err() && held == 2, "{taken:?}, v{held}"),
+            _ => assert!(taken.is_ok() && held == 3, "{taken:?}, v{held}"),
+        }
+    }
+}
+
 /// Somebody who was never met is let in by a code, and both write. The links hear of it, and of
 /// all of it again when they lost it.
 #[tokio::test(start_paused = true)]
@@ -424,6 +470,49 @@ async fn changes_key(w: &mut World, who: &'static str, n: u64, revokes: bool, kn
         let now = w.contexts(EVERYBODY);
         d.kept.agent().contexts.send_replace(now);
     }
+}
+
+/// Bob recovered in a way the agent couldn't check, and the person said that it is him: the line
+/// it keeps then has fewer versions than the one before, and is held here in its place, also
+/// after a restart.
+#[tokio::test(start_paused = true)]
+async fn wy13_another_line_of_the_agent_s_replaces_the_one_held() {
+    let mut w = World::new().await;
+    let bob = w.ns("bob");
+    let of = |who: &str| {
+        let device = bob.clone().append("member").append(who);
+        device.append("KEY").append("1")
+    };
+    let first = w.people["bob"].contexts.len();
+    for who in ["a", "b"] {
+        let person = w.people.get_mut("bob").unwrap();
+        person.revoked.push(of(who));
+        person.publish();
+    }
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let held = |d: &Dev| {
+        let keyring = d.service.parts().validator.keyring().clone();
+        let held = keyring.held(&bob).unwrap();
+        (
+            held.version(),
+            held.is_revoked(&of("a")),
+            held.is_revoked(&of("c")),
+        )
+    };
+    assert_eq!(held(&laptop), (first as u64 + 2, true, false));
+
+    let person = w.people.get_mut("bob").unwrap();
+    person.contexts.truncate(first);
+    person.revoked = vec![of("c")];
+    person.publish();
+    let now = w.contexts(EVERYBODY);
+    laptop.kept.agent().contexts.send_replace(now);
+    until(60, async || {
+        held(&laptop) == (first as u64 + 1, false, true)
+    })
+    .await;
+    let laptop = laptop.killed().await.open().await.unwrap();
+    assert_eq!(held(&laptop), (first as u64 + 1, false, true));
 }
 
 fn minutes(n: u64) -> Duration {

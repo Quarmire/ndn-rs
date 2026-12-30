@@ -1504,6 +1504,20 @@ pub enum UpdateRefusal {
          update must be signed by the root this node already trusts)"
     )]
     NotSignedByHeldAnchor { signer: String, held: u64 },
+    #[error(
+        "it adds or ends a root of the held version v{held}, and {signer}, which signed it, is no \
+         recovery kit that counts here: whoever has the root alone can't replace it"
+    )]
+    RootsWithoutKit { signer: String, held: u64 },
+    #[error(
+        "it changes the roots of the held version v{held}, signed by the recovery kit {signer}, \
+         which v{removed_in} that another device has doesn't list any more"
+    )]
+    KitRemoved {
+        signer: String,
+        held: u64,
+        removed_in: u64,
+    },
     #[error("this node's forwarder dropped it: {0}")]
     DroppedByForwarder(String),
     /// The newest version does not follow from the held one directly, and
@@ -1517,6 +1531,81 @@ pub enum UpdateRefusal {
         offered: u64,
         stop: CatchUpStop,
     },
+}
+
+impl UpdateRefusal {
+    /// Whether it was refused by the rule for roots, by itself or on the way.
+    fn by_roots(&self) -> bool {
+        match self {
+            Self::RootsWithoutKit { .. } | Self::KitRemoved { .. } => true,
+            Self::CatchUp {
+                stop: CatchUpStop::Refused { refusal, .. } | CatchUpStop::Missing { refusal, .. },
+                ..
+            } => refusal.by_roots(),
+            _ => false,
+        }
+    }
+}
+
+/// Tell the host of `keyring` that `offered` isn't taken in the place of `held`
+/// ([`ndn_security::LineWatch::did_not_follow`]), if `refusal` says that it doesn't
+/// follow.
+pub fn tell_refused(
+    keyring: &Keyring,
+    held: &Arc<SignedTrustContext>,
+    offered: Option<&Data>,
+    refusal: &UpdateRefusal,
+) {
+    let by_roots = refusal.by_roots();
+    if (by_roots || offered.is_some())
+        && let Some(watch) = keyring.line_watch()
+    {
+        watch.did_not_follow(held, offered, by_roots);
+    }
+}
+
+/// Before `newest`, reached from `held` through `walked`, is taken from a link:
+/// if there is a recovery in it, the others linked for the namespace are asked
+/// for what they have. A version of theirs with the held roots, before any
+/// recovery of theirs, that no longer lists the kit that signed this one refuses
+/// it: the kit was stolen and removed, and only the news of that is missing here.
+pub async fn check_recoveries(
+    keyring: &Keyring,
+    held: &Arc<SignedTrustContext>,
+    walked: &[ContextStep],
+    newest: &ContextStep,
+) -> Result<(), UpdateRefusal> {
+    let mut before = held.as_ref();
+    let mut signers = Vec::new();
+    for step in walked.iter().chain([newest]) {
+        if before.changes_roots(&step.context) {
+            signers.push(&step.signer);
+        }
+        before = &step.context;
+    }
+    if signers.is_empty() {
+        return Ok(());
+    }
+    let Some(watch) = keyring.line_watch() else {
+        return Ok(());
+    };
+    for theirs in watch.known_to_others(held).await {
+        if theirs.version() <= held.version() || held.changes_roots(&theirs) {
+            continue;
+        }
+        // Only a kit of the held version: one the recoveries brought is unknown to them.
+        let removed = |by: &&&Certificate| {
+            held.lists_kit(&by.public_key) && !theirs.lists_kit(&by.public_key)
+        };
+        if let Some(by) = signers.iter().find(removed) {
+            return Err(UpdateRefusal::KitRemoved {
+                signer: by.name.to_string(),
+                held: held.version(),
+                removed_in: theirs.version(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `v<first>` or `v<first>..=v<last>`.
@@ -1739,7 +1828,106 @@ pub struct ContextUpdate {
 /// those are trusted only once it is adopted. The held anchor is matched by
 /// public key only, not by its certificate's validity, so a root whose held
 /// certificate expired still signs a version re-issuing it.
+///
+/// A version that adds or ends a root must be signed by a recovery kit that
+/// counts at `held` ([`SignedTrustContext::kits`]), and the version returned
+/// says which count at it.
 pub async fn open_context_update(
+    held: &SignedTrustContext,
+    data: &Data,
+) -> Result<(SignedTrustContext, Certificate), UpdateRefusal> {
+    let (next, signer) = open_signed_update(held, data).await?;
+    if held.changes_roots(&next) && !held.kits().counts(&signer.public_key) {
+        return Err(UpdateRefusal::RootsWithoutKit {
+            signer: signer.name.to_string(),
+            held: held.version(),
+        });
+    }
+    next.set_kits(held.kits_after(&next, Some(&signer.public_key)));
+    Ok((next, signer))
+}
+
+/// [`open_context_update`] for a version the person hands over on this very
+/// device, with the root or a kit in hand: any anchor of `held` may change the
+/// roots. Whether the rule would have refused it is told: the history starts
+/// anew with it then, with every kit it lists, and
+/// [`start_history`](crate::context_store::start_history) must say so on disk
+/// before it is adopted. One the rule takes starts nothing anew, or a kit that a
+/// thief slipped in earlier would count from then on.
+pub async fn open_context_by_hand(
+    held: &SignedTrustContext,
+    data: &Data,
+) -> Result<(SignedTrustContext, Certificate, bool), UpdateRefusal> {
+    match open_context_update(held, data).await {
+        Ok((next, signer)) => Ok((next, signer, false)),
+        Err(UpdateRefusal::RootsWithoutKit { .. }) => {
+            let (next, signer) = open_signed_update(held, data).await?;
+            next.start_history();
+            Ok((next, signer, true))
+        }
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// What a walk from one version to a later one goes by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Follow {
+    /// From a held version: [`open_context_update`].
+    Rule,
+    /// From the genesis of a namespace not held: by the signatures alone, since
+    /// whoever has a stolen root can make a whole line that keeps the rule. The
+    /// history starts with the version adopted.
+    Signatures,
+}
+
+impl Follow {
+    pub(crate) async fn open(
+        self,
+        from: &SignedTrustContext,
+        data: &Data,
+    ) -> Result<(SignedTrustContext, Certificate), UpdateRefusal> {
+        match self {
+            Follow::Rule => open_context_update(from, data).await,
+            Follow::Signatures => open_signed_update(from, data).await,
+        }
+    }
+
+    /// Whether what a later version than the next came to must be seen with
+    /// those in between: one of them may have brought the key that signed it,
+    /// or the kit it lists.
+    pub(crate) fn asks_between(
+        self,
+        from: &SignedTrustContext,
+        next: u64,
+        opened: Result<&SignedTrustContext, &UpdateRefusal>,
+    ) -> bool {
+        next > from.version() + 1
+            && match opened {
+                Ok(next) => self == Follow::Rule && from.adds_kit(next),
+                Err(refusal) => matches!(
+                    refusal,
+                    UpdateRefusal::NotSignedByHeldAnchor { .. }
+                        | UpdateRefusal::RootsWithoutKit { .. }
+                        | UpdateRefusal::DroppedByForwarder(_)
+                ),
+            }
+    }
+}
+
+/// Whether version `next` of a held namespace must be seen with those between
+/// it and `held` ([`follow_versions`]), as [`open_context_update`] came to
+/// `opened`: one of them may have brought the key that signed it, or a kit it
+/// lists, which counts by how it came.
+pub fn asks_between(
+    held: &SignedTrustContext,
+    next: u64,
+    opened: Result<&SignedTrustContext, &UpdateRefusal>,
+) -> bool {
+    Follow::Rule.asks_between(held, next, opened)
+}
+
+/// A newer version of `held`'s namespace signed by an anchor of `held`.
+async fn open_signed_update(
     held: &SignedTrustContext,
     data: &Data,
 ) -> Result<(SignedTrustContext, Certificate), UpdateRefusal> {
@@ -1905,6 +2093,7 @@ where
 /// numbers on by some sixty; asked for one after the other, each number that
 /// isn't there would be waited for wherever several could have it.
 async fn gap_ends<S>(
+    follow: Follow,
     from: &SignedTrustContext,
     positions: RangeInclusive<u64>,
     source: &mut S,
@@ -1918,7 +2107,9 @@ where
     for position in (earliest..last).rev() {
         match source.fetch(position, from).await {
             Ok(data) => {
-                let follows = open_context_update(from, &data).await.is_ok();
+                let opened = follow.open(from, &data).await;
+                let follows =
+                    opened.is_ok_and(|(next, _)| !follow.asks_between(from, position, Ok(&next)));
                 near.insert(position, Ok(data));
                 if follows {
                     return Ok(Some(position));
@@ -1986,6 +2177,33 @@ pub async fn follow_versions<S>(
 where
     S: VersionSource + ?Sized,
 {
+    walk_versions(Follow::Rule, held, positions, source).await
+}
+
+/// [`follow_versions`] by the signatures alone: for versions somebody this node
+/// trusts took by the rule already (its agent), to see what was in them. Never to
+/// adopt one.
+pub async fn read_versions<S>(
+    held: &SignedTrustContext,
+    positions: RangeInclusive<u64>,
+    source: &mut S,
+) -> Result<Walk, CatchUpStop>
+where
+    S: VersionSource + ?Sized,
+{
+    walk_versions(Follow::Signatures, held, positions, source).await
+}
+
+/// [`follow_versions`], going by `follow`.
+pub(crate) async fn walk_versions<S>(
+    follow: Follow,
+    held: &SignedTrustContext,
+    positions: RangeInclusive<u64>,
+    source: &mut S,
+) -> Result<Walk, CatchUpStop>
+where
+    S: VersionSource + ?Sized,
+{
     let (first, last) = (*positions.start(), *positions.end());
     if first > last {
         return Ok(Walk::default());
@@ -2035,7 +2253,7 @@ where
         };
         // Refused, or why nothing was had.
         let unusable = match fetched {
-            Ok(data) => match open_context_update(from, &data).await {
+            Ok(data) => match follow.open(from, &data).await {
                 Ok((context, signer)) => {
                     steps.push(ContextStep {
                         context: Arc::new(context),
@@ -2099,7 +2317,7 @@ where
                 misses += 1;
                 let mut end = None;
                 if !std::mem::replace(&mut looked, true) {
-                    end = gap_ends(from, position + 1..=last, source, &mut near).await?;
+                    end = gap_ends(follow, from, position + 1..=last, source, &mut near).await?;
                     misses += u64::from(end.is_none());
                 }
                 let next = end.unwrap_or(position + 1);
@@ -2249,7 +2467,7 @@ where
                     reason: refusal.to_string(),
                 }),
             };
-            return adopt_reached(keyring, &held, newest, walk);
+            return adopt_reached(keyring, &held, newest, walk).await;
         }
         Err(source) => return Err(fetch_failed(source)),
     };
@@ -2270,26 +2488,37 @@ where
     }
 
     let mut versions = ByName::new(exchange, forwarder, &held, patience);
-    let (newest, walk) = reach_newest(&mut versions, &held, offered, &pointer)
-        .await
-        .map_err(|unreached| match unreached {
-            Unreached::Refused(refusal) => refused(refusal),
-            Unreached::Fetch(source) => fetch_failed(source),
-            Unreached::InProgress(e) => e.into(),
-        })?;
+    let reached = reach_newest(Follow::Rule, &mut versions, &held, offered, &pointer).await;
+    let (newest, walk) = reached.map_err(|unreached| match unreached {
+        Unreached::Refused(refusal) => {
+            let offered = versions.newest.as_ref().map(|(_, data)| data);
+            tell_refused(keyring, &held, offered, &refusal);
+            refused(refusal)
+        }
+        Unreached::Fetch(source) => fetch_failed(source),
+        Unreached::InProgress(e) => e.into(),
+    })?;
 
-    adopt_reached(keyring, &held, newest, walk)
+    adopt_reached(keyring, &held, newest, walk).await
 }
 
-/// Adopt `newest`, reached from the held version `held` through `walk`.
-#[allow(clippy::result_large_err)]
-fn adopt_reached(
+/// Adopt `newest`, reached from the held version `held` through `walk`, unless a
+/// recovery in it is refused ([`check_recoveries`]).
+async fn adopt_reached(
     keyring: &Keyring,
     held: &Arc<SignedTrustContext>,
     newest: ContextStep,
     walk: Walk,
 ) -> Result<ContextRefresh, RefreshError> {
     let namespace = held.namespace();
+    if let Err(refusal) = check_recoveries(keyring, held, &walk.steps, &newest).await {
+        tell_refused(keyring, held, Some(&newest.data), &refusal);
+        return Err(RefreshError::Refused {
+            namespace: namespace.to_string(),
+            held: held.version(),
+            refusal,
+        });
+    }
     let ContextStep {
         context,
         data,
@@ -2320,6 +2549,195 @@ fn adopt_reached(
         walked: walk.steps,
         refused: walk.refused,
     }))
+}
+
+/// The last version that follows from `held` with the same roots, of those that
+/// `exchange` gives by name one after the other; `None`: not one. It ends before
+/// the first recovery, at the first one missing, and after `within`. Adopts
+/// nothing.
+pub async fn last_of_these_roots<E>(
+    forwarder: Option<&Validator>,
+    exchange: &mut E,
+    held: &SignedTrustContext,
+    within: std::time::Duration,
+) -> Option<Arc<SignedTrustContext>>
+where
+    E: CaExchange + Send + ?Sized,
+{
+    let until = tokio::time::Instant::now() + within;
+    let mut versions = ByName::new(exchange, forwarder, held, within);
+    let mut last: Option<Arc<SignedTrustContext>> = None;
+    loop {
+        let from = last.as_deref().unwrap_or(held);
+        let asked = versions.fetch(from.version() + 1, from);
+        let Ok(Ok(data)) = tokio::time::timeout_at(until, asked).await else {
+            return last;
+        };
+        match open_context_update(from, &data).await {
+            Ok((next, _)) if !held.changes_roots(&next) => last = Some(Arc::new(next)),
+            _ => return last,
+        }
+    }
+}
+
+/// What somebody has of a namespace's trust contexts, read to be judged.
+#[derive(Debug)]
+pub struct OfferedLine {
+    pub newest: ContextStep,
+    /// By the signatures alone it follows from a version kept here, or is one.
+    pub tied: bool,
+    /// Of a self-certifying namespace the versions from its first on that lead to the
+    /// newest by the signatures, that one not among them: with it the line is adopted
+    /// where nothing is held ([`crate::adopt_introduced`]).
+    pub lineage: Vec<bytes::Bytes>,
+}
+
+/// How long reading a line may take beside its newest version.
+const LINE_READ: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Versions by exact name, whoever signed them, each asked for once.
+struct AnyByName<'a, E: ?Sized> {
+    exchange: &'a mut E,
+    forwarder: Option<&'a Validator>,
+    namespace: &'a Name,
+    had: std::collections::HashMap<u64, Option<Data>>,
+    until: tokio::time::Instant,
+}
+
+impl<E> AnyByName<'_, E>
+where
+    E: CaExchange + Send + ?Sized,
+{
+    async fn get(&mut self, name: &Name) -> Result<Data, FetchContextError> {
+        // Without it a validating forwarder drops what no root held here signed. While
+        // another adoption has one, what it admits is what comes.
+        let expected = self.forwarder.and_then(|v| {
+            let namespace = self.namespace.clone();
+            v.expect_any_context(namespace, crate::onboarding::CONTEXT_EXPECTATION_TTL)
+                .ok()
+        });
+        let got = fetch_versioned_context(&mut *self.exchange, name).await;
+        drop(expected);
+        got
+    }
+}
+
+impl<E> VersionSource for AnyByName<'_, E>
+where
+    E: CaExchange + Send + ?Sized,
+{
+    async fn fetch(&mut self, at: u64, _: &SignedTrustContext) -> Result<Data, Unfetched> {
+        if !self.had.contains_key(&at) {
+            let name = rdr_prefix(self.namespace).append_version(at);
+            let until = self.until;
+            let got = tokio::time::timeout_at(until, self.get(&name)).await;
+            let got = got.map_err(|_| Unfetched::MissingUntil {
+                next: u64::MAX,
+                reason: "it took too long".into(),
+            })?;
+            self.had.insert(at, got.ok());
+        }
+        let had = self.had[&at].as_ref();
+        had.map(|data| Data::decode(data.raw().clone()).expect("decoded before"))
+            .ok_or_else(|| Unfetched::Missing("not there".into()))
+    }
+}
+
+/// The newest trust context of `namespace` that `exchange` gives, whoever signed it, and
+/// how it hangs together with `kept`, the versions kept here, oldest first. Adopts nothing.
+pub async fn read_line<E>(
+    forwarder: Option<&Validator>,
+    exchange: &mut E,
+    namespace: &Name,
+    kept: &[(SignedTrustContext, Data)],
+) -> Result<OfferedLine, FetchContextError>
+where
+    E: CaExchange + Send + ?Sized,
+{
+    let pointer = fetch_context_pointer(&mut *exchange, namespace).await?;
+    let mut source = AnyByName {
+        exchange,
+        forwarder,
+        namespace,
+        had: std::collections::HashMap::new(),
+        until: tokio::time::Instant::now() + LINE_READ,
+    };
+    let data = source.get(&pointer).await?;
+    let again = Data::decode(data.raw().clone()).expect("decoded before");
+    if let Some(version) = version_of(&data) {
+        source.had.insert(version, Some(again));
+    }
+    judge_line(namespace, kept, data, &mut source).await
+}
+
+/// How `newest`, whoever signed it, hangs together with `kept`, the versions of
+/// `namespace` kept here, oldest first; `source` gives those between, `newest` among
+/// them. Adopts nothing.
+pub async fn judge_line<S>(
+    namespace: &Name,
+    kept: &[(SignedTrustContext, Data)],
+    data: Data,
+    source: &mut S,
+) -> Result<OfferedLine, FetchContextError>
+where
+    S: VersionSource + ?Sized,
+{
+    let began = tokio::time::Instant::now();
+    let unfit = |why: String| FetchContextError::Transport {
+        name: data.name.to_string(),
+        source: CertError::Transport(why),
+    };
+    let (context, signer) = SignedTrustContext::open_received(&data)
+        .await
+        .map_err(|e| unfit(e.to_string()))?;
+    if context.namespace() != namespace {
+        return Err(unfit(format!("it isn't {namespace}'s")));
+    }
+    let last = context.version();
+    let again = |data: &Data| Data::decode(data.raw().clone()).expect("decoded before");
+
+    let mut lineage = Vec::new();
+    if matches!(self_certifying_digest(namespace), Ok(Some(_))) {
+        let first = match kept.iter().find(|(ctx, _)| ctx.version() == 1) {
+            // The name proves it false or not: no question.
+            _ if last == 1 => again(&data),
+            Some((_, data)) => again(data),
+            None => {
+                let asked = source.fetch(1, &context).await;
+                asked.map_err(|e| unfit(format!("its first version didn't come: {e:?}")))?
+            }
+        };
+        let genesis = Genesis::open_received(&first)
+            .await
+            .map_err(|e| unfit(e.to_string()))?;
+        if last > 1 {
+            let walk = read_versions(genesis.context(), 2..=last, source).await;
+            let walk = walk.map_err(|e| unfit(e.to_string()))?;
+            let steps = walk.steps.iter().filter(|s| s.context.version() < last);
+            lineage.push(first.raw().clone());
+            lineage.extend(steps.map(|s| s.data.raw().clone()));
+        }
+    }
+    let mut tied = false;
+    for (from, wire) in kept.iter().rev() {
+        tied = wire.raw() == data.raw()
+            || (from.version() < last
+                && read_versions(from, from.version() + 1..=last, source)
+                    .await
+                    .is_ok());
+        if tied || began.elapsed() >= LINE_READ {
+            break;
+        }
+    }
+    Ok(OfferedLine {
+        newest: ContextStep {
+            context: Arc::new(context),
+            data,
+            signer,
+        },
+        tied,
+        lineage,
+    })
 }
 
 /// How long the newest version's name is waited for. With [`SEEK_WAITS`], what
@@ -2389,11 +2807,12 @@ enum Unreached {
 }
 
 /// From `from`, the newest version `offered`, named `pointer`: fetched as
-/// an update of `from` and taken when signed by an anchor of it
-/// ([`open_context_update`]); else, when versions lie in between, reached
-/// by walking them ([`follow_versions`]). Adopts nothing. The newest, and
-/// the versions walked to it, oldest first.
+/// an update of `from` and taken when it follows ([`Follow::open`]); else,
+/// or when it lists a kit that `from` doesn't, reached by walking the versions
+/// in between, if any lie there ([`walk_versions`]). Adopts nothing. The newest,
+/// and the versions walked to it, oldest first.
 async fn reach_newest<E>(
+    follow: Follow,
     versions: &mut ByName<'_, E>,
     from: &SignedTrustContext,
     offered: u64,
@@ -2410,41 +2829,42 @@ where
             source: CertError::Transport(versions.over()),
         }))
     }) {
-        Ok(data) => match open_context_update(from, &data).await {
-            Ok((context, signer)) => Ok(ContextStep {
+        Ok(data) => {
+            let opened = follow.open(from, &data).await;
+            let kept = Data::decode(data.raw().clone()).expect("decoded before");
+            versions.newest = Some((offered, kept));
+            opened.map(|(context, signer)| ContextStep {
                 context: Arc::new(context),
                 data,
                 signer,
-            }),
-            Err(refusal) => {
-                versions.newest = Some((offered, data));
-                Err(refusal)
-            }
-        },
+            })
+        }
         Err(UpdateFetchError::Dropped(reason)) => Err(UpdateRefusal::DroppedByForwarder(reason)),
         Err(UpdateFetchError::InProgress(e)) => return Err(Unreached::InProgress(e)),
         Err(UpdateFetchError::Fetch(source)) => return Err(Unreached::Fetch(source)),
     };
+    let opened = direct.as_ref().map(|step| step.context.as_ref());
+    if follow.asks_between(from, offered, opened) {
+        let between = from.version() + 1..=offered;
+        match walk_versions(follow, from, between, versions).await {
+            Ok(mut walk) => {
+                let newest =
+                    (walk.steps.pop()).expect("a walk that succeeds ends at its last position");
+                return Ok((newest, walk));
+            }
+            Err(stop) if direct.is_err() => {
+                return Err(Unreached::Refused(UpdateRefusal::CatchUp {
+                    held: from.version(),
+                    offered,
+                    stop,
+                }));
+            }
+            // It follows all the same; its new kits don't count.
+            Err(_) => {}
+        }
+    }
     match direct {
         Ok(newest) => Ok((newest, Walk::default())),
-        // Not signed by an anchor of `from`: a version in between may have
-        // installed the key that signed it (a recovery).
-        Err(UpdateRefusal::NotSignedByHeldAnchor { .. } | UpdateRefusal::DroppedByForwarder(_))
-            if offered > from.version() + 1 =>
-        {
-            let mut walk = follow_versions(from, from.version() + 1..=offered, versions)
-                .await
-                .map_err(|stop| {
-                    Unreached::Refused(UpdateRefusal::CatchUp {
-                        held: from.version(),
-                        offered,
-                        stop,
-                    })
-                })?;
-            let newest =
-                (walk.steps.pop()).expect("a walk that succeeds ends at its last position");
-            Ok((newest, walk))
-        }
         Err(refusal) => Err(Unreached::Refused(refusal)),
     }
 }
@@ -2518,18 +2938,22 @@ where
         });
     }
     let mut versions = ByName::new(exchange, forwarder, &held, MAX_CATCH_UP_TIME);
-    let (newest, walk) = reach_newest(&mut versions, &held, offered, &pointer)
+    let not_continuous = |refusal| AdoptError::NotContinuous {
+        namespace: namespace.to_string(),
+        held: held.version(),
+        offered,
+        refusal: Box::new(refusal),
+    };
+    let (newest, walk) = reach_newest(Follow::Rule, &mut versions, &held, offered, &pointer)
         .await
         .map_err(|unreached| match unreached {
-            Unreached::Refused(refusal) => AdoptError::NotContinuous {
-                namespace: namespace.to_string(),
-                held: held.version(),
-                offered,
-                refusal: Box::new(refusal),
-            },
+            Unreached::Refused(refusal) => not_continuous(refusal),
             Unreached::Fetch(source) => fetch_failed(source),
             Unreached::InProgress(e) => e.into(),
         })?;
+    check_recoveries(keyring, &held, &walk.steps, &newest)
+        .await
+        .map_err(not_continuous)?;
     if let Some(refused) = &walk.refused {
         refused.warn(namespace);
     }
@@ -2753,23 +3177,22 @@ where
     } else {
         let from = genesis.context();
         let mut versions = ByName::new(exchange, forwarder, from, MAX_CATCH_UP_TIME);
-        let (newest, walk) = reach_newest(&mut versions, genesis.context(), offered, &pointer)
-            .await
-            .map_err(|unreached| match unreached {
-                Unreached::Refused(refusal) => AdoptError::NotReached {
-                    namespace: namespace.to_string(),
-                    version: offered,
-                    refusal: Box::new(refusal),
-                },
-                // Version 1 and the pointer answered: not "nothing
-                // answered" — a recovery must not take it for that.
-                Unreached::Fetch(source) => AdoptError::NewestUnreachable {
-                    namespace: namespace.to_string(),
-                    offered,
-                    source: Box::new(source),
-                },
-                Unreached::InProgress(e) => e.into(),
-            })?;
+        let reached = reach_newest(Follow::Signatures, &mut versions, from, offered, &pointer);
+        let (newest, walk) = reached.await.map_err(|unreached| match unreached {
+            Unreached::Refused(refusal) => AdoptError::NotReached {
+                namespace: namespace.to_string(),
+                version: offered,
+                refusal: Box::new(refusal),
+            },
+            // Version 1 and the pointer answered: not "nothing
+            // answered" — a recovery must not take it for that.
+            Unreached::Fetch(source) => AdoptError::NewestUnreachable {
+                namespace: namespace.to_string(),
+                offered,
+                source: Box::new(source),
+            },
+            Unreached::InProgress(e) => e.into(),
+        })?;
         if let Some(refused) = &walk.refused {
             refused.warn(namespace);
         }
@@ -2889,7 +3312,7 @@ where
             version,
             why,
         };
-        let (taken_ctx, _) = open_context_update(&from, mine)
+        let (taken_ctx, _) = (Follow::Signatures.open(&from, mine))
             .await
             .map_err(|e| unconfirmed(format!("the version taken does not follow: {e}")))?;
         let name = rdr_prefix(&namespace).append_version(version);
@@ -2907,7 +3330,7 @@ where
         if fetched.content() != mine.content() {
             // Evidence only when the other version follows validly from
             // the same version before it.
-            return Err(match open_context_update(&from, &fetched).await {
+            return Err(match Follow::Signatures.open(&from, &fetched).await {
                 Ok((other, _)) if other.version() == version => AdoptError::LineageFork {
                     namespace: namespace.to_string(),
                     version,
