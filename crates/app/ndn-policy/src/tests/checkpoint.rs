@@ -250,9 +250,10 @@ async fn pa22_what_a_key_in_doubt_signed_is_not_restated() {
     assert!(cp.writers.contains(&n("/bob")) && !cp.writers.contains(&n("/carol")));
 }
 
-/// Whoever judges what was written by a revoked key's rules needs their packet: it is kept
-/// whichever comes first, the revocation or what was written, is asked for if it isn't here, is
-/// never in force, and goes with the last version written by it.
+/// Whoever judges what was written by a revoked key's rules needs their packet: once rules that
+/// count name them it is kept, or asked for if the revocation came first. It is never in force,
+/// and goes with the last of those. Rules that nobody vouches for, a thief's perhaps, are kept
+/// for nobody, whatever was written by them.
 #[tokio::test]
 async fn pa22_rules_of_a_revoked_key_are_kept_for_what_was_written_by_them() {
     let f = flow().await;
@@ -274,26 +275,27 @@ async fn pa22_rules_of_a_revoked_key_are_kept_for_what_was_written_by_them() {
         d.adopt(ctx.clone());
         d.policy.refresh().await.unwrap();
         if !data_first {
-            assert_eq!(copies(), 0, "nothing needs it");
-            assert!(!d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
             d.take(std::slice::from_ref(&wire)).await;
-            assert!(d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
-            assert!(d.policy.takes_again(rules.name()).await);
-            d.take(&[f.w(&rules)]).await;
         }
+        d.take(&[f.w(&rules)]).await;
+        assert_eq!(copies(), 0, "nobody vouches for them");
+        assert!(!d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
+        assert!(!d.policy.takes_again(rules.name()).await);
+        d.take(std::slice::from_ref(&checkpoint)).await;
+        d.policy.refresh().await.unwrap();
+        assert!(d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
+        assert!(d.policy.takes_again(rules.name()).await);
+        d.take(&[f.w(&rules)]).await;
         assert_eq!(copies(), 1, "{data_first}");
         assert!(d.policy.keeps_rules(&f.p, &rules));
         assert!(!d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
         assert!(!d.policy.policy_heads(&f.p).await.unwrap().contains(&rules));
         // What is stored and not looked at yet would be indexed again.
         d.policy.refresh().await.unwrap();
-        crate::policy::unindex(&mut d.policy.st(), hers.name());
+        assert!(valid(&d.judge(&hers).await));
+        crate::policy::unindex(&mut d.policy.st(), made[0].checkpoints[0].name());
         d.policy.refresh().await.unwrap();
         assert_eq!(copies(), 0, "{data_first}: gone with the last");
-        // Rules that count name it: a new device begins with those.
-        d.take(&[checkpoint.clone(), f.w(&rules)]).await;
-        assert_eq!(copies(), 1, "{data_first}");
-        assert!(!d.policy.policy_heads(&f.p).await.unwrap().contains(&rules));
     }
 }
 
