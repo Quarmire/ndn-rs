@@ -185,22 +185,68 @@ async fn rc2_a_pass_is_for_one_program_and_once() {
     let _core = connects(mine).await.unwrap();
     assert!(connects(mine).await.is_err(), "used");
 
-    let mut old = socket(&alice);
-    let hello = Hello {
-        version: 7,
-        pass: pass(&alice, std::process::id()),
-        label: "old".into(),
-    };
-    let hello = wire::record(wire::HELLO, 0, &hello.encode());
-    old.write_all(&hello).await.unwrap();
-    let no = next_of(&mut old).await;
-    let e = wire::decode_refused(&no.body).unwrap();
-    assert!(is(&e, NextStep::Upgrade, 192), "{e}");
+    // Each is told which of the two is to be updated.
+    for (version, update) in [(0, "update the app"), (7, "update ndn-agent")] {
+        let mut other = socket(&alice);
+        let hello = Hello {
+            version,
+            pass: pass(&alice, std::process::id()),
+            label: "other".into(),
+        };
+        let hello = wire::record(wire::HELLO, 0, &hello.encode());
+        other.write_all(&hello).await.unwrap();
+        let no = next_of(&mut other).await;
+        let e = wire::decode_refused(&no.body).unwrap();
+        assert!(is(&e, NextStep::Upgrade, 192), "{e}");
+        assert!(e.why.contains(update), "{e}");
+    }
 
     let mut mute = socket(&alice);
     let begun = tokio::time::Instant::now();
     assert_eq!(mute.read(&mut [0]).await.unwrap(), 0);
     assert!(begun.elapsed() < Duration::from_secs(6));
+}
+
+/// cl20: a newer program is refused what isn't known here, each request by itself, and served with
+/// the rest.
+#[tokio::test(start_paused = true)]
+async fn cl20_a_newer_program_is_served_as_far_as_it_is_known() {
+    let w = World::new().await;
+    let alice = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let mut s = greeted(&alice, socket(&alice), std::process::id()).await;
+    let (typ, list) = Ask::Collections.encode();
+    let with = |extra: &'static [u8]| [&list[..], extra].concat();
+    let asks = [
+        (99, vec![], false),
+        (typ, with(&[0xCB, 1, 1]), false),
+        // A kind of sharing there isn't yet.
+        (
+            16,
+            [&[0xB3, 16][..], &[0; 16], &[0xB5, 1, 9]].concat(),
+            false,
+        ),
+        (typ, with(&[0xCC, 1, 1]), true),
+    ];
+    let told = wire::record(98, 0, b"something");
+    s.write_all(&told).await.unwrap();
+    for (request, (typ, body, known)) in (1..).zip(asks) {
+        let ask = wire::record(typ, request, &body);
+        s.write_all(&ask).await.unwrap();
+        let answer = loop {
+            let r = next_of(&mut s).await;
+            if r.request == request {
+                break r;
+            }
+        };
+        match known {
+            true => assert_eq!(answer.typ, wire::DONE),
+            false => {
+                let e = wire::decode_refused(&answer.body).unwrap();
+                assert!(is(&e, NextStep::Upgrade, 192), "{e}");
+                assert!(e.why.contains("update ndn-agent"), "{e}");
+            }
+        }
+    }
 }
 
 /// Whoever hasn't said who it is gets little: no more memory than a greeting takes, and no more

@@ -450,8 +450,24 @@ can't be looked at. (So the service itself must not be given mounts of its own.)
 
 **The records.** Length (u32) of what follows, type (u8), number of the request (u32, 0 for none),
 body; at most 1 MiB. Bodies are fields as `ndn_packet::fields` reads them: an unknown odd type is
-refused, an even one passed over. The records are versioned as a whole, now 1; another version is
-`Upgrade` 192. Nothing else is spoken.
+refused, an even one passed over.
+
+**Of different ages.** The program and the service are updated each by itself. Within one version,
+now 1, either may be the newer one, and a number is never used for something else later.
+
+| Not known | in the program | in the service |
+|---|---|---|
+| a field of an even type | passed over | passed over |
+| a record told without being asked | left out: what a person must hear is an alert | left out |
+| a request | | it alone is `Upgrade` 192 |
+| an alert | `What::Newer`, with the words it came with, for a person to read | |
+| an item of a stream | left out with its parts, and `Notice::Newer` once in a connection | |
+| a value of a field, or a field of an odd type | in an answer: that request is `Upgrade` 192. In a list of collections that one is missing; a code is given as open, for writing, `waiting` with `Upgrade` 192. In epochs, changes, keys and rights: the session ends, and begins again | that request is `Upgrade` 192 |
+| a reason | its class counts, a class that isn't known as `Upgrade`; its words are shown | |
+
+Another version is for what can't be told so. Then nothing else is spoken: `Upgrade` 192 in answer
+to the hello, of which only the version is read. Its words say which of the two is to be updated,
+the app or ndn-agent.
 
 | Type | Record | Body |
 |---|---|---|
@@ -757,7 +773,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
 | `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams; read or close some, then ask again |
 | `RetryLater` 199 | whether a key stands isn't known in this program; it is judged when it asks again |
-| `Upgrade` 192 | the program and the service are of different versions; restart both |
+| `Upgrade` 192 | the program and the service are of different versions, or one said something the other doesn't know (§7b): the words say which to update |
 | `FixLocal` 192 | another program of this person has the store; use it, or close it |
 | `RetryLater` 197 | nobody gives a trust context as it is now; it is asked again |
 | `RetryLater` 198 | the split was settled otherwise; look who is in |
@@ -847,10 +863,12 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `rc6` | what nobody uses is closed |
 | `cl9`, `cl10`, `cl11` | octets that mean nothing; passes; long values beside small ones and beside a stream |
 | `cl12` | the service killed at each record of each request |
+| `cl20` | §7b: a newer program is served with what is known here, and each other request refused by itself; which of the two to update |
 | `cl18` | a stream goes on after the end of the service, in each part of it |
 | `the_library_does_all_of_it…`, `two_people_share…` | the library, for each kind of program |
 | `on_a_battery…` | T3 |
 
 In `ndn-data-client/src/tests.rs`: every record, cut and changed; `cl17` for each call against a
 silent service; a request given up; a write asked for again; a stream's long values, and a message
-that breaks off; `cl18` for 10,000 paths; a value that can't be read; letting go.
+that breaks off; `cl18` for 10,000 paths; `cl20` for records of a newer service, made by hand; a
+value that can't be read; letting go.

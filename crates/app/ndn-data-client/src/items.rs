@@ -47,6 +47,7 @@ const AGAIN_MAX: Duration = Duration::from_secs(60);
 ///   that is given which stands otherwise than it was given before, and until all of it was
 ///   looked through no message comes. Only that nothing stands at a path any more, though it
 ///   isn't said who removed it, is told once that is sure, and messages may come before.
+/// * [`Notice::Newer`] tells that something of a newer ndn-agent was left out.
 /// * It ends only for good, after [`Notice::KeptEnded`], which says why.
 ///
 /// For each path something was given at it remembers the path and some 100 octets, until nothing
@@ -162,6 +163,8 @@ struct Resumes {
     from: Option<From>,
     /// How many connections there were.
     run: u32,
+    /// It was told of this one that something newer came.
+    newer: bool,
     /// How long before the next try, if this connection or try comes to nothing.
     pause: Duration,
     told: HashMap<Name, Told>,
@@ -186,6 +189,7 @@ impl Items {
             what,
             from: Some(From::Stream(source, conn)),
             run: 1,
+            newer: false,
             pause: Duration::ZERO,
             told: HashMap::new(),
             out: VecDeque::new(),
@@ -263,6 +267,7 @@ impl Resumes {
             Ok((source, conn)) => {
                 self.from = Some(From::Stream(source, conn));
                 self.run += 1;
+                self.newer = false;
                 self.out.push_back(Err(Notice::Gap));
             }
             Err(why) => self.broke(why),
@@ -324,6 +329,13 @@ impl Resumes {
             }
             Some(Item::Kept(kept)) => self.kept(kept),
             Some(Item::Begun) => self.begun(),
+            Some(Item::Newer(what)) => {
+                if !std::mem::replace(&mut self.newer, true) {
+                    let what = format_args!("a stream gives something of the kind {what}");
+                    let why = refusal::old_app(what);
+                    self.out.push_back(Err(Notice::Newer { why }));
+                }
+            }
         }
     }
 

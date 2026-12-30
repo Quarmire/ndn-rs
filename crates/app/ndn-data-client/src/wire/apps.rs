@@ -73,12 +73,9 @@ pub(super) fn write_small(w: &mut TlvWriter, typ: u64, n: u8) {
 /// The one of `all` that the octet of field `typ` stands for, by its place in them.
 fn small<T: Copy>(f: &mut Fields, typ: u64, all: &[T]) -> Result<T, FieldError> {
     let [n] = f.array(typ)?;
-    let of = all.get(usize::from(n)).copied();
-    of.ok_or_else(|| {
-        shape(format_args!(
-            "field {typ:#04x} is {n}, which stands for nothing"
-        ))
-    })
+    all.get(usize::from(n))
+        .copied()
+        .map_or_else(|| newer(typ), Ok)
 }
 
 pub(super) fn write_sharing(w: &mut TlvWriter, s: Sharing) {
@@ -112,13 +109,12 @@ pub fn encode_collections(all: &[PolicyId]) -> Bytes {
     body(|w| all.iter().for_each(|p| write_collection(w, p)))
 }
 
+/// One whose name isn't known as a collection's is left out: a newer service may have others.
 pub fn decode_collections(b: &Bytes) -> Result<Vec<PolicyId>, FieldError> {
     read(b, |f| {
-        let mut all = Vec::new();
-        while let Some(name) = f.maybe(COLLECTION) {
-            all.push(collection_of(name)?);
-        }
-        Ok(all)
+        let names: Vec<Name> = f.names(COLLECTION)?;
+        let all = names.iter().filter_map(PolicyId::of_prefix);
+        Ok(all.collect())
     })
 }
 
@@ -172,10 +168,10 @@ pub fn encode_read(s: &Standing, size: usize) -> Bytes {
 
 /// `path`: what was asked for.
 pub fn decode_read(b: &Bytes, path: &Name) -> Result<Option<Kept>, FieldError> {
-    if b.is_empty() {
-        return Ok(None);
-    }
     read(b, |f| {
+        if f.is_over() {
+            return Ok(None);
+        }
         let stands = standing(f)?;
         Ok(Some(kept(path.clone(), stands, Some(f.one(OCTETS)?))))
     })
@@ -216,10 +212,9 @@ pub fn decode_members(b: &Bytes) -> Result<Members, FieldError> {
             readers: f.names(READER)?,
             settled: f.flag(FLAG)?,
             version: f.name(VERSION_NAME)?,
-            heard: match f.is_over() {
-                true => None,
-                false => Some(f.number(NUMBER)?),
-            },
+            heard: (f.maybe(NUMBER).map(|at| array(NUMBER, &at)))
+                .transpose()?
+                .map(u64::from_be_bytes),
         })
     })
 }
@@ -235,10 +230,10 @@ pub fn encode_let_go(l: &LetGo) -> Bytes {
 }
 
 pub fn decode_let_go(b: &Bytes) -> Result<LetGo, FieldError> {
-    if b.is_empty() {
-        return Ok(LetGo::Done);
-    }
     read(b, |f| {
+        if f.is_over() {
+            return Ok(LetGo::Done);
+        }
         let lost = Lost(f.array(DIGEST)?);
         let count = u32::try_from(f.number(NUMBER)?).unwrap_or(u32::MAX);
         Ok(LetGo::WouldLose { lost, count })
@@ -289,6 +284,9 @@ pub fn encode_codes(all: &[CodeEntry]) -> Bytes {
     })
 }
 
+/// A code of a kind or in a state that isn't known is given as one that lets in to write and is
+/// open, which is the most it may be, and says that it is newer: so a person sees it and can close
+/// it.
 pub fn decode_codes(b: &Bytes) -> Result<Vec<CodeEntry>, FieldError> {
     let one = |f: &mut Fields| {
         Ok(CodeEntry {
@@ -303,12 +301,30 @@ pub fn decode_codes(b: &Bytes) -> Result<Vec<CodeEntry>, FieldError> {
                 },
                 [2] => CodeState::Expired,
                 [3] => CodeState::Closed,
-                [n] => return Err(shape(format_args!("a code in the state {n}"))),
+                [_] => return newer(STATE),
             },
             waiting: maybe_refused(f)?,
         })
     };
-    read(b, |f| each(f, ENTRY, |v| read(&v, one)))
+    let of_newer = |v: Bytes, e: FieldError| {
+        let mut f = Fields::read(v)?;
+        let (id, collection) = (f.array(ID)?, collection(&mut f)?);
+        f.one(ROLE)?;
+        Ok(CodeEntry {
+            id,
+            collection,
+            role: Role::Write,
+            until_ms: f.number(NUMBER)?,
+            state: CodeState::Open,
+            waiting: Some(crate::refusal::old_app(e)),
+        })
+    };
+    read(b, |f| {
+        each(f, ENTRY, |v| match read(&v, one) {
+            Err(e @ FieldError::Unknown(_)) => of_newer(v, e),
+            read => read,
+        })
+    })
 }
 
 /// The answer to [`Ask::Split`]; a set flag for `None`.
@@ -379,6 +395,8 @@ pub enum Item {
     Notice(Notice),
     /// What was kept at the beginning was all given: from now on come changes and messages.
     Begun,
+    /// Something of this kind that isn't known, or says more that has to be: of a newer service.
+    Newer(u8),
 }
 
 impl From<Got> for Item {
@@ -441,6 +459,7 @@ impl Item {
                 write_refused(w, why);
             }
             Item::Begun => write_small(w, KIND, 7),
+            Item::Newer(kind) => write_small(w, KIND, *kind),
         })
     }
 
@@ -448,7 +467,7 @@ impl Item {
         let why = |f: &mut Fields| {
             maybe_refused(f)?.ok_or_else(|| shape("something ended and it isn't said why"))
         };
-        read(b, |f| {
+        let item = read(b, |f| {
             Ok(match f.array(KIND)? {
                 [1] => {
                     let path = f.name(PATH)?;
@@ -493,8 +512,18 @@ impl Item {
                 }),
                 [6] => Item::Notice(Notice::KeptEnded { why: why(f)? }),
                 [7] => Item::Begun,
-                [n] => return Err(shape(format_args!("an item of the kind {n}"))),
+                [_] => return newer(KIND),
             })
-        })
+        });
+        match item {
+            Err(FieldError::Unknown(_)) => {
+                let kinds = |(typ, v): (u64, Bytes)| (typ == KIND).then(|| array(KIND, &v));
+                let mut f = Fields::read(b.clone())?;
+                let kind = std::iter::from_fn(|| f.any()).find_map(kinds);
+                let [kind] = kind.unwrap_or(Ok([0]))?;
+                Ok(Item::Newer(kind))
+            }
+            item => item,
+        }
     }
 }

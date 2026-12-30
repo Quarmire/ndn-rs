@@ -3,6 +3,7 @@
 use std::fmt::Display;
 
 use ndn_packet::Name;
+use ndn_packet::fields::FieldError;
 use ndn_refusal::{NextStep, Reason, Refused};
 
 fn of(class: NextStep, n: u8, why: String) -> Refused {
@@ -102,13 +103,40 @@ pub(crate) fn no_service(e: impl Display) -> Refused {
     of(NextStep::RetryLater, 192, why)
 }
 
-/// `Upgrade` 192: the two programs are of different versions.
+/// `Upgrade` 192: the two programs don't understand each other, and which one is behind can't be
+/// told.
 pub fn upgrade(e: impl Display) -> Refused {
     let why = format!(
-        "this program and the one that keeps your collections are of different versions ({e}); \
-         restart ndn-data, then this program"
+        "this app and ndn-agent, which keeps your collections, are of different versions ({e}); \
+         update both, then start this app again"
     );
     of(NextStep::Upgrade, 192, why)
+}
+
+/// `Upgrade` 192: the service is the newer one.
+pub fn old_app(e: impl Display) -> Refused {
+    let why = format!(
+        "ndn-agent, which keeps your collections, is newer than this app knows ({e}); update the \
+         app"
+    );
+    of(NextStep::Upgrade, 192, why)
+}
+
+/// `Upgrade` 192: the app is the newer one.
+pub fn old_service(e: impl Display) -> Refused {
+    let why = format!(
+        "this app is newer than ndn-agent, which keeps your collections ({e}); update ndn-agent, \
+         then start this app again"
+    );
+    of(NextStep::Upgrade, 192, why)
+}
+
+/// `Upgrade` 192: something of the service's can't be read.
+pub(crate) fn unread(e: FieldError) -> Refused {
+    match e {
+        FieldError::Unknown(_) => old_app(e),
+        FieldError::Shape(_) => upgrade(e),
+    }
 }
 
 /// `RetryLater` 199: a key the service hasn't told of, or no more.

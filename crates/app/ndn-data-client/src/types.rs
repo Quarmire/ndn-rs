@@ -142,6 +142,9 @@ pub enum What {
     /// None of the person's devices has a way to those of this collection's owner any more, as far
     /// as this one knows, and nothing came for seven days. It is told no more once something does.
     NoWay { collection: Name, owner: Name },
+    /// Something of a newer ndn-agent, of the kind of this number, that this program doesn't
+    /// know. [`Alert::why`] says it for a person all the same: show it.
+    Newer { kind: u8 },
 }
 
 /// Something a person should hear of.
@@ -194,6 +197,9 @@ pub enum Notice {
     SenderEnded { device: Name, why: Refused },
     /// Nothing more comes, for good.
     KeptEnded { cause: Cause, why: Refused },
+    /// Something came of a newer ndn-agent that this program doesn't know, and was left out:
+    /// a value or a message may be missing. Told once over each connection.
+    Newer { why: Refused },
 }
 
 /// Why a stream ended for good.

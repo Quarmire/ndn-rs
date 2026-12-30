@@ -1,7 +1,15 @@
 //! The records between the program that keeps the collections and those that use them
 //! (`docs/specs/data-service.md`, The records). A record is its length (u32) of what follows, its
 //! type (u8), the number of the request it belongs to (u32) and its body, whose fields
-//! `ndn_packet::fields` reads. All of it is versioned as a whole: [`VERSION`].
+//! `ndn_packet::fields` reads.
+//!
+//! **What comes later.** The two programs are updated each by itself, so within one [`VERSION`]
+//! either may be the newer one. A number is never used for something else. What the other side can
+//! do without is a field of an even type, and passed over; whatever isn't known otherwise is
+//! refused alone, for its request, or left out and said ([`What::Newer`], [`Item::Newer`]), and
+//! ends neither a list nor a stream nor the session. What is told without being asked and isn't
+//! known is left out: what a person must hear is an alert. Another [`VERSION`] is for what can't be
+//! done so.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -207,9 +215,16 @@ fn read<T>(
     fields: impl FnOnce(&mut Fields) -> Result<T, FieldError>,
 ) -> Result<T, FieldError> {
     let mut f = Fields::read(body.clone())?;
-    let out = fields(&mut f)?;
-    f.end(EVERY)?;
-    Ok(out)
+    let out = fields(&mut f).and_then(|out| f.end(EVERY).map(|()| out));
+    out.or_else(|e| Err(newer_in(body)?.unwrap_or(e)))
+}
+
+/// The first field of `body` that has to be known and isn't, wherever it is.
+fn newer_in(body: &Bytes) -> Result<Option<FieldError>, FieldError> {
+    let mut f = Fields::read(body.clone())?;
+    let mut all = std::iter::from_fn(|| f.any());
+    let newer = all.find(|(typ, _)| !EVERY.contains(typ));
+    Ok(newer.map(|(typ, _)| FieldError::Unknown(typ)))
 }
 
 /// Fields that repeat: each value of `typ`, read by `one`.
@@ -259,8 +274,7 @@ impl Hello {
 
     /// Of a `Hello` of another version only the version is sure to be read.
     pub fn decode(b: &Bytes) -> Result<Hello, FieldError> {
-        let mut f = Fields::read(b.clone())?;
-        let version = f.number(NUMBER)?;
+        let version = Fields::read(b.clone())?.number(NUMBER)?;
         if version != VERSION {
             return Ok(Hello {
                 version,
@@ -268,19 +282,25 @@ impl Hello {
                 label: String::new(),
             });
         }
-        let hello = Hello {
-            version,
-            pass: f.array(PASS)?,
-            label: text(LABEL, &f.one(LABEL)?)?,
-        };
-        f.end(EVERY)?;
-        Ok(hello)
+        read(b, |f| {
+            Ok(Hello {
+                version: f.number(NUMBER)?,
+                pass: f.array(PASS)?,
+                label: text(LABEL, &f.one(LABEL)?)?,
+            })
+        })
     }
 }
 
 fn count(f: &mut Fields) -> Result<usize, FieldError> {
     let n = f.number(NUMBER)?;
     usize::try_from(n).map_err(|_| shape(format_args!("{n} are too many")))
+}
+
+/// `value`, one octet, stands for something this program doesn't know: field `typ` is of a newer
+/// version.
+fn newer<T>(typ: u64) -> Result<T, FieldError> {
+    Err(FieldError::Unknown(typ))
 }
 
 fn text(typ: u64, v: &Bytes) -> Result<String, FieldError> {
@@ -560,6 +580,13 @@ impl Ask {
     }
 
     pub fn decode(typ: u8, b: &Bytes) -> Result<Ask, FieldError> {
+        // What is in one that isn't known, nobody can say.
+        if !matches!(
+            typ,
+            CREATE..=OPEN | PUT..=LEAVE | PARTIES..=TOGETHER | EMIT | GET
+        ) {
+            return newer(typ.into());
+        }
         read(b, |f| {
             Ok(match typ {
                 CREATE => Ask::Create {
@@ -624,7 +651,7 @@ impl Ask {
                             let n = u32::try_from(f.number(NUMBER)?);
                             Mode::Window(n.map_err(|_| shape("a window of too many messages"))?)
                         }
-                        [n] => return Err(shape(format_args!("a mode numbered {n}"))),
+                        [_] => return newer(MODE),
                     },
                     message: Load::read(f)?,
                 },
@@ -793,6 +820,7 @@ impl Push {
                     } => (8, collections.iter().collect(), Some(*things)),
                     What::NoWay { collection, owner } => (9, vec![collection, owner], None),
                     What::TooOldToGive { collections } => (10, collections.iter().collect(), None),
+                    What::Newer { kind } => (*kind, vec![], None),
                 };
                 let b = body(|w| {
                     write_small(w, KIND, kind);
@@ -808,7 +836,15 @@ impl Push {
         record(typ, 0, &b)
     }
 
+    /// Whether [`decode`](Self::decode) knows such a record.
+    pub(crate) fn is_known(typ: u8) -> bool {
+        matches!(typ, EPOCH | CHANGED | STANDS | MINE | ENDED | NEEDS | ALERT)
+    }
+
     pub fn decode(typ: u8, b: &Bytes) -> Result<Push, FieldError> {
+        if typ == ALERT {
+            return alert(b).map(Push::Alert);
+        }
         read(b, |f| {
             Ok(match typ {
                 MINE => Push::Mine(Mine::read(f)?),
@@ -819,43 +855,8 @@ impl Push {
                     Push::Ended(p, why)
                 }
                 NEEDS => Push::Needs(collection(f)?),
-                ALERT => {
-                    let what = match f.array(KIND)? {
-                        [0] => What::Restored,
-                        [1] => What::Copied {
-                            device: f.name(DEVICE)?,
-                        },
-                        [2] => What::Odd,
-                        [3] => What::Lost {
-                            key: f.name(DEVICE)?,
-                        },
-                        [4] => What::DiskLow,
-                        [5] => What::Unrecorded,
-                        [6] => What::SharedComing,
-                        [7] => What::SharedKept {
-                            collections: count(f)?,
-                        },
-                        [8] => {
-                            let things = count(f)?;
-                            What::SharedMissing {
-                                collections: devices(f)?,
-                                things,
-                            }
-                        }
-                        [9] => What::NoWay {
-                            collection: f.name(DEVICE)?,
-                            owner: f.name(DEVICE)?,
-                        },
-                        [10] => What::TooOldToGive {
-                            collections: devices(f)?,
-                        },
-                        [n] => return Err(shape(format_args!("an alert of the kind {n}"))),
-                    };
-                    let why = text(WHY, &f.one(WHY)?)?;
-                    Push::Alert(Alert { what, why })
-                }
                 EPOCH => Push::Epoch(collection(f)?, f.number(NUMBER)?),
-                CHANGED if b.is_empty() => Push::Changed(Changed::All),
+                CHANGED if f.is_over() => Push::Changed(Changed::All),
                 CHANGED => {
                     let mut these = Vec::new();
                     while let Some(name) = f.maybe(COLLECTION) {
@@ -873,12 +874,60 @@ impl Push {
     }
 }
 
-fn devices(f: &mut Fields) -> Result<Vec<Name>, FieldError> {
-    let mut names = Vec::new();
-    while let Some(name) = f.maybe(DEVICE) {
-        names.push(read_name(DEVICE, name)?);
+/// An alert. One that isn't known is still for a person to read.
+fn alert(b: &Bytes) -> Result<Alert, FieldError> {
+    let known = read(b, |f| {
+        let what = match f.array(KIND)? {
+            [0] => What::Restored,
+            [1] => What::Copied {
+                device: f.name(DEVICE)?,
+            },
+            [2] => What::Odd,
+            [3] => What::Lost {
+                key: f.name(DEVICE)?,
+            },
+            [4] => What::DiskLow,
+            [5] => What::Unrecorded,
+            [6] => What::SharedComing,
+            [7] => What::SharedKept {
+                collections: count(f)?,
+            },
+            [8] => What::SharedMissing {
+                things: count(f)?,
+                collections: f.names(DEVICE)?,
+            },
+            [9] => What::NoWay {
+                collection: f.name(DEVICE)?,
+                owner: f.name(DEVICE)?,
+            },
+            [10] => What::TooOldToGive {
+                collections: f.names(DEVICE)?,
+            },
+            [_] => return newer(KIND),
+        };
+        let why = text(WHY, &f.one(WHY)?)?;
+        Ok(Alert { what, why })
+    });
+    let Err(FieldError::Unknown(_)) = known else {
+        return known;
+    };
+    let mut f = Fields::read(b.clone())?;
+    let mut newer = Alert {
+        what: What::Newer { kind: 0 },
+        why: "ndn-agent tells something newer than this app knows; update the app to read it"
+            .into(),
+    };
+    while let Some((typ, v)) = f.any() {
+        match typ {
+            KIND => {
+                let [kind] = array(KIND, &v)?;
+                newer.what = What::Newer { kind };
+            }
+            WHY => newer.why = text(WHY, &v)?,
+            _ => {}
+        }
     }
-    Ok(names)
+    Ok(newer)
 }
 
 fn write_until(w: &mut TlvWriter, until: &Result<u64, Refused>) {
@@ -1016,10 +1065,10 @@ pub fn encode_standing(s: Option<&Standing>) -> Bytes {
 }
 
 pub fn decode_standing(b: &Bytes) -> Result<Option<Standing>, FieldError> {
-    if b.is_empty() {
-        return Ok(None);
-    }
-    read(b, standing).map(Some)
+    read(b, |f| match f.is_over() {
+        true => Ok(None),
+        false => standing(f).map(Some),
+    })
 }
 
 /// The answer to [`Ask::Objects`]; a set flag for `None`.

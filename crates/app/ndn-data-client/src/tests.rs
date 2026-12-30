@@ -98,7 +98,8 @@ fn holds<T: Debug + PartialEq>(
     }
     let with = |typ: u8| Bytes::from([&whole[..], &[typ, 0]].concat());
     assert_eq!(decode(&with(0xE0)).as_ref(), Ok(value));
-    assert_eq!(decode(&with(0xE1)), Err(FieldError::Unknown(0xE1)));
+    // An error, but for what can be told as newer: cl20.
+    assert_ne!(decode(&with(0xE1)).as_ref(), Ok(value));
 }
 
 #[test]
@@ -1063,6 +1064,171 @@ async fn that_something_has_no_path_yet_is_told_once() {
     tokio::join!(service, program);
 }
 
+/// The fields of a record made by hand: each of one octet of type and one of length.
+fn by_hand(fields: &[(u8, &[u8])]) -> Bytes {
+    let one = |(typ, v): &(u8, &[u8])| [&[*typ, u8::try_from(v.len()).unwrap()], *v].concat();
+    fields.iter().flat_map(one).collect()
+}
+
+/// `body` with a field behind it that isn't known: of an even type it may be passed over.
+fn and(body: &Bytes, typ: u8) -> Bytes {
+    [&body[..], &by_hand(&[(typ, b"new")])[..]].concat().into()
+}
+
+/// The app is told to be updated.
+fn is_old_app(e: &Refused) -> bool {
+    e.reason == Reason::new(NextStep::Upgrade, 192) && e.why.ends_with("update the app")
+}
+
+/// cl20: what a newer service says that this program can do without is passed over in every record,
+/// also where an answer without anything has a meaning; what it has to know is told as newer.
+#[test]
+fn cl20_a_newer_record_is_read_as_far_as_it_is_known() {
+    let (even, odd) = (0xCC, 0xCB);
+    let nothing = and(&Bytes::new(), even);
+    assert_eq!(wire::decode_standing(&nothing), Ok(None));
+    assert_eq!(wire::decode_read(&nothing, &n("/a")), Ok(None));
+    assert_eq!(wire::decode_let_go(&nothing), Ok(LetGo::Done));
+    assert_eq!(wire::decode_saved(&nothing), Ok(None));
+    let everything = Push::decode(65, &nothing);
+    assert_eq!(everything, Ok(Push::Changed(Changed::All)));
+    let members = Members {
+        owner: n("/alice"),
+        writers: vec![n("/alice")],
+        readers: Vec::new(),
+        settled: true,
+        version: n("/v"),
+        heard: None,
+    };
+    let encoded = wire::encode_members(&members);
+    assert_eq!(wire::decode_members(&and(&encoded, even)), Ok(members));
+    let newer = Err(FieldError::Unknown(odd.into()));
+    assert_eq!(wire::decode_members(&and(&encoded, odd)), newer);
+    // Also where another field should be.
+    let before = [&by_hand(&[(odd, b"")])[..], &encoded[..]].concat();
+    assert_eq!(wire::decode_members(&before.into()), newer);
+    assert!(matches!(
+        wire::decode_sharing(&by_hand(&[(0xB5, &[9])])),
+        Err(FieldError::Unknown(_))
+    ));
+
+    // A collection of a kind there will be is missing in the list, and the others are there.
+    let other = n("/alice/later/1").encode_to_tlv();
+    let list = wire::encode_collections(&[policy()]);
+    let list = [&by_hand(&[(0x81, &other)])[..], &list[..]].concat();
+    assert_eq!(wire::decode_collections(&list.into()), Ok(vec![policy()]));
+
+    // So with a code: it is shown, and can be closed.
+    let code = |state| CodeEntry {
+        id: [4; 16],
+        collection: policy(),
+        role: Role::Read,
+        until_ms: 7,
+        state,
+        waiting: None,
+    };
+    let all = [code(CodeState::Closed), code(CodeState::Expired)];
+    let mut encoded = wire::encode_codes(&all).to_vec();
+    // The state is the last octet of an entry.
+    *encoded.last_mut().unwrap() = 9;
+    let read = wire::decode_codes(&encoded.into()).unwrap();
+    assert_eq!(read[0], all[0]);
+    assert_eq!((read[1].id, read[1].until_ms), ([4; 16], 7));
+    assert_eq!(
+        (read[1].role, &read[1].state),
+        (Role::Write, &CodeState::Open)
+    );
+    assert!(is_old_app(read[1].waiting.as_ref().unwrap()));
+}
+
+/// cl20: an alert that isn't known is for a person to read all the same, with the words of who
+/// tells it, or that there is something newer.
+#[test]
+fn cl20_a_newer_alert_is_still_read() {
+    let why = "they said".as_bytes();
+    let newer = |fields: &[(u8, &[u8])]| match Push::decode(72, &by_hand(fields)) {
+        Ok(Push::Alert(Alert { what, why, .. })) => (what, why),
+        other => panic!("{other:?}"),
+    };
+    let device = n("/a").encode_to_tlv();
+    let of = |kind| What::Newer { kind };
+    let said = newer(&[(0xBD, &[200]), (0x93, &device), (0xA5, why)]);
+    assert_eq!(said, (of(200), "they said".into()));
+    // One that is known and says more that matters.
+    let said = newer(&[(0xBD, &[4]), (0xA5, why), (0xCB, b"")]);
+    assert_eq!(said, (of(4), "they said".into()));
+    let (what, why) = newer(&[(0xBD, &[200])]);
+    assert_eq!(what, of(200));
+    assert!(why.contains("newer than this app knows"), "{why}");
+}
+
+/// cl20: what a newer service tells, gives and answers ends neither the session nor a stream: an
+/// unknown record is left out, an unknown item is told once, with what comes behind it, and an
+/// answer that can't be read is refused to who asked.
+#[tokio::test(start_paused = true)]
+async fn cl20_nothing_newer_ends_a_session_or_a_stream() {
+    let (tell, mut connects) = tokio::sync::mpsc::unbounded_channel();
+    let service = async move {
+        let (mut c, get) = streams(&mut connects, true).await;
+        let mut says = async |typ, request, body: &[u8]| {
+            let record = wire::record(typ, request, body);
+            c.write_all(&record).await.unwrap();
+        };
+        says(99, 0, b"\x01\x02not even fields").await;
+        says(100, 7, b"").await;
+        let alert = by_hand(&[(0xBD, &[200]), (0xA5, b"read this")]);
+        says(72, 0, &alert).await;
+        for _ in 0..2 {
+            says(wire::ITEM, get, &by_hand(&[(0xBD, &[90]), (0xAF, &[0; 8])])).await;
+            says(wire::PART, get, &[0; 1_000]).await;
+            says(wire::PART, get, b"").await;
+        }
+        let value = stands_at("/a", 1, Some(b"a")).encode();
+        says(wire::ITEM, get, &and(&value, 0xCC)).await;
+        says(wire::ITEM, get, &and(&value, 0xCB)).await;
+        says(wire::ITEM, get, &Item::Begun.encode()).await;
+        let (request, ask) = asked(&mut c).await;
+        assert!(matches!(ask, Ask::Members(_)), "{ask:?}");
+        answers(&mut c, request, by_hand(&[(0xCB, b"")])).await;
+        let (request, _) = asked(&mut c).await;
+        let no = by_hand(&[(0xA3, &[250, 1]), (0xA5, b"a new reason"), (0xCC, b"")]);
+        let no = wire::record(wire::REFUSED, request, &no);
+        c.write_all(&no).await.unwrap();
+        let (request, _) = asked(&mut c).await;
+        answers(&mut c, request, wire::encode_codes(&[])).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        c
+    };
+    let program = async {
+        let session = Arc::new(Scripted(tell));
+        let data = Data::open(session, Options::default()).await.unwrap();
+        let c = data.create(Sharing::Shared).await.unwrap();
+        let mut items = c.get(Select::Prefix(Name::root())).await.unwrap();
+        match items.next().await.unwrap() {
+            Err(Notice::Newer { why }) => assert!(is_old_app(&why), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        match items.next().await.unwrap() {
+            Ok(Got::Kept(k)) => assert_eq!(k.value, Some(Bytes::from_static(b"a"))),
+            other => panic!("{other:?}"),
+        }
+        assert!(is_old_app(&c.members().await.unwrap_err()));
+        let e = c.members().await.unwrap_err();
+        assert_eq!(
+            (e.reason.next(), &*e.why),
+            (NextStep::Upgrade, "a new reason")
+        );
+        assert!(c.codes().await.unwrap().is_empty());
+        let news = data.news().next().await.unwrap();
+        let what = What::Newer { kind: 200 };
+        assert_eq!(
+            news,
+            crate::News::Alert(Alert::new(what, "read this".into()))
+        );
+    };
+    tokio::join!(service, program);
+}
+
 /// A message that breaks off, as when the app lost the right to it, is nobody's; what comes
 /// instead of its rest is given.
 #[tokio::test(start_paused = true)]
@@ -1175,8 +1341,8 @@ async fn who_waits_for_a_connection_waits_once() {
     assert!(begun.elapsed() < Duration::from_secs(31));
 }
 
-/// A request given up is taken back, and its answer, late, is nobody's. What isn't understood
-/// ends the core.
+/// A request given up is taken back, and its answer, late, is nobody's. What is known and makes no
+/// sense ends the core.
 #[tokio::test(start_paused = true)]
 async fn a_request_given_up_is_taken_back() {
     let (core, mut theirs) = scripted(None).await;
@@ -1202,7 +1368,8 @@ async fn a_request_given_up_is_taken_back() {
     let v = version(1);
     let (value, ()) = tokio::join!(core.value(&p, &v, false), answers);
     assert_eq!(value.unwrap(), "ab");
-    let odd = wire::record(99, 0, &[]);
-    theirs.write_all(&odd).await.unwrap();
+    // Whether a key stands, and not which.
+    let broken = wire::record(66, 0, &[]);
+    theirs.write_all(&broken).await.unwrap();
     core.ended().await;
 }

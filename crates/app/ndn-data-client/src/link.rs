@@ -110,6 +110,8 @@ struct Flow {
     items: VecDeque<(Item, u64)>,
     /// A message whose octets still come: how long they are, and what its first record weighs.
     parts: Option<(Message, usize, BytesMut, u64)>,
+    /// The last item wasn't known: what comes behind it is of it.
+    skips: bool,
     waker: Option<Waker>,
 }
 
@@ -237,9 +239,9 @@ impl Link {
             .map_err(refusal::no_service)?
             .ok_or_else(|| refusal::no_service("it closed the connection"))?;
         let welcome = match answer.typ {
-            wire::WELCOME => Welcome::decode(&answer.body).map_err(refusal::upgrade)?,
+            wire::WELCOME => Welcome::decode(&answer.body).map_err(refusal::unread)?,
             wire::REFUSED => {
-                return Err(wire::decode_refused(&answer.body).unwrap_or_else(refusal::upgrade));
+                return Err(wire::decode_refused(&answer.body).unwrap_or_else(refusal::unread));
             }
             typ => return Err(refusal::upgrade(format_args!("it answers with a {typ}"))),
         };
@@ -318,7 +320,7 @@ impl Link {
     }
 
     /// Ask, with `octets` if the request says that they come behind it, and read the answer with
-    /// `decode`.
+    /// `decode`. One that isn't understood is refused, and the rest goes on.
     pub(crate) async fn ask<T>(
         &self,
         ask: &Ask,
@@ -326,10 +328,7 @@ impl Link {
         decode: impl FnOnce(&Bytes) -> Result<T, FieldError>,
     ) -> Result<T, Fail> {
         let answer = self.begin(ask, octets, false).await?.1;
-        decode(&answer).map_err(|e| {
-            self.end.cancel();
-            Fail::Refused(refusal::upgrade(e))
-        })
+        decode(&answer).map_err(|e| Fail::Refused(refusal::unread(e)))
     }
 
     /// Ask for a stream.
@@ -405,7 +404,10 @@ impl Link {
     /// Take in what the service tells, until it ends.
     async fn read(&self, from: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
         while let Some(record) = wire::read_record(from, wire::RECORD_MAX).await? {
-            self.take(record).map_err(broken)?;
+            self.take(record).map_err(|e| {
+                self.st.lock().why = Some(refusal::unread(e.clone()));
+                broken(e)
+            })?;
         }
         Ok(())
     }
@@ -426,7 +428,12 @@ impl Link {
             }
             wire::ITEM => self.streamed(record),
             wire::MORE => self.may_send(record),
-            typ => self.told(Push::decode(typ, &record.body)?),
+            typ if Push::is_known(typ) => self.told(Push::decode(typ, &record.body)?),
+            // What an older program has to know comes otherwise.
+            typ => {
+                tracing::debug!(typ, "a record of a newer service is left out");
+                Ok(())
+            }
         }
     }
 
@@ -461,16 +468,19 @@ impl Link {
             return Ok(());
         };
         let answer = match (record.typ, one.parts.take()) {
-            (wire::REFUSED, _) => Err(wire::decode_refused(&record.body)?),
-            (wire::DONE, None) => match Load::decode(&record.body)? {
-                Load::Whole(octets) => Ok(octets),
-                Load::InParts(size) if size <= wire::ANSWER_MAX => {
+            (wire::REFUSED, _) => {
+                Err(wire::decode_refused(&record.body).unwrap_or_else(refusal::unread))
+            }
+            (wire::DONE, None) => match Load::decode(&record.body) {
+                Err(e) => Err(refusal::unread(e)),
+                Ok(Load::Whole(octets)) => Ok(octets),
+                Ok(Load::InParts(size)) if size <= wire::ANSWER_MAX => {
                     let size = size as usize;
                     one.parts = Some((size, BytesMut::with_capacity(size)));
                     waiting.insert(of, one);
                     return Ok(());
                 }
-                Load::InParts(_) => return Err(wrong("an answer longer than any")),
+                Ok(Load::InParts(_)) => return Err(wrong("an answer longer than any")),
             },
             (wire::PART, Some((size, mut got))) => {
                 got.extend_from_slice(&record.body);
@@ -487,8 +497,10 @@ impl Link {
             _ => return Err(wrong("an answer goes on that didn't begin")),
         };
         self.out.stop(of);
-        if let (Ok(octets), true) = (&answer, one.names) {
-            let (signer, until) = wire::decode_known(octets)?;
+        // One that can't be read is refused to who asked.
+        if let (Ok(octets), true) = (&answer, one.names)
+            && let Ok((signer, until)) = wire::decode_known(octets)
+        {
             signers.insert(signer.key_digest, (signer, until));
         }
         // Who asked may have gone.
@@ -504,6 +516,10 @@ impl Link {
         let Some(flow) = st.streams.get_mut(&record.request) else {
             return Ok(());
         };
+        if record.typ == wire::PART && flow.skips {
+            self.took(record.request, weight);
+            return Ok(());
+        }
         let (item, weight) = match (record.typ, flow.parts.take()) {
             // Another item: the rest of a message that didn't come whole won't.
             (wire::ITEM, _) => match Item::decode(&record.body)? {
@@ -517,9 +533,13 @@ impl Link {
                     let size = size as usize;
                     let got = BytesMut::with_capacity(size);
                     flow.parts = Some((message, size, got, weight));
+                    flow.skips = false;
                     return Ok(());
                 }
-                item => (item, weight),
+                item => {
+                    flow.skips = matches!(item, Item::Newer(_));
+                    (item, weight)
+                }
             },
             (wire::PART, Some((message, size, mut got, first))) => {
                 got.extend_from_slice(&record.body);

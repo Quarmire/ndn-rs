@@ -15,6 +15,7 @@ use ndn_channel::{Core, Epoch};
 use ndn_data_client::Alert;
 use ndn_data_client::wire::{self, Ask, Hello, Mine, Push, Record, Welcome, broken};
 use ndn_notice::Changed;
+use ndn_packet::fields::FieldError;
 use ndn_policy::{PolicyId, Signer};
 use ndn_refusal::Refused;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -175,13 +176,17 @@ impl Parts {
         if hello.typ != wire::HELLO {
             return Err(refusal::upgrade("it does not greet"));
         }
-        let hello = Hello::decode(&hello.body).map_err(refusal::upgrade)?;
-        if hello.version != wire::VERSION {
-            return Err(refusal::upgrade(format_args!(
-                "it speaks {}, this one {}",
-                hello.version,
-                wire::VERSION
-            )));
+        let hello = Hello::decode(&hello.body).map_err(|e| match e {
+            FieldError::Unknown(_) => refusal::old_service(e),
+            FieldError::Shape(_) => refusal::upgrade(e),
+        })?;
+        let (theirs, ours) = (hello.version, wire::VERSION);
+        if theirs != ours {
+            let speaks = format!("the app speaks {theirs}, ndn-agent {ours}");
+            return Err(match theirs < ours {
+                true => refusal::old_app(speaks),
+                false => refusal::old_service(speaks),
+            });
         }
         let (pid, who) = match comes {
             Comes::Known(pid, who) => (pid, who),
@@ -379,7 +384,12 @@ impl Session {
             }
             _ => {}
         }
-        let ask = Ask::decode(record.typ, &record.body).map_err(broken)?;
+        let ask = match Ask::decode(record.typ, &record.body) {
+            // Of a newer program: what is told is left out, what is asked is refused, by itself.
+            Err(FieldError::Unknown(_)) if request == 0 => return Ok(()),
+            Err(e @ FieldError::Unknown(_)) => Err(refusal::old_service(e)),
+            ask => Ok(ask.map_err(broken)?),
+        };
         // One whose answer it just read may be counted as unread for a moment still.
         if request == 0
             || self.asked.contains_key(&request)
@@ -389,6 +399,13 @@ impl Session {
         {
             return Err(broken("it asks more, or otherwise, than was agreed"));
         }
+        let ask = match ask {
+            Ok(ask) => ask,
+            Err(e) => {
+                self.out.answer(request, None, Err(e));
+                return Ok(());
+            }
+        };
         let by = match (self.may(&ask), ask.of()) {
             (Ok(by), Some(p)) => self.hears_of(p)?.map(|()| by),
             (by, _) => by,
