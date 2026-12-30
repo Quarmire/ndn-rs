@@ -47,6 +47,22 @@ impl Lines {
         }
     }
 
+    /// Tell of another line of `namespace`, once while somebody listens.
+    pub(crate) fn tell(&self, namespace: &Name, held: u64, offered: Option<u64>) {
+        let mut told = self.told.lock();
+        if told.contains(namespace) {
+            return;
+        }
+        let event = TrustEvent::OtherLine {
+            namespace: namespace.to_string(),
+            held,
+            offered: offered.unwrap_or_default(),
+        };
+        if self.events.send(event).is_ok() {
+            told.insert(namespace.clone());
+        }
+    }
+
     /// Whoever is taken in by that name next is told of anew.
     pub(crate) fn forgotten(&self, namespace: &Name) {
         self.told.lock().remove(namespace);
@@ -99,15 +115,9 @@ impl LineWatch for Lines {
         if self.told.lock().contains(namespace) {
             return;
         }
-        let known = another_line || offered.is_some_and(|d| self.signed_by_one_known(namespace, d));
-        if !known || !self.told.lock().insert(namespace.clone()) {
-            return;
+        if another_line || offered.is_some_and(|d| self.signed_by_one_known(namespace, d)) {
+            let version = offered.and_then(|d| d.name.components().last()?.as_version());
+            self.tell(namespace, held.version(), version);
         }
-        let version = offered.and_then(|d| d.name.components().last()?.as_version());
-        let _ = self.events.send(TrustEvent::OtherLine {
-            namespace: namespace.to_string(),
-            held: held.version(),
-            offered: version.unwrap_or_default(),
-        });
     }
 }

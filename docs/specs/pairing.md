@@ -337,9 +337,9 @@ introduction surface is open while "an offer or a pairing code is open"
    self-certifying namespace is checked against its name by the lineage, its
    offline mark (the digests of every version taken) is stored durably before
    the keyring takes it, and the first fetch of it by name confirms those
-   versions or drops it as a fork (`refresh`); any other namespace is adopted
+   versions or tells of another line (`refresh`); any other namespace is adopted
    from `PairContext` alone. Refusals are the adoption's: `lineage-too-long`,
-   `lineage-gap`, `genesis-fork`, `context-not-stored`.
+   `lineage-gap`, `context-not-stored`.
 7. Dial the relay check 6 chose **by its key from the verified context** (or the
    CA device by the key its record names) as an enrollment link for `/<ns>`
    (ndn-link §8.2): the expected fingerprint, never trust on first use. The

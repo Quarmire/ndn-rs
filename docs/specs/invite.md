@@ -912,10 +912,8 @@ offer's name is a `BadRequest` too (§6.2).
    confirms every version it names by exact name at its first refresh, past its own
    publisher and Content Store: all the same clears the mark (`genesis-confirmed`);
    another line (another version 1, or another version N that follows from the same
-   version N-1) is a fork: the fork is recorded, the namespace is dropped from the
-   device and its host told (`refresh-genesis-fork`, `context-forgotten`;
-   trust-context.md §4.5.3), and an introduction of it is then refused offline
-   (`genesis-fork`, `AskOwner`) until it is adopted by its link over the network. A
+   version N-1) drops nobody: what was adopted stays in force, and the host is told
+   (`other-line`; trust-context.md §4.5.3). A
    host refusal whose next step is `AskOwner` is `InviterConflict { inviter, why }`;
    any other is `Local`, saying the refusal's code and reason, and that joining again
    is refused the same way (next step `Adopt`, `FixRequest`) or helps once fixed
@@ -1214,8 +1212,8 @@ Then the use. The device, in this order:
    namespace not held is adopted with no network from that lineage, checked against its name,
    under a durable offline mark and confirmed by name later, as in §8.2 step 5 — the inviter
    needs no route to the asker, whose devices it cannot reach before the answer. A host
-   refusal whose next step is the asker's (`AskOwner`, `Adopt`, `FixRequest`: a fork this
-   device recorded, a lineage too long) is answered `Conflict`, nothing adopted and the offer
+   refusal whose next step is the asker's (`AskOwner`, `Adopt`, `FixRequest`: a lineage
+   too long, say) is answered `Conflict`, nothing adopted and the offer
    not spent; this device's own trouble (retryable, `FixLocal`, `Wait`) gets no answer, and
    the asker's retry is judged again. The device
    checks that walk itself, offline, before its host adopts and before step 1's note
@@ -1600,7 +1598,7 @@ pub type FirstDialing<'a> = BoxFuture<'a, Result<[u8; 32], String>>;
 | Method | When the crate calls it | What it MUST do | Default |
 |---|---|---|---|
 | `anchor` | to give credentials: an `Anchor` — the signed trust-context Data of this device's namespace, whole, as the host adopted it (what an inline anchor link carries), and, for a self-certifying namespace, its `lineage`: its shortest lineage (`ndn_cert::shortest_lineage` of the versions the host keeps): version 1 and each version the next one's signer needs, oldest first (empty for any other namespace, and at version 1) — by `offer`, a join, an answer and a hint record | return it, or `None` when none can be made: `offer` and `join` then refuse with `Local` (fix the host's enrollment), and a hint request is met with silence. A lineage over its bounds (§16.4) is refused by the crate with `Local` | — (required) |
-| `adopt(adoption)` | after the crate checked it: an `Adoption` — the inline anchor link (`TrustEnvelope::Anchor`: namespace, fingerprint, signed context) and the lineage the verified ask or answer carried; only this crate makes one, so a lineage never arrives by a QR code or a URI — by the joiner at §8.2 step 5, by the inviter at §9.3 step 2 | `Ok` once this device's validator trusts the namespace; a `TrustRefusal` (code, next step) says why not. With no network (`ndn_namespace::keep::adopt_introduced`): a self-certifying `/user/<h>` not held from the lineage, version 1 checked against the name and each carried version by continuity from the one carried before it, up to the presented one, under a durable offline mark (the digests of every version taken, kept right before the keyring takes it; nothing adopted when it cannot be kept) confirmed by name, each taken version fetched by its number, at the first refresh — another line found then is a fork: recorded, and the namespace is dropped (`genesis-fork`, next step `AskOwner`) and refused offline until adopted by its link; a namespace held from its held context, never moved back; any other from the link's context. A host on a forwarder adopts through it (mgmt-trust.md `context-adopt` with `ContextLineage`) so the forwarder also validates and routes the namespace | — (required) |
+| `adopt(adoption)` | after the crate checked it: an `Adoption` — the inline anchor link (`TrustEnvelope::Anchor`: namespace, fingerprint, signed context) and the lineage the verified ask or answer carried; only this crate makes one, so a lineage never arrives by a QR code or a URI — by the joiner at §8.2 step 5, by the inviter at §9.3 step 2 | `Ok` once this device's validator trusts the namespace; a `TrustRefusal` (code, next step) says why not. With no network (`ndn_namespace::keep::adopt_introduced`): a self-certifying `/user/<h>` not held from the lineage, version 1 checked against the name and each carried version by continuity from the one carried before it, up to the presented one, under a durable offline mark (the digests of every version taken, kept right before the keyring takes it; nothing adopted when it cannot be kept) confirmed by name, each taken version fetched by its number, at the first refresh — another line found then changes nothing and is told (`other-line`); a namespace held from its held context, never moved back; any other from the link's context. A host on a forwarder adopts through it (mgmt-trust.md `context-adopt` with `ContextLineage`) so the forwarder also validates and routes the namespace | — (required) |
 | `link_hint` | once per `offer`, and once for each hint record made on request (§7.1 item 4) | the device's link key and at most `LINK_HINT_CANDIDATES_MAX` candidates, so a joiner with no routes and no daemon dials this device by key | `None`: the code carries no hint |
 | `dial(hint, inviter, within)` | by the joiner, once per `join`, before any Interest (§8.2 step 0, §8.3 S6) | try `hint.candidates` in order and link only to the device whose key is `hint.key` (the handshake proves it; an address that answers with another key is no link), within `within` in all. `Ok` once a link is up that carries `inviter`'s introduction names to it, **in transit** (§12.1). Send nothing of the code's secret | an error saying the host has no link layer to dial with and what to do |
 | `dial_first(inviter, addr, within)` | by the joiner, once, for a short code's address first contact (§8.3 S3) | dial **one** address with **no key to expect** and an **empty hello** (no certificate, no membership: ndn-link.md §13.3A); `Ok(key)` is the SHA-256 of the public key the handshake proved; until the joiner holds the inviter's namespace the link routes only `introduction_prefixes(inviter)` (§2.3), carried in transit (§12.1), never the names the code claims for the device, and receives answers under those prefixes and Interests under the joiner's own device names only | an error saying the host has no link layer, so the join says the first contact could not be reached |
@@ -1965,8 +1963,8 @@ in a class (`NextStep`, heap.md §10.5); `retry()` says the same call can succee
 
 The inviter unreachable is `NotReady { name: <offer> }` (`RetryLater`): the offer waits. A code that does not
 parse is `BadRequest`; a host without a link layer when one is needed is `Local`. A host that refuses an adoption says why
-with a `TrustRefusal` (code and next step): on the joiner's side one whose next step is `AskOwner` (`genesis-fork`: a fork this
-device recorded) is `InviterConflict`, any other `Local` naming the code and whether joining again can help; on the inviter's
+with a `TrustRefusal` (code and next step): on the joiner's side one whose next step is `AskOwner`
+is `InviterConflict`, any other `Local` naming the code and whether joining again can help; on the inviter's
 side one whose next step is the asker's (`AskOwner`, `Adopt`, `FixRequest`) is answered `Conflict`, any other gets no answer
 (the offer not spent) (§9.3 step 2).
 Other errors wrap the heap's (`InviteError::Heap`, with the step of what they wrap): `NotOwner` (`UseOwnerDevice`)
@@ -2091,10 +2089,9 @@ first, and the ones that changed say so.
   revocation). Before, the inviter fetched version 1 by name from the very party being judged, since it had no other route, so
   the fetch added nothing. Now the adoption is marked durably — the digests of every version taken — and confirmed by name
   at the first refresh, each taken version fetched by its number, past this device's own publisher and Content Store: another
-  line then (another version 1, or another version at a taken number following from the version taken before it) is a
-  fork; the namespace is dropped from the device node-wide, the host told (`context-forgotten`), the fork recorded so the next
-  introduction is refused offline (`refresh-genesis-fork`, `genesis-fork`, next step `AskOwner`: check with the person by another
-  channel). A taken version the network does not serve leaves the adoption unconfirmed (the mark stays). A rollback is undone by
+  line then (another version 1, or another version at a taken number following from the version taken before it) changes
+  nothing here, since whoever holds an old root can make one; the host is told (`other-line`: check with the person by another
+  channel; their new code settles it). A taken version the network does not serve leaves the adoption unconfirmed (the mark stays). A rollback is undone by
   continuity at the first refresh or sync. A namespace already held is never moved back by a lineage. The lineage is bounded
   (§16.4), so it costs a bounded walk. **Residual:** a confirmation answered by the presenter itself or an upstream cache echoing
   the presented copy is not told apart from the owner's network; it is as good as the routes it goes over. **Residual (a
@@ -2106,8 +2103,7 @@ first, and the ones that changed say so.
   answers `UpstreamOlder` for as long as the network serves nothing as high. The way out is by hand: forget the namespace and
   adopt it by its link by name. The other way round, an honest skipping lineage taken {1, N} is confirmed by checking the
   network's version N against version 1: a holder of a key the owner later removed, still listed by version 1, who answers
-  with his own version N signed by it, makes the honest adoption a `LineageFork` and the namespace is dropped (adopting by link
-  by name removes the record). Both stand by the owner's decision to fetch the taken versions only (trust-context.md
+  with his own version N signed by it, makes the honest adoption contested: the namespace stays, and is told of. Both stand by the owner's decision to fetch the taken versions only (trust-context.md
   §4.5.3). The first needs the removed key and an invite code, or the trust-admin gate (`security/context-adopt`, below); the
   second needs the removed key and a route the confirmation is answered over.
 - **What a lineage shows a code holder.** Whoever completes an introduction receives the presenter's lineage: version 1 and

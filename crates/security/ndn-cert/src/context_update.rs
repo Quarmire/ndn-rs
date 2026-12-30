@@ -2706,14 +2706,17 @@ where
 
     let mut lineage = Vec::new();
     if matches!(self_certifying_digest(namespace), Ok(Some(_))) {
-        let first = match kept.iter().find(|(ctx, _)| ctx.version() == 1) {
-            // The name proves it false or not: no question.
-            _ if last == 1 => again(&data),
-            Some((_, data)) => again(data),
-            None => {
-                let asked = source.fetch(1, &context).await;
-                asked.map_err(|e| unfit(format!("its first version didn't come: {e:?}")))?
-            }
+        // Its own first version, which the name proves false or not. The one kept here may be
+        // of a thief's line, which this one doesn't follow from.
+        let first = match last {
+            1 => again(&data),
+            _ => match source.fetch(1, &context).await {
+                Ok(first) => first,
+                Err(e) => match kept.iter().find(|(ctx, _)| ctx.version() == 1) {
+                    Some((_, first)) => again(first),
+                    None => return Err(unfit(format!("its first version didn't come: {e:?}"))),
+                },
+            },
         };
         let genesis = Genesis::open_received(&first)
             .await
@@ -3237,8 +3240,8 @@ where
 /// - Another version 1 the key the name hashes signed
 ///   ([`AdoptError::GenesisFork`]), or another version at a taken number
 ///   that follows validly from the version taken before it
-///   ([`AdoptError::LineageFork`]): two lines exist, a fork; the caller
-///   drops the namespace.
+///   ([`AdoptError::LineageFork`]): two lines exist. Whoever holds an old root
+///   can make the other, so the caller drops nobody and tells the person.
 /// - Nothing answered for some version, or a reply that is not a valid
 ///   version there ([`AdoptError::GenesisUnreachable`],
 ///   [`AdoptError::WrongContext`], [`AdoptError::Unconfirmed`]): no

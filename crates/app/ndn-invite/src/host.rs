@@ -385,9 +385,8 @@ pub trait Host: Send + Sync {
     /// The host adopts with no network (`ndn_namespace::keep::adopt_introduced`):
     /// a self-certifying namespace (`/user/<0xA1: …>`) not held from the
     /// lineage, checked against its name, marked durably (the digests of every
-    /// version taken) and confirmed by name later (another line found then is
-    /// a fork: the namespace is dropped, the fork recorded, and it is refused
-    /// offline, `genesis-fork`, until adopted by its link); any other
+    /// version taken) and confirmed by name later (another line found then
+    /// changes nothing here and is told, `other-line`); any other
     /// namespace, or one held, from the link's context alone. The host never
     /// makes an `Adoption` itself.
     ///

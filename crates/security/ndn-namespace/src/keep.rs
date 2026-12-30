@@ -408,6 +408,7 @@ async fn adopt_link_following(
     let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
     let by_name = link.fetches(p.keyring()) && link.is_self_certifying();
+    let held = p.keyring().held(&link.namespace).is_some();
     // A fetched context must come from the forwarders serving the
     // namespace, not from this device's own publisher (which holds only the
     // versions this device already has).
@@ -425,8 +426,8 @@ async fn adopt_link_following(
         })?;
     if by_name {
         // Adopted by name from its network: a mark of an earlier offline
-        // adoption of it (a fork recorded included) is answered.
-        clear_marks_of(p, &link.namespace);
+        // adoption of it is answered. Another line found stays told of.
+        clear_marks(p, &link.namespace, |mark| !(held && mark.contested));
     }
     let kept = keep_adopted(p, &adopted, &link.expected_fingerprint)?;
     // `context_change` is held through the follow: a forget never lands
@@ -444,6 +445,10 @@ async fn adopt_link_following(
 /// Remove every offline mark of `namespace` (under `context_change`); what
 /// fails is logged (the mark stays, and errs on the side of refusing).
 pub(crate) fn clear_marks_of(p: &Participant, namespace: &Name) {
+    clear_marks(p, namespace, |_| true);
+}
+
+fn clear_marks(p: &Participant, namespace: &Name, goes: impl Fn(&ndn_cert::OfflineMark) -> bool) {
     let marks = match p.store().offline_marks() {
         Ok(marks) => marks,
         Err(e) => {
@@ -451,27 +456,12 @@ pub(crate) fn clear_marks_of(p: &Participant, namespace: &Name) {
             return;
         }
     };
-    for mark in marks.iter().filter(|m| m.namespace == *namespace) {
+    let of = |m: &&ndn_cert::OfflineMark| m.namespace == *namespace && goes(m);
+    for mark in marks.iter().filter(of) {
         if let Err(e) = p.store().clear_offline_mark(mark) {
             tracing::warn!(target: "security", %namespace, error = %e, "offline mark not removed");
         }
     }
-}
-
-/// The refusal of adopting offline a namespace whose fork this device found
-/// (`mark`, recorded when it was dropped).
-fn forked_refusal(namespace: &Name) -> TrustRefusal {
-    TrustRefusal::new(
-        code::GENESIS_FORK,
-        format!(
-            "{namespace} was dropped from this device as a fork: its network serves another \
-             line than the one an introduction brought. It is not adopted offline again. Ask \
-             its owner, by another channel than the one that brought it, which line is theirs; \
-             then adopt it by its link on a node that reaches its devices (adopted by name, \
-             which answers the fork record)"
-        ),
-    )
-    .with("namespace", namespace)
 }
 
 /// Adopt the namespace an introduction presents — `link`, the inline anchor
@@ -484,16 +474,15 @@ fn forked_refusal(namespace: &Name) -> TrustRefusal {
 /// `PairLineage`); never for a link from a QR code or URI ([`adopt_link`]).
 ///
 /// The whole adoption runs under `context_change` (one change of trust at
-/// a time: a forget, a fork drop or another adoption never lands between
+/// a time: a forget or another adoption never lands between
 /// its mark and its adoption). A self-certifying namespace not held is
-/// refused (`genesis-fork`) when this device recorded a fork of it;
-/// otherwise it is taken from the lineage, checked against its name, and
+/// taken from the lineage, checked against its name, and
 /// its offline mark — the digests of every version taken — is stored
 /// durably by `ndn_cert` right before the keyring takes it
 /// ([`ContextStore::mark_offline`](crate::ContextStore::mark_offline));
 /// nothing is adopted when it cannot be (fail closed). Every start sees the
-/// mark until [`crate::refresh`] confirms those versions by name, or drops
-/// the namespace as a fork. A mark that ends up guarding nothing (the
+/// mark until [`crate::refresh`] confirms those versions by name, or finds
+/// another line and tells of it. A mark that ends up guarding nothing (the
 /// adoption failed, or moved a held namespace on) is removed, compared
 /// first. Any other namespace, or one held, is adopted from the presented
 /// context alone, the lineage not read.
@@ -518,25 +507,6 @@ pub(crate) async fn adopt_introduced_alone(
         .map(|wire| Data::decode(wire.clone()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
-    let not_stored = |e: String| {
-        refuse(
-            code::CONTEXT_NOT_STORED,
-            [
-                ("namespace", link.namespace.to_string()),
-                ("error", e),
-                ("location", p.store().location()),
-            ],
-        )
-    };
-    if link.is_self_certifying() && p.keyring().held(&link.namespace).is_none() {
-        let marks = p.store().offline_marks().map_err(not_stored)?;
-        if marks
-            .iter()
-            .any(|m| m.namespace == link.namespace && m.forked)
-        {
-            return Err(forked_refusal(&link.namespace));
-        }
-    }
     let mut kept = None;
     let adopted = ndn_cert::adopt_introduced(p.keyring(), link, &lineage, |mark| {
         p.store().mark_offline(mark)?;
@@ -815,11 +785,9 @@ pub struct Forgotten {
 /// root key or signs the namespace's Data with a certificate in it:
 /// `forget-own-namespace`) and while a space lists it
 /// (`forget-space-member`, naming the spaces). Otherwise it is forgotten
-/// as a namespace dropped as a fork is, under `context_change` (never between an
-/// adoption's mark and the adoption); forgetting a namespace not held
-/// finishes what an earlier forget left. Its offline mark goes with it,
-/// unless it records a fork (that stays: the namespace is still refused
-/// offline).
+/// under `context_change` (never between an adoption's mark and the
+/// adoption); forgetting a namespace not held finishes what an earlier
+/// forget left. Its offline mark goes with it.
 pub async fn forget(
     p: &Participant,
     namespace: &Name,
@@ -859,21 +827,8 @@ pub async fn forget(
         .with("spaces", spaces));
     }
     let forgotten = drop_namespace(p, namespace, Dropped::Forgotten)?;
-    match p.store().offline_marks() {
-        Ok(marks) => {
-            for mark in marks
-                .iter()
-                .filter(|m| m.namespace == *namespace && !m.forked)
-            {
-                if let Err(e) = p.store().clear_offline_mark(mark) {
-                    tracing::warn!(target: "security", %namespace, error = %e, "the offline mark of a forgotten namespace was not removed; the next start removes it");
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(target: "security", %namespace, error = %e, "offline marks not read; the next start removes the forgotten namespace's")
-        }
-    }
+    // One that stays goes at the next start.
+    clear_marks_of(p, namespace);
     Ok(forgotten)
 }
 
@@ -884,10 +839,6 @@ pub(crate) enum Dropped {
     Forgotten,
     /// Another line is in its place in the store already ([`crate::another_line`]).
     Replaced,
-    /// A fork found ([`crate::refresh`]): dropped from this run whatever
-    /// the store says (fail closed); its forked mark, kept, drops it again
-    /// at the next start when the store still holds it.
-    Fork,
 }
 
 /// Drop `namespace` from this device: whatever trusted it, for good. The
@@ -895,9 +846,7 @@ pub(crate) enum Dropped {
 ///
 /// The commit point is the store's newest version going, durably
 /// ([`crate::ContextStore::forget`]): for [`Dropped::Forgotten`], refused
-/// (`context-not-forgotten`) when it cannot, and then nothing changed; for
-/// [`Dropped::Fork`], what the store says is reported in
-/// [`Forgotten::leftover`] and the rest goes on. From then on the
+/// (`context-not-forgotten`) when it cannot, and then nothing changed. From then on the
 /// namespace is not held at the next start, whatever else an interruption
 /// leaves (the next [`Participant::new`] forgets that). Then, in this run:
 /// the keyring drops it, the publisher serves none of it (nor the Content
@@ -919,15 +868,11 @@ pub(crate) fn drop_namespace(
         let version = p.keyring().version_of(namespace);
         let forgotten = match why {
             Dropped::Replaced => Ok(None),
-            _ => p.store().forget(namespace),
+            Dropped::Forgotten => p.store().forget(namespace),
         };
-        let leftover = match (forgotten, why) {
-            (Ok(leftover), _) => leftover,
-            (Err(e), Dropped::Fork) => Some(format!(
-                "not removed from {} ({e}): the fork record drops it again at the next start",
-                p.store().location()
-            )),
-            (Err(e), Dropped::Forgotten | Dropped::Replaced) => {
+        let leftover = match forgotten {
+            Ok(leftover) => leftover,
+            Err(e) => {
                 return Err(TrustRefusal::new(
                     code::CONTEXT_NOT_FORGOTTEN,
                     format!(
@@ -967,10 +912,8 @@ pub(crate) fn drop_namespace(
         cause: match why {
             Dropped::Forgotten => "forgotten",
             Dropped::Replaced => "replaced",
-            Dropped::Fork => "genesis-fork",
         }
         .to_owned(),
-        code: (why == Dropped::Fork).then(|| code::GENESIS_FORK.code.to_owned()),
     });
     Ok(Forgotten {
         namespace: namespace.clone(),
@@ -1014,36 +957,21 @@ pub(crate) fn finish_forgets(store: &dyn crate::ContextStore) {
     }
 }
 
-/// At start, before anything is served: a namespace whose fork is recorded
-/// (a forked offline mark) and that `keyring` still holds — its fork drop
-/// could not remove it from the store — is dropped again (keyring,
-/// publisher, and the store tried once more); an unforked mark of a
-/// namespace with no newest version stored guards nothing (an adoption or
-/// forget interrupted) and is removed. What fails is logged.
-pub(crate) fn settle_marks(
-    store: &dyn crate::ContextStore,
-    keyring: &ndn_security::Keyring,
-    publisher: Option<&crate::publish::PublishedContexts>,
-) {
+/// At start, before anything is served: an offline mark of a namespace with
+/// no newest version stored guards nothing (an adoption or forget
+/// interrupted, or a namespace that an older build dropped for another
+/// line) and is removed. What fails is logged.
+pub(crate) fn settle_marks(store: &dyn crate::ContextStore) {
     let marks = match store.offline_marks() {
         Ok(marks) => marks,
         Err(e) => {
-            tracing::warn!(target: "security", store = %store.location(), error = %e, "offline marks not read at start: none is confirmed, and an introduced namespace not held is refused offline, until they are");
+            tracing::warn!(target: "security", store = %store.location(), error = %e, "offline marks not read at start: none is confirmed until they are");
             return;
         }
     };
     for mark in marks {
         let namespace = &mark.namespace;
-        if mark.forked {
-            if keyring.held(namespace).is_some() {
-                keyring.forget(namespace);
-                if let Some(publisher) = publisher {
-                    publisher.withdraw(namespace);
-                }
-                let left = store.forget(namespace);
-                tracing::warn!(target: "security", %namespace, store = ?left, "a namespace recorded as a fork was still stored: dropped again");
-            }
-        } else if matches!(store.newest_stored(namespace), Ok(None))
+        if matches!(store.newest_stored(namespace), Ok(None))
             && let Err(e) = store.clear_offline_mark(&mark)
         {
             tracing::warn!(target: "security", %namespace, error = %e, "an offline mark guarding nothing was not removed");
@@ -1451,39 +1379,32 @@ mod tests {
         shutdown.shutdown().await;
     }
 
-    /// An offline mark goes with the namespace: forgotten with it, and an
-    /// unforked mark of a namespace no longer stored (an interrupted forget
-    /// or adoption) is gone after the restart. A fork record stays.
+    /// An offline mark goes with the namespace: forgotten with it, and one of
+    /// a namespace no longer stored (an interrupted forget or adoption, or a
+    /// drop for a fork by an older build) is gone after the restart.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_forgotten_namespace_leaves_no_offline_mark_but_its_fork_record() {
+    async fn a_forgotten_namespace_leaves_no_offline_mark() {
         let (ns, line, _) = recovered_line().await;
         let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         store(upstream.path(), &line);
         let (p, shutdown) = device_on(device.path(), Some(upstream.path())).await;
         adopt(&p, &ns, line.last().unwrap(), 4).await;
         let mark = ndn_cert::OfflineMark::taking(&ns, &line);
-        p.store().mark_offline(&mark).unwrap();
+        p.store().mark_offline(&mark.contested()).unwrap();
         forget(&p, &ns, &[])
             .await
             .unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(p.store().offline_marks().unwrap().is_empty());
 
         // A mark left alone by a forget interrupted after its commit point.
-        p.store().mark_offline(&mark).unwrap();
-        shutdown.shutdown().await;
-        drop(p);
-        let (p, shutdown) = device_on(device.path(), None).await;
-        assert!(p.store().offline_marks().unwrap().is_empty());
-
-        // A fork record outlives a forget and a restart.
-        p.store().mark_offline(&mark.forked()).unwrap();
-        forget(&p, &ns, &[])
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.reason));
-        shutdown.shutdown().await;
-        drop(p);
-        let (p, shutdown) = device_on(device.path(), None).await;
-        assert_eq!(p.store().offline_marks().unwrap(), vec![mark.forked()]);
+        let (mut p, mut shutdown) = (p, shutdown);
+        for mark in [mark.clone(), mark.contested()] {
+            p.store().mark_offline(&mark).unwrap();
+            shutdown.shutdown().await;
+            drop(p);
+            (p, shutdown) = device_on(device.path(), None).await;
+            assert!(p.store().offline_marks().unwrap().is_empty());
+        }
         shutdown.shutdown().await;
     }
 

@@ -285,8 +285,8 @@ pub async fn take(p: &Participant, line: AnotherLine) -> Result<AdoptedContextIn
         }
     }
     let taken = adopt_introduced_alone(p, &link, &line.lineage).await;
-    // The person said which line it is. Asked of the network once more, whoever serves the
-    // other one would have it dropped here as a fork.
+    // The person said which line it is: that isn't asked of the network once more, where
+    // somebody may serve the other one.
     clear_marks_of(p, namespace);
     taken
 }

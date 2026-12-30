@@ -176,8 +176,8 @@ pub mod code {
     pub const CONTEXT_REFUSED: RefusalCode =
         RefusalCode::new("context-refused", 403, false, NextStep::FixRequest);
     /// Two versions 1 of a self-certifying namespace exist, both signed by
-    /// the key its name hashes (that key stolen, or misused): nothing of it is
-    /// trusted here. Params: `namespace`, `error`.
+    /// the key its name hashes (that key stolen, or misused): the one offered
+    /// isn't taken. Params: `namespace`, `error`.
     pub const GENESIS_FORK: RefusalCode =
         RefusalCode::new("genesis-fork", 409, false, NextStep::AskOwner);
     /// An introduction's lineage is longer than this device reads offline
@@ -1937,15 +1937,6 @@ pub mod detail_code {
     pub const REFRESH_UNREACHABLE: &str = "refresh-unreachable";
     /// The check failed or the update was refused. Params: `error`.
     pub const REFRESH_FAILED: &str = "refresh-failed";
-    /// A version of a namespace adopted offline from an introduction's
-    /// lineage differs from the one its network serves, and both follow
-    /// validly from the same version before (or are both versions 1 the
-    /// name's key signed): two lines exist (a fork), and the namespace was
-    /// dropped from this device; the fork is recorded, so it is refused
-    /// offline until adopted by name. Its data no longer verifies here.
-    /// Params: `namespace`, `error`, `dropped` (what of it was forgotten,
-    /// or why not), and `code` = `genesis-fork`.
-    pub const REFRESH_GENESIS_FORK: &str = "refresh-genesis-fork";
     /// Every version of a namespace adopted offline from an introduction's
     /// lineage is the one its network serves: its offline mark is gone.
     /// Params: `namespace`.
@@ -2255,16 +2246,10 @@ pub enum TrustEvent {
         code: Option<String>,
     },
     /// This node no longer trusts a namespace: forgotten
-    /// (`cause` = `forgotten`), or dropped as a fork found
-    /// (`cause` = `genesis-fork`; `code` the refusal code, whose next step
-    /// says what to do). A host that holds its own copy of the node's
-    /// trust contexts drops the namespace from it.
-    ContextForgotten {
-        namespace: String,
-        cause: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        code: Option<String>,
-    },
+    /// (`cause` = `forgotten`), or another line is in its place after the
+    /// person's yes (`cause` = `replaced`). A host that holds its own copy of
+    /// the node's trust contexts drops the namespace from it.
+    ContextForgotten { namespace: String, cause: String },
     /// This device recovered the namespace from a kit's own copy
     /// (`v_kit`, signing `jumped_to`), and a refresh met another line of it:
     /// the namespace serves `offered`, which is not of this device's line.
@@ -2277,10 +2262,11 @@ pub enum TrustEvent {
         offered: u64,
         code: String,
     },
-    /// Somebody may have recovered `namespace` in a way this device can't check:
-    /// `offered`, a newer version than the one held, came over a link and was
-    /// refused, since no recovery kit that counts here changed its roots. Told once;
-    /// only a new code or link of theirs changes it.
+    /// There are two lines of `namespace`: its owner may have recovered in a way
+    /// this device can't check, or somebody else has their old key. `offered`, a
+    /// version of the other line (0: not known now), was refused, and what is held
+    /// stands. Told once a start; only a new code of theirs, after the person's
+    /// yes, or forgetting them changes it.
     OtherLine {
         namespace: String,
         held: u64,

@@ -1436,7 +1436,7 @@ version carried before it does not list) or one over its bounds
 `lineage-too-long`, next step `adopt`: adopt the namespace by its link on a
 node that reaches its devices). The whole introduced adoption runs under the
 participant's one-change-at-a-time lock (`context_change`), which forget,
-fork drops, link adoptions and updates take too, so nothing lands between
+link adoptions and updates take too, so nothing lands between
 its mark and its adoption. Right before the keyring takes the namespace,
 ndn-cert calls the adoption's **mark sink** with the **offline mark**
 (`ndn_cert::OfflineMark`: the namespace and the SHA-256 of the signed Data
@@ -1461,23 +1461,32 @@ repeated are refused (`AdoptError::BadData`) and the mark stays. All the
 same: the mark goes (detail `genesis-confirmed`). Another version 1 the
 name's key signed, or another version at a taken number b that follows
 validly from the version taken before it (a key that was an anchor of that
-version signed both, `AdoptError::LineageFork`): a fork.
-The fork is **recorded** first (the mark is rewritten `forked`), then the
-namespace is dropped from the node — keyring and publisher whatever the
-store says (fail closed), the store as far as it can — and the host is told
-(trust event `context-forgotten`, cause `genesis-fork`; detail
-`refresh-genesis-fork`, refusal code `genesis-fork`, next step
-`ask-owner`). A start that finds a forked namespace still stored drops it
-again. While the fork record stands, an introduction of the namespace is
-refused offline (`genesis-fork`); a forget leaves the record; adopting the
-namespace by its link by name over the network (§4.5.3) removes it. No
+version signed both, `AdoptError::LineageFork`): see below. No
 answer for some version, or a reply that proves nothing (another version
 that does not follow, a reply this node's forwarder refused), leaves the
 mark for the next refresh (`AdoptError::Unconfirmed`); a newest version the
 network does not serve yet leaves the adoption unconfirmed. The outcome is
-applied only if the mark is still the one confirmed. A start removes an
-unforked mark of a namespace no longer stored (an interrupted adoption or
+applied only if the mark is still the one confirmed. A start removes a
+mark of a namespace no longer stored (an interrupted adoption or
 forget).
+
+**Another line drops nobody.** If the confirmation finds another version at
+a number taken, the first included, two lines exist. Whoever holds an old
+root can make one, so this is no reason to drop the person. What was taken
+stays in force, nothing of the other line counts, and the mark stays as
+*contested*. The host tells `other-line`, again after each start. Only the
+person's yes to a code (§5.2), or forgetting, ends it. Fork records from
+before refuse no typed code.
+
+It was otherwise before: the namespace was dropped, and refused from a code
+until it was adopted by name over a network. A stolen computer changed that.
+It holds the person's first root, also after their recovery, and can serve
+another line to whoever just met them, another first version too. So the
+thief pushed the person out at every new contact, and their next code was
+refused. What came by the code came from the person met. The price: whoever
+was given a thief's code first keeps the thief's line until they heed what
+the host tells. A Hub or relay that nobody looks at tells it on the person's
+other devices.
 
 Residuals (by design, not fixed in code): an upstream cache or the
 presenter itself answering the confirmation with the copy it presented is
@@ -1505,9 +1514,8 @@ consequence**, the other way round: an honest skipping lineage taken
 {1, N} is confirmed by fetching version N and checking it against version
 1, the version taken before it. So a holder of a key the owner later
 removed, which version 1 still lists, who answers the confirmation with his
-own version N signed by that key, makes the honest adoption a
-`LineageFork`, and the namespace is dropped (the fork recorded; adopting
-by link by name over a network removes it). The owner decided to keep
+own version N signed by that key, makes the honest adoption contested: the
+person stays, and is told of. The owner decided to keep
 fetching the taken versions only, so both stand. Both are bounded by
 needing the removed key and either an invite code or the trust-admin gate
 (`security/context-adopt` takes a lineage from a trust-admin, mgmt-trust.md)
@@ -1682,13 +1690,12 @@ These are refused before anything is written:
      node for a stranger (it has no route to the party it judges, and a
      fetch would ask that party): it adopts the thief's lineage under an
      offline mark (the digests of every version taken), and the first
-     refresh that reaches the owner's line finds the fork — at version 1,
-     or at any later version taken (one a key since rotated out signed) —
-     records it and drops the namespace node-wide; until then the thief is
-     trusted as that namespace on that node. Fail closed: the drop is not
-     undone automatically; the fork record refuses the namespace offline,
-     and the person re-adopts it by its link after checking with the owner
-     by another channel.
+     refresh that reaches the owner's line finds the other line — at version
+     1, or at any later version taken (one a key since rotated out signed) —
+     and tells of it (`other-line`). It can't know which of the two is the
+     owner's, so it goes on with what the code brought (§4.5.3): the thief is
+     trusted as that namespace on that node until the person there asks the
+     owner and takes their new code.
 2. **Two lines from one key.** If the owner signs two different versions
    1, or two lines after one genesis, a node holding one refuses the other
    as a fork (§5.1); a node holding neither follows whichever it fetches
@@ -1939,8 +1946,8 @@ namespace (`other-line`), that its owner may have recovered in a way this node c
 check, and to ask them for a new code. No link leads to a question: strangers could nag.
 A code does. After the person's yes exactly the line shown takes the place of every version
 kept, in one durable step, and its history starts there. It gets no offline mark (§4.5.3):
-the person said which line it is, and whoever serves the other one can't have it dropped
-as a fork.
+the person said which line it is, and is not asked again because somebody serves the
+other one.
 
 **What it can't prevent.** Whoever has the old root can still sign a version that drops
 the owner's kit. It follows, and on every node that takes it before her recovery, that

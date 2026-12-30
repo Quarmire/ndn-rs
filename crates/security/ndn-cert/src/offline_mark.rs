@@ -1,16 +1,16 @@
 //! The durable record of a self-certifying namespace adopted offline from an
 //! introduction's lineage ([`crate::adopt_introduced`]): which versions were
 //! taken without the network (each by the SHA-256 of its signed Data's wire),
-//! and whether the confirmation by name ([`crate::confirm_lineage`]) found a
-//! fork.
+//! and whether the confirmation by name ([`crate::confirm_lineage`]) found
+//! another line.
 //!
 //! A mark is written, durably, right before the adoption it guards
 //! (`adopt_introduced` calls its sink before the keyring takes the
 //! namespace), so the namespace is never held offline without one. It is
 //! removed only by comparing it first ([`crate::remove_offline_mark`]): a
 //! confirmation of one adoption never clears the mark of a later one. A
-//! forked mark is kept after its namespace is dropped: the namespace is then
-//! refused offline until it is adopted by name over a network.
+//! contested mark stays while the namespace is held, until the person says
+//! which line is theirs.
 
 use ndn_packet::{Data, Name};
 
@@ -22,10 +22,10 @@ pub struct OfflineMark {
     /// (versions between may be absent, as a shortest lineage skips them):
     /// `(version, SHA-256 of the signed Data's wire)`. Never empty.
     pub taken: Vec<(u64, [u8; 32])>,
-    /// A fork was found: another line of the namespace, signed validly
-    /// from the same versions before it, is what its network serves. The
-    /// namespace was dropped, and is refused offline until adopted by name.
-    pub forked: bool,
+    /// Another line of the namespace was served, signed validly from the same
+    /// versions before it, or from another version 1. Whoever holds an old root
+    /// can make one, so what was taken stays in force; the person is told.
+    pub contested: bool,
 }
 
 /// The first line of a mark file, naming its format.
@@ -33,7 +33,7 @@ const HEADER: &str = "ndn-offline-mark 1";
 
 impl OfflineMark {
     /// The mark of taking `versions` (version 1 first) of `namespace`
-    /// offline, unforked.
+    /// offline, not contested.
     pub fn taking<'a>(namespace: &Name, versions: impl IntoIterator<Item = &'a Data>) -> Self {
         Self {
             namespace: namespace.clone(),
@@ -41,7 +41,7 @@ impl OfflineMark {
                 .into_iter()
                 .map(|d| (crate::context_update::version_of(d).unwrap_or(0), digest(d)))
                 .collect(),
-            forked: false,
+            contested: false,
         }
     }
 
@@ -53,10 +53,10 @@ impl OfflineMark {
             .any(|(v, d)| Some(*v) == version && *d == digest(data))
     }
 
-    /// This mark, recording that a fork was found.
-    pub fn forked(&self) -> Self {
+    /// This mark, recording that another line was found.
+    pub fn contested(&self) -> Self {
         Self {
-            forked: true,
+            contested: true,
             ..self.clone()
         }
     }
@@ -67,7 +67,11 @@ impl OfflineMark {
         let mut out = format!(
             "{HEADER}\nnamespace {}\nstate {}\n",
             self.namespace,
-            if self.forked { "forked" } else { "unconfirmed" }
+            if self.contested {
+                "contested"
+            } else {
+                "unconfirmed"
+            }
         );
         for (version, digest) in &self.taken {
             out.push_str(&format!("v {version} {}\n", hex(digest)));
@@ -90,9 +94,10 @@ impl OfflineMark {
             .ok_or("no namespace line")?
             .parse::<Name>()
             .map_err(|e| format!("its namespace is no name: {e}"))?;
-        let forked = match lines.next().and_then(|l| l.strip_prefix("state ")) {
+        let contested = match lines.next().and_then(|l| l.strip_prefix("state ")) {
             Some("unconfirmed") => false,
-            Some("forked") => true,
+            // By older builds, which dropped the namespace then.
+            Some("contested" | "forked") => true,
             other => return Err(format!("unknown state {other:?}")),
         };
         let mut taken = Vec::new();
@@ -127,7 +132,7 @@ impl OfflineMark {
         Ok(Self {
             namespace,
             taken,
-            forked,
+            contested,
         })
     }
 }
@@ -225,11 +230,13 @@ mod tests {
         let mark = OfflineMark {
             namespace: "/user/a".parse().unwrap(),
             taken: vec![(1, [1; 32]), (2, [2; 32])],
-            forked: false,
+            contested: false,
         };
         assert_eq!(OfflineMark::decode(&mark.encode()).unwrap(), mark);
-        let forked = mark.forked();
-        assert_eq!(OfflineMark::decode(&forked.encode()).unwrap(), forked);
+        let contested = mark.contested();
+        assert_eq!(OfflineMark::decode(&contested.encode()).unwrap(), contested);
+        let before = contested.encode().replace("contested", "forked");
+        assert_eq!(OfflineMark::decode(&before).unwrap(), contested);
         assert!(OfflineMark::decode("/user/a").is_err());
         let gap = mark.encode().replace("v 2 ", "v 17 ");
         let read = OfflineMark::decode(&gap).unwrap();

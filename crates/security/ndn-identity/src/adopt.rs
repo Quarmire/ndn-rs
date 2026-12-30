@@ -144,7 +144,7 @@ pub async fn read_line_over_link(
 /// Confirm by name, through `engine`, every version a node took offline
 /// from an introduction's lineage (`taken`, version 1 first;
 /// [`ndn_cert::confirm_lineage`]): `Ok` when the namespace serves the same
-/// ones, [`AdoptError::GenesisFork`] or [`AdoptError::LineageFork`] when it
+/// ones, [`AdoptError::GenesisFork`] or [`AdoptError::LineageFork`] when somebody
 /// serves another line, and no evidence either way when something does not
 /// answer. A copy this node holds proves nothing: neither its Content Store
 /// nor its own publisher, on the face `own`, is asked.

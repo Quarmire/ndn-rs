@@ -325,7 +325,7 @@ async fn a_lineage_that_reaches_the_presented_version_adopts_it_marked_offline()
         [1, 2, 3, 4],
         "the mark does not name every version taken"
     );
-    assert!(line.versions.iter().all(|v| marked.took(v)) && !marked.forked);
+    assert!(line.versions.iter().all(|v| marked.took(v)) && !marked.contested);
     assert!(adopted.offline_genesis && !adopted.fetched);
     assert_eq!(adopted.context.version(), 4);
     let earlier: Vec<u64> = adopted

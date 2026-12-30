@@ -1441,7 +1441,7 @@ mod tests {
     }
 
     /// A mark is removed only by comparing it first: the confirmation of
-    /// one adoption never clears the mark of a later one, nor a fork record;
+    /// one adoption never clears the mark of a later one, nor of a contested one;
     /// a removal of the stored versions leaves the mark alone.
     #[test]
     fn a_mark_is_removed_only_when_it_is_the_one_kept() {
@@ -1450,7 +1450,7 @@ mod tests {
         let old = crate::OfflineMark {
             namespace: ns.clone(),
             taken: vec![(1, [1; 32])],
-            forked: false,
+            contested: false,
         };
         let new = crate::OfflineMark {
             taken: vec![(1, [1; 32]), (2, [2; 32])],
@@ -1458,7 +1458,7 @@ mod tests {
         };
         persist_offline_mark(dir.path(), &new).unwrap();
         assert!(!remove_offline_mark(dir.path(), &old).unwrap());
-        assert!(!remove_offline_mark(dir.path(), &new.forked()).unwrap());
+        assert!(!remove_offline_mark(dir.path(), &new.contested()).unwrap());
         remove_stored_context(dir.path(), &ns).unwrap();
         assert_eq!(read_offline_marks(dir.path()).unwrap(), vec![new.clone()]);
         assert!(remove_offline_mark(dir.path(), &new).unwrap());

@@ -228,14 +228,7 @@ async fn refresh_one(
         };
         return info(RefreshState::Source, held_version, Vec::new(), detail);
     }
-    if let Some(forked) = confirm_offline(p, &namespace).await {
-        return info(
-            RefreshState::Failed,
-            p.keyring().version_of(&namespace).unwrap_or(0),
-            Vec::new(),
-            forked,
-        );
-    }
+    confirm_offline(p, &namespace).await;
 
     let own = p.publisher().map(|publisher| publisher.face());
     let (engine, keyring) = (p.engine(), p.keyring());
@@ -574,22 +567,30 @@ async fn probe_kit_line(p: &Participant, namespace: &Name) -> Option<Detail> {
 /// the mark is still the one confirmed (an adoption or forget meanwhile
 /// made it another): compare, then act.
 ///
-/// - All the same: the mark goes, and the refresh goes on. `None`.
+/// - All the same: the mark goes.
 /// - Another version that follows validly from the same version before (or
 ///   another version 1 the name's key signed): two lines of the namespace
-///   exist. The fork is recorded first (the mark, kept, says forked: the
-///   namespace is refused offline until adopted by name, and a start that
-///   still finds it stored drops it again), then the namespace is dropped
-///   from this run whatever the store says (fail closed: its data stops
-///   verifying), the host is told, and the detail of the refresh names the
-///   fork and the next step, `AskOwner`. `Some(detail)`.
-/// - No answer for some version, or one that proves nothing: the mark stays
-///   and nothing is refused; the refresh goes on. `None`.
-async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
+///   exist. Whoever holds an old root can make one, so what was taken stays in
+///   force and nothing of the other counts; the mark stays as contested, and
+///   the host is told ([`TrustEvent::OtherLine`](ndn_cert::report::TrustEvent)),
+///   again after each start. Only the person's yes to a code
+///   ([`crate::another_line`]), or forgetting, ends it.
+/// - No answer for some version, or one that proves nothing: the mark stays.
+///
+/// The refresh goes on in every case.
+async fn confirm_offline(p: &Participant, namespace: &Name) {
+    let held = || p.keyring().version_of(namespace).unwrap_or(0);
     let mark = match p.store().offline_marks() {
-        Ok(marks) => marks
-            .into_iter()
-            .find(|m| m.namespace == *namespace && !m.forked)?,
+        Ok(marks) => {
+            let mut marks = marks.into_iter();
+            let Some(mark) = marks.find(|m| m.namespace == *namespace) else {
+                return;
+            };
+            if mark.contested {
+                return p.lines.tell(namespace, held(), None);
+            }
+            mark
+        }
         Err(e) => {
             tracing::warn!(
                 target: "security",
@@ -597,7 +598,7 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
                 error = %e,
                 "could not read the offline marks; the versions taken offline are not confirmed now"
             );
-            return None;
+            return;
         }
     };
     let mut stored: Vec<ndn_packet::Data> = p
@@ -628,7 +629,7 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
                     "a version taken offline is not stored as taken: it cannot be confirmed; \
                      the mark stays"
                 );
-                return None;
+                return;
             }
         }
     }
@@ -647,11 +648,11 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
             "the offline mark changed while it was confirmed (an adoption or forget \
              meanwhile); this outcome is not applied"
         );
-        return None;
+        return;
     }
-    match confirmed {
+    let other = match confirmed {
         Ok(()) => {
-            match p.store().clear_offline_mark(&mark) {
+            return match p.store().clear_offline_mark(&mark) {
                 Err(e) => tracing::warn!(
                     target: "security",
                     namespace = %namespace,
@@ -665,62 +666,30 @@ async fn confirm_offline(p: &Participant, namespace: &Name) -> Option<Detail> {
                     code = detail_code::GENESIS_CONFIRMED,
                     "the versions taken offline are the ones the namespace serves"
                 ),
-            }
-            None
-        }
-        Err(
-            e @ (ndn_cert::AdoptError::GenesisFork { .. }
-            | ndn_cert::AdoptError::LineageFork { .. }),
-        ) => {
-            let recorded = match p.store().mark_offline(&mark.forked()) {
-                Ok(_) => "the fork is recorded".to_owned(),
-                Err(e) => format!("the fork could not be recorded ({e})"),
             };
-            let dropped =
-                match crate::keep::drop_namespace(p, namespace, crate::keep::Dropped::Fork) {
-                    Ok(forgotten) => match forgotten.leftover {
-                        None => format!("forgotten; {recorded}"),
-                        Some(left) => format!("forgotten; {recorded}; {left}"),
-                    },
-                    Err(refused) => format!("not forgotten: {}; {recorded}", refused.reason),
-                };
-            let refusal = crate::keep::adopt_refusal(&e);
-            tracing::warn!(
-                target: "security",
-                namespace = %namespace,
-                dropped = %dropped,
-                "two lines of {namespace} exist: what this device took from an introduction \
-                 differs from what its network serves. The namespace is dropped from this \
-                 device and its data no longer verifies here. Ask its owner, by another channel \
-                 than the one that brought it, which line is theirs; adopt it again by its link \
-                 only after that check"
-            );
-            Some(
-                Detail::new(
-                    detail_code::REFRESH_GENESIS_FORK,
-                    format!(
-                        "two lines of {namespace} exist (a fork): {e}. It was dropped from \
-                         this device ({dropped}); ask its owner, by another channel than the \
-                         one that brought it, which line is theirs, and adopt it again by its \
-                         link only after that check"
-                    ),
-                )
-                .with("namespace", namespace)
-                .with("error", &e)
-                .with("dropped", &dropped)
-                .with("code", &refusal.code),
-            )
         }
+        Err(ndn_cert::AdoptError::GenesisFork { .. }) => 1,
+        Err(ndn_cert::AdoptError::LineageFork { version, .. }) => version,
         Err(e) => {
-            tracing::info!(
+            return tracing::info!(
                 target: "security",
                 namespace = %namespace,
                 error = %e,
                 "the versions taken offline could not be confirmed now; the mark stays"
             );
-            None
         }
-    }
+    };
+    let kept = p.store().mark_offline(&mark.contested());
+    tracing::warn!(
+        target: "security",
+        namespace = %namespace,
+        version = other,
+        kept = ?kept,
+        "two lines of {namespace} exist: another version is served than the one this device \
+         took from a code. What it took stays in force. Ask its owner which is theirs; a new \
+         code of theirs settles it"
+    );
+    p.lines.tell(namespace, held(), Some(other));
 }
 
 /// Check every held context every `period` until `cancel`, on a task of
@@ -1523,7 +1492,7 @@ mod tests {
             let p = Participant::new(ParticipantParts {
                 engine: engine.clone(),
                 keyring: Arc::new(Keyring::new()),
-                store: Arc::new(Failing(store, Some(Arc::clone(&full)))),
+                store: Arc::new(Failing(store, Arc::clone(&full))),
                 publisher: None,
                 own_certs: None,
                 sync: None,
@@ -2013,53 +1982,99 @@ mod tests {
         ndn_packet::Data::decode(data.raw().clone()).unwrap()
     }
 
-    /// A lineage forked after its genesis (the genesis key signed another
-    /// v2) is found at the confirmation: every version taken offline is
-    /// fetched by name, and the network's v2, which follows from the same
-    /// v1, differs. The namespace is dropped, the device is told
-    /// (`context-forgotten`), and a later introduction of it is refused
-    /// offline (the fork is recorded).
+    /// Somebody with the stolen genesis key serves another line of a person taken in by a
+    /// code, one that parts after the first version or at it. The person stays, nothing of the
+    /// other line counts, and the device tells of it, again after a start. Forgetting ends it,
+    /// and their next code is taken.
     #[tokio::test]
-    async fn an_offline_lineage_forked_after_its_genesis_is_refused_as_a_fork() {
+    async fn another_line_served_drops_nobody() {
+        let lines = lines().await;
+        for (served, parts_at) in [
+            (vec![&lines.v1, &lines.fork_v2], 2),
+            (vec![&lines.thief_v1], 1),
+        ] {
+            let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (p, shutdown) = introduced(&lines, &served, upstream.path(), device.path()).await;
+            // The first is told of it at the confirmation, the second reads it off the disk.
+            let restarted = Participant::new(ParticipantParts {
+                engine: p.engine().clone(),
+                keyring: Arc::clone(p.keyring()),
+                store: Arc::new(crate::PibContextStore::new(device.path())),
+                publisher: None,
+                own_certs: None,
+                sync: None,
+                cas: Vec::new(),
+                words: Default::default(),
+            });
+            for (p, offered) in [(&p, parts_at), (&restarted, 0)] {
+                let mut events = p.events();
+                for _ in 0..2 {
+                    refresh_contexts(p, Some(lines.ns.clone())).await.unwrap();
+                }
+                let mut told = Vec::new();
+                while let Ok(event) = events.try_recv() {
+                    told.push(serde_json::to_value(&event).unwrap());
+                }
+                assert_eq!(told.len(), 1, "{told:?}");
+                assert_eq!(told[0]["kind"], "other-line");
+                assert_eq!(told[0]["offered"], offered);
+                let held = p.keyring().held(&lines.ns).expect("dropped");
+                let taken = ndn_cert::open_signed_context(&lines.v2).unwrap().0;
+                assert_eq!(held.encode_content(), taken.encode_content());
+                let marks = p.store().offline_marks().unwrap();
+                assert!(marks.len() == 1 && marks[0].contested, "{marks:?}");
+            }
+            crate::keep::forget(&p, &lines.ns, &[]).await.unwrap();
+            assert!(p.store().offline_marks().unwrap().is_empty());
+            let link = link_of(&lines, &lines.v2);
+            crate::keep::adopt_introduced(&p, &link, &[lines.v1.raw().clone()])
+                .await
+                .unwrap();
+            shutdown.shutdown().await;
+        }
+    }
+
+    /// Who was taken in by the thief's code first is still asked about by hers: her line starts
+    /// at another first version, and doesn't follow from the one kept here.
+    #[tokio::test]
+    async fn a_code_leads_to_the_question_also_from_another_first_version() {
+        use crate::another_line::{Look, shown, take};
         let lines = lines().await;
         let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (p, shutdown) = introduced_with(
-            &lines,
-            &lines.fork_v2,
-            &[&lines.v1, &lines.v2],
-            upstream.path(),
-            Arc::new(crate::PibContextStore::new(device.path())),
-        )
-        .await;
-        let mut events = p.events();
-        let results = refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
-        let detail = &results[0].detail;
-        assert_eq!(detail.code, detail_code::REFRESH_GENESIS_FORK, "{detail:?}");
-        assert!(p.keyring().held(&lines.ns).is_none());
-        let mut told = false;
-        while let Ok(event) = events.try_recv() {
-            told |= serde_json::to_value(&event).unwrap()["kind"] == "context-forgotten";
+        let (p, shutdown) = introduced(&lines, &[], upstream.path(), device.path()).await;
+        crate::keep::forget(&p, &lines.ns, &[]).await.unwrap();
+        let thief = link_at(&lines, &lines.thief_v1, 1);
+        crate::keep::adopt_introduced(&p, &thief, &[])
+            .await
+            .unwrap();
+        // Hers, by a key that only her own first version lists.
+        use ndn_security::{Ed25519Signer, Signer};
+        let signer = |seed: u8, id: &str| -> Arc<dyn Signer> {
+            let name = lines.ns.clone().append("KEY").append(id);
+            Arc::new(Ed25519Signer::from_seed(&[seed; 32], name))
+        };
+        let (root, new) = (signer(77, "genesis"), signer(78, "new"));
+        let first = SignedTrustContext::hierarchical(lines.ns.clone()).with_version(1);
+        for key in [&root, &new] {
+            assert!(first.add_anchor(ndn_cert::recovery_anchor(Arc::clone(key)).await.unwrap()));
         }
-        assert!(told, "the drop was not told");
-        let again = crate::keep::adopt_introduced(
-            &p,
-            &link_of(&lines, &lines.fork_v2),
-            &[lines.v1.raw().clone()],
-        )
-        .await
-        .expect_err("a forked namespace was adopted offline again");
-        assert!(again.is(code::GENESIS_FORK), "{}", again.code);
-        assert!(p.keyring().held(&lines.ns).is_none());
+        let v1 = first.sign_into_data_async(root.as_ref()).await.unwrap();
+        let next = SignedTrustContext::hierarchical(lines.ns.clone()).with_version(2);
+        assert!(next.add_anchor(ndn_cert::recovery_anchor(Arc::clone(&new)).await.unwrap()));
+        let v2 = next.sign_into_data_async(new.as_ref()).await.unwrap();
+        let told = shown(&p, copy(&v2), &[v1.raw().clone()]).await.unwrap();
+        let Look::Another(line) = told else {
+            panic!("{told:?}");
+        };
+        assert!(!line.tied && line.names_its_key);
+        take(&p, *line).await.unwrap();
+        let held = p.keyring().held(&lines.ns).unwrap();
+        assert_eq!(held.encode_content(), next.encode_content());
         shutdown.shutdown().await;
     }
 
-    /// A store that fails: it cannot forget (a fork found is dropped from the
-    /// keyring and the publisher all the same, fail closed, and its record
-    /// stays), or not keep the next so many versions.
-    struct Failing(
-        crate::PibContextStore,
-        Option<Arc<std::sync::atomic::AtomicUsize>>,
-    );
+    /// A store that can't keep the next so many versions.
+    struct Failing(crate::PibContextStore, Arc<std::sync::atomic::AtomicUsize>);
 
     impl crate::ContextStore for Failing {
         fn location(&self) -> String {
@@ -2104,10 +2119,7 @@ mod tests {
             self.0.clear_offline_mark(mark)
         }
         fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
-            match &self.1 {
-                Some(_) => self.0.forget(namespace),
-                None => Err("the test's store forgets nothing".into()),
-            }
+            self.0.forget(namespace)
         }
         fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {
             self.0.unfinished_forgets()
@@ -2128,61 +2140,10 @@ mod tests {
         /// Whether what is kept now fails.
         fn full(&self) -> bool {
             use std::sync::atomic::Ordering::SeqCst;
-            (self.1.as_ref()).is_some_and(|left| {
-                left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
-            })
+            self.1
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         }
-    }
-
-    #[tokio::test]
-    async fn a_fork_is_dropped_from_the_keyring_even_when_the_store_cannot_forget() {
-        let lines = lines().await;
-        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (p, shutdown) = introduced_with(
-            &lines,
-            &lines.v2,
-            &[&lines.thief_v1],
-            upstream.path(),
-            Arc::new(Failing(crate::PibContextStore::new(device.path()), None)),
-        )
-        .await;
-        let results = refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
-        assert_eq!(results[0].detail.code, detail_code::REFRESH_GENESIS_FORK);
-        assert!(
-            p.keyring().held(&lines.ns).is_none(),
-            "a known fork is still trusted"
-        );
-        shutdown.shutdown().await;
-    }
-
-    /// A genesis fork dropped is told to the host (`context-forgotten`, so
-    /// a host keyring that follows the daemon drops it too), and recorded:
-    /// the next introduction of the same line is refused offline.
-    #[tokio::test]
-    async fn a_dropped_fork_is_told_and_not_adopted_offline_again() {
-        let lines = lines().await;
-        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (p, shutdown) =
-            introduced(&lines, &[&lines.thief_v1], upstream.path(), device.path()).await;
-        let mut events = p.events();
-        refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
-        let mut told = false;
-        while let Ok(event) = events.try_recv() {
-            told |= serde_json::to_value(&event).unwrap()["kind"] == "context-forgotten";
-        }
-        let again = crate::keep::adopt_introduced(
-            &p,
-            &link_of(&lines, &lines.v2),
-            &[lines.v1.raw().clone()],
-        )
-        .await;
-        assert!(
-            matches!(&again, Err(refused) if refused.is(code::GENESIS_FORK)),
-            "a forked namespace was adopted offline again"
-        );
-        assert!(told, "the drop was not told");
-        shutdown.shutdown().await;
     }
 
     /// An offline genesis whose network serves the same version 1 is
@@ -2207,41 +2168,6 @@ mod tests {
         );
         assert!(p.store().offline_marks().unwrap().is_empty());
         assert_eq!(p.keyring().version_of(&lines.ns), Some(2));
-        shutdown.shutdown().await;
-    }
-
-    /// An offline genesis whose network serves another version 1 is a fork:
-    /// the namespace is dropped from the device whole (keyring, store, mark),
-    /// and the refresh says so with the next step: ask the owner.
-    #[tokio::test]
-    async fn a_refresh_that_meets_another_genesis_drops_the_namespace_as_a_fork() {
-        let lines = lines().await;
-        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (p, shutdown) =
-            introduced(&lines, &[&lines.thief_v1], upstream.path(), device.path()).await;
-        let results = refresh_contexts(&p, Some(lines.ns.clone())).await.unwrap();
-        assert_eq!(results[0].state, RefreshState::Failed);
-        let detail = &results[0].detail;
-        assert_eq!(detail.code, detail_code::REFRESH_GENESIS_FORK, "{detail:?}");
-        assert_eq!(
-            detail.params.get("code").map(String::as_str),
-            Some(code::GENESIS_FORK.code)
-        );
-        assert_eq!(
-            code::GENESIS_FORK.next,
-            ndn_cert::report::NextStep::AskOwner
-        );
-        assert!(detail.text.contains("ask its owner"), "{detail:?}");
-        assert!(
-            p.keyring().held(&lines.ns).is_none(),
-            "the forked namespace is held"
-        );
-        let marks = p.store().offline_marks().unwrap();
-        assert!(
-            marks.len() == 1 && marks[0].forked,
-            "the fork is not recorded: {marks:?}"
-        );
-        assert!(p.store().newest_stored(&lines.ns).unwrap().is_none());
         shutdown.shutdown().await;
     }
 }

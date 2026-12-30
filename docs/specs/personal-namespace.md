@@ -899,14 +899,7 @@ never lands between an introduced adoption's mark and the adoption:
    finishes the same way, and so does the next adoption of the namespace
    before it stores its first version (leftovers of a forgotten line never
    reattach to it). The namespace's offline mark (trust-context.md §4.5.3)
-   goes too, unless it records a fork: that record stays, and the namespace
-   is refused offline from an introduction until it is adopted by its link
-   over the network.
-
-A fork found by a refresh drops the namespace the same way (cause
-`genesis-fork`), except that the keyring and the publisher drop it whatever
-the store says (fail closed); its fork record makes the next start drop it
-again if the store still holds it.
+   goes too.
 
 Adopting the namespace again later starts from nothing: it is fetched and
 checked like a first adoption.

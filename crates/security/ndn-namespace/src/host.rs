@@ -163,7 +163,7 @@ pub trait ContextStore: Send + Sync {
 
     /// Keep `mark`, its namespace's offline mark ([`ndn_cert::OfflineMark`]:
     /// the versions taken offline from an introduction's lineage, and
-    /// whether a fork was found), replacing the one kept, durably before
+    /// whether another line was found), replacing the one kept, durably before
     /// this returns: it is written before the adoption it guards, and every
     /// start sees it until [`crate::refresh`] confirms those versions by
     /// name. A host that cannot keep marks refuses (the offline adoption is
