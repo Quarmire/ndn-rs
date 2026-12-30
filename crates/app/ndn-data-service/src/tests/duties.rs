@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::Event;
 
-use super::world::{Dev, World, until};
+use super::world::{Dev, Key, World, until};
 use super::{heads, is};
 
 /// `d` follows `p` as `from` has it, and holds its policy.
@@ -608,6 +608,29 @@ async fn sd9_who_is_in_without_a_key_is_served_soon_after_it_is_there() {
     let _carol = w.publishes("carol").await;
     until(100, async || unserved().await.is_empty()).await;
     assert_eq!(laptop.lists(&p).await, list, "nobody's key is taken for it");
+}
+
+/// What somebody made up for the certificate of a person's CA isn't kept: it would be looked at
+/// each time, and only more of them. The one their root made is.
+#[tokio::test(start_paused = true)]
+async fn sd9_only_a_genuine_issuer_is_kept() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let me = laptop.service.parts();
+    let bob = w.ns("bob");
+    let ca = Key::new(bob.clone().append("CA").append("KEY").append("ca"));
+    let made = async |by: &Key, version: u64| {
+        let name = ca.name.clone().append("NA").append_version(version);
+        let by = by.signer();
+        let wire = ndn_security::encode_cert_data(&name, &ca.raw(), &by, 0, u64::MAX).await;
+        (name, wire.unwrap())
+    };
+    let (_, theirs) = made(&w.people["bob"].root, 1).await;
+    let (name, made_up) = made(&ca, 2).await;
+    me.keep_certificate(&bob, made_up).unwrap_err();
+    assert_eq!(me.objects.store().fetch(&name).unwrap(), None);
+    me.keep_certificate(&bob, theirs).unwrap();
+    assert_eq!(me.objects.store().held(&ca.name).len(), 1);
 }
 
 /// sd4: a list that a reader's revocation made stale is made anew with the same readers, at once

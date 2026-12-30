@@ -113,6 +113,13 @@ fn paced(at: &Name, kept: &[u8], now_ms: u64) -> Option<((PolicyId, Name), Pace)
     Some(((PolicyId::of_prefix(&name(p)?)?, name(person)?), pace))
 }
 
+/// The asking for what those lack whom a list gives nothing.
+struct Asked {
+    /// Whose key was here already.
+    known: BTreeSet<Name>,
+    pace: Pace,
+}
+
 /// What one run of the service remembers of its duties.
 #[derive(Default)]
 struct Duties {
@@ -122,8 +129,8 @@ struct Duties {
     shut: BTreeMap<PolicyId, Opening>,
     /// Since when a list is to be made anew.
     since: BTreeMap<PolicyId, Instant>,
-    /// When it was last asked for what those in a list still lack, and when next.
-    asked: BTreeMap<PolicyId, (Instant, Pace)>,
+    /// The asking for what those in a list still lack.
+    asked: BTreeMap<PolicyId, Asked>,
     /// The next try at a list, until nothing is left to do.
     tried: BTreeMap<PolicyId, Pace>,
     /// The next time a person's revocation counts in a collection.
@@ -628,22 +635,24 @@ impl Duties {
             self.asked.remove(p);
             return Ok(None);
         }
-        let now = Instant::now();
-        let (last, pace) = match self.asked.get(p) {
-            Some((last, pace)) => (Some(*last), *pace),
-            None => (None, Pace::first(RETRY)),
-        };
-        let mut at = pace.next;
+        let mut known = BTreeSet::new();
         for person in &unserved {
             if matches!(me.keys.current(person).await, KeyAnswer::Key(_)) {
-                at = at.min(last.map_or(now, |last| last + RETRY));
+                known.insert(person.clone());
             }
         }
-        if now < at {
-            return Ok(Some(at));
+        let now = Instant::now();
+        let first = || Asked {
+            known: BTreeSet::new(),
+            pace: Pace::first(RETRY),
+        };
+        let asked = self.asked.entry(p.clone()).or_insert_with(first);
+        if now < asked.pace.next && known.is_subset(&asked.known) {
+            return Ok(Some(asked.pace.next));
         }
-        let pace = pace.later(RETRY_MAX);
-        self.asked.insert(p.clone(), (now, pace));
+        asked.known = known;
+        asked.pace = asked.pace.later(RETRY_MAX);
+        let next = asked.pace.next;
         let (parts, p) = (Arc::clone(me), p.clone());
         me.run(async move {
             for person in &unserved {
@@ -662,7 +671,7 @@ impl Duties {
                 parts.rounds.send_modify(|n| *n += 1);
             }
         });
-        Ok(Some(pace.next))
+        Ok(Some(next))
     }
 }
 

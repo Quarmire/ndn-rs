@@ -129,7 +129,8 @@ that is gone would be keys for somebody not let in.
   `enc-*` refusal, a bad point `FixRequest` 14, a wrap failure) gets no packet and is listed
   in `Changed.pending`, and in `A_READERS` with the listed code-3 Name when known, else an
   empty Name. A certificate of an issuer of the key's that isn't here makes the key `Unproven`,
-  naming that issuer, and not refused; one the store has counts if it is genuine. `unserved(p)`
+  naming that issuer, and not refused; one the store has counts if it is genuine, and what one
+  that isn't says of its own issuer is not asked for. `unserved(p)`
   names who waits so. `wrap_pending(p)` wraps the current list's CK, under the same version, only to
   the key Name the version records for a reader while it is still their current key
   (else `AskOwner` 68: call `change_list`), and only if the caller fetched that reader's

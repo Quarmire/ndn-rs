@@ -49,8 +49,8 @@ pub(crate) fn context_want(ns: &Name) -> Vec<Name> {
     ]
 }
 
-/// The most issuers above the certificate of a person's key.
-const ISSUERS_MAX: usize = 7;
+/// The most copies of an issuer's certificate that are looked at.
+const COPIES_MAX: usize = 16;
 
 /// [`PersonKeys`] over the newest context the validator holds for a person and the code-3
 /// certificates held in the `Objects`' store, theirs and their issuers'; it never fetches (a
@@ -97,40 +97,27 @@ impl ValidatorPersonKeys {
             .collect()
     }
 
-    /// Whose certificate `cert` waits for, of its issuers under `person`: one the validator
-    /// doesn't know, and of which the store has none that is genuine. What it has is given to the
-    /// validator. `hops`: how many issuers may stand above it.
-    fn lacks<'a>(
-        &'a self,
-        person: &'a Name,
-        cert: &'a Data,
-        hops: usize,
-    ) -> BoxFuture<'a, Option<Name>> {
-        Box::pin(async move {
-            let (_, missing) = self.validator.validate_chain_cached(cert).await;
-            let missing = missing.filter(|m| hops > 0 && m.has_prefix(person))?;
-            let (store, known) = (self.objects.store(), self.validator.cert_cache());
-            let mut above = None;
-            for name in store.held(&missing) {
-                let held = store.fetch(&name).ok().flatten();
-                let Some(held) = held.and_then(|wire| Data::decode(wire).ok()) else {
-                    continue;
-                };
-                let Ok(issuer) = Certificate::decode(&held) else {
-                    continue;
-                };
-                if let Some(lacks) = self.lacks(person, &held, hops - 1).await {
-                    above.get_or_insert(lacks);
-                    continue;
-                }
-                known.insert_unverified(issuer.clone());
-                if self.validator.is_genuine(&issuer) {
-                    return None;
-                }
-                known.drop_unverified(&issuer);
+    /// Whose certificate `cert` waits for: its issuer's, under `person`, if the validator doesn't
+    /// know it and the store has none that is genuine. One it has is given to the validator. A
+    /// person's CA is certified by an anchor, so what one says of an issuer of its own counts for
+    /// nothing: who made it up would choose what is asked for.
+    async fn lacks(&self, person: &Name, cert: &Data) -> Option<Name> {
+        let (_, missing) = self.validator.validate_chain_cached(cert).await;
+        let missing = missing.filter(|m| m.has_prefix(person))?;
+        let (store, known) = (self.objects.store(), self.validator.cert_cache());
+        for name in store.held(&missing).into_iter().take(COPIES_MAX) {
+            let held = store.fetch(&name).ok().flatten();
+            let held = held.and_then(|wire| Data::decode(wire).ok());
+            let Some(issuer) = held.and_then(|d| Certificate::decode(&d).ok()) else {
+                continue;
+            };
+            known.insert_unverified(issuer.clone());
+            if self.validator.is_genuine(&issuer) {
+                return None;
             }
-            Some(above.unwrap_or_else(|| (*missing).clone()))
-        })
+            known.drop_unverified(&issuer);
+        }
+        Some((*missing).clone())
     }
 }
 
@@ -149,7 +136,7 @@ impl PersonKeys for ValidatorPersonKeys {
             let mut first_err = None;
             let mut want = Vec::new();
             for cert in self.certs(&listing.key) {
-                if let Some(issuer) = self.lacks(person, &cert, ISSUERS_MAX).await {
+                if let Some(issuer) = self.lacks(person, &cert).await {
                     want.push(issuer);
                     continue;
                 }

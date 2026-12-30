@@ -62,7 +62,7 @@ pub(crate) struct Key {
 }
 
 impl Key {
-    fn new(name: Name) -> Key {
+    pub(crate) fn new(name: Name) -> Key {
         let seed = Sha256::digest(name.encode_to_tlv()).into();
         Key { name, seed }
     }
@@ -71,7 +71,7 @@ impl Key {
         Ed25519Signer::from_seed(&self.seed, self.name.clone())
     }
 
-    fn raw(&self) -> [u8; 32] {
+    pub(crate) fn raw(&self) -> [u8; 32] {
         self.signer().public_key_bytes()
     }
 
@@ -92,7 +92,7 @@ fn cert(wire: &Bytes) -> Certificate {
 /// A person whose name proves their key, with an encryption key.
 pub(crate) struct Person {
     pub(crate) ns: Name,
-    root: Key,
+    pub(crate) root: Key,
     anchor: Certificate,
     /// The key of their recovery kit, and its certificate.
     kit: (Key, Certificate),

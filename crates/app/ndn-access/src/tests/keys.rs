@@ -214,7 +214,12 @@ async fn ak3_an_issuer_that_isn_t_here_is_asked_for() {
     assert!(want.len() == 1 && want[0].has_prefix(&ca.name), "{want:?}");
     let of_ca = ca.name.clone().append("NA").append_version(1);
     let mallory = w.p("mallory").root.clone();
-    laptop.insert(&[by_ca(mallory, of_ca.clone(), ca.raw().to_vec()).await]);
+    laptop.insert(&[by_ca(mallory, of_ca, ca.raw().to_vec()).await]);
+    assert_eq!(asked().await, want);
+    // One that names an issuer under him that there isn't: that one isn't asked for in its place.
+    let nobody = Key::new(bob.clone().append("CA").append("KEY").append("nobody"));
+    let of_ca = ca.name.clone().append("NA").append_version(3);
+    laptop.insert(&[by_ca(nobody, of_ca, ca.raw().to_vec()).await]);
     assert_eq!(asked().await, want);
     let root = w.p("bob").root.clone();
     let of_ca = ca.name.clone().append("NA").append_version(2);

@@ -229,6 +229,13 @@ pub(crate) fn key_not_here(owner: &Name) -> Refused {
     of(NextStep::RetryLater, 67, why)
 }
 
+/// `RetryLater` 67: what came for `name` isn't by who may certify it. Another may have the one
+/// that is.
+pub(crate) fn not_genuine(name: &Name) -> Refused {
+    let why = format!("{name} isn't by anybody who may certify it, so it isn't kept");
+    of(NextStep::RetryLater, 67, why)
+}
+
 /// `RetryLater` 65, as the lists' own: the owner's devices name different people.
 pub(crate) fn lists_disagree(owner: &Name, own: bool) -> Refused {
     let why = match own {

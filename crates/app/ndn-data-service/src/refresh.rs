@@ -8,10 +8,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use ndn_access::KeyAnswer;
-use ndn_packet::Name;
 use ndn_packet::encode::InterestBuilder;
+use ndn_packet::{Data, Name};
 use ndn_refusal::Refused;
-use ndn_security::KeyRole;
+use ndn_security::{Certificate, KeyRole, is_enc_key_name};
 
 use crate::refusal;
 use crate::service::{ASK_FOR, Parts};
@@ -114,7 +114,7 @@ impl Parts {
                     Some(d) => self.net.fetch_held(d, &name, None).await,
                     None => self.newest(&name).await,
                 };
-                let kept = got.and_then(|wire| self.objects.store().insert(wire));
+                let kept = got.and_then(|wire| self.keep_certificate(person, wire));
                 if let Err(e) = kept {
                     tracing::debug!(%name, why = %e.why, "no certificate from there");
                 } else if let KeyAnswer::Key(_) = self.keys.current(person).await {
@@ -122,6 +122,22 @@ impl Parts {
                 }
             }
         }
+    }
+
+    /// Keep a certificate that was asked for: of `person`'s encryption key as it is, since that is
+    /// judged each time; an issuer's only if it is genuine, or made-up ones would fill the store.
+    pub(crate) fn keep_certificate(&self, person: &Name, wire: Bytes) -> Result<(), Refused> {
+        let cert = Data::decode(wire.clone()).ok();
+        let cert = cert.and_then(|d| Certificate::decode(&d).ok());
+        if let Some(cert) = cert.filter(|c| !is_enc_key_name(person, &c.key_name())) {
+            let known = self.validator.cert_cache();
+            known.insert_unverified(cert.clone());
+            if !self.validator.is_genuine(&cert) {
+                known.drop_unverified(&cert);
+                return Err(refusal::not_genuine(&cert.name));
+            }
+        }
+        self.objects.store().insert(wire).map(|_| ())
     }
 
     /// Devices of the collections `person` is in, theirs first: they are the likeliest to have
