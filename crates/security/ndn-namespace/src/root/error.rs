@@ -377,15 +377,6 @@ impl From<RecoveryError> for RootError {
             .with("key", key)
             .with("namespace", namespace)
             .with("version", version),
-            E::KeptKitsNeedCompromised => RootError::new(
-                code::KEPT_KITS_NEED_COMPROMISED,
-                "kits to keep are named only when the old root is compromised",
-            ),
-            E::CutsNeedCompromised => RootError::new(
-                code::CUT_REFUSED,
-                "revocation cuts are given only when the old root is compromised",
-            )
-            .with("error", &e),
             E::CutNotRevoked { key, revoking } => RootError::new(
                 code::CUT_REFUSED,
                 "the cut's key is not one the recovery newly revokes; nothing was signed",
@@ -393,10 +384,16 @@ impl From<RecoveryError> for RootError {
             .with("key", key)
             .with("revoking", revoking.join(", "))
             .with("error", &e),
+            E::CertifiedAndRevoked(key) => RootError::new(
+                code::DEVICE_NOT_OFFERED,
+                "a device to certify again is one whose key is revoked; nothing was signed",
+            )
+            .with("key", key)
+            .with("error", &e),
             E::NotADeviceKey { key, namespace } => RootError::new(
                 code::ROOT_BAD_REQUEST,
-                "one of the other devices' keys to revoke is no device key of the namespace; \
-                 nothing was signed",
+                "one of the other devices' keys to revoke or to certify again is no device key \
+                 of the namespace; nothing was signed",
             )
             .with("key", key)
             .with("namespace", namespace)

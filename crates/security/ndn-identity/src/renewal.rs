@@ -27,7 +27,7 @@ use std::time::Instant;
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use ndn_app::ForwarderEngine;
+use ndn_app::{FaceId, ForwarderEngine};
 use ndn_cert::IssuedCertificate;
 use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, Keyring, SecurityManager, Signer};
@@ -65,6 +65,20 @@ pub async fn renew_via_engine(
 ) -> Result<IssuedCertificate, ndn_cert::RenewalError> {
     let mut exchange = EngineExchange::new(engine);
     ndn_cert::renew_certificate(keyring, &mut exchange, current, issuers, device_key).await
+}
+
+/// [`ndn_cert::certified_again`], asking whoever is behind the face `link` alone, past this
+/// node's own producer on the face `own`: it serves this device's names itself.
+pub async fn certified_again_over_link(
+    engine: &ForwarderEngine,
+    keyring: &Arc<Keyring>,
+    own: Option<FaceId>,
+    link: FaceId,
+    namespace: &Name,
+    device_key: &dyn Signer,
+) -> Result<IssuedCertificate, ndn_cert::RenewalError> {
+    let mut exchange = EngineExchange::fetching_over(engine, own, link);
+    ndn_cert::certified_again(keyring, &mut exchange, namespace, device_key).await
 }
 
 /// When a certificate is due for renewal: once its remaining validity falls

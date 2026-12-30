@@ -687,7 +687,7 @@ offline.
 ### F8 Restore after losing the root device (**have**)
 On a replacement device, its daemon running — holding the namespace's
 context, or holding nothing of the person at all: `ndn-fwd recover --kit
-words|<file>|yubikey --old-root destroyed|compromised [--namespace <ns>]
+words|<file>|yubikey [--namespace <ns>]
 [--endpoint <ip:port>]… [--from-held] [--keep-kit <key>]… [--cut <file>]…
 [--root-store …] [--device <name>]`.
 1. The daemon fetches the newest version by name (as `context refresh`). A
@@ -700,14 +700,14 @@ words|<file>|yubikey --old-root destroyed|compromised [--namespace <ns>]
    the Hub withheld cannot take the namespace back); a refusal after the
    adoption forgets the namespace again. Nothing answering, `--from-held`
    recovers from the held version, or — holding none — from a file kit's own
-   copy: always compromised, keeping nothing, jumped 64 past the kit's
+   copy: keeping nothing, jumped 64 past the kit's
    version, and watched for another line of the namespace
    (`kit-line-diverged`: recover again) ([recovery-kit.md](recovery-kit.md)
    §6.2). The kit's key must be a recovery anchor of that version.
 2. A new root (in the chosen store; never on the kit's token), a new CA key
    `/<ns>/CA/KEY/<id>` and a new admin identity `/<ns>/admin/<device>`, all
    with fresh key ids; the recovery key signs `N+1`: anchors = new root +
-   the recovery anchors kept (+ the old root when `destroyed`); the CA
+   the recovery anchors kept; the CA
    endpoint stays `/<ns>/CA`; the new root device's CA and admin keys get the
    `root-device` role. The new root then
    signs `N+2`, the same content (`ndn_cert::reissue_version`), so the newest
@@ -715,35 +715,32 @@ words|<file>|yubikey --old-root destroyed|compromised [--namespace <ns>]
    expected fingerprint for anchor links and invites from then on (an
    expected fingerprint authenticates the signer of the version adopted,
    never merely an anchor the fetched context lists).
-3. `destroyed`: every certificate the old root and CA issued stays valid;
-   devices renew with the new CA, which accepts a current, unrevoked
-   certificate of the namespace issued by an earlier CA of `/<ns>/CA` that
-   still validates under its context, and serves that CA's certificate from
-   then on. `compromised`: `N+1` revokes the old root, the old CA key and the
+3. Whatever became of the old root device, `N+1` revokes the old root, the old CA key and the
    old root device's admin key (the `root-device` keys); devices whose
-   certificates chain through the old CA stop validating and enroll again
-   with invites from the new root device. It also keeps only the recovery
+   certificates chain through the old CA stop validating. Those the person has
+   in hand are certified again in the same run, others ask with the key they
+   have and six digits, the rest enroll again with invites from the new root
+   device ([recovery-kit.md](recovery-kit.md) §6.7). It also keeps only the recovery
    anchors the operator vouches for — the kit used and those named with
    `--keep-kit` — and removes and revokes the rest: whoever held the old root
    could have added a kit of their own, and a kit is root-equivalent.
-   `destroyed` keeps every recovery anchor. Pairing codes made before a
+   Pairing codes made before a
    recovery name the old anchor and are not carried over: make new codes
-   ([pairing.md](pairing.md) §9; after `compromised`, a joiner that reaches
+   ([pairing.md](pairing.md) §9; a joiner that reaches
    the still-running old root within such a code's lifetime enrols there,
    bounded by that lifetime and no worse than a fresh code from the old key).
    Cuts (slice 5): `N+1` and `N+2` carry every revocation cut of `N`
    verbatim, except orphan cuts (whose key no revocation covers) and cuts
    listing a name outside their key's device log, which they drop:
    `recover` prints `dropped_cut = <key>: <reason>` for each (the old
-   root, which signed them, may have been in a thief's hands). With
-   `compromised`, `--cut <file>` adds the cut of a key the recovery newly
+   root, which signed them, may have been in a thief's hands). `--cut <file>` adds the cut of a key the recovery newly
    revokes (the old admin device's key, say: its entries up to the
    compromise stay valid), made by this device's data layer from what it
    holds verified, bounded by when the root was lost (heap.md §9.5);
-   a cut of any other key, a cut with `destroyed`, two cuts for one
+   a cut of any other key, two cuts for one
    key, an unbounded cut, or one without a key digest, or with ranges and
    without a manifest (a cut of tips needs none) are
-   refused (`cut-refused`). Since `compromised` revokes the old CA key, an
+   refused (`cut-refused`). Since the recovery revokes the old CA key, an
    issuer no cut excuses, the new CA must certify again every key the
    recovered context revokes with a cut, from a certificate of it this PIB
    holds **whose public key has the cut's key digest** (`CutKeyDigest`),

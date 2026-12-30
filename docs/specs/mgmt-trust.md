@@ -1242,7 +1242,7 @@ error chains shows it, one that words codes ignores it).
 | end keys | `root::end_keys::pending`, `pending_all`, `plan`, `end` | the keys to end — lapsed keys of a role listed in DataRequiresCut and keys replaced by a newer key of their device — and one version `N+1` revoking every one of them that has a cut bounded at its end (trust-context.md §5.3); never a key without a cut |
 | readmit | `root::readmit::plan`, `readmit` | version `N+1` adding exact versions (full names ending in their implicit digest) to the revocation cut of a revoked key; a cut of tips takes them too, below a tip, at it and above it (an exact entry exempts the packet from the data layer's chain test); only a name a range decides or an exact entry lists already is left out, none left is `nothing-to-sign` |
 | recovery kits | `root::kit::create`, `list`, `check`, `revoke` | a recovery key listed as a recovery anchor by `N+1` (24 words, a sealed file, a key on a second YubiKey); the kits held; a kit opened against the held version; `N+1` without it |
-| recover | `root::recover::recover` | a replacement device becomes the root device with a kit: `N+1` signed by the kit, `N+2` by the new root, both carrying every revocation cut but those it drops (orphans, names outside the key's log), and a cut for a key it newly revokes when one is given; with the old root compromised and on the operator's confirmation, the new CA certifies again every key revoked with a cut, from a certificate of it the PIB holds whose public key has the cut's key digest, so its in-cut Data keeps a chain |
+| recover | `root::recover::recover` | a replacement device becomes the root device with a kit: `N+1` signed by the kit, `N+2` by the new root, both carrying every revocation cut but those it drops (orphans, names outside the key's log), and a cut for a key it newly revokes when one is given; on the operator's confirmation, the new CA certifies again every key revoked with a cut, from a certificate of it the PIB holds whose public key has the cut's key digest, so its in-cut Data keeps a chain |
 | recertify | `root::recover::recertify` | the new CA certifies the keys revoked with a cut that it has not certified yet, from certificates given or held in the PIB whose public key has the cut's key digest (the recovery's re-certification, run again once the missing certificates are found or the operator confirms) |
 | root key | `root::key::open`, `HeldRoots::status`, `move_to` | where each root key lives; moving one to another store |
 | schema | `root::schema::load`, `view`, `Adopted::explain`, `root_of`, `plan_update`, `update` | the held schema as data; why a key may sign a name; `N+1` carrying the current generated schema |
@@ -1321,7 +1321,7 @@ namespace by name first, so the recovery starts from the newest version (the
 
 **Collections make ready.** Before an operation revokes a device key of the
 person (`revoke`, `end-keys`, any operation that carries keys to end, and a
-recovery with the old root compromised), it tells the program that keeps the
+recovery), it tells the program that keeps the
 person's shared collections, through `RunningDevice::collections`: each such
 key with the digest of its public key, if a certificate is held, and the time
 the version will say it was lost (`CutLostAt`), and the certificate of the
@@ -1411,7 +1411,8 @@ params too; a param shown `?` is set only when it applies.
 | `signer-not-an-anchor` | 403 | no | use-other-device | `key`, `namespace`, `version` | the signing key is no anchor of the held version |
 | `already-root-device` | 409 | no | use-other-device | `pib`, `namespace`, `store` | a recovery into a PIB holding that namespace's root already |
 | `ca-present` | 409 | no | use-other-device | `path` | a recovery into a PIB holding a CA identity of the namespace |
-| `kept-kits-need-compromised` | 400 | no | fix-request | — | kits to keep are named only when the old root is compromised |
+| `loss-time-missing` | 400 | no | fix-request | — | a recovery told which devices are in the person's hand and not when the computer was lost, by which they are told from a thief's |
+| `device-not-offered` | 409 | no | fix-request | `key` | a recovery told that this device is in the person's hand, which isn't one of those the device offered for the time of the loss, or any when the newest version came from the endpoints given or the kit alone |
 | `device-store-mismatch` | 409 | no | fix-request | `namespace`, `version`, `pib`, `stored`? | the running device holds `version` but its PIB stores another one (`stored`) or none |
 | `held-context-invalid` | 500 | no | fix-local | `namespace`, `version` | the stored version does not verify under its own anchors |
 | `newest-behind` | 409 | yes | refresh | `namespace`, `held_version`, `detail`; cause | a newer version exists than the one held: a recovery from it would fork the namespace |

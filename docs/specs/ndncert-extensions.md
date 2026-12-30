@@ -550,6 +550,80 @@ answer validated under §8.3 saying `denied` or `expired` ends a request.
 Two other events also end it: the requester's own key fails to sign, and
 the overdue rule of §14.
 
+### 6.7 Asking again after a recovery
+
+A recovery ends the certificate of every device ([recovery-kit.md](recovery-kit.md)
+§6.4). A device may then ask the new CA to certify the key it has, with that
+certificate in place of an invite.
+
+**When.** Only the CA on the device recovered on takes such requests, for
+24 hours after the recovery or since the person opened it again. The device
+asks only once it **holds the recovery's version**: the CA's name is the same
+as before, so only that version tells the new CA from who has the old key. The
+version held MUST have other roots than the last version kept in which its
+certificate's CA still stood: whoever has the lost computer can revoke that CA
+too and name one of his own, but only a kit that counts brings another root
+([trust-context.md](trust-context.md) §5.1).
+
+**The exchange.** Each side draws 32 random bytes, its *number*, new ones for
+each session.
+
+| Where | What |
+|---|---|
+| NEW | after `CERT_REQUEST`, TLV `0xB2` with the SHA-256 of the device's number. A CA without this section skips it |
+| NEW's answer | after the challenges, TLV `0xB2` with the SHA-256 of the CA's number, if NEW had one. A device that asks MUST stop without it |
+| CHALLENGE `device-approval` | `former-certificate`: the old certificate Data, base64url without padding; `former-issuers`: the issuer certificates of its chain, a JSON list of the same; `number`: the device's number, 64 lowercase hex digits |
+| the pending answer | `ca-number`: the CA's number in the same form. The CA MUST tell it only once the request is counted (*Bounds*). The device MUST refuse one that hasn't the hash of NEW's answer |
+
+The CHALLENGE Interest MUST be signed by the request key (§6.1 rule 2). The
+device MUST validate the NEW and the CHALLENGE answer as it does a STATUS
+answer (§8.3), and shows digits only then. The pending answer has `request`,
+`expires` and `ca-number`, and **no `code`**. Later polls resume the request as ever.
+
+**The digits** are those of §7 with
+
+```
+input = "ndncert-asked-again-code/v1" || 0x00 || C || 0x00 || SHA-256(K) || N || M
+```
+
+`N`: the device's number, `M`: the CA's, 32 octets each. Each side fixed its
+own by the hash before it knew the other's, so nobody in between can choose
+values until his request shows the device's digits. And who asks learns the
+digits only from the answer that counts him, so he can't go on opening
+sessions until one has them either.
+
+**What the CA checks,** before the request takes a slot. It MUST refuse
+(status 4, code 7) unless
+
+- the number has the hash that NEW brought;
+- the key is a device's of the namespace, not a guest's, not the CA's and not a
+  root's, and its device name isn't this device's own;
+- no version kept here revokes it or the certificate shown, the recovery's and
+  later ones included, and it isn't marked as lost here (trust-context.md §6.7);
+- the certificate is for exactly this key under this name, and validates by the
+  **exact version the recovery started from**, which the CA's device wrote down
+  then, for its signatures, chain and schema. Its dates and its issuers' don't
+  count: the device may have been away, and a date from the old CA proves
+  nothing;
+- no other key is certified under that device's name (§4.4).
+
+**Bounds.** One request of a key, a new one taking the place of the old;
+`8` at once, apart from all other requests, and where this device verified any
+device before the loss, at most `4` of them by keys it didn't. Of two with the
+same digits both end. Once `64` have asked since it was opened, no more are
+taken; those that wait still do, and can be let in. Closing drops them; the
+devices are told `expired`. After closing, nobody can be let in, whatever came
+in meanwhile.
+
+**The yes** is typing the digits on the CA's device. They find the request.
+Whoever has the old CA's key can ask with any name, so such a request is in no
+admin's list (§9), can't be decided by an admin's key (§10), and is announced
+to nobody; the host lists them on their own, with name, role and whether this
+device verified that key before the loss, and MUST NOT show digits there.
+
+**The device keeps its key,** whatever becomes of the request: §6.6's deletion
+is for keys that were never certified.
+
 ## 7. Verification code
 
 Inputs:
@@ -792,7 +866,10 @@ State fields, flattened into the record:
 `role` and `device` MAY be absent: absent means `null`. `invite_id` (the
 invite redeemed with the request) and `suggested_device` (the device name
 that invite suggested) are absent when none; the evidence `invite` of §11.4
-is `true` exactly when `invite_id` is present. The retired boolean `invite`
+is `true` exactly when `invite_id` is present. A request of §6.7 has
+`"asked_again":{"digits":"…","known":true|false}` (the digits gone once
+decided), an empty `code`, and the evidence `asked-again`, which stands for the
+invite in §4.4. The retired boolean `invite`
 is ignored when read: a pending record that has only it carries no invite.
 
 ### 11.4 Attestation of an approved request
@@ -814,7 +891,7 @@ evidence. A leaf for `local-operator` claims no signature.
 | Packet | Signed by | Verified by | Accepted signer |
 |---|---|---|---|
 | NEW / CHALLENGE Interest | requesting key | not validated | — |
-| NEW / CHALLENGE Data | CA key | not validated by ndn-rs requester | — |
+| NEW / CHALLENGE Data | CA key | not validated by ndn-rs requester, except §6.7 | — |
 | STATUS Interest | unsigned | — | — |
 | STATUS Data | CA key | requester (§8.3) | CA key under `<ns>/CA/KEY/<k>` per schema |
 | PENDING Interest | admin key | CA (§9.2), freshness included | `#admin` key, current, unrevoked |
@@ -839,6 +916,7 @@ evidence. A leaf for `local-operator` claims no signature.
 | `MAX_HELD_STATUS` | 1024 | CA |
 | `MAX_PENDING` | 256 | CA |
 | `MAX_PENDING_PER_PREFIX` | 32 | CA |
+| asking again (§6.7): open for; at once; of these unknown; in all | 24 h; 8; 4; 64 | CA |
 | `LISTING_SIG_TIME_GRACE` (PENDING SignatureTime window) | 120 s | CA |
 | PENDING replay record | 64 pairs per signer key, 256 keys | CA (ndn-rs) |
 | certificates taken from a PENDING/APPROVAL push | 6; chain depth 8 | CA |

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_cert::{
     AnchorLink, CaExchange, CatchUpStop, CertError, ContextRefresh, FileKit, LostKeys,
-    MAX_CATCH_UP_VERSIONS, NewRootStore, OldRoot, PersistedNamespace, RecoveryError, RecoverySeed,
+    MAX_CATCH_UP_VERSIONS, NewRootStore, PersistedNamespace, RecoveryError, RecoverySeed,
     RefreshError, RootSecret, RootStore, UpdateRefusal, add_recovery_anchor, anchor_fingerprint,
     bump_context_revoking, init_namespace_in_pib, open_context_update, rdr_metadata_name,
     read_stored_context, recover_namespace_in_pib, recovery_anchor, recovery_version,
@@ -241,7 +241,6 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
         &with_kit,
         &stranger,
         "phone",
-        OldRoot::Destroyed,
         &[],
         LostKeys::at(1),
         &NewRootStore::File,
@@ -262,7 +261,6 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
         &ndn_cert::RecoveryPlan {
             new_root: &root_dev.out.init.anchor,
             new_root_device_keys: &[],
-            old_root: OldRoot::Destroyed,
             kept_kits: &[],
             device_keys: &[],
             cuts: &[],
@@ -544,7 +542,6 @@ async fn a_file_kit_opens_to_its_seed() {
 async fn recover(
     held: &Data,
     seed: &RecoverySeed,
-    old_root: OldRoot,
 ) -> (tempfile::TempDir, ndn_cert::RecoveredNamespace) {
     let dir = tempfile::tempdir().unwrap();
     let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
@@ -553,7 +550,6 @@ async fn recover(
         held,
         &seed.signer(&n("/home/bob")),
         "phone",
-        old_root,
         &[],
         LostKeys::at(1),
         &NewRootStore::File,
@@ -566,39 +562,7 @@ async fn recover(
 }
 
 #[tokio::test]
-async fn destroyed_keeps_the_old_cas_certificates_valid() {
-    let root_dev = RootDevice::new().await;
-    let (_, held) = root_dev.held();
-    let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
-    let member = root_dev.member_cert().await;
-    let ca = &root_dev.out.ca_cert;
-
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Destroyed).await;
-    let next = recovered.version.bump.context;
-    assert!(
-        next.is_anchor(&root_dev.out.init.anchor_key),
-        "the old root stays an anchor"
-    );
-    assert!(next.is_anchor(&recovered.anchor.key_name()));
-    assert!(next.revocations().is_empty());
-    assert!(
-        validates(open(&recovered.version.bump.data), &member, &[ca]).await,
-        "a member certificate of the old CA still validates"
-    );
-    // The new CA's chain validates too, and its key is fresh.
-    assert_ne!(recovered.ca_key, root_dev.out.ca_key);
-    assert!(
-        validates(
-            open(&recovered.version.bump.data),
-            &recovered.device_cert,
-            &[&recovered.ca_cert]
-        )
-        .await
-    );
-}
-
-#[tokio::test]
-async fn compromised_invalidates_every_chain_through_the_old_ca() {
+async fn a_recovery_invalidates_every_chain_through_the_old_ca() {
     let root_dev = RootDevice::new().await;
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
@@ -606,7 +570,7 @@ async fn compromised_invalidates_every_chain_through_the_old_ca() {
     let ca = &root_dev.out.ca_cert;
     assert!(validates(open(&with_kit), &member, &[ca]).await);
 
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Compromised).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let next = open(&recovered.version.bump.data);
     assert!(!next.is_anchor(&root_dev.out.init.anchor_key));
     for key in [
@@ -629,6 +593,7 @@ async fn compromised_invalidates_every_chain_through_the_old_ca() {
         .await,
         "the new CA's chain validates"
     );
+    assert_ne!(recovered.ca_key, root_dev.out.ca_key);
 }
 
 #[tokio::test]
@@ -636,7 +601,7 @@ async fn holders_adopt_the_recovered_version_and_refuse_the_revoked_old_root() {
     let root_dev = RootDevice::new().await;
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Compromised).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let n1 = &recovered.version.bump.data;
 
     // A node holding N adopts N+1 by continuity.
@@ -680,7 +645,6 @@ async fn a_compromised_recovery_keeps_no_kit_nobody_vouched_for() {
         &with_spare,
         &seed.signer(&ns),
         "phone",
-        OldRoot::Compromised,
         std::slice::from_ref(spare.key_name()),
         LostKeys::at(1),
         &NewRootStore::File,
@@ -718,7 +682,6 @@ async fn a_kit_to_keep_that_is_no_recovery_anchor_is_refused_before_anything_is_
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
     let stranger = RecoverySeed::generate().unwrap().signer(&n("/home/bob"));
-    let kit_key = seed.signer(&n("/home/bob")).key_name().clone();
 
     let replacement = tempfile::tempdir().unwrap();
     let pib = FilePib::create(
@@ -728,25 +691,23 @@ async fn a_kit_to_keep_that_is_no_recovery_anchor_is_refused_before_anything_is_
     )
     .unwrap();
     let keys_before = pib.list_keys().unwrap();
-    for (old_root, kept) in [
-        (OldRoot::Compromised, stranger.key_name().clone()),
-        (OldRoot::Destroyed, kit_key),
-    ] {
-        recover_namespace_in_pib(
-            &pib,
-            &with_kit,
-            &seed.signer(&n("/home/bob")),
-            "phone",
-            old_root,
-            &[kept],
-            LostKeys::at(1),
-            &NewRootStore::File,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-    }
+    let err = recover_namespace_in_pib(
+        &pib,
+        &with_kit,
+        &seed.signer(&n("/home/bob")),
+        "phone",
+        &[stranger.key_name().clone()],
+        LostKeys::at(1),
+        &NewRootStore::File,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, RecoveryError::NotARecoveryAnchor { .. }),
+        "{err}"
+    );
     assert!(RootStore::open(&pib).unwrap().is_none());
     assert_eq!(pib.list_keys().unwrap(), keys_before);
     assert!(!replacement.path().join("ca").exists());
@@ -787,7 +748,6 @@ async fn revoking_a_kit_removes_its_power() {
         &removed.data,
         &kit,
         "phone",
-        OldRoot::Destroyed,
         &[],
         LostKeys::at(1),
         &NewRootStore::File,
@@ -914,7 +874,7 @@ async fn a_node_offline_across_a_recovery_catches_up_version_by_version() {
     let root_dev = RootDevice::new().await;
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Destroyed).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let new_root = recovered.root_store.signer(None).await.unwrap();
     let n1 = &recovered.version.bump.data;
     let n2 = &recovered.root_version.data;
@@ -1070,7 +1030,7 @@ async fn versions_of_the_replaced_root_are_passed_over() {
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
     let old_root = root_dev.root().await;
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Compromised).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let new_root = recovered.root_store.signer(None).await.unwrap();
     let tablet = &recovered.root_version.data;
     let v = open(tablet).version();
@@ -1165,7 +1125,7 @@ async fn a_version_of_the_old_root_after_the_recovery_hides_no_way() {
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
     let old_root = root_dev.root().await;
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Compromised).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let new_root = recovered.root_store.signer(None).await.unwrap();
     let v = open(&with_kit).version();
     let kit = seed.signer(&ns);
@@ -1196,7 +1156,7 @@ async fn after_a_recovery_the_root_fingerprint_adopts_a_fresh_device() {
     let root_dev = RootDevice::new().await;
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Destroyed).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let n1 = &recovered.version.bump.data;
     let n2 = &recovered.root_version.data;
     assert_eq!(open(n2).version(), open(n1).version() + 1);
@@ -1245,7 +1205,7 @@ async fn a_held_namespace_takes_a_recovery_from_a_link_only_by_continuity() {
     let root_dev = RootDevice::new().await;
     let (_, held) = root_dev.held();
     let (seed, with_kit) = add_word_kit(&root_dev, &held).await;
-    let (_dir, recovered) = recover(&with_kit, &seed, OldRoot::Destroyed).await;
+    let (_dir, recovered) = recover(&with_kit, &seed).await;
     let n1 = &recovered.version.bump.data;
     let n2 = &recovered.root_version.data;
     let node = holding(&with_kit);

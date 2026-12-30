@@ -14,9 +14,7 @@ use ndn_app::EngineAppExt as _;
 use ndn_cert::namespace::device_key_name;
 use ndn_cert::report::{ContextRefreshInfo, TrustRefusal, code};
 use ndn_cert::roles::Role;
-use ndn_cert::{
-    KitFormat, OldRoot, PolicyInput, RequestStore, RootSecret, YubikeyKit, read_stored_context,
-};
+use ndn_cert::{KitFormat, PolicyInput, RequestStore, RootSecret, YubikeyKit, read_stored_context};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face::local::InProcFace;
 use ndn_namespace::admin::SinkError;
@@ -153,6 +151,13 @@ impl RunningDevice for Running {
     }
 
     fn collections_done(&self, _: bool) {}
+
+    async fn device_certificates(&self, ns: &Name) -> Result<Vec<Certificate>, RootError> {
+        let recorded = PibContextStore::new(&self.pib).recorded_device_certs(ns);
+        let recorded = recorded.unwrap().into_iter();
+        let certs = recorded.filter_map(|wire| Data::decode(wire).ok());
+        Ok(certs.filter_map(|d| Certificate::decode(&d).ok()).collect())
+    }
 
     async fn reach(&self) -> Result<Reach, RootError> {
         Ok(match &self.p {
@@ -2378,21 +2383,17 @@ async fn replacement(
     )
 }
 
-fn recover_request(
-    pib: &Path,
-    old_root: OldRoot,
-    link: &ndn_trust_envelope::TrustEnvelope,
-) -> RecoverRequest {
+fn recover_request(pib: &Path, link: &ndn_trust_envelope::TrustEnvelope) -> RecoverRequest {
     let _ = link;
     RecoverRequest {
         pib_dir: pib.to_path_buf(),
         kit: KitSpec::Words,
         namespace: Some(ns()),
         device: "laptop2".into(),
-        old_root,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
         lost: None,
+        in_hand: Vec::new(),
         from: RecoverFrom::Held,
         from_held: true,
         root: RootStoreChoice::File,
@@ -2403,11 +2404,11 @@ fn recover_request(
     }
 }
 
-/// e9, e13: a destroyed recovery retires the old key (no Revocation) and
-/// lists a new one; the recovered root holds a delivery key; a surviving
-/// member, not paired again, holds the new key from the start-up catch-up
-/// pass of the recovered root (its delivery key unreachable at recovery).
-/// A compromised one revokes the old key.
+/// e9, e13, ok7-1: a recovery revokes the old key and lists a new one; the
+/// recovered root holds a delivery key; a member the person had in hand, not
+/// paired again, finds its new certificate and holds the new key from the
+/// catch-up pass of the recovered root (its delivery key unreachable at
+/// recovery).
 #[tokio::test(flavor = "multi_thread")]
 async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -2426,15 +2427,12 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
     .expect("a kit");
     let words = kit.words.as_ref().unwrap().to_words().to_string();
     let link = made.fingerprint_link.clone();
-    // The person's laptop is destroyed; a new laptop holds the namespace.
-    let phone_cert = phone
-        .vault
-        .keys()
-        .unwrap()
-        .into_iter()
+    // The person's laptop is lost; a new laptop holds the namespace.
+    let its_keys = phone.vault.keys().unwrap().into_iter();
+    let phone_key = { its_keys }
         .find(|k| k.has_prefix(&phone.identity))
-        .and_then(|k| phone.vault.issued_certificate(&k).unwrap())
         .unwrap();
+    let phone_cert = phone.vault.issued_certificate(&phone_key).unwrap().unwrap();
     root.stop().await;
 
     let new_dir = tempfile::tempdir().unwrap();
@@ -2459,7 +2457,7 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
     // As an adopter the new laptop met the phone (validated its Data,
     // vouching for its certificate): it records the device durably.
     let cache = new_engine.security().unwrap().cert_cache_arc();
-    for wire in std::iter::once(phone_cert).chain(phone.vault.issuers()) {
+    for wire in std::iter::once(phone_cert.clone()).chain(phone.vault.issuers()) {
         cache.insert(Certificate::decode(&Data::decode(wire).unwrap()).unwrap());
     }
     assert_eq!(
@@ -2467,23 +2465,34 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
         2,
         "the phone's certificate and its CA's are recorded"
     );
+    // It verified something the phone said before the loss, and the person has the phone.
+    let its = Certificate::decode(&Data::decode(phone_cert).unwrap()).unwrap();
+    let said = ndn_security::FirstVerified {
+        name: phone_key.clone().append("said"),
+        implicit_digest: [1; 32],
+        signed_digest: [2; 32],
+        key_digest: ndn_security::public_key_digest(&its.public_key),
+        at_ms: 500,
+        seq: 1,
+    };
+    let records = ndn_namespace::PibSuspectStore::new(new_dir.path());
+    ndn_security::SuspectStore::put_record(&records, &phone_key, &said).unwrap();
+    let mut request = recover_request(new_dir.path(), &link);
+    request.lost = Some(1_000);
+    request.in_hand = vec![phone_key.clone()];
     let secrets = Secrets::default();
     *secrets.words.lock() = Some(words);
-    let recovered = ndn_namespace::root::recover::recover(
-        recover_request(new_dir.path(), OldRoot::Destroyed, &link),
-        &running,
-        &secrets,
-    )
-    .await
-    .expect("recovered");
+    let recovered = ndn_namespace::root::recover::recover(request, &running, &secrets)
+        .await
+        .expect("recovered");
     drop(new_engine);
     let rotated = recovered.enc.clone().expect("the recovery rotates");
-    assert!(!rotated.revoked, "a destroyed old root retires the key");
+    assert!(rotated.revoked);
     let ctx = read_stored_context(new_dir.path(), &ns())
         .unwrap()
         .unwrap()
         .0;
-    assert!(!ctx.is_revoked(&old));
+    assert!(ctx.is_revoked(&old) && !ctx.is_revoked(&phone_key));
     let new = current(&ctx);
     assert_eq!(new, rotated.key);
     assert!(
@@ -2500,12 +2509,13 @@ async fn e9_e13_a_recovery_rotates_and_survivors_get_the_new_key() {
     let root = Root::start(new_dir.path()).await;
     rejoin(phone.p.engine(), &root.engine, &phone.identity);
     phone.refresh().await;
+    let found = ndn_namespace::renewal::certified_again(&phone.p, &phone.vault).await;
+    let found = found.expect("its keys can be read");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].key_name(), phone_key);
     root.enc.pass().await;
     ndn_namespace::enc_device::ensure_current(&phone.p).await;
-    until("the surviving phone holds the new key", || {
-        phone.holds(&new)
-    })
-    .await;
+    until("the phone holds the new key", || phone.holds(&new)).await;
     root.stop().await;
 }
 
@@ -2663,9 +2673,8 @@ fn agreed(pib: &Path, keys: &[Name]) -> Vec<Result<[u8; 32], String>> {
 }
 
 impl Escrowed {
-    async fn recover(&self, old_root: OldRoot) -> ndn_namespace::root::recover::Recovered {
-        self.recover_on(self.new_dir.path(), &self.running, old_root)
-            .await
+    async fn recover(&self) -> ndn_namespace::root::recover::Recovered {
+        self.recover_on(self.new_dir.path(), &self.running).await
     }
 
     /// The recovery with this scene's kit into `pib`, run by `running`.
@@ -2673,11 +2682,10 @@ impl Escrowed {
         &self,
         pib: &Path,
         running: &Running,
-        old_root: OldRoot,
     ) -> ndn_namespace::root::recover::Recovered {
         let secrets = Secrets::default();
         *secrets.words.lock() = Some(self.words.clone());
-        let mut request = recover_request(pib, old_root, &self.link);
+        let mut request = recover_request(pib, &self.link);
         request.kit = self.kit.clone();
         ndn_namespace::root::recover::recover(request, running, &secrets)
             .await
@@ -2697,7 +2705,7 @@ impl Escrowed {
     }
 }
 
-/// e7 (recovery half), e8 (compromised): a word kit made with escrow
+/// e7 (recovery half), e8: a word kit made with escrow
 /// recovers the current key and the retired and revoked ones with every
 /// device of the person stopped, from what the replacement device adopted;
 /// in a named and a self-certifying namespace.
@@ -2705,7 +2713,7 @@ impl Escrowed {
 async fn e7_an_escrow_kit_recovers_every_key() {
     for kind in KINDS {
         let e = escrowed_in(kind, KitFormat::Words).await;
-        let recovered = e.recover(OldRoot::Compromised).await;
+        let recovered = e.recover().await;
         let held = e.held();
         assert!(
             held.contains(&e.first) && held.contains(&e.second),
@@ -2718,7 +2726,7 @@ async fn e7_an_escrow_kit_recovers_every_key() {
             .0;
         assert!(
             ctx.is_revoked(&e.second),
-            "{kind:?}: compromised: the old key is revoked"
+            "{kind:?}: the old key is revoked"
         );
         e.agrees_as_before(e.new_dir.path());
     }
@@ -2732,7 +2740,7 @@ async fn e7_an_escrow_kit_recovers_every_key() {
 async fn r50_a_self_certifying_escrow_recovery_agrees_as_before() {
     for format in [KitFormat::Words, KitFormat::File] {
         let e = escrowed_in(Kind::SelfCertifying, format).await;
-        e.recover(OldRoot::Destroyed).await;
+        e.recover().await;
         let held = e.held();
         assert!(
             held.contains(&e.first) && held.contains(&e.second),
@@ -2759,7 +2767,7 @@ async fn r50_a_self_certifying_escrow_recovery_on_an_own_device() {
         keeps_all(&e.alice, &pib)
     })
     .await;
-    e.recover_on(&pib, &running, OldRoot::Destroyed).await;
+    e.recover_on(&pib, &running).await;
     e.agrees_as_before(&pib);
 }
 
@@ -2836,7 +2844,7 @@ async fn a6_a_device_joined_after_a_rotation_says_another_device_may_hold_it() {
 async fn m4_an_escrow_recovery_keeps_no_escrow_secret() {
     for kind in KINDS {
         let e = escrowed_in(kind, KitFormat::Words).await;
-        e.recover(OldRoot::Compromised).await;
+        e.recover().await;
         let held = e.held();
         assert!(held.contains(&e.second), "{kind:?}: {held:?}");
         assert!(
@@ -2848,14 +2856,14 @@ async fn m4_an_escrow_recovery_keeps_no_escrow_secret() {
     }
 }
 
-/// Review M3: after a destroyed recovery that keeps the escrow kit, the
+/// Review M3: after a recovery that keeps the escrow kit, the
 /// recovered root keeps the escrow key's certificate, so the recovery's
 /// rotation grants the new key to escrow as well as to its own delivery
 /// key, and so does every later one.
 #[tokio::test(flavor = "multi_thread")]
 async fn m3_a_recovery_with_escrow_keeps_granting_to_escrow() {
     let e = escrowed().await;
-    let recovered = e.recover(OldRoot::Destroyed).await;
+    let recovered = e.recover().await;
     let rotated = recovered.enc.expect("the recovery rotates");
     assert!(
         enc::certificate(e.new_dir.path(), &ns(), &e.escrow)
@@ -2878,7 +2886,7 @@ async fn i4_a_refused_escrow_recovery_keeps_nothing_and_can_be_redone() {
         let e = escrowed_in(kind, KitFormat::Words).await;
         let secrets = Secrets::default();
         *secrets.words.lock() = Some(e.words.clone());
-        let mut wrong = recover_request(e.new_dir.path(), OldRoot::Compromised, &e.link);
+        let mut wrong = recover_request(e.new_dir.path(), &e.link);
         wrong.kept_kits = vec![under("/KEY/no-such-kit")];
         ndn_namespace::root::recover::recover(wrong, &e.running, &secrets)
             .await
@@ -2889,7 +2897,7 @@ async fn i4_a_refused_escrow_recovery_keeps_nothing_and_can_be_redone() {
             !held.contains(&e.first) && !held.contains(&e.second),
             "{kind:?}: nothing opened is kept: {held:?}"
         );
-        e.recover(OldRoot::Compromised).await;
+        e.recover().await;
         let held = e.held();
         assert!(
             held.contains(&e.first) && held.contains(&e.second),
@@ -2942,7 +2950,7 @@ async fn i5_a_context_listing_a_key_without_rule_g_still_recovers() {
     let secrets = Secrets::default();
     *secrets.words.lock() = Some(words);
     let recovered = ndn_namespace::root::recover::recover(
-        recover_request(new_dir.path(), OldRoot::Destroyed, &made.fingerprint_link),
+        recover_request(new_dir.path(), &made.fingerprint_link),
         &running,
         &secrets,
     )
@@ -3031,7 +3039,7 @@ async fn m2_a_forged_certificate_and_grant_never_replace_the_real_key() {
     store.persist_enc_packet(&ns(), &cert).unwrap();
     store.persist_enc_packet(&ns(), &grant).unwrap();
 
-    e.recover(OldRoot::Compromised).await;
+    e.recover().await;
     let keys = EncKeys::open(Arc::new(FilePib::open(e.new_dir.path(), None).unwrap()));
     let held = keys.held().unwrap();
     let (_, id) = held
@@ -3365,7 +3373,7 @@ impl KitThenLoss {
         }
         let secrets = Secrets::default();
         *secrets.words.lock() = Some(self.words.clone());
-        let mut request = recover_request(pib, OldRoot::Destroyed, &self.envelope);
+        let mut request = recover_request(pib, &self.envelope);
         request.kit = self.kit.clone();
         request.from = RecoverFrom::Network {
             endpoints: vec!["127.0.0.1:9".parse().unwrap()],
@@ -4191,7 +4199,7 @@ async fn a_device_hands_the_earlier_keys_up_to_a_recovered_root_device() {
     let secrets = Secrets::default();
     *secrets.words.lock() = Some(words);
     let link = made.fingerprint_link.clone();
-    let request = recover_request(new_dir.path(), OldRoot::Destroyed, &link);
+    let request = recover_request(new_dir.path(), &link);
     ndn_namespace::root::recover::recover(request, &running, &secrets)
         .await
         .expect("recovered");

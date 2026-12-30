@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ndn_cert::approval::IssueClaim;
+use ndn_cert::asked_again::AskedAgain;
 use ndn_cert::challenge::{ChallengeOutcome, ChallengeState};
 use ndn_cert::protocol::CertRequest;
 use ndn_cert::roles::token_expired;
@@ -330,6 +331,8 @@ struct Inner {
     /// The approval requests, once the CA holds them ([`Pairing::hold_approvals`]): which keys
     /// have a pending request made from a code.
     approvals: std::sync::OnceLock<ApprovalStore>,
+    /// Held alike ([`Pairing::hold_asked_again`]).
+    asked_again: std::sync::OnceLock<Arc<AskedAgain>>,
     /// The shortest lineage last given, by the newest context's Data it reaches: a record is
     /// answered with it until the namespace moves on.
     lineage: Mutex<Option<(Bytes, Vec<Bytes>)>>,
@@ -408,6 +411,7 @@ impl Pairing {
                 codes: Mutex::new(codes),
                 open: Mutex::new(open),
                 approvals: std::sync::OnceLock::new(),
+                asked_again: std::sync::OnceLock::new(),
                 lineage: Mutex::default(),
                 limits: Mutex::default(),
                 making: tokio::sync::Mutex::new(()),
@@ -446,11 +450,19 @@ impl Pairing {
     /// prefix — is open now (the codes [`open_hint_prefix`](Self::open_hint_prefix) looks at):
     /// what admits an enrolment link to this CA's device on a code's strength (ndn-link §8.1).
     pub fn code_open_for(&self, namespace: &Name) -> bool {
-        self.inner
-            .ca
-            .as_ref()
-            .is_some_and(|ca| ca.namespace == *namespace)
-            && self.open_hint_prefix().is_some()
+        self.is_of(namespace) && self.open_hint_prefix().is_some()
+    }
+
+    /// Whether a recovery of `namespace` made here lets its devices ask to be let in again now
+    /// ([`ndn_cert::asked_again`]): an enrolment link to this CA's device is admitted for that
+    /// too, and a request then keeps the link of its own key.
+    pub fn asks_again_for(&self, namespace: &Name) -> bool {
+        self.is_of(namespace)
+            && (self.inner.asked_again.get()).is_some_and(|a| a.open_until().is_some())
+    }
+
+    fn is_of(&self, namespace: &Name) -> bool {
+        (self.inner.ca.as_ref()).is_some_and(|ca| ca.namespace == *namespace)
     }
 
     /// Whether `name` is exactly the record name `<ns>/CA/32=hint/<T>` of a code the CA still
@@ -504,6 +516,12 @@ impl Pairing {
     /// them. Set once, when the CA is assembled.
     pub(crate) fn hold_approvals(&self, approvals: ApprovalStore) {
         let _ = self.inner.approvals.set(approvals);
+    }
+
+    /// Hold what lets devices ask again after a recovery, whose links
+    /// [`asks_again_for`](Self::asks_again_for) admits. Set once, as the approvals.
+    pub(crate) fn hold_asked_again(&self, asked_again: Arc<AskedAgain>) {
+        let _ = self.inner.asked_again.set(asked_again);
     }
 
     /// Every request a pairing code made at this CA whose requester's enrolment link proves the

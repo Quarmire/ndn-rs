@@ -57,7 +57,9 @@ use std::sync::Arc;
 
 use base64::Engine;
 use bytes::Bytes;
+use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Interest, Name};
+use ndn_security::cert_name::NDNCERT_ISSUER;
 use ndn_security::{Certificate, Keyring, Signer};
 
 use crate::client::CaExchange;
@@ -333,6 +335,34 @@ where
     issued.issuers = check_chain(&data, keyring, exchange, &ca_prefix)
         .await
         .map_err(|e| RenewalError::from_check(e, &ca_prefix, &cert_name))?;
+    Ok(issued)
+}
+
+/// The certificate that the CA of `namespace` made for `device_key` unasked, as a recovery does
+/// for the devices its person has in hand: fetched by the key's name and checked like one just
+/// issued. It certifies `device_key`, is valid now and chains to the root of the trust context
+/// in `keyring`, whoever answered. Nothing is stored.
+pub async fn certified_again<E>(
+    keyring: &Arc<Keyring>,
+    exchange: &mut E,
+    namespace: &Name,
+    device_key: &dyn Signer,
+) -> Result<IssuedCertificate, RenewalError>
+where
+    E: CaExchange + ?Sized,
+{
+    let key = ndn_security::cert_name::key_name_of(device_key.key_name());
+    let interest = InterestBuilder::new(key.clone().append(NDNCERT_ISSUER))
+        .can_be_prefix()
+        .must_be_fresh()
+        .forwarding_hint(vec![namespace.clone().append("CA")])
+        .build();
+    let data = (exchange.express(interest).await)
+        .map_err(|e| RenewalError::from_cert(e, namespace, &key))?;
+    let mut issued = (check_issued(&data, device_key).await)
+        .map_err(|e| RenewalError::from_check(e, namespace, &key))?;
+    issued.issuers = (check_chain(&data, keyring, exchange, namespace).await)
+        .map_err(|e| RenewalError::from_check(e, namespace, &key))?;
     Ok(issued)
 }
 

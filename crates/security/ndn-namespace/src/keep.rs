@@ -1044,7 +1044,6 @@ mod tests {
             &v2,
             &recovery.signer(&ns),
             "phone",
-            ndn_cert::OldRoot::Compromised,
             &[],
             ndn_cert::LostKeys::at(1),
             &ndn_cert::NewRootStore::File,

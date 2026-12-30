@@ -898,8 +898,8 @@ pub mod code {
     /// the version newly revokes (params `key`, `revoking`), that key is
     /// revoked already (params `key`, `version`: a cut comes only with the
     /// revocation of its key), it lists a name outside the key's device log
-    /// (params `key`, `name`, `log`), or a recovery gets cuts with the old
-    /// root destroyed or two cuts for one key. Params also `error`.
+    /// (params `key`, `name`, `log`), or a recovery gets two cuts for one
+    /// key. Params also `error`.
     pub const CUT_REFUSED: RefusalCode =
         RefusalCode::new("cut-refused", 400, false, NextStep::FixRequest);
     /// The held version holds no cut for the key to re-admit packets into.
@@ -972,13 +972,14 @@ pub mod code {
     /// A recovery into a PIB holding a CA identity. Params: `path`.
     pub const CA_PRESENT: RefusalCode =
         RefusalCode::new("ca-present", 409, false, NextStep::UseOtherDevice);
-    /// Kits to keep are named only when the old root is compromised.
-    pub const KEPT_KITS_NEED_COMPROMISED: RefusalCode = RefusalCode::new(
-        "kept-kits-need-compromised",
-        400,
-        false,
-        NextStep::FixRequest,
-    );
+    /// A recovery was given devices to certify again and no time of the loss,
+    /// by which they are told from a thief's. No params.
+    pub const LOSS_TIME_MISSING: RefusalCode =
+        RefusalCode::new("loss-time-missing", 400, false, NextStep::FixRequest);
+    /// A device ticked to be certified again by a recovery isn't one of those
+    /// that may be. Params: `key`.
+    pub const DEVICE_NOT_OFFERED: RefusalCode =
+        RefusalCode::new("device-not-offered", 409, false, NextStep::FixRequest);
     /// The running device holds `version` but its PIB stores another one (or
     /// none). Params: `namespace`, `version`, `pib`, `stored` (absent: none).
     pub const DEVICE_STORE_MISMATCH: RefusalCode =

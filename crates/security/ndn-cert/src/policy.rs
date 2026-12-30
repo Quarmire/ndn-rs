@@ -604,11 +604,11 @@ impl IssuancePolicy for RolePolicy {
         let needs_approval = self.approval.roles.contains(&role);
         if attested(ctx, DEVICE_APPROVAL) {
             let invited = || {
+                use crate::challenge::device_approval::{ASKED_AGAIN_EVIDENCE, INVITE_EVIDENCE};
                 satisfied(ctx, DEVICE_APPROVAL).any(|leaf| {
-                    leaf.evidence
-                        .get(crate::challenge::device_approval::INVITE_EVIDENCE)
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
+                    [INVITE_EVIDENCE, ASKED_AGAIN_EVIDENCE]
+                        .iter()
+                        .any(|e| leaf.evidence.get(*e).and_then(|v| v.as_bool()) == Some(true))
                 })
             };
             if needs_approval && self.approval.invite_also && !invited() {

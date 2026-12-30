@@ -44,11 +44,8 @@ use crate::approval_wait::{Waited, wait_for_decision};
 use crate::enroll::{Enrolling, ask_for_approval, certified_in, enroll_by_invite, pending_info};
 use crate::{AdoptedContextInfo, KeyVault, Participant, hex};
 
-/// How many times ndn-agent's own fetch of the record asks. A pairing asks as long as its
-/// [`Asking`] lasts ([`fetch_record`]).
-pub const HINT_TRIES: u32 = 8;
 /// The lifetime of each ask for the record.
-pub const HINT_TRY_LIFETIME: Duration = Duration::from_secs(2);
+const HINT_TRY_LIFETIME: Duration = Duration::from_secs(2);
 /// How long the first contact's handshake may take.
 pub const FIRST_CONTACT_WITHIN: Duration = Duration::from_secs(10);
 /// How long the redial of the relay may take.

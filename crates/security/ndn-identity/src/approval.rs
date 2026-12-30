@@ -67,6 +67,25 @@ pub async fn poll_approval_via_engine(
     .await
 }
 
+/// [`ndn_cert::asked_again::ask_again`], through `engine`.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_again_via_engine(
+    engine: &ForwarderEngine,
+    keyring: &Arc<Keyring>,
+    namespace: &Name,
+    ca_prefix: &Name,
+    device_key: Arc<dyn Signer>,
+    former: &ndn_packet::Data,
+    issuers: &[ndn_packet::Data],
+    asking: &Asking,
+) -> Result<ndn_cert::PendingRequest, ApprovalEnrollError> {
+    let exchange = &mut EngineExchange::asking(engine, asking);
+    ndn_cert::asked_again::ask_again(
+        exchange, keyring, namespace, ca_prefix, device_key, former, issuers,
+    )
+    .await
+}
+
 /// Wait for request `request_id` (made for `key_name`) at the CA
 /// `ca_prefix` of `namespace` with one status Interest of `lifetime`,
 /// through `engine`: see [`ndn_cert::request_status`]. Returns when the CA

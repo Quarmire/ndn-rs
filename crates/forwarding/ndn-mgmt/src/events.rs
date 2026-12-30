@@ -210,6 +210,7 @@ mod tests {
             endpoints: Vec::new(),
             invite_id: None,
             suggested_device: None,
+            asked_again: None,
             state,
         }
     }

@@ -84,7 +84,54 @@ impl PibSuspectStore {
         self.verified_dir().join(hex)
     }
 
-    /// The records of one file, cutting it at its first undecodable record.
+    /// Every record, each with its signer's key name, and nothing changed: also while another
+    /// process appends to them.
+    pub fn records(&self) -> Vec<(Name, FirstVerified)> {
+        self.read_all(false)
+    }
+
+    /// The keys marked as a lost device's, read alike.
+    pub fn marks(&self) -> Result<Vec<MarkEntry>, Refused> {
+        let path = self.marks_path();
+        match std::fs::read(&path) {
+            Ok(buf) => decode_marks(&buf).ok_or_else(|| {
+                failed(format!(
+                    "the suspect marks file {} is corrupt; restore it from a backup, or remove \
+                     it and mark the lost devices' keys again",
+                    path.display()
+                ))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(io_failed("read the suspect marks file", &path, &e)),
+        }
+    }
+
+    fn read_all(&self, cut: bool) -> Vec<(Name, FirstVerified)> {
+        let mut records = Vec::new();
+        let dir = self.verified_dir();
+        let mut budget = (SuspectMarks::RECORDS_MAX, SuspectMarks::RECORD_BYTES_MAX);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut paths: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file())
+                    .collect();
+                paths.sort();
+                for path in paths.iter().take(SuspectMarks::RECORD_KEYS_MAX) {
+                    Self::load_records(path, &mut records, &mut budget, cut);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e,
+                    "first-verified records unreadable: none loaded (their packets may be refused later)");
+            }
+        }
+        records.sort_by_key(|(_, r)| r.seq);
+        records
+    }
+
+    /// The records of one file, with `cut` cutting it at its first undecodable record.
     /// Reading stops past the per-key caps and once `budget` (records and
     /// octets left in all, [`SuspectMarks`]' caps) is spent: what lies past
     /// them would not be kept, and is never read whole into memory.
@@ -92,6 +139,7 @@ impl PibSuspectStore {
         path: &Path,
         out: &mut Vec<(Name, FirstVerified)>,
         budget: &mut (usize, usize),
+        cut: bool,
     ) {
         use std::io::Read;
         // The key's name, then its records up to the per-key byte cap.
@@ -156,7 +204,7 @@ impl PibSuspectStore {
             }
             return;
         }
-        {
+        if cut {
             tracing::warn!(path = %path.display(), offset = at, len = buf.len(),
                 "first-verified records file cut at its first undecodable record (a torn append)");
             if let Err(e) = OpenOptions::new()
@@ -204,39 +252,8 @@ impl PibSuspectStore {
 
 impl SuspectStore for PibSuspectStore {
     fn load(&self) -> Result<Stored, Refused> {
-        let marks_path = self.marks_path();
-        let marks = match std::fs::read(&marks_path) {
-            Ok(buf) => decode_marks(&buf).ok_or_else(|| {
-                failed(format!(
-                    "the suspect marks file {} is corrupt; restore it from a backup, or remove \
-                     it and mark the lost devices' keys again",
-                    marks_path.display()
-                ))
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(io_failed("read the suspect marks file", &marks_path, &e)),
-        };
-        let mut records = Vec::new();
-        let dir = self.verified_dir();
-        let mut budget = (SuspectMarks::RECORDS_MAX, SuspectMarks::RECORD_BYTES_MAX);
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                let mut paths: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.is_file())
-                    .collect();
-                paths.sort();
-                for path in paths.iter().take(SuspectMarks::RECORD_KEYS_MAX) {
-                    Self::load_records(path, &mut records, &mut budget);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e,
-                    "first-verified records unreadable: none loaded (their packets may be refused later)");
-            }
-        }
-        records.sort_by_key(|(_, r)| r.seq);
+        let marks = self.marks()?;
+        let records = self.read_all(true);
         Ok(Stored { marks, records })
     }
 
@@ -316,7 +333,7 @@ impl SuspectStore for PibSuspectStore {
             let path = self.records_path(key);
             let mut records = Vec::new();
             let mut budget = (SuspectMarks::RECORDS_MAX, SuspectMarks::RECORD_BYTES_MAX);
-            Self::load_records(&path, &mut records, &mut budget);
+            Self::load_records(&path, &mut records, &mut budget, true);
             let mut kept = key.encode_to_tlv().to_vec();
             for (_, rec) in records.iter().filter(|(_, r)| !seqs.contains(&r.seq)) {
                 kept.extend_from_slice(&encode_record(rec));

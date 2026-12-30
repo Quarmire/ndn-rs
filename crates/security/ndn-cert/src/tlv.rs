@@ -69,6 +69,10 @@ pub const TLV_AUTH_TAG: u64 = 0xAF;
 /// the NEW body after `cert_request`. Not an NDNCERT 0.3 number: a CA
 /// without it skips it as an unknown TLV.
 pub const TLV_ENC_DELIVERY: u64 = ndn_security::trust_context::tlv::ENC_DELIVERY;
+/// The SHA-256 of the number a device that asks again tells with its CHALLENGE
+/// ([`crate::asked_again`]), in the NEW body; in NEW's answer that of the CA's own. Not an NDNCERT
+/// 0.3 number.
+pub const TLV_NUMBER_HASH: u64 = 0xB2;
 /// An NDN Data packet. The SUCCESS answer carries the person-key grant as
 /// the grant Data's own wire (outer type 0x06), appended after the NDNCERT
 /// fields; a joiner without stage 1d skips it as an unknown TLV.
@@ -262,6 +266,8 @@ pub struct NewRequestTlv {
     pub ecdh_pub: Bytes,
     pub cert_request: Bytes,
     pub enc_delivery: Option<Bytes>,
+    /// [`TLV_NUMBER_HASH`].
+    pub number_hash: Option<[u8; 32]>,
 }
 
 impl NewRequestTlv {
@@ -272,6 +278,9 @@ impl NewRequestTlv {
         if let Some(delivery) = &self.enc_delivery {
             w.write_tlv(TLV_ENC_DELIVERY, delivery);
         }
+        if let Some(hash) = &self.number_hash {
+            w.write_tlv(TLV_NUMBER_HASH, hash);
+        }
         w.finish()
     }
 
@@ -280,6 +289,7 @@ impl NewRequestTlv {
         let mut ecdh_pub = None;
         let mut cert_request = None;
         let mut enc_delivery = None;
+        let mut number_hash = None;
 
         while !r.is_empty() {
             let (typ, val) = r
@@ -291,11 +301,13 @@ impl NewRequestTlv {
                 TLV_ENC_DELIVERY => {
                     enc_delivery = Some(bounded(typ, val, "ENC_DELIVERY")?);
                 }
+                TLV_NUMBER_HASH => number_hash = val.as_ref().try_into().ok(),
                 _ => {}
             }
         }
 
         Ok(Self {
+            number_hash,
             ecdh_pub: ecdh_pub
                 .ok_or_else(|| CertError::InvalidRequest("missing ecdh-pub".into()))?,
             cert_request: cert_request
@@ -312,6 +324,8 @@ pub struct NewResponseTlv {
     pub salt: [u8; 32],
     pub request_id: [u8; 8],
     pub challenges: Vec<String>,
+    /// [`TLV_NUMBER_HASH`], for a requester that sent one.
+    pub number_hash: Option<[u8; 32]>,
 }
 
 impl NewResponseTlv {
@@ -323,6 +337,9 @@ impl NewResponseTlv {
         for challenge in &self.challenges {
             w.write_tlv(TLV_CHALLENGE, challenge.as_bytes());
         }
+        if let Some(hash) = &self.number_hash {
+            w.write_tlv(TLV_NUMBER_HASH, hash);
+        }
         w.finish()
     }
 
@@ -331,6 +348,7 @@ impl NewResponseTlv {
         let mut ecdh_pub = None;
         let mut salt = None;
         let mut request_id = None;
+        let mut number_hash = None;
         let mut challenges = Vec::new();
         let mut error_code: Option<u64> = None;
         let mut error_info: Option<String> = None;
@@ -356,6 +374,7 @@ impl NewResponseTlv {
                         challenges.push(s.to_string());
                     }
                 }
+                TLV_NUMBER_HASH => number_hash = val.as_ref().try_into().ok(),
                 TLV_ERROR_CODE => {
                     error_code = Some(match val.len() {
                         1 => val[0] as u64,
@@ -386,6 +405,7 @@ impl NewResponseTlv {
         Ok(Self {
             ecdh_pub: ecdh_pub
                 .ok_or_else(|| CertError::InvalidRequest("missing ecdh-pub".into()))?,
+            number_hash,
             salt: salt.ok_or_else(|| CertError::InvalidRequest("missing salt".into()))?,
             request_id: request_id
                 .ok_or_else(|| CertError::InvalidRequest("missing request-id".into()))?,
@@ -881,6 +901,7 @@ mod tests {
             ecdh_pub: Bytes::from(vec![0x04u8; 65]),
             cert_request: Bytes::from_static(b"cert-data"),
             enc_delivery: None,
+            number_hash: None,
         };
         let encoded = req.encode();
         let decoded = NewRequestTlv::decode(encoded).unwrap();
@@ -897,6 +918,7 @@ mod tests {
             ecdh_pub: Bytes::from(vec![0x04u8; 65]),
             cert_request: Bytes::from_static(b"cert-data"),
             enc_delivery: Some(delivery.clone()),
+            number_hash: None,
         };
         let encoded = req.encode();
         let decoded = NewRequestTlv::decode(encoded.clone()).unwrap();
@@ -981,9 +1003,11 @@ mod tests {
             salt: [0xABu8; 32],
             request_id: [0x01u8; 8],
             challenges: vec!["possession".to_string()],
+            number_hash: Some([0x33; 32]),
         };
         let encoded = resp.encode();
         let decoded = NewResponseTlv::decode(encoded).unwrap();
+        assert_eq!(decoded.number_hash, resp.number_hash);
         assert_eq!(decoded.salt, [0xABu8; 32]);
         assert_eq!(decoded.request_id, [0x01u8; 8]);
         assert_eq!(decoded.challenges, vec!["possession"]);
@@ -1114,6 +1138,7 @@ mod tests {
             salt: [0xABu8; 32],
             request_id: [0x01u8; 8],
             challenges: vec!["possession".to_string()],
+            number_hash: None,
         }
         .encode();
         assert_eq!(ErrorTlv::decode_if_error(&new_answer).unwrap(), None);

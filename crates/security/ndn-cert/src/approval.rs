@@ -78,6 +78,7 @@ use ndn_security::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::asked_again::{AskedAgainMark, AskingAgain, MAX_AT_ONCE};
 use crate::client::{CaExchange, ChallengeExchange};
 use crate::error::CertError;
 use crate::invite::{IssuedCertificate, check_chain, check_issued};
@@ -265,6 +266,10 @@ pub struct ApprovalRecord {
     /// [`device`](Self::device), which the requester chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_device: Option<String>,
+    /// Set for a device that asked to be certified again after a recovery
+    /// ([`crate::asked_again`]): no admin's list shows it, and [`code`](Self::code) is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_again: Option<AskedAgainMark>,
     #[serde(flatten)]
     pub state: ApprovalState,
 }
@@ -345,6 +350,10 @@ impl ApprovalRecord {
         self.state == ApprovalState::Pending
     }
 
+    fn asks_again(&self) -> bool {
+        self.is_pending() && self.asked_again.is_some()
+    }
+
     fn is_denied(&self) -> bool {
         matches!(self.state, ApprovalState::Denied { .. })
     }
@@ -402,7 +411,10 @@ fn code_from_digest(ca_prefix: &Name, public_key_sha256: &[u8], request_id: &str
     h.update(public_key_sha256);
     h.update([0]);
     h.update(request_id.as_bytes());
-    let d = h.finalize();
+    six_digits(&h.finalize())
+}
+
+pub(crate) fn six_digits(d: &[u8]) -> String {
     let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 1_000_000;
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
@@ -463,6 +475,13 @@ impl ApprovalRefusal {
 
 /// A refusal of `kind` with the generic approval code of that kind (its
 /// reason says what failed).
+pub(crate) fn no_such_digits() -> ApprovalRefusal {
+    refuse(
+        RefusalKind::NotFound,
+        "no device that asks to be let in again shows these digits",
+    )
+}
+
 fn refuse(kind: RefusalKind, reason: impl Into<String>) -> ApprovalRefusal {
     use crate::report::code;
     let generic = match kind {
@@ -802,10 +821,14 @@ impl ApprovalStore {
         }
     }
 
-    /// Every record, oldest first.
+    /// Every record, oldest first; not the devices that ask again
+    /// ([`crate::asked_again::AskedAgain::waiting`]).
     pub fn records(&self) -> Vec<ApprovalRecord> {
         self.prune();
-        let mut all: Vec<ApprovalRecord> = self.lock().values().cloned().collect();
+        let records = self.lock();
+        let listed = records.values().filter(|r| !r.asks_again());
+        let mut all: Vec<ApprovalRecord> = listed.cloned().collect();
+        drop(records);
         all.sort_by(|a, b| (a.created_secs, &a.request_id).cmp(&(b.created_secs, &b.request_id)));
         all
     }
@@ -945,7 +968,7 @@ impl ApprovalStore {
         }
         let current = records
             .values()
-            .find(|r| r.key_name == key_uri && r.public_key_sha256 == digest)
+            .find(|r| !r.asks_again() && r.key_name == key_uri && r.public_key_sha256 == digest)
             .cloned();
         let mut claim = None;
         if let Some(record) = current {
@@ -965,7 +988,7 @@ impl ApprovalStore {
         }
         let live: Vec<&ApprovalRecord> = records
             .values()
-            .filter(|r| r.is_pending() && now <= r.expires_secs)
+            .filter(|r| r.is_pending() && !r.asks_again() && now <= r.expires_secs)
             .collect();
         let own = |r: &ApprovalRecord| r.key_name == key_uri && r.public_key_sha256 == digest;
         if let Some(other) = live.iter().find(|r| r.key_name == key_uri && !own(r)) {
@@ -1045,6 +1068,7 @@ impl ApprovalStore {
             endpoints,
             invite_id: claim.as_ref().map(|c| c.id.clone()),
             suggested_device: claim.as_ref().and_then(|c| c.suggested_device.clone()),
+            asked_again: None,
             state: ApprovalState::Pending,
         };
         self.save(&record).map_err(|e| {
@@ -1083,6 +1107,125 @@ impl ApprovalStore {
             "approval request opened"
         );
         Ok(record)
+    }
+
+    /// Open the request of a device that asks to be certified again, until `until` at most: in
+    /// slots of its own, `unknown` of them for keys not known here. The same key asking anew
+    /// takes its own place; two that show the same digits are both refused. The host isn't told:
+    /// nothing may pop up for whoever has the old CA.
+    pub(crate) fn open_asked_again(
+        &self,
+        key_name: &Name,
+        public_key: &[u8],
+        mark: AskedAgainMark,
+        until: u64,
+        unknown: usize,
+    ) -> Result<ApprovalRecord, String> {
+        self.prune();
+        let now = self.now();
+        let digest = hex(&sha256(public_key));
+        let key_uri = key_name.to_string();
+        let mut records = self.lock();
+        let asking = |r: &&ApprovalRecord| r.asks_again() && now <= r.expires_secs;
+        let own = |r: &ApprovalRecord| r.key_name == key_uri && r.public_key_sha256 == digest;
+        let mark_of = |r: &ApprovalRecord| r.asked_again.clone();
+        let others = || records.values().filter(asking).filter(|r| !own(r));
+        let not_known = others().filter(|r| mark_of(r).is_some_and(|m| !m.known));
+        if others().count() >= MAX_AT_ONCE || (!mark.known && not_known.count() >= unknown) {
+            return Err(
+                "too many devices ask to be let in again right now: pair this one with a \
+                        code"
+                    .into(),
+            );
+        }
+        let same = |r: &&ApprovalRecord| mark_of(r).is_some_and(|m| m.digits == mark.digits);
+        let same: Vec<String> = others()
+            .filter(same)
+            .map(|r| r.request_id.clone())
+            .collect();
+        if !same.is_empty() {
+            for id in same {
+                self.forget(&mut records, &id);
+            }
+            return Err("another device shows the same digits: ask once more".into());
+        }
+        let request_id = new_request_id().map_err(|e| e.to_string())?;
+        let device = (self.inner.namespace.as_ref())
+            .and_then(|ns| crate::roles::parse_device_key(ns, key_name));
+        let record = ApprovalRecord {
+            request_id: request_id.clone(),
+            ca_prefix: self.inner.ca_prefix.to_string(),
+            key_name: key_uri.clone(),
+            role: device.as_ref().map(|d| d.role.to_string()),
+            device: device.map(|d| d.device),
+            code: String::new(),
+            created_secs: now,
+            expires_secs: until,
+            // Its link proves this very key, and is kept as one a code made is.
+            code_until: Some(until),
+            link_fingerprint: Some(digest.clone()),
+            public_key_sha256: digest.clone(),
+            endpoints: Vec::new(),
+            invite_id: None,
+            suggested_device: None,
+            asked_again: Some(mark),
+            state: ApprovalState::Pending,
+        };
+        self.save(&record).map_err(|e| e.to_string())?;
+        let before = (records.values()).filter(|r| r.asks_again() && own(r));
+        let before: Vec<String> = before.map(|r| r.request_id.clone()).collect();
+        for id in before {
+            self.forget(&mut records, &id);
+        }
+        records.insert(request_id, record.clone());
+        Ok(record)
+    }
+
+    pub(crate) fn asked_again(&self) -> Vec<AskingAgain> {
+        self.prune();
+        let now = self.now();
+        let records = self.lock();
+        let asking = records
+            .values()
+            .filter(|r| r.asks_again() && now <= r.expires_secs);
+        let mut all: Vec<_> = asking
+            .map(|r| AskingAgain {
+                request_id: r.request_id.clone(),
+                key: r.key_name.clone(),
+                role: r.role.clone().unwrap_or_default(),
+                device: r.device.clone().unwrap_or_default(),
+                known: r.asked_again.as_ref().is_some_and(|m| m.known),
+                asked_secs: r.created_secs,
+            })
+            .collect();
+        all.sort_by(|a, b| (a.asked_secs, &a.request_id).cmp(&(b.asked_secs, &b.request_id)));
+        all
+    }
+
+    pub(crate) fn accept_asked_again(
+        &self,
+        typed: &str,
+        who: &str,
+    ) -> Result<ApprovalRecord, ApprovalRefusal> {
+        let now = self.now();
+        let digits = normalize_code(typed);
+        let of = |r: &&ApprovalRecord| {
+            let mark = r.asked_again.as_ref();
+            r.asks_again() && now <= r.expires_secs && digits == mark.map(|m| m.digits.clone())
+        };
+        let found = self.lock().values().find(of).map(|r| r.request_id.clone());
+        let id = found.ok_or_else(no_such_digits)?;
+        let who = who.to_owned();
+        self.record_decision(&id, Decision::Approve, Approver::LocalOperator { who })
+    }
+
+    pub(crate) fn drop_asked_again(&self) {
+        let mut records = self.lock();
+        let asking = records.values().filter(|r| r.asks_again());
+        let asking: Vec<String> = asking.map(|r| r.request_id.clone()).collect();
+        for id in asking {
+            self.forget(&mut records, &id);
+        }
     }
 
     /// Decide the pending request `target` (request id or code) as the CA
@@ -1126,6 +1269,9 @@ impl ApprovalStore {
             return Err(expired_refusal(current));
         }
         let mut record = current.clone();
+        if let Some(mark) = &mut record.asked_again {
+            mark.digits.clear();
+        }
         let mut kept = self.inner.ttl;
         record.state = match decision {
             Decision::Approve => {
@@ -1354,7 +1500,8 @@ impl ApprovalStore {
         // signature, chain and admin role are checked before the record is
         // compared, and no refusal echoes the record's code or key.
         let signer = validate_admin_data(&data, packets, keyring, trusted, &is_revoked).await?;
-        let record = self.get(&request_id).ok_or_else(|| {
+        let kept = self.get(&request_id).filter(|r| !r.asks_again());
+        let record = kept.ok_or_else(|| {
             refuse(
                 RefusalKind::NotFound,
                 format!("this CA holds no request {request_id} (expired, or never made here)"),
@@ -2127,7 +2274,7 @@ pub enum ApproverError {
 }
 
 impl ApproverError {
-    fn from_cert(e: CertError, ca_prefix: &Name) -> Self {
+    pub(crate) fn from_cert(e: CertError, ca_prefix: &Name) -> Self {
         match e {
             CertError::Security(e) => Self::Signing(e.to_string()),
             other => Self::CaUnreachable {
@@ -2393,7 +2540,7 @@ impl ApprovalEnrollError {
         matches!(self, Self::Signing(_))
     }
 
-    fn from_cert(e: CertError, ca_prefix: &Name) -> Self {
+    pub(crate) fn from_cert(e: CertError, ca_prefix: &Name) -> Self {
         match e {
             CertError::Transport(detail) => Self::CaUnreachable {
                 ca_prefix: ca_prefix.to_string(),
@@ -2828,12 +2975,12 @@ fn io_err(path: &Path, e: std::io::Error) -> CertError {
     CertError::Storage(format!("{}: {e}", path.display()))
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).into()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

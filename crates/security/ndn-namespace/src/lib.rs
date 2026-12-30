@@ -85,6 +85,8 @@ pub mod another_line;
 pub mod approval_wait;
 pub mod approver;
 pub mod ca_host;
+#[cfg(test)]
+mod certified_again_tests;
 pub mod cut_manifests;
 pub mod devices;
 pub mod enc_device;

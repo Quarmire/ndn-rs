@@ -9,6 +9,7 @@
 //! ([`approval`]).
 
 pub mod approval;
+pub mod asked_again;
 pub mod attestation;
 pub mod ca;
 pub mod ca_policy;
@@ -137,15 +138,16 @@ pub use protocol::{
 };
 pub use recovery::{
     AskedCuts, BeforeRecovery, CutKeyCertificates, CutsAsked, DroppedCut, EscrowListing, FileKit,
-    KitFormat, KitPublic, KitRefreshed, LostKeys, OldRoot, RecoveredNamespace, RecoveryError,
-    RecoveryPlan, RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor,
-    add_recovery_anchors, kit_anchor, kit_lineage, kit_public, kit_written_date, one_key_digest,
-    own_device_keys, recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib,
-    recovery_anchor, recovery_key_name, recovery_version, refresh_file_kit, reissue_version,
-    remove_recovery_anchor, revoked_cuts, seal_file_kit,
+    KitFormat, KitPublic, KitRefreshed, LostKeys, RecoveredNamespace, RecoveryError, RecoveryPlan,
+    RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor, add_recovery_anchors,
+    kit_anchor, kit_lineage, kit_public, kit_written_date, one_key_digest, own_device_keys,
+    recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor,
+    recovery_key_name, recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor,
+    revoked_cuts, seal_file_kit,
 };
 pub use renewal::{
-    RENEWAL_CHALLENGE, RenewalError, issuing_ca_prefix, renew_certificate, renewal_proof_message,
+    RENEWAL_CHALLENGE, RenewalError, certified_again, issuing_ca_prefix, renew_certificate,
+    renewal_proof_message,
 };
 pub use revocation::{GivenCut, RevocationError, RevocationPlan, keys_to_revoke, plan_revocation};
 pub use roles::{NamespaceSchema, Role, RoleError, namespace_schema};

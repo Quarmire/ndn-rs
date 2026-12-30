@@ -19,8 +19,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ndn_cert::{
-    FileKit, KeysToEnd, KitPublic, NewRootStore, OldRoot, RecoveryError, RecoveryPlan,
-    RecoverySeed, RootSecret, RootStore, add_recovery_anchor, init_namespace_in_pib, kit_lineage,
+    FileKit, KeysToEnd, KitPublic, NewRootStore, RecoveryError, RecoveryPlan, RecoverySeed,
+    RootSecret, RootStore, add_recovery_anchor, init_namespace_in_pib, kit_lineage,
     open_context_update, persist_context, recovery_anchor, recovery_version, refresh_file_kit,
     reissue_version, seal_file_kit,
 };
@@ -278,6 +278,7 @@ async fn a_refreshed_kit_names_only_relays_not_revoked() {
             endpoints: vec![a(endpoint)],
             invite_id: None,
             suggested_device: None,
+            asked_again: None,
             state: ndn_cert::ApprovalState::Approved {
                 by: ndn_cert::Approver::LocalOperator { who: "bob".into() },
                 at_secs: at,
@@ -340,7 +341,6 @@ async fn a_recovery_signs_at_the_version_asked() {
     let plan = |at| RecoveryPlan {
         new_root: &new_anchor,
         new_root_device_keys: &[],
-        old_root: OldRoot::Compromised,
         kept_kits: &[],
         device_keys: &[],
         cuts: &[],

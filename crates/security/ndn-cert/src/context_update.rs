@@ -365,8 +365,7 @@ pub struct KeysToEnd {
 /// ([`ndn_security::stood`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StoodList {
-    /// The one of the version before; after a recovery from a compromised
-    /// root, none.
+    /// The one of the version before; after a recovery, none.
     #[default]
     Carried,
     Named(Name),
@@ -404,8 +403,8 @@ fn revocations_with_cuts(
 /// made and certified by the root device) replaces the code-3 entry;
 /// `retire` is the key the version before lists (`None` only when it lists
 /// none: the first key, at `schema update`); `revoke` also puts `retire` in
-/// the Revocation, without a cut (a device revoke, a compromised recovery,
-/// the escrow kit's end), else it is only retired (a destroyed recovery).
+/// the Revocation, without a cut (a device revoke, a recovery,
+/// the escrow kit's end), else it is only retired.
 /// `grant_set` is the new key's first grant set
 /// (`<ns>/32=enc/32=grant/<kid of new_key>/32=set/v=<N>`), which the root
 /// device signs at that version right after the version: the version names
@@ -471,7 +470,7 @@ pub(crate) fn with_revocations(
     for cut in cuts {
         next = next.with_revocation_cut(cut.clone());
     }
-    with_enc_rotation(ctx, next, enc, None)
+    with_enc_rotation(ctx, next, enc, false)
 }
 
 /// `next` with the person encryption key rotated by `enc`, enforcing
@@ -479,8 +478,7 @@ pub(crate) fn with_revocations(
 /// code-3 key and `next` newly revokes a device key
 /// (`<ns>/<role>/<device>/KEY/<k>`), the code-4 escrow key or the code-3
 /// key, a rotation with `revoke` is required; a recovery version
-/// (`recovery`, its old root's fate) always rotates, revoking the old key
-/// for a compromised old root and retiring it for a destroyed one. A
+/// (`recovery`) always rotates, revoking the old key. A
 /// code-4 key `next` revokes loses its entry (escrow ends with its key). A
 /// rotation must retire exactly the listed key and name a fresh
 /// `<ns>/32=enc/KEY/<id>`.
@@ -488,9 +486,8 @@ pub(crate) fn with_enc_rotation(
     ctx: &SignedTrustContext,
     next: SignedTrustContext,
     enc: Option<&EncRotation>,
-    recovery: Option<crate::recovery::OldRoot>,
+    recovery: bool,
 ) -> Result<SignedTrustContext, BumpError> {
-    use crate::recovery::OldRoot;
     use ndn_security::KeyRole;
     let namespace = ctx.namespace();
     let listed: Vec<&Name> = ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION).collect();
@@ -524,10 +521,10 @@ pub(crate) fn with_enc_rotation(
         if listed.is_empty() {
             return Ok(next);
         }
-        if recovery.is_some() {
+        if recovery {
             return Err(refuse(
-                "this recovery version does not rotate it (a recovery always does: revoked for \
-                 a compromised old root, retired for a destroyed one)"
+                "this recovery version does not rotate it (a recovery always revokes the \
+                 old key)"
                     .into(),
             ));
         }
@@ -539,27 +536,14 @@ pub(crate) fn with_enc_rotation(
             forcing.join(", ")
         )));
     };
-    match recovery {
-        _ if listed.is_empty() => {}
-        Some(old_root) if rotation.revoke != (old_root == OldRoot::Compromised) => {
-            return Err(refuse(format!(
-                "this recovery from a {old_root} old root must {} the old key, not {} it",
-                if old_root == OldRoot::Compromised {
-                    "revoke"
-                } else {
-                    "retire"
-                },
-                if rotation.revoke { "revoke" } else { "retire" }
-            )));
-        }
-        None if !forcing.is_empty() && !rotation.revoke => {
-            return Err(refuse(format!(
-                "this version revokes {} and must revoke the old key too (revoke = true), not \
-                 retire it",
-                forcing.join(", ")
-            )));
-        }
-        _ => {}
+    if !listed.is_empty() && !rotation.revoke && (recovery || !forcing.is_empty()) {
+        let what = match recovery {
+            true => "this recovery".to_string(),
+            false => format!("this version revokes {} and", forcing.join(", ")),
+        };
+        return Err(refuse(format!(
+            "{what} must revoke the old key too (revoke = true), not retire it"
+        )));
     }
     if listed.len() > 1 || rotation.retire.as_ref() != listed.first().copied() {
         return Err(refuse(format!(

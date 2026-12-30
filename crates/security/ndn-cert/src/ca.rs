@@ -109,6 +109,10 @@ struct PendingRequest {
     /// The joiner's delivery-key Data from NEW (`ENC_DELIVERY`), judged at
     /// SUCCESS ([`GrantSource`]).
     enc_delivery: Option<bytes::Bytes>,
+    /// What NEW committed a device to that asks again ([`crate::asked_again`]).
+    number_hash: Option<[u8; 32]>,
+    /// What NEW's answer committed this CA to towards it.
+    ca_number: Option<[u8; 32]>,
 }
 
 /// An admin or member joiner's delivery key, verified by the CA at SUCCESS
@@ -684,6 +688,15 @@ impl CaState {
             .map(|(_, wire)| wire)
     }
 
+    /// The certificates this CA serves that are valid now.
+    pub fn certificates(&self) -> Vec<Certificate> {
+        (self.served_certs.iter())
+            .filter(|e| self.serves(e.key()))
+            .filter_map(|e| deserialize_cert(e.value()))
+            .filter(Certificate::is_valid_now)
+            .collect()
+    }
+
     /// The certificate answering a cert-fetch Interest for `name`: with
     /// `can_be_prefix`, [`served_cert_under`](Self::served_cert_under) (a key
     /// name finds the key's newest valid certificate); without, exactly the
@@ -870,6 +883,14 @@ impl CaState {
         let session_key = ca_kp.derive_session_key(&new_req.ecdh_pub, &salt, &request_id_bytes)?;
 
         let request_id_hex = bytes_to_hex(&request_id_bytes);
+        let ca_number = match new_req.number_hash {
+            Some(_) => {
+                let mut number = [0u8; 32];
+                crate::ecdh::fill_random(&mut number)?;
+                Some(number)
+            }
+            None => None,
+        };
 
         self.pending.insert(
             request_id_hex,
@@ -883,6 +904,8 @@ impl CaState {
                 encryption_iv: new_encryption_iv()?,
                 decryption_iv: None,
                 enc_delivery: new_req.enc_delivery,
+                number_hash: new_req.number_hash,
+                ca_number,
             },
         );
 
@@ -891,6 +914,7 @@ impl CaState {
             salt,
             request_id: request_id_bytes,
             challenges: self.offered_challenges(),
+            number_hash: ca_number.map(|n| crate::approval::sha256(&n)),
         };
         Ok(resp.encode().to_vec())
     }
@@ -974,6 +998,7 @@ impl CaState {
             request_id_bytes,
             mut enc_iv,
             dec_iv,
+            numbers,
         ) = {
             let pending = self
                 .pending
@@ -987,6 +1012,7 @@ impl CaState {
                 pending.request_id_bytes,
                 pending.encryption_iv,
                 pending.decryption_iv,
+                pending.number_hash.zip(pending.ca_number),
             )
         };
 
@@ -995,7 +1021,18 @@ impl CaState {
 
         let (challenge_type, mut parameters) = decode_challenge_plaintext(&plaintext)?;
         // The CA's to say, whatever the requester sent under that name.
-        parameters.remove(crate::approval::KEY_PROVEN_PARAM);
+        for own in [
+            crate::approval::KEY_PROVEN_PARAM,
+            crate::asked_again::NUMBER_HASH_PARAM,
+            crate::asked_again::CA_NUMBER_PARAM,
+        ] {
+            parameters.remove(own);
+        }
+        if let Some((hash, own)) = numbers {
+            let [hash, own] = [hash, own].map(|n| crate::approval::hex(&n));
+            parameters.insert(crate::asked_again::NUMBER_HASH_PARAM.into(), hash.into());
+            parameters.insert(crate::asked_again::CA_NUMBER_PARAM.into(), own.into());
+        }
         if let Some(interest) = interest
             && self
                 .signed_by_request_key(&request_id_bytes, &cert_request, interest)

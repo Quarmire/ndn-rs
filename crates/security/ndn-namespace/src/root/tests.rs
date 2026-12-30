@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ndn_cert::report::{ContextRefreshInfo, TrustRefusal, code};
 use ndn_cert::{
-    KitFormat, NewRootStore, OldRoot, PolicyInput, RootSecret, RootStoreKind, YubikeyKit,
+    KitFormat, NewRootStore, PolicyInput, RootSecret, RootStoreKind, YubikeyKit,
     init_namespace_in_pib, read_stored_context,
 };
 use ndn_packet::{Data, Name};
@@ -1279,10 +1279,10 @@ async fn a_recovery_is_refused_only_where_the_namespace_root_is_held() {
         kit: KitSpec::Words,
         namespace: Some(n(ns)),
         device: "spare".into(),
-        old_root: OldRoot::Destroyed,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
         lost: None,
+        in_hand: Vec::new(),
         from: recover::RecoverFrom::Held,
         from_held: false,
         root: RootStoreChoice::File,

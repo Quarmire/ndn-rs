@@ -319,6 +319,9 @@ pub fn revoked_on_chain(
 
 /// Delete a key this enrollment generated (and whatever was kept for it).
 pub(crate) fn discard(vault: &dyn KeyVault, key: &Name) {
+    if kept_with_its_certificate(vault, key) {
+        return;
+    }
     if let Err(e) = vault.discard(key) {
         tracing::error!(
             target: "security",
@@ -327,6 +330,12 @@ pub(crate) fn discard(vault: &dyn KeyVault, key: &Name) {
             "could not delete the key of a failed enrollment; it is not the default identity"
         );
     }
+}
+
+/// Whether `key` was certified before the request that ended: a device that asked to be let in
+/// again ([`ask_again`]) keeps its key whatever the answer.
+pub(crate) fn kept_with_its_certificate(vault: &dyn KeyVault, key: &Name) -> bool {
+    !matches!(vault.issued_certificate(key), Ok(None))
 }
 
 /// The device's request records ([`KeyVault::request_store`]).
@@ -871,6 +880,124 @@ pub(crate) async fn ask_for_approval(
             Err(approval_refusal(&e))
         }
     }
+}
+
+/// After a recovery that ended the certificate of `key` and didn't certify it again: ask the
+/// new CA to, with the key this device has and that certificate in place of an invite. Answered
+/// `pending` with six digits for this device to show; typed on the computer the namespace was
+/// recovered on, they let it in, and [`crate::approval_wait`] finishes it. A request still
+/// waiting is answered as it stands. Refused while this device doesn't hold the recovery's
+/// version, by which alone it knows the new CA, and for a key that is revoked itself: that
+/// device needs a code. The key stays whatever becomes of the request.
+pub async fn ask_again(
+    p: &Participant,
+    vault: &dyn KeyVault,
+    key: &Name,
+) -> Result<EnrollOutcome, TrustRefusal> {
+    let context = p.keyring().context_for(key);
+    let namespace = context.namespace().clone();
+    let refused = |why: &str| {
+        Err(approval_refusal(&ApprovalEnrollError::CaRefused(
+            why.into(),
+        )))
+    };
+    let lock = p.enroll_lock(&namespace);
+    let Ok(_one_at_a_time) = lock.try_lock() else {
+        let busy = "another enrollment in this namespace is running; wait for it to finish";
+        return Err(TrustRefusal::new(code::ENROLL_BUSY, busy).with("namespace", &namespace));
+    };
+    let identity = crate::renewal::key_identity(key);
+    let requests = request_store(vault)?;
+    expire_overdue(p, vault, &requests)?;
+    let unreadable = |e: String| {
+        let what = format!("cannot read or write this node's request records: {e}");
+        TrustRefusal::new(code::REQUESTS_UNREADABLE, what).with("error", e)
+    };
+    let no_key = |e: String| TrustRefusal::new(code::KEYS_UNREADABLE, e.clone()).with("error", e);
+    if let Some(waiting) =
+        (requests.outstanding(&identity.to_string())).map_err(|e| unreadable(e.to_string()))?
+    {
+        return Ok(EnrollOutcome::Pending(pending_info(&waiting, None)));
+    }
+    let former = (vault.issued_certificate(key))
+        .map_err(no_key)?
+        .and_then(|wire| Data::decode(wire).ok());
+    let Some(former) = former else {
+        return refused("this device has no certificate of that key to show: pair it with a code");
+    };
+    if context.is_revoked(key) {
+        return refused("this device's key is revoked: pair it with a code");
+    }
+    let by = Certificate::decode(&former).ok().and_then(|c| c.issuer);
+    if !by.as_ref().is_some_and(|by| context.is_revoked(by)) {
+        return refused("no recovery this device knows of ended its certificate");
+    }
+    // Whoever has the lost computer can end a CA too, and name one of his own. Only a kit gives
+    // the namespace another root.
+    let versions = p.store().stored_versions(&namespace).map_err(unreadable)?;
+    let stood = (versions.into_iter())
+        .filter_map(|kept| Some(kept.read.ok()?.0))
+        .filter(|v| v.version() < context.version())
+        .filter(|v| !by.as_ref().is_some_and(|by| v.is_revoked(by)))
+        .max_by_key(|v| v.version());
+    if !stood.is_some_and(|v| v.changes_roots(&context)) {
+        return refused("its certificate was ended by the root it is from, not by a recovery");
+    }
+    let signer = vault.signer(key).map_err(|e| no_key(e.to_string()))?;
+    let issuers = vault.issuers().into_iter();
+    let issuers: Vec<Data> = issuers.filter_map(|w| Data::decode(w).ok()).collect();
+    let ca_prefix = ndn_cert::approval::ca_prefix_of(&context);
+    let pending = ndn_identity::ask_again_via_engine(
+        p.engine(),
+        p.keyring(),
+        &namespace,
+        &ca_prefix,
+        signer,
+        &former,
+        &chain_of(&former, issuers),
+        &Asking::default(),
+    )
+    .await
+    .map_err(|e| approval_refusal(&e))?;
+    let record = OutgoingRequest {
+        namespace: namespace.to_string(),
+        ca_prefix: ca_prefix.to_string(),
+        identity: identity.to_string(),
+        key_name: key.to_string(),
+        request_id: pending.request_id,
+        code: pending.code,
+        created_secs: now_secs(),
+        expires_secs: pending.expires_secs,
+        state: OutgoingState::Pending,
+    };
+    requests
+        .save(&record)
+        .map_err(|e| unreadable(e.to_string()))?;
+    p.requests_changed.notify_one();
+    tracing::info!(target: "security", %key, request = %record.request_id, "asked to be let in again after a recovery; waiting for its digits to be typed");
+    Ok(EnrollOutcome::Pending(pending_info(&record, None)))
+}
+
+/// Of `kept`, the issuers of `cert`'s chain, nearest first: nothing else this device keeps is
+/// told to a CA.
+fn chain_of(cert: &Data, kept: Vec<Data>) -> Vec<Data> {
+    let issuer = |d: &Data| {
+        Some(ndn_security::cert_name::key_name_of(
+            &*Certificate::decode(d).ok()?.issuer?,
+        ))
+    };
+    let mut left: Vec<Option<Data>> = kept.into_iter().map(Some).collect();
+    let mut chain = Vec::new();
+    let mut next = issuer(cert);
+    while let Some(by) = next.take() {
+        let of = |d: &Option<Data>| d.as_ref().is_some_and(|d| d.name.has_prefix(&by));
+        let Some(found) = left.iter_mut().find(|d| of(d)).and_then(Option::take) else {
+            break;
+        };
+        next = issuer(&found);
+        chain.push(found);
+    }
+    chain
 }
 
 /// Keep the certificate the CA issued for `key` (generated for

@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::{
-    ApprovalPolicy, BumpError, EncRotation, KeysToEnd, LostKeys, NewRootStore, OldRoot,
-    PersistedNamespace, RecoveryError, RecoveryPlan, RecoverySeed, RootStore, add_recovery_anchor,
+    ApprovalPolicy, BumpError, EncRotation, KeysToEnd, LostKeys, NewRootStore, PersistedNamespace,
+    RecoveryError, RecoveryPlan, RecoverySeed, RootStore, add_recovery_anchor,
     bump_context_readmitting, bump_context_revoking, bump_context_schema, device_log_of,
     init_namespace_in_pib, namespace_schema, read_stored_context, recertify_cut_keys,
     recertify_cut_keys_in_pib, recover_namespace_in_pib, recovery_anchor, recovery_version,
@@ -217,15 +217,10 @@ async fn revoke_with(root_dev: &RootDevice, held: &Data, key: &Name, cut: &Revoc
 const LOST_AT: u64 = 1_700_000_000_000;
 
 /// A recovery plan installing `new_root`, keeping no other kit.
-fn recovery_plan<'a>(
-    new_root: &'a Certificate,
-    old_root: OldRoot,
-    cuts: &'a [RevocationCut],
-) -> RecoveryPlan<'a> {
+fn recovery_plan<'a>(new_root: &'a Certificate, cuts: &'a [RevocationCut]) -> RecoveryPlan<'a> {
     RecoveryPlan {
         new_root,
         new_root_device_keys: &[],
-        old_root,
         kept_kits: &[],
         device_keys: &[],
         cuts,
@@ -631,11 +626,8 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
     let admin_cut = cut_of(&admin_key, 3, 5);
     let signer = seed.signer(&ns);
 
-    for (old_root, cuts) in [
-        (OldRoot::Destroyed, &[][..]),
-        (OldRoot::Compromised, std::slice::from_ref(&admin_cut)),
-    ] {
-        let plan = recovery_plan(&new_anchor, old_root, cuts);
+    for cuts in [&[][..], std::slice::from_ref(&admin_cut)] {
+        let plan = recovery_plan(&new_anchor, cuts);
         let version = recovery_version(&signer, &v3, &plan, None).await.unwrap();
         assert_eq!(
             version
@@ -643,31 +635,26 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
                 .iter()
                 .map(|d| d.key.clone())
                 .collect::<Vec<_>>(),
-            vec![tablet()],
-            "{old_root}"
+            vec![tablet()]
         );
         let next = version.bump;
         let after = reissue_version(new_root.as_ref(), &next.data)
             .await
             .unwrap();
         for version in [&next.context, &after.context] {
-            assert_eq!(version.revocation_cut(&phone()), Some(&cut), "{old_root}");
+            assert_eq!(version.revocation_cut(&phone()), Some(&cut));
             // Who had the old root may have added to the list.
-            let carried = (old_root == OldRoot::Destroyed).then_some(&list);
-            assert_eq!(version.stood_before(), carried, "{old_root}");
+            assert_eq!(version.stood_before(), None);
             // As given, and saying when the key was lost.
-            let mut signed = cuts.first().cloned();
-            if let Some(cut) = &mut signed {
-                cut.set_lost_at(LOST_AT);
-            }
-            assert_eq!(
-                version.revocation_cut(&admin_key),
-                signed.as_ref(),
-                "{old_root}"
-            );
+            let mut signed = match cuts.first() {
+                Some(cut) => cut.clone(),
+                None => RevocationCut::new(admin_key.clone()),
+            };
+            signed.set_lost_at(LOST_AT);
+            assert_eq!(version.revocation_cut(&admin_key), Some(&signed));
             assert!(
                 version.revocation_cut(&tablet()).is_none(),
-                "{old_root}: the orphan cut is dropped"
+                "the orphan cut is dropped"
             );
         }
     }
@@ -675,27 +662,24 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
     let other = cut_of(&tablet(), 1, TABLET_SEED);
     let again = cut_of(&phone(), 9, PHONE_SEED);
     let twice = [admin_cut.clone(), admin_cut.clone()];
-    for (old_root, cuts) in [
-        (OldRoot::Destroyed, std::slice::from_ref(&admin_cut)),
-        (OldRoot::Compromised, std::slice::from_ref(&other)),
-        (OldRoot::Compromised, std::slice::from_ref(&again)),
-        (OldRoot::Compromised, &twice[..]),
+    for cuts in [
+        std::slice::from_ref(&other),
+        std::slice::from_ref(&again),
+        &twice[..],
     ] {
-        let plan = recovery_plan(&new_anchor, old_root, cuts);
+        let plan = recovery_plan(&new_anchor, cuts);
         let refused = recovery_version(&signer, &v3, &plan, None).await;
         assert!(
             matches!(
                 refused,
-                Err(RecoveryError::CutsNeedCompromised
-                    | RecoveryError::CutNotRevoked { .. }
-                    | RecoveryError::DuplicateCut(_))
+                Err(RecoveryError::CutNotRevoked { .. } | RecoveryError::DuplicateCut(_))
             ),
-            "{old_root}: {refused:?}"
+            "{refused:?}"
         );
     }
 }
 
-/// S5-05: after a compromised recovery the new CA certifies again a key
+/// S5-05: after a recovery the new CA certifies again a key
 /// revoked with a cut only from a certificate whose public key is the one
 /// the cut names (CutKeyDigest) — never a certificate of the key name with
 /// another public key, however new, whoever gave it; a cut naming no public
@@ -765,7 +749,6 @@ async fn recertification_certifies_only_the_public_key_the_cut_names() {
         &v5,
         &seed.signer(&ns),
         "spare",
-        OldRoot::Compromised,
         &[],
         LostKeys::at(LOST_AT),
         &NewRootStore::File,
@@ -1078,7 +1061,7 @@ async fn a_tip_outside_the_keys_device_log_is_refused() {
         .issue_self_signed_async(&new_root_key, new_root.public_key().unwrap(), u64::MAX)
         .await
         .unwrap();
-    let plan = recovery_plan(&new_anchor, OldRoot::Destroyed, &[]);
+    let plan = recovery_plan(&new_anchor, &[]);
     let version = recovery_version(&seed.signer(&ns), &signed, &plan, None)
         .await
         .unwrap();
@@ -1529,8 +1512,7 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
             .unwrap_err(),
     );
 
-    // recovery_version: destroyed retires the key, compromised revokes it;
-    // the other way round is refused.
+    // recovery_version revokes the key; one that only retires it is refused.
     let new_root_mgr = SecurityManager::new();
     let new_root_key = n("/home/bob/KEY/root2");
     new_root_mgr.generate_ed25519(new_root_key.clone()).unwrap();
@@ -1540,21 +1522,17 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
         .await
         .unwrap();
     let signer = seed.signer(&ns);
-    for (old_root, revoke) in [(OldRoot::Destroyed, false), (OldRoot::Compromised, true)] {
-        let plan = recovery_plan(&new_anchor, old_root, &[]);
-        match recovery_version(&signer, &held, &plan, None).await {
+    let plan = recovery_plan(&new_anchor, &[]);
+    for refused in [None, Some(&rotation(false))] {
+        match recovery_version(&signer, &held, &plan, refused).await {
             Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
-            other => panic!("{old_root}: {other:?}"),
+            other => panic!("{refused:?}: {other:?}"),
         }
-        match recovery_version(&signer, &held, &plan, Some(&rotation(!revoke))).await {
-            Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),
-            other => panic!("{old_root} with revoke = {}: {other:?}", !revoke),
-        }
-        let version = recovery_version(&signer, &held, &plan, Some(&rotation(revoke)))
-            .await
-            .unwrap();
-        assert_rotated(&version.bump.context, revoke);
     }
+    let version = recovery_version(&signer, &held, &plan, Some(&rotation(true)))
+        .await
+        .unwrap();
+    assert_rotated(&version.bump.context, true);
 }
 
 /// The escrow key of `kit` (`<ns>/32=enc/ESCROW/<hex KeyId of its key>`).
@@ -1652,7 +1630,7 @@ async fn a_compromised_recovery_ends_escrow_with_its_kit() {
         .await
         .unwrap();
     let signer = signing_seed.signer(&ns);
-    let plan = recovery_plan(&new_anchor, OldRoot::Compromised, &[]);
+    let plan = recovery_plan(&new_anchor, &[]);
     let version = recovery_version(&signer, &held, &plan, Some(&rotation(true)))
         .await
         .unwrap();
@@ -1660,19 +1638,6 @@ async fn a_compromised_recovery_ends_escrow_with_its_kit() {
     assert_eq!(
         version.bump.context.keys_with_role(KeyRole::ESCROW).count(),
         0
-    );
-    let plan = recovery_plan(&new_anchor, OldRoot::Destroyed, &[]);
-    let version = recovery_version(&signer, &held, &plan, Some(&rotation(false)))
-        .await
-        .unwrap();
-    assert!(!version.bump.context.is_revoked(&escrow));
-    assert_eq!(
-        version
-            .bump
-            .context
-            .keys_with_role(KeyRole::ESCROW)
-            .collect::<Vec<_>>(),
-        vec![&escrow]
     );
 }
 

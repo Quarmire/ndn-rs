@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use ndn_packet::{Data, Name};
 use ndn_refusal::{NextStep, Reason, Refused};
@@ -341,7 +341,9 @@ const INTEREST_WHY: &str = "signed this Interest";
 /// ([`Self::forget_data`]).
 pub struct SuspectMarks {
     store: Arc<dyn SuspectStore>,
-    watched: Vec<Name>,
+    watched: RwLock<Vec<Name>>,
+    /// Of each key and public key only the first packet is recorded.
+    first_only: bool,
     clock: fn() -> u64,
     caps: Caps,
     state: Mutex<State>,
@@ -350,7 +352,7 @@ pub struct SuspectMarks {
     persist: Mutex<()>,
     /// Read by each gate across a record's insert and append; written by
     /// `suspect` around `sync_records`.
-    appends: std::sync::RwLock<()>,
+    appends: RwLock<()>,
     /// Whether any key is marked: the gate's lock-free fast path.
     marked_any: AtomicBool,
     epoch: AtomicU64,
@@ -399,11 +401,40 @@ impl SuspectMarks {
         Self::open_with_caps(store, watched, clock, Caps::DEFAULT)
     }
 
+    /// For a forwarder that keeps no data of its own: recorded is only the first packet of each
+    /// key and public key, which tells since when this device knows it. Little is held then, however
+    /// much passes; but once a key is marked, what else it signed before isn't known here and is
+    /// refused. Nothing is watched yet ([`Self::watch`]).
+    pub fn open_first_seen(
+        store: Arc<dyn SuspectStore>,
+        clock: fn() -> u64,
+    ) -> Result<Arc<Self>, Refused> {
+        Self::load(store, Vec::new(), clock, Caps::DEFAULT, true)
+    }
+
+    /// Record from now on what keys under `prefix` sign, too.
+    pub fn watch(&self, prefix: &Name) {
+        let mut watched = (self.watched.write()).unwrap_or_else(PoisonError::into_inner);
+        if !watched.iter().any(|p| prefix.has_prefix(p)) {
+            watched.push(prefix.clone());
+        }
+    }
+
     pub(crate) fn open_with_caps(
         store: Arc<dyn SuspectStore>,
         watched: Vec<Name>,
         clock: fn() -> u64,
         caps: Caps,
+    ) -> Result<Arc<Self>, Refused> {
+        Self::load(store, watched, clock, caps, false)
+    }
+
+    fn load(
+        store: Arc<dyn SuspectStore>,
+        watched: Vec<Name>,
+        clock: fn() -> u64,
+        caps: Caps,
+        first_only: bool,
     ) -> Result<Arc<Self>, Refused> {
         let stored = store.load()?;
         let mut state = State::default();
@@ -450,12 +481,13 @@ impl SuspectMarks {
         let marked_any = !state.marks.is_empty();
         Ok(Arc::new(Self {
             store,
-            watched,
+            watched: RwLock::new(watched),
+            first_only,
             clock,
             caps,
             state: Mutex::new(state),
             persist: Mutex::new(()),
-            appends: std::sync::RwLock::new(()),
+            appends: RwLock::new(()),
             marked_any: AtomicBool::new(marked_any),
             // From 1, so attaching marks moves a validator's trust epoch:
             // what was judged before they were attached is judged again.
@@ -820,7 +852,17 @@ impl SuspectMarks {
     }
 
     fn watches(&self, key: &Name) -> bool {
-        self.watched.iter().any(|p| key.has_prefix(p))
+        let watched = (self.watched.read()).unwrap_or_else(PoisonError::into_inner);
+        watched.iter().any(|p| key.has_prefix(p))
+    }
+
+    /// Whether a packet of this key is due to be recorded.
+    fn due(&self, key: &Name, digest: &[u8; 32]) -> bool {
+        if !self.watches(key) {
+            return false;
+        }
+        let known = |r: &KeyRecords| r.recs.values().any(|r| r.key_digest == *digest);
+        !self.first_only || !(self.lock().data.records.get(key)).is_some_and(known)
     }
 
     /// Whether any of `keys` (key names with public-key digests) is marked.
@@ -875,7 +917,7 @@ impl SuspectMarks {
         };
         // No cut asks for what a key signed that is revoked already.
         let recordable = match signer.digest {
-            Some(d) if record && !revoked && self.watches(signer.key) => Some(*d),
+            Some(d) if record && !revoked && self.due(signer.key, d) => Some(*d),
             _ => None,
         };
         if !marked_any && recordable.is_none() {

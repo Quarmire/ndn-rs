@@ -73,6 +73,14 @@ pub trait RunningDevice: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Every certificate this device knows of a device key of `namespace`,
+    /// ended and doubtful ones too: what tells whether a device's name has a
+    /// second key, and gives a key's public half ([`super::in_hand::offered`]).
+    /// Those its PIB recorded are known without it.
+    async fn device_certificates(&self, _namespace: &Name) -> Result<Vec<Certificate>, RootError> {
+        Ok(Vec::new())
+    }
+
     /// A version is about to be signed that revokes `lost`, device keys of
     /// the person, and lists the encryption key of `new_enc` (its
     /// certificate; `None`: the namespace lists none). The program that

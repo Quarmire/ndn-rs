@@ -128,6 +128,18 @@ impl FileCaStore {
     }
 }
 
+impl FileCaStore {
+    /// Forget an issued certificate that was never served.
+    pub(crate) fn remove_issued(&self, cert_name: &str) -> Result<(), CertError> {
+        let file = format!("{}.data", hex(cert_name));
+        let path = self.dir.join("issued").join(file);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(&path, e)),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl CaStore for FileCaStore {
     fn load(&self) -> Result<CaSnapshot, CertError> {
         let mut snapshot = CaSnapshot::default();

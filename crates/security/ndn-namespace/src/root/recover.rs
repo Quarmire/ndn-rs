@@ -20,7 +20,7 @@
 //!      link adopted first (`kit-needs-anchor-link`): nothing a kit file
 //!      says beside its sealed key authenticates it. The newest then came
 //!      from the endpoints given alone, which may withhold a version, so
-//!      the recovery **jumps** and is **compromised** whatever was asked:
+//!      the recovery **jumps**:
 //!      the kit signs `M + 64` ([`JUMP`]), a holder of a version the
 //!      endpoints withheld taking it directly, and the old root's
 //!      certificates (of keys that version revoked) chain no more. A file
@@ -33,7 +33,7 @@
 //!      file kit carrying its lineage from version 1
 //!      (`kit-alone-needs-file-kit` for words, `kit-without-lineage` for an
 //!      old file kit) is adopted offline from that lineage, and the recovery
-//!      is compromised, keeps nothing but the kit used and jumps to
+//!      keeps nothing but the kit used and jumps to
 //!      `V_kit + 64`; a kit-alone mark ([`ndn_cert::KitAloneMark`]) is kept,
 //!      so a refresh that meets another line of the namespace says so
 //!      (`kit-line-diverged`, [`crate::refresh`]).
@@ -49,10 +49,10 @@
 //! 3. **The new root device** ([`ndn_cert::recover_namespace_in_pib`]): a
 //!    new root in the store chosen (never on the kit's token), a new CA key
 //!    and admin identity, version `N+1` (or the jump's) signed by the
-//!    recovery key — the old root kept as an anchor (destroyed) or removed
+//!    recovery key — the old root removed
 //!    and revoked with the old root device's keys, those this device had
 //!    until now, and every kit but the one
-//!    used and those kept (compromised) — and the version after it, the
+//!    used and those kept — and the version after it, the
 //!    same content signed by the new root.
 //! 4. **Hand-over**: the kit's version, then the root's. Only the running
 //!    device's refusal of the first removes what step 3 wrote (and what step
@@ -63,8 +63,7 @@
 //! Both versions carry every revocation cut of `N`, except orphan cuts and
 //! cuts naming packets outside their key's device log, which `N` (perhaps
 //! signed by whoever held a compromised root) may hold and `N+1` drops
-//! ([`ndn_cert::RecoveryVersion::dropped_cuts`]). With the old root
-//! compromised, `N+1` may add a cut for each key it newly revokes
+//! ([`ndn_cert::RecoveryVersion::dropped_cuts`]). `N+1` may add a cut for each key it newly revokes
 //! ([`RecoverRequest::cuts`]): each from a cut file bounded at or before
 //! the time the person says the key was lost and carrying its manifest or
 //! its tips (a cut with ranges, its whole manifest; a cut of tips, none),
@@ -83,7 +82,7 @@ use std::path::{Path, PathBuf};
 
 use ndn_cert::report::code;
 use ndn_cert::{
-    CutFile, CutKeyCertificates, FileKit, GivenCut, KitAloneMark, LostKeys, NewRootStore, OldRoot,
+    CutFile, CutKeyCertificates, FileKit, GivenCut, KitAloneMark, LostKeys, NewRootStore,
     RecoveredNamespace, RootStore, anchor_fingerprint, kit_anchor, read_stored_context,
     recertify_cut_keys_in_pib, recover_namespace_in_pib,
 };
@@ -93,6 +92,7 @@ use ndn_trust_envelope::TrustEnvelope;
 
 use super::collections::Told;
 use super::device::{Adoption, DeviceSession, hand_over, not_taken, session_on};
+use super::in_hand::{self, InHand};
 use super::init::{RootStoreChoice, absolute, anchor_link, new_root_store};
 use super::kit::{KitSpec, kit_namespace, kit_public_key, open_read_kit};
 use super::{RootError, RunningDevice, SecretPurpose, SecretSource, create_pib, new_keys_store};
@@ -154,7 +154,7 @@ pub enum NewestSource {
     /// Nothing answered: the file kit's own copy, its version `v_kit` (the
     /// one the person said yes to), its lineage written at `written_secs`
     /// (Unix seconds, as the file says); the kit signed `jumped_to`
-    /// (`v_kit + 64`), compromised, keeping nothing else.
+    /// (`v_kit + 64`), keeping nothing else.
     Kit {
         v_kit: u64,
         written_secs: Option<u64>,
@@ -172,14 +172,10 @@ pub struct RecoverRequest {
     pub namespace: Option<Name>,
     /// This device's name (`<ns>/admin/<device>`).
     pub device: String,
-    /// The old root; a recovery from the kit's own copy, or one that jumps
-    /// (the newest from the endpoints alone), is compromised whatever this
-    /// says ([`Recovered::old_root`]).
-    pub old_root: OldRoot,
-    /// With the old root compromised: the other kits to keep (none from
+    /// The other kits to keep (none from
     /// the kit's own copy, nor when the recovery jumps).
     pub kept_kits: Vec<Name>,
-    /// With the old root compromised: the cut files of some of the keys
+    /// The cut files of some of the keys
     /// `N+1` newly revokes (the old root's, the old root device's, the kits
     /// not kept), at most one per key, each with when the person says the
     /// key was lost: it must be bounded at or before then and carry its
@@ -194,6 +190,14 @@ pub struct RecoverRequest {
     /// this device had until now: theirs is the moment [`RunningDevice::collections`] returned,
     /// for what was saved until then is the person's.
     pub lost: Option<u64>,
+    /// The keys of the devices the person says they have in their hand, of those
+    /// [`in_hand::offered`] gives for the time lost; one it doesn't is refused
+    /// (`device-not-offered`), without [`lost`](Self::lost) all are
+    /// (`loss-time-missing`), and so is any when the newest version came from the
+    /// endpoints given or the kit alone. The new CA certifies them in the same
+    /// run ([`RecoveredNamespace::again`]), and they aren't revoked, whatever they
+    /// signed: such a device needs no pairing.
+    pub in_hand: Vec<Name>,
     /// Where the newest version comes from.
     pub from: RecoverFrom,
     /// Nothing answers: the person vouches for the held version, that no
@@ -201,7 +205,7 @@ pub struct RecoverRequest {
     /// [`RecoverFrom::NetworkElseKit`]'s `kit_copy`).
     pub from_held: bool,
     pub root: RootStoreChoice,
-    /// With the old root compromised: whether the keys `N+1` revokes with a
+    /// Whether the keys `N+1` revokes with a
     /// cut are certified again by the new CA, asked once `N+1` is taken.
     pub recertify: Recertify,
     /// The process's OS keychain (as [`super::init::InitRequest::keeper`]).
@@ -217,11 +221,11 @@ pub struct RecoverRequest {
     pub without_escrow: bool,
 }
 
-/// The question a compromised recovery asks before certifying the keys
+/// The question a recovery asks before certifying the keys
 /// revoked with a cut again: shown the cuts `N+1` carries, `true` certifies.
 pub type AskRecertify = Box<dyn Fn(&[RevocationCut]) -> bool + Send + Sync>;
 
-/// Whether a compromised recovery certifies the keys revoked with a cut
+/// Whether a recovery certifies the keys revoked with a cut
 /// again ([`RecoverRequest::recertify`]).
 pub enum Recertify {
     /// Not now (`ndn-fwd recertify` does it later).
@@ -239,8 +243,6 @@ pub enum AnchorKind {
     /// The recovery kit that signed `N+1`.
     KitUsed,
     RecoveryKit,
-    /// The old root (its certificates stay valid).
-    OldRoot,
 }
 
 /// What a key `N+1` revokes was.
@@ -263,10 +265,6 @@ pub struct Recovered {
     pub kit_format: ndn_cert::KitFormat,
     /// Where the version recovered from came from.
     pub source: NewestSource,
-    /// What the recovery took the old root to be: as asked, except that a
-    /// recovery from the kit's own copy or one that jumped (the newest from
-    /// the endpoints alone) is compromised whatever was asked.
-    pub old_root: OldRoot,
     pub recovered: RecoveredNamespace,
     /// Where `N+1` went.
     pub handed: HandedOver,
@@ -285,9 +283,9 @@ pub struct Recovered {
     /// each used and the entries it left out (refused with the rest; a
     /// genuine one is re-admitted by its full name, [`super::readmit`]).
     pub cuts: Vec<CutFile>,
-    /// With the old root compromised: the keys revoked with a cut certified
+    /// The keys revoked with a cut certified
     /// again by the new CA (recorded in its store), or why not — `None`
-    /// when the person did not confirm it (or the old root was destroyed).
+    /// when the person did not confirm it.
     pub recertified: Option<Result<CutKeyCertificates, RootError>>,
     /// The person encryption key's rotation in `N+1` (`None`: the
     /// namespace listed no key).
@@ -405,10 +403,10 @@ pub async fn recover(
         kit,
         namespace,
         device: device_name,
-        old_root,
         kept_kits,
         cuts,
         lost,
+        in_hand,
         from,
         from_held,
         root: root_choice,
@@ -417,6 +415,13 @@ pub async fn recover(
         key_store,
         without_escrow,
     } = request;
+    if !in_hand.is_empty() && lost.is_none() {
+        return Err(RootError::new(
+            code::LOSS_TIME_MISSING,
+            "which devices may be certified again depends on when the computer was lost: say \
+             when; nothing was signed",
+        ));
+    }
     let lost_at = super::revoke::loss_time(lost, cuts.iter().map(|c| c.lost))?;
     // A cut file is checked before anything is asked: bounded at or before
     // the loss time, so it cannot accept what a thief wrote after it, and
@@ -495,7 +500,7 @@ pub async fn recover(
     let adopted_here = start.adopted_here;
     let forget = |e: RootError| forget_if(adopted_here, &*session, &pib_dir, &namespace, e);
     let kit_alone = matches!(start.source, NewestSource::Kit { .. });
-    let (old_root, kept_kits, at) = match &start.source {
+    let (kept_kits, at) = match &start.source {
         NewestSource::Kit { jumped_to, .. } => {
             if !cuts.is_empty() {
                 let refused = RootError::new(
@@ -509,21 +514,34 @@ pub async fn recover(
                 );
                 return Err(forget(refused).await);
             }
-            (OldRoot::Compromised, Vec::new(), Some(*jumped_to))
+            (Vec::new(), Some(*jumped_to))
         }
         // The newest came from the endpoints alone, which may have withheld
         // a version revoking keys: a holder of it takes the jump directly,
-        // so the old root's certificates must stop chaining — compromised,
-        // whatever was asked — and no other kit is kept (the withheld
+        // so no other kit is kept (the withheld
         // version may have revoked the one named), as from the kit's copy.
         NewestSource::Network {
             jumped_to: Some(jumped_to),
             ..
-        } => (OldRoot::Compromised, Vec::new(), Some(*jumped_to)),
+        } => (Vec::new(), Some(*jumped_to)),
         NewestSource::Network {
             jumped_to: None, ..
-        } => (old_root, kept_kits, None),
-        NewestSource::Vouched { .. } => (old_root, kept_kits, None),
+        }
+        | NewestSource::Vouched { .. } => (kept_kits, None),
+    };
+    let ticked = if in_hand.is_empty() {
+        Ok(Vec::new())
+    } else {
+        let offered = match at {
+            None => in_hand::offered(device, &pib_dir, &namespace, lost_at).await,
+            // What is known here came from whoever answered.
+            Some(_) => Ok(Vec::new()),
+        };
+        offered.and_then(|offered| in_hand::ticked(offered, &in_hand))
+    };
+    let ticked = match ticked {
+        Ok(ticked) => ticked,
+        Err(e) => return Err(forget(e).await),
     };
     let prepared = prepare(
         device,
@@ -537,10 +555,10 @@ pub async fn recover(
         root_choice,
         keeper.as_deref(),
         &device_name,
-        old_root,
         &kept_kits,
         &cuts,
         lost_at,
+        &ticked,
         at,
         &cut_files,
         without_escrow,
@@ -592,6 +610,17 @@ pub async fn recover(
             return Err(forget(e).await);
         }
     };
+    // From now on a device that wasn't ticked asks here by itself.
+    let now = super::enc::now_ms() / 1000;
+    if let Err(e) = ndn_cert::asked_again::open_after_recovery(
+        &pib_dir,
+        &namespace,
+        start.version,
+        lost_at,
+        now,
+    ) {
+        tracing::warn!(target: "security", %namespace, error = %e, "devices can't ask to be let in again after this recovery: each needs a code");
+    }
     if adopted_here && let Err(e) = ndn_cert::remove_recovery_adoption(&pib_dir, &namespace) {
         tracing::warn!(target: "security", %namespace, error = %e, "the recovery-adoption mark of a recovery taken was not removed: the next recovery of it is refused as the root device's");
     }
@@ -599,13 +628,12 @@ pub async fn recover(
     // N+1 is the namespace's from here on: nothing is undone any more. N+2
     // makes the new root the signer of the newest version.
     let root_handed = hand_over(device, &pib_dir, &recovered.root_version).await;
-    // N+1 is taken: with the old root compromised, the keys it revokes with
+    // N+1 is taken: the keys it revokes with
     // a cut are certified again by the new CA — once the person has seen
     // the cuts carried and confirmed.
     let n1 = &recovered.version.bump.context;
     let cut_keys: Vec<RevocationCut> = ndn_cert::revoked_cuts(n1).cloned().collect();
-    let confirmed = old_root == OldRoot::Compromised
-        && !cut_keys.is_empty()
+    let confirmed = !cut_keys.is_empty()
         && match &recertify_choice {
             Recertify::No => false,
             Recertify::Yes => true,
@@ -639,10 +667,8 @@ pub async fn recover(
                 AnchorKind::NewRoot
             } else if key == v.recovery_key {
                 AnchorKind::KitUsed
-            } else if v.kept_kits.contains(&key) {
-                AnchorKind::RecoveryKit
             } else {
-                AnchorKind::OldRoot
+                AnchorKind::RecoveryKit
             };
             (key, kind)
         })
@@ -670,7 +696,6 @@ pub async fn recover(
         namespace,
         kit_format: kit.format(),
         source: start.source,
-        old_root,
         anchor_fingerprint: anchor_fingerprint(&recovered.anchor),
         pib_abs: absolute(&pib_dir),
         anchors,
@@ -1007,8 +1032,8 @@ struct Asking<'a, 'd> {
     pib_dir: &'a Path,
     /// The version to be signed.
     version: u64,
-    /// When a compromised root was lost.
-    root_lost: Option<u64>,
+    /// When the old root device was lost.
+    lost_at: u64,
     /// What came of it: the certificate, who hears whether the version was signed, and the list
     /// of what stood before.
     done: parking_lot::Mutex<Option<(Option<Data>, Told<'d>, super::stood::Stood)>>,
@@ -1044,7 +1069,7 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
                 self.version,
                 revoking,
                 &mut cuts,
-                self.root_lost,
+                Some(self.lost_at),
             )
             .await;
             let asked = ndn_cert::AskedCuts { cuts, stood: list };
@@ -1081,10 +1106,10 @@ async fn prepare<'a>(
     root_choice: RootStoreChoice,
     keeper: Option<&dyn ndn_security::SecretKeeper>,
     device_name: &str,
-    old_root: OldRoot,
     kept_kits: &[Name],
     cuts: &[RevocationCut],
     lost_at: u64,
+    ticked: &[InHand],
     at: Option<u64>,
     cut_files: &[CutFile],
     without_escrow: bool,
@@ -1142,8 +1167,7 @@ async fn prepare<'a>(
         None => None,
     };
     // The recovery version rotates the person key whenever one is listed
-    // (rule 5, schema rule G or not): retired when the old root was
-    // destroyed, revoked when it was compromised.
+    // (rule 5, schema rule G or not) and revokes the old one.
     let rotation = match super::enc::listed(&held) {
         Some(current) => {
             let (key, public) = super::enc::new_key(pib, namespace)?;
@@ -1152,7 +1176,7 @@ async fn prepare<'a>(
                 ndn_cert::EncRotation {
                     new_key: key,
                     retire: Some(current),
-                    revoke: old_root == OldRoot::Compromised,
+                    revoke: true,
                     grant_set,
                 },
                 public,
@@ -1167,14 +1191,12 @@ async fn prepare<'a>(
         guard.not_on = Some((serial, "the recovery kit used here".to_string()));
     }
     let own_keys = ndn_cert::own_device_keys(pib, namespace)?;
-    let known = match old_root {
-        OldRoot::Compromised => device.other_devices(namespace, lost_at).await?,
-        OldRoot::Destroyed => Vec::new(),
-    };
+    let known = device.other_devices(namespace, lost_at).await?;
     let given = |key: &Name| cuts.iter().any(|c| c.key() == key);
     let known: Vec<_> = (known.into_iter())
         .filter(|o| !held.is_revoked(&o.key) && !own_keys.contains(&o.key) && !given(&o.key))
         .filter(|o| !held.has_key_role(&o.key, KeyRole::ROOT_DEVICE))
+        .filter(|o| !ticked.iter().any(|t| t.key == o.key))
         .collect();
     let mut cuts = cuts.to_vec();
     let mut until_answered = own_keys.clone();
@@ -1195,13 +1217,17 @@ async fn prepare<'a>(
         new_enc: rotation.as_ref().map(|(r, public)| (&r.new_key, public)),
         pib_dir,
         version: at.unwrap_or(version.saturating_add(1)),
-        root_lost: (old_root == OldRoot::Compromised).then_some(lost_at),
+        lost_at,
         done: parking_lot::Mutex::default(),
     };
+    let again: Vec<_> = (ticked.iter())
+        .map(|t| (t.key.clone(), t.public_key.clone()))
+        .collect();
     let lost = LostKeys {
         cuts: &cuts,
         lost_at,
         others: &others,
+        again: &again,
         asked: Some(&asking),
     };
     let recovered = recover_namespace_in_pib(
@@ -1209,7 +1235,6 @@ async fn prepare<'a>(
         &held_data,
         opened.signer.as_ref(),
         device_name,
-        old_root,
         kept_kits,
         lost,
         &root,
@@ -1260,9 +1285,7 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    if old_root == OldRoot::Compromised {
-        super::stood::note_unread(pib_dir, namespace, &stood);
-    }
+    super::stood::note_unread(pib_dir, namespace, &stood);
     Ok((recovered, enc, (told, stood), own_keys))
 }
 

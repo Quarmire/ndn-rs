@@ -110,7 +110,7 @@ On a **replacement device** whose own daemon runs and is linked to the
 namespace (directly, or through a relay):
 
 ```sh
-ndn-fwd recover --kit words|yubikey|<kit-file> --old-root destroyed|compromised \
+ndn-fwd recover --kit words|yubikey|<kit-file> \
     [--keep-kit <recovery-key-name>]… [--cut <file>]… [--lost <when>] [--recertify-cuts yes|no] [--namespace <ns>] [--device <name>] \
     [--kit-yubikey-serial <n>] [--kit-yubikey-slot <slot>] \
     [--root-store <store>] [--yubikey-serial <n>] [--yubikey-slot <slot>] [--replace-slot] \
@@ -145,22 +145,20 @@ The daemon must use the PIB recovered into (`-c` with its config, or
    it, and a new admin identity `<ns>/admin/<device>` certified by the new
    CA — all with fresh key ids, so nothing collides with, or is revoked with,
    the old keys. The recovery key signs `N+1`:
-   - anchors: the new root, the recovery anchors kept, and — when
-     `destroyed` — the old root;
-   - recovery anchors kept: every one of `N` when `destroyed`; when
-     `compromised`, only the kit used and those named with `--keep-kit`
+   - anchors: the new root and the recovery anchors kept;
+   - recovery anchors kept: only the kit used and those named with `--keep-kit`
      (kits the operator made and still holds) — the rest are removed and
      revoked, since whoever held the old root could have added one of their
      own, and a recovery anchor is root-equivalent. A `--keep-kit` that is
      no recovery anchor of `N` is refused (listing them) before anything is
-     written, and so is `--keep-kit` with `destroyed`;
+     written;
    - the new CA and admin keys replace the old ones' `root-device` role;
    - schema, CA endpoint (`<ns>/CA`, unchanged), `DataRequiresCut` roles,
      earlier revocations and their revocation cuts are carried over
      verbatim, except that a cut whose key is no longer revoked, or which
      lists a name outside its key's device log, is dropped and reported
      (`dropped_cut = <key>: <reason>`; the old root may have signed it in
-     a thief's hands); with `compromised`, each `--cut <file>` adds the cut
+     a thief's hands); each `--cut <file>` adds the cut
      of a key this recovery newly revokes, bounded by when the root was
      lost ([revocation cut](./revocation.md#revocation-cut)).
 
@@ -185,39 +183,26 @@ then signs as its admin identity and runs the namespace CA. Once `N+2` is
 taken it also prints the anchor link, and the `ndn-fwd-tokens` line with the
 new root's fingerprint.
 
-### `--old-root destroyed` or `compromised`
+### What ends, and how the other devices come back
 
-There is no default; `recover` refuses without it and says why both exist:
+A lost root device may be broken or stolen, and nobody can tell for certain:
+a broken one can be repaired, sold or thrown away with its disk. So a
+recovery treats it as stolen:
 
-| | `destroyed` | `compromised` |
-|---|---|---|
-| Use when | the old root device is gone for good | someone else may hold it |
-| Old root | stays an anchor | removed and revoked |
-| Old CA key, old admin key | valid | revoked (the `root-device` keys of `N`) |
-| Recovery kits | all stay | the kit used and `--keep-kit` ones stay; the rest are removed and revoked |
-| Devices enrolled under the old CA | keep working; renew with the new CA | stop validating once a node holds `N+1`, and data layers that held their entries withdraw them (also after a restart); enroll again |
-| Keys revoked with a cut | nothing changes | once you confirm (`[y/N]`, or `--recertify-cuts yes`), the new CA certifies each again from a certificate the PIB holds whose public key matches the cut's key digest, so its in-cut Data keeps a chain (`recertified =`, `not_recertified =`; later: `ndn-fwd recertify`, [after a recovery](./revocation.md#after-a-recovery)) |
+| | after `N+1` |
+|---|---|
+| Old root, old CA key, old admin key | revoked |
+| Recovery kits | the kit used and `--keep-kit` ones stay; the rest are removed and revoked |
+| Devices enrolled under the old CA | stop validating once a node holds `N+1`, and data layers that held their entries withdraw them (also after a restart) |
+| Keys revoked with a cut | once you confirm (`[y/N]`, or `--recertify-cuts yes`), the new CA certifies each again from a certificate the PIB holds whose public key matches the cut's key digest, so its in-cut Data keeps a chain (`recertified =`, `not_recertified =`; later: `ndn-fwd recertify`, [after a recovery](./revocation.md#after-a-recovery)) |
 
-Keeping a compromised root valid would leave the namespace in its holder's
-hands; revoking a destroyed one would cut off every device for nothing.
+An app that has the person's shared data on a device they still had can offer
+their other devices and certify those they have in hand again in the same run;
+others then ask by themselves and show six digits to type on the recovered
+device ([recovery-kit.md §6.7](../../../specs/recovery-kit.md)). `ndn-fwd`
+keeps no record of the devices it verified and offers none.
 
-**Data after `destroyed`.** The old CA's certificate was served by the lost
-root device; devices keep their issuer chain (`<pib>/issuers/`) and serve it.
-A validating forwarder that misses a certificate asks the routes for it and,
-when they have not answered within 50 ms, also the face the Data arrived on
-(NDNLPv2 `NextHopFaceId`, as ndn-cxx's `CertificateFetcherDirectFetch`), so a
-device's Data validates at any node with a cold cache, before it renews.
-Where a certificate came from never makes it trusted: every hop of the chain
-is verified up to an anchor (the old root, kept by `destroyed`).
-
-**Renewal after `destroyed`.** The new CA renews a current, unrevoked
-certificate of the namespace issued by an earlier CA of the same identity
-`<ns>/CA` when it validates under the CA's held trust context (the device
-sends its certificate and its issuer chain with the renewal), and serves that
-earlier CA's certificate from then on, so validators that fetch it by name
-still find it. See [certificate renewal](./renewal.md).
-
-**Re-enrolling after `compromised`.** Once the new root device runs its CA,
+**Enrolling again.** Once the new root device runs its CA,
 make invites there (`ndn-fwd-tokens -c <config> new --role member`). They
 carry the new root's fingerprint. On each device, once it holds `N+1`
 (`ndn-fwd context refresh`), run `ndn-fwd enroll <invite> --force`.
@@ -260,9 +245,7 @@ ndn-fwd-tokens -c <new root's config> new --role member
 ```
 
 Links and invites made before the recovery carry the old root's fingerprint.
-A device that already holds the context can still enroll with one when the
-old root stays an anchor (`destroyed`). A device that holds nothing can no
-longer adopt with it, so make new ones.
+A device that holds nothing can no longer adopt with one, so make new ones.
 
 Rejected alternatives: accepting a link whose fingerprint names any anchor
 of the fetched context (unauthenticated, see above); printing a link with
@@ -274,11 +257,9 @@ is not taken, `recover` prints no link at all.
 
 | Message | Cause | What to do |
 |---|---|---|
-| `recover needs --old-root destroyed\|compromised …` | the choice was not made | say what happened to the old root device |
 | `the kit's key … is not a recovery anchor of the trust context … held here (vN)` | a kit never added, revoked since, or of another namespace; nothing signed | use a kit that `ndn-fwd recovery-kit list` shows |
 | `… is not a recovery anchor … (its recovery anchors: …)` | a `--keep-kit` names no recovery anchor of `N`; nothing written | name kits from the list |
-| `kits to keep are named only when the old root is compromised …` | `--keep-kit` with `--old-root destroyed`, which keeps every kit | drop `--keep-kit` |
-| a revocation cut is refused (`cut-refused`) | a cut with `--old-root destroyed` (nothing is revoked), a cut of a key this recovery does not newly revoke, a name outside the key's device log, or two cuts for one key; nothing signed | give cuts only for keys the compromised recovery revokes |
+| a revocation cut is refused (`cut-refused`) | a cut of a key this recovery does not newly revoke, a name outside the key's device log, or two cuts for one key; nothing signed | give cuts only for keys the recovery revokes |
 | `these recovery words are refused: …` | a word outside the BIP39 list (named by its position only), not 24 words, or a checksum mismatch (a mistyped or swapped word); nothing signed | type the words again |
 | `the kit passphrase does not open …` | wrong passphrase; nothing signed | retry with the kit's passphrase |
 | `… holds the root of … this already is a root device` | this PIB already holds a namespace root | recover on a replacement device whose PIB holds no root |

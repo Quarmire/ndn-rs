@@ -1115,7 +1115,6 @@ mod tests {
         let plan = ndn_cert::RecoveryPlan {
             new_root: &new_anchor,
             new_root_device_keys: &[],
-            old_root: ndn_cert::OldRoot::Destroyed,
             kept_kits: &[],
             device_keys: &[],
             cuts: &[],
@@ -1249,7 +1248,6 @@ mod tests {
         let plan = ndn_cert::RecoveryPlan {
             new_root: &new_anchor,
             new_root_device_keys: &[],
-            old_root: ndn_cert::OldRoot::Destroyed,
             kept_kits: &[],
             device_keys: &[],
             cuts: &[],

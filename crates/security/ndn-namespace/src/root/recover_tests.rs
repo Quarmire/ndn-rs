@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ndn_cert::report::{ContextRefreshInfo, code};
-use ndn_cert::{KeysToEnd, OldRoot, RecoverySeed, RootSecret};
+use ndn_cert::{KeysToEnd, RecoverySeed, RootSecret};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_packet::{Data, Name};
 use ndn_security::{Ed25519Signer, Keyring, SecurityManager, SignedTrustContext, Signer};
@@ -352,10 +352,14 @@ struct Device {
     adopt_answer_lost: bool,
     /// What the program that keeps the collections heard, and answers.
     told: Mutex<Vec<String>>,
-    keeps: Option<Keeps>,
-    others: Vec<OtherDevice>,
     /// What it says apps had signed before.
     stood: Mutex<Vec<ndn_security::stood::Listing>>,
+    keeps: Option<Keeps>,
+    /// The program is ended while the collections are asked: they tell this, and never answer.
+    ended: Option<Arc<tokio::sync::Notify>>,
+    others: Vec<OtherDevice>,
+    /// The certificates it knows.
+    certs: Vec<ndn_security::Certificate>,
 }
 
 type Keeps = Box<dyn Fn(&[LostKey]) -> Result<Vec<KeptOfKey>, RootError> + Send + Sync>;
@@ -394,9 +398,11 @@ impl Device {
             unrouted: Arc::new(Mutex::new(Vec::new())),
             adopt_answer_lost: false,
             told: Mutex::default(),
-            keeps: None,
-            others: Vec::new(),
             stood: Mutex::default(),
+            keeps: None,
+            ended: None,
+            others: Vec::new(),
+            certs: Vec::new(),
         }
     }
 
@@ -434,12 +440,23 @@ impl RunningDevice for Device {
         Ok(self.others.clone())
     }
 
+    async fn device_certificates(
+        &self,
+        _: &Name,
+    ) -> Result<Vec<ndn_security::Certificate>, RootError> {
+        Ok(self.certs.clone())
+    }
+
     async fn collections(
         &self,
         lost: &[LostKey],
         new_enc: Option<&ndn_security::Certificate>,
     ) -> Result<Vec<KeptOfKey>, RootError> {
         assert!(new_enc.is_none(), "these namespaces list no encryption key");
+        if let Some(ended) = &self.ended {
+            ended.notify_one();
+            std::future::pending::<()>().await;
+        }
         let mut told = self.told.lock();
         told.push(format!("{} lost", lost.len()));
         match &self.keeps {
@@ -566,10 +583,10 @@ fn request(pib: &Path, kit: KitSpec, namespace: Option<Name>, from: RecoverFrom)
         kit,
         namespace,
         device: "laptop2".into(),
-        old_root: OldRoot::Compromised,
         kept_kits: Vec::new(),
         cuts: Vec::new(),
         lost: None,
+        in_hand: Vec::new(),
         from,
         from_held: false,
         root: RootStoreChoice::File,
@@ -676,13 +693,12 @@ async fn recover_into_empty_pib_from_hub() {
     device.stop().await;
 }
 
-/// A device that had the namespace: a compromised recovery on it also revokes the key it had
+/// A device that had the namespace: a recovery on it also revokes the key it had
 /// until now, and says so to the collections; it counts as lost from the moment they answered,
-/// whatever the person said of the old computer. A destroyed one leaves it, as its certificate
-/// goes on.
+/// whatever the person said of the old computer.
 #[tokio::test]
 async fn a_recovery_revokes_the_key_this_device_had() {
-    for old_root in [OldRoot::Compromised, OldRoot::Destroyed] {
+    {
         let mut line = Line::new(4).await;
         let desk = line.record_root_device().await;
         let b = TempDir::new().unwrap();
@@ -713,24 +729,19 @@ async fn a_recovery_revokes_the_key_this_device_had() {
         let from = RecoverFrom::Held;
         let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), from);
         asked.from_held = true;
-        asked.old_root = old_root;
         asked.lost = Some(1_234);
         let done = recover(asked, &device, &secrets(&line)).await;
         let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
         let n2 = &done.recovered.root_version.context;
         assert!(!n2.is_revoked(&elsewhere));
         assert!(!n2.is_revoked(&done.recovered.device_key));
-        assert_eq!(n2.is_revoked(&old), old_root == OldRoot::Compromised);
+        assert!(n2.is_revoked(&old));
         let told = device.told.lock().clone();
-        if old_root == OldRoot::Compromised {
-            assert_eq!(told, ["2 lost", "done true"]);
-            let at = |key: &Name| n2.revocation_cut(key).unwrap().lost_at().unwrap();
-            assert_eq!(at(&desk), 1_234);
-            assert!(at(&old) >= *answered.lock() && *answered.lock() > 0);
-            assert!(done.revoked.contains(&(old, RevokedKind::OwnOldKey)));
-        } else {
-            assert!(told.is_empty(), "{told:?}");
-        }
+        assert_eq!(told, ["2 lost", "done true"]);
+        let at = |key: &Name| n2.revocation_cut(key).unwrap().lost_at().unwrap();
+        assert_eq!(at(&desk), 1_234);
+        assert!(at(&old) >= *answered.lock() && *answered.lock() > 0);
+        assert!(done.revoked.contains(&(old, RevokedKind::OwnOldKey)));
         device.stop().await;
     }
 }
@@ -798,6 +809,274 @@ async fn a_recovery_revokes_the_other_devices_known() {
         assert_eq!(*device.told.lock(), ["3 lost", "done true"]);
         device.stop().await;
     }
+}
+
+/// This device's record: `key`, with this public key, first verified here at `at`.
+fn verified(pib: &Path, key: &Name, public_key: &[u8], at: u64) {
+    use ndn_security::SuspectStore as _;
+    let store = crate::PibSuspectStore::new(pib);
+    let rec = ndn_security::FirstVerified {
+        name: key.clone().append("said"),
+        implicit_digest: [1; 32],
+        signed_digest: [2; 32],
+        key_digest: ndn_security::public_key_digest(public_key),
+        at_ms: at,
+        seq: at,
+    };
+    store.put_record(key, &rec).unwrap();
+}
+
+/// A device of `line`'s, certified by the lost root.
+async fn certified(line: &Line, at: &str, seed: u8) -> (Name, ndn_security::Certificate) {
+    let [role, name, id] = at.split('/').collect::<Vec<_>>()[..] else {
+        panic!("{at}")
+    };
+    let key = line.ns.clone().append(role).append(name);
+    let key = key.append("KEY").append(id);
+    let public = Ed25519Signer::from_seed(&[seed; 32], key.clone()).public_key_bytes();
+    let mgr = SecurityManager::new();
+    mgr.register_signer(line.genesis.key_name().clone(), Arc::clone(&line.genesis));
+    let cert = mgr.certify_as(
+        &key,
+        bytes::Bytes::copy_from_slice(&public),
+        line.genesis.key_name(),
+        86_400_000,
+        ndn_security::cert_name::NDNCERT_ISSUER,
+        None,
+    );
+    let cert = cert.await.unwrap();
+    (key, cert)
+}
+
+/// Recovering where the person was, with `lost` the time given.
+fn on_held(pib: &Path, line: &Line, lost: u64) -> RecoverRequest {
+    let from = RecoverFrom::Held;
+    let mut asked = request(pib, KitSpec::Words, Some(line.ns.clone()), from);
+    asked.from_held = true;
+    asked.lost = Some(lost);
+    asked
+}
+
+/// ok7-2, ok7-6, ok7-7: who may be offered: one that this device verified itself before the loss.
+/// Not one seen first after it, nor one removed in any version, though the last one says nothing
+/// of it, nor either of two that have one name, nor this device or the lost one.
+#[tokio::test]
+async fn ok7_only_who_was_verified_here_before_the_loss_is_offered() {
+    let mut line = Line::new(3).await;
+    let mut certs = Vec::new();
+    let mut seen = Vec::new();
+    for (seed, (at, when)) in (20..).zip([
+        ("member/tablet/a", 500),
+        ("node/hub/a", 999),
+        ("member/late/a", 1_000),
+        ("member/removed/a", 500),
+        ("member/phone/a", 500),
+        ("admin/own/a", 500),
+        ("guest/friend/a", 500),
+        ("member/unknown/a", 500),
+    ]) {
+        let (key, cert) = certified(&line, at, seed).await;
+        seen.push((key, cert, when));
+    }
+    // A thief removed the removal.
+    let before = open(line.versions.last().unwrap());
+    let removed = seen[3].0.clone();
+    line.revoke(&removed).await;
+    let again = before.with_version(5);
+    let again = again.sign_into_data_async(line.genesis.as_ref()).await;
+    line.versions.push(again.unwrap());
+    let desk = line.record_root_device().await;
+    let b = TempDir::new().unwrap();
+    line.keep_in(b.path(), 6);
+    let pib = ndn_security::FilePib::create(b.path(), None, ndn_security::KeyStore::File).unwrap();
+    pib.generate_ed25519(&seen[5].0).unwrap();
+    for (key, cert, when) in &seen {
+        verified(b.path(), key, &cert.public_key, *when);
+        let key = key.to_string();
+        if key.contains("hub") {
+            // Nobody but the PIB has it.
+            use crate::ContextStore as _;
+            let wire = ndn_cert::ca::serialize_cert(cert).into();
+            let kept = PibContextStore::new(b.path());
+            assert!(kept.record_device_cert(&line.ns, &wire).unwrap());
+        } else if !key.contains("unknown") {
+            certs.push(cert.clone());
+        }
+    }
+    verified(b.path(), &desk, &[9; 32], 100);
+    // His "Phone", with an old date, that never said anything.
+    certs.push(certified(&line, "admin/Phone/b", 77).await.1);
+    let mut device = Device::new(b.path(), None).await;
+    device.certs = certs;
+    let offered = super::in_hand::offered(&device, b.path(), &line.ns, 1_000).await;
+    let offered = offered.unwrap();
+    let keys: Vec<_> = offered.iter().map(|o| o.key.clone()).collect();
+    let mut expected = vec![seen[0].0.clone(), seen[1].0.clone()];
+    expected.sort();
+    assert_eq!(keys, expected);
+    let tablet = offered.iter().find(|o| o.key == seen[0].0).unwrap();
+    assert_eq!(tablet.public_key, seen[0].1.public_key);
+    assert_eq!((tablet.first_seen_ms, tablet.last_seen_ms), (500, 500));
+    // Another key under the one name was verified here too.
+    verified(b.path(), &seen[0].0, &[8; 32], 600);
+    let offered = super::in_hand::offered(&device, b.path(), &line.ns, 1_000).await;
+    assert_eq!(offered.unwrap().len(), 1);
+    // The Hub was marked as lost here, by its public key alone.
+    let mark = ndn_security::MarkEntry {
+        key: line.ns.clone().append("node").append("renamed"),
+        since_ms: 900,
+        seq: 1_000,
+        public_keys: vec![ndn_security::public_key_digest(&seen[1].1.public_key)],
+    };
+    use ndn_security::SuspectStore as _;
+    crate::PibSuspectStore::new(b.path())
+        .put_marks(&[mark])
+        .unwrap();
+    let offered = super::in_hand::offered(&device, b.path(), &line.ns, 1_000).await;
+    assert_eq!(offered.unwrap(), []);
+    // Nobody is told from a thief's without the time of the loss.
+    let mut asked = on_held(b.path(), &line, 1_000);
+    (asked.in_hand, asked.lost) = (vec![seen[1].0.clone()], None);
+    let refused = recover(asked, &device, &secrets(&line))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.refusal.code, "loss-time-missing");
+    device.stop().await;
+}
+
+/// ok7-1: the laptop ticked: its key stands in the new version, though it signed in a
+/// collection, and what it wrote counts by the certificate the new CA made in the same run, which
+/// the CA serves. The tablet, not ticked, is revoked as ever.
+#[tokio::test]
+async fn ok7_a_device_in_hand_is_certified_again_and_not_revoked() {
+    let mut line = Line::new(3).await;
+    let next = open(line.versions.last().unwrap());
+    let next = next.with_ca_endpoint(line.ns.clone().append("CA"));
+    let next = next.with_version(4);
+    let next = next.sign_into_data_async(line.genesis.as_ref()).await;
+    line.versions.push(next.unwrap());
+    line.record_root_device().await;
+    let (laptop, its) = line.laptop_key().await;
+    let (tablet, of_tablet) = certified(&line, "member/tablet/a", 30).await;
+    let b = TempDir::new().unwrap();
+    line.keep_in(b.path(), 5);
+    for (key, cert) in [(&laptop, &its.cert), (&tablet, &of_tablet)] {
+        verified(b.path(), key, &cert.public_key, 500);
+    }
+    let mut device = Device::new(b.path(), None).await;
+    let Reach::Running(session) = device.reach().await.unwrap() else {
+        panic!("the device runs");
+    };
+    let lineage = ndn_cert::kit_lineage(&line.versions);
+    let adoption = Adoption::Lineage {
+        namespace: &line.ns,
+        lineage: &lineage,
+    };
+    session.adopt(&adoption).await.unwrap();
+    device.certs = vec![its.cert.clone(), of_tablet.clone()];
+    let other = |key: &Name, cert: &ndn_security::Certificate| OtherDevice {
+        key: key.clone(),
+        digest: ndn_security::public_key_digest(&cert.public_key),
+        lost_at: None,
+    };
+    device.others = vec![other(&laptop, &its.cert), other(&tablet, &of_tablet)];
+    let mut asked = on_held(b.path(), &line, 1_000);
+    asked.in_hand = vec![laptop.clone()];
+    let done = recover(asked, &device, &secrets(&line)).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let n2 = &done.recovered.root_version;
+    assert!(!n2.context.is_revoked(&laptop) && n2.context.is_revoked(&tablet));
+    let [cert] = &done.recovered.again[..] else {
+        panic!("{:?}", done.recovered.again)
+    };
+    assert_eq!(cert.key_name(), laptop);
+    assert_eq!(cert.public_key, its.cert.public_key);
+    let store = ndn_cert::FileCaStore::open(ndn_cert::ca_dir(b.path(), &line.ns)).unwrap();
+    let kept = ndn_cert::CaStore::load(&store).unwrap().issued;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, cert.name.to_string());
+
+    let keyring = Arc::new(Keyring::new());
+    let genesis = ndn_security::self_certifying::Genesis::open_stored(&line.versions[0]).await;
+    let ctx = Arc::new(open(&n2.data));
+    keyring.adopt_genesis(&genesis.unwrap(), ctx).unwrap();
+    for (with, valid) in [(&its.cert, false), (cert, true)] {
+        let certs = Arc::new(ndn_security::CertCache::new());
+        for c in [with, &done.recovered.ca_cert] {
+            certs.insert_unverified(c.clone());
+        }
+        let validator = ndn_security::Validator::with_keyring(Arc::clone(&keyring), certs, None, 8);
+        let said = validator.validate_durable_cached(&its.data).await.0;
+        let is = matches!(said, ndn_security::ValidationResult::Valid(_));
+        assert_eq!(is, valid, "{}: {said:?}", with.name);
+    }
+    device.stop().await;
+}
+
+/// ok7-3 and ok7-4: one that isn't offered ends the recovery with nothing changed, and so does
+/// any on an empty computer, whatever the Hub has; a version that isn't taken leaves no
+/// certificate in the CA's store.
+#[tokio::test]
+async fn ok7_who_is_not_offered_is_refused_and_nothing_stays() {
+    let mut line = Line::new(4).await;
+    line.record_root_device().await;
+    let (laptop, its) = line.laptop_key().await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let mut device = Device::new(b.path(), Some(hub.path())).await;
+    device.certs = vec![its.cert.clone()];
+    verified(b.path(), &laptop, &its.cert.public_key, 500);
+    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
+    asked.in_hand = vec![laptop.clone()];
+    asked.lost = Some(1_000);
+    let e = recover(asked, &device, &secrets(&line)).await;
+    assert_code(&e.err().expect("refused"), code::DEVICE_NOT_OFFERED);
+    left_empty(&device, b.path(), &line.ns);
+    device.stop().await;
+
+    let b = TempDir::new().unwrap();
+    line.keep_in(b.path(), 5);
+    let mut device = Device::new(b.path(), None).await;
+    device.certs = vec![its.cert.clone()];
+    let Reach::Running(session) = device.reach().await.unwrap() else {
+        panic!("the device runs");
+    };
+    let lineage = ndn_cert::kit_lineage(&line.versions);
+    let adoption = Adoption::Lineage {
+        namespace: &line.ns,
+        lineage: &lineage,
+    };
+    session.adopt(&adoption).await.unwrap();
+    // First verified after the loss, then before it.
+    for (at, code) in [(2_000, code::DEVICE_NOT_OFFERED), (500, code::CUT_REFUSED)] {
+        verified(b.path(), &laptop, &its.cert.public_key, at);
+        device.others = vec![OtherDevice {
+            key: line
+                .ns
+                .clone()
+                .append("member")
+                .append("x")
+                .append("KEY")
+                .append("k"),
+            digest: [7; 32],
+            lost_at: None,
+        }];
+        // The program that keeps the collections refuses once the new CA has certified.
+        device.keeps = Some(Box::new(|_| {
+            Err(RootError::new(ndn_cert::report::code::CUT_REFUSED, "no"))
+        }));
+        let mut asked = on_held(b.path(), &line, 1_000);
+        asked.in_hand = vec![laptop.clone()];
+        let e = recover(asked, &device, &secrets(&line)).await;
+        assert_code(&e.err().expect("refused"), code);
+        let pib = ndn_security::FilePib::open(b.path(), None).unwrap();
+        let root = ndn_cert::RootStore::open_for(&pib, &line.ns).unwrap();
+        assert!(root.is_none());
+        let issued = ndn_cert::ca_dir(b.path(), &line.ns).join("issued");
+        assert!(!issued.exists() || std::fs::read_dir(issued).unwrap().next().is_none());
+    }
+    device.stop().await;
 }
 
 /// sb4: what another device had apps sign before the recovery counts in both versions it makes,
@@ -939,15 +1218,10 @@ async fn lt1_lt3_a_recovery_says_when_the_old_root_device_was_lost() {
 }
 
 /// hk1, hk2: a recovery tells the collections of the old root device's key before the kit signs,
-/// and signs what they keep into its cut. Their refusal undoes it. One that revokes no device key
-/// tells them nothing.
+/// and signs what they keep into its cut. Their refusal undoes it.
 #[tokio::test]
 async fn hk_a_recovery_lets_the_collections_make_ready() {
-    for (old_root, refuses) in [
-        (OldRoot::Compromised, false),
-        (OldRoot::Compromised, true),
-        (OldRoot::Destroyed, false),
-    ] {
+    for refuses in [false, true] {
         let mut line = Line::new(4).await;
         let desk = line.record_root_device().await;
         let (hub, b) = dirs();
@@ -980,15 +1254,10 @@ async fn hk_a_recovery_lets_the_collections_make_ready() {
         let from = RecoverFrom::Held;
         let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), from);
         asked.from_held = true;
-        asked.old_root = old_root;
         let done = recover(asked, &device, &secrets(&line)).await;
         let told = device.told.lock().clone();
-        match (old_root, refuses) {
-            (OldRoot::Destroyed, _) => {
-                done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
-                assert!(told.is_empty(), "{told:?}");
-            }
-            (_, true) => {
+        match refuses {
+            true => {
                 let e = done.err().expect("refused");
                 assert_code(&e, code::DEVICE_FAILED);
                 assert_eq!(told, ["1 lost", "done false"]);
@@ -997,7 +1266,7 @@ async fn hk_a_recovery_lets_the_collections_make_ready() {
                 let root = ndn_cert::RootStore::open_for(&pib, &line.ns).unwrap();
                 assert!(root.is_none(), "the new root is undone");
             }
-            (_, false) => {
+            false => {
                 let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
                 assert_eq!(told, ["1 lost", "done true"]);
                 let n1 = &done.recovered.version.bump.context;
@@ -1106,7 +1375,7 @@ async fn a_lost_adoption_answer_keeps_the_recovery_adoption_mark() {
 }
 
 /// No Hub answers: a file kit carrying its lineage (made at v5) recovers
-/// alone, once the person said yes (`from_held`): compromised, keeping
+/// alone, once the person said yes (`from_held`): keeping
 /// nothing, signed at `V_kit + 64`, then `+ 65` by the new root. The old
 /// root's certificates stop chaining, and the kit-alone mark is kept.
 #[tokio::test]
@@ -1115,8 +1384,7 @@ async fn recover_from_file_kit_alone() {
     let (kit_dir, b) = dirs();
     let kit = line.kit_file(kit_dir.path(), 5);
     let device = Device::new(b.path(), None).await;
-    let mut asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
-    asked.old_root = OldRoot::Destroyed;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
 
     let done = recover(asked, &device, &secrets(&line))
         .await
@@ -1134,7 +1402,7 @@ async fn recover_from_file_kit_alone() {
     assert_eq!(x.bump.context.version(), 69);
     assert_eq!(done.recovered.root_version.context.version(), 70);
     assert_eq!(device.p.keyring().version_of(&line.ns), Some(70));
-    // Compromised whatever was asked: the old root is no anchor and is
+    // The old root is no anchor and is
     // revoked, and no other kit is kept.
     let old_root = line.genesis.key_name().clone();
     assert!(x.old_root_keys.contains(&old_root));
@@ -1383,11 +1651,11 @@ async fn fake_hub_forged_genesis() {
 
 /// Review H1: the Hub withholds the version revoking the laptop key (it
 /// serves v5; the real newest, v8, revokes the key). Recovered from the
-/// Hub with the old root said destroyed: a holder of v8, whose anchors
+/// Hub: a holder of v8, whose anchors
 /// list the kit, takes the jump directly — and the laptop's key must not
 /// chain there again.
 #[tokio::test]
-async fn withheld_revocation_with_destroyed_root_readmits_nothing() {
+async fn a_withheld_revocation_readmits_nothing() {
     let mut line = Line::new(5).await;
     let (laptop_key, laptop) = line.laptop_key().await;
     line.extend_to(7).await;
@@ -1396,8 +1664,7 @@ async fn withheld_revocation_with_destroyed_root_readmits_nothing() {
     let (hub, b) = dirs();
     line.keep_in(hub.path(), 5);
     let device = Device::new(b.path(), Some(hub.path())).await;
-    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
-    asked.old_root = OldRoot::Destroyed;
+    let asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
 
     let done = recover(asked, &device, &secrets(&line))
         .await
@@ -1414,8 +1681,6 @@ async fn withheld_revocation_with_destroyed_root_readmits_nothing() {
         "{:?}",
         done.source
     );
-    // Compromised whatever was asked, and the result says so.
-    assert_eq!(done.old_root, OldRoot::Compromised);
     let holder = open(&line.versions[7]);
     let (taken, _) = ndn_cert::open_context_update(&holder, &done.recovered.version.bump.data)
         .await
@@ -1455,7 +1720,6 @@ async fn a_jump_keeps_no_other_kit() {
     line.keep_in(hub.path(), 5);
     let device = Device::new(b.path(), Some(hub.path())).await;
     let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
-    asked.old_root = OldRoot::Compromised;
     asked.kept_kits = vec![other.key_name().clone()];
 
     let done = recover(asked, &device, &secrets(&line))
@@ -1541,9 +1805,8 @@ impl SecretSource for Stopped {
 }
 
 /// Review M2: a recovery from the kit's own copy stopped at the passphrase
-/// prompt (the process ends: nothing after it runs), then run again with
-/// the old root said destroyed: still the kit-alone rule — compromised,
-/// the jump, the mark.
+/// prompt (the process ends: nothing after it runs), then run again:
+/// still the kit-alone rule, the jump and the mark.
 #[tokio::test]
 async fn stopped_at_the_passphrase_then_rerun_keeps_the_kit_alone_rule() {
     let line = Line::new(5).await;
@@ -1564,8 +1827,7 @@ async fn stopped_at_the_passphrase_then_rerun_keeps_the_kit_alone_rule() {
         () = stopped.asked.notified() => {}
     }
 
-    let mut again = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
-    again.old_root = OldRoot::Destroyed;
+    let again = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
     let done = recover(again, &device, &secrets(&line))
         .await
         .unwrap_or_else(|e| panic!("{:?}", e.refusal));
@@ -1734,5 +1996,223 @@ async fn kit_copy_used_only_at_the_version_confirmed() {
     .await
     .unwrap_or_else(|e| panic!("{:?}", e.refusal));
     assert!(matches!(done.source, NewestSource::Kit { v_kit: 5, .. }));
+    device.stop().await;
+}
+
+/// ok7-3: recovered on an empty computer, whatever the Hub has: the tablet asks by itself with the
+/// key it has, the digits it shows are typed, and it goes on with that key. Another one whose
+/// request ends keeps its key too.
+#[tokio::test]
+async fn ok7_a_device_asks_by_itself_after_a_recovery() {
+    use crate::KeyVault as _;
+    use ndn_cert::OutgoingState;
+    use ndn_cert::report::EnrollOutcome;
+    let mut line = Line::new(3).await;
+    let next = open(line.versions.last().unwrap());
+    let next = next.with_ca_endpoint(line.ns.clone().append("CA"));
+    let schema = ndn_cert::namespace_schema(&line.ns).unwrap();
+    let next = next
+        .with_schema_blobs(schema.blobs())
+        .unwrap()
+        .schema_authoritative();
+    let old_ca = ndn_cert::ca_key_name(&line.ns);
+    let next = next.with_key_role(ndn_security::KeyRole::ROOT_DEVICE, old_ca.clone());
+    let next = next.with_version(4);
+    let next = next.sign_into_data_async(line.genesis.as_ref()).await;
+    line.versions.push(next.unwrap());
+    line.record_root_device().await;
+    let (hub, b) = dirs();
+    line.keep_in(hub.path(), 5);
+    let device = Device::new(b.path(), Some(hub.path())).await;
+    let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub());
+    asked.lost = Some(1_000);
+    let done = recover(asked, &device, &secrets(&line)).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+
+    // The tablet, its certificate of before, and the version it took since.
+    let c = TempDir::new().unwrap();
+    let vault = crate::ca_host::tests::pair_join::TestVault {
+        root: c.path().to_path_buf(),
+    };
+    let mgr = SecurityManager::new();
+    let root = line.genesis.key_name();
+    mgr.register_signer(root.clone(), Arc::clone(&line.genesis));
+    let signer = Ed25519Signer::from_seed(&[70; 32], old_ca.clone());
+    let public = signer.public_key_bytes().to_vec();
+    mgr.register_signer(old_ca.clone(), Arc::new(signer));
+    let ca_cert = mgr.certify(&old_ca, public.into(), root, 86_400_000).await;
+    let data = |cert: &ndn_security::Certificate| {
+        Data::decode(ndn_cert::ca::serialize_cert(cert).into()).unwrap()
+    };
+    vault.keep_issuers(&[data(&ca_cert.unwrap())]).unwrap();
+    let mut keys = Vec::new();
+    for at in ["tablet", "phone"] {
+        let key = line.ns.clone().append("member").append(at);
+        let key = key.append("KEY").append("k");
+        let public = vault.generate(&key).unwrap().public_key().unwrap();
+        let by = ndn_security::cert_name::NDNCERT_ISSUER;
+        let cert = mgr.certify_as(&key, public.clone(), &old_ca, 86_400_000, by, None);
+        vault
+            .store_certificate(&key, &data(&cert.await.unwrap()))
+            .unwrap();
+        keys.push((key, public));
+    }
+    verified(b.path(), &keys[0].0, &keys[0].1, 500);
+    let keyring = Arc::new(Keyring::new());
+    let genesis = ndn_security::self_certifying::Genesis::open_stored(&line.versions[0]).await;
+    let ctx = Arc::new(open(&line.versions[4]));
+    keyring.adopt_genesis(&genesis.unwrap(), ctx).unwrap();
+    line.keep_in(c.path(), 5);
+    let as_held = |keyring: &Arc<Keyring>| {
+        Participant::new(ParticipantParts {
+            engine: device.p.engine().clone(),
+            keyring: Arc::clone(keyring),
+            store: Arc::new(PibContextStore::new(c.path())),
+            publisher: None,
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: Default::default(),
+        })
+    };
+    let tablet = as_held(&keyring);
+    let mut cfg = crate::ca_host::tests::namespace_cfg(b.path(), Vec::new());
+    (cfg.identity, cfg.prefix) = (line.ns.clone().append("CA"), line.ns.clone());
+    let contexts = Arc::new(PibContextStore::new(b.path()));
+    let ca = crate::ca_host::PreparedCa::prepare(cfg, contexts, None, None).await;
+    let ca = ca.unwrap_or_else(|e| panic!("{e:?}"));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ca = ca.start(device.p.engine(), cancel.clone()).unwrap();
+    let again = ca.asked_again().unwrap();
+    assert!(ca.pairing().asks_again_for(&line.ns) && !ca.pairing().code_open_for(&line.ns));
+
+    let ask = |key| crate::enroll::ask_again(&tablet, &vault, key);
+    // Who has the lost computer ends its CA himself and names one of his own.
+    let his = open(&line.versions[4]).with_version(1_000);
+    let his = his.with_revocation(old_ca.clone());
+    let his = his
+        .sign_into_data_async(line.genesis.as_ref())
+        .await
+        .unwrap();
+    let theirs = Arc::new(Keyring::new());
+    let genesis = ndn_security::self_certifying::Genesis::open_stored(&line.versions[0]).await;
+    let before = Arc::new(open(&line.versions[4]));
+    theirs.adopt_genesis(&genesis.unwrap(), before).unwrap();
+    theirs.adopt_update(Arc::new(open(&his))).unwrap();
+    let followed = crate::enroll::ask_again(&as_held(&theirs), &vault, &keys[0].0).await;
+    let followed = followed.expect_err("refused");
+    assert!(
+        followed.reason.contains("by the root it is from"),
+        "{followed:?}"
+    );
+    // By the version of before it would take the word of whoever has the old CA.
+    let early = ask(&keys[0].0).await.expect_err("refused");
+    assert!(
+        early.reason.contains("no recovery this device knows of"),
+        "{early:?}"
+    );
+    for version in [&done.recovered.version.bump, &done.recovered.root_version] {
+        keyring.adopt_update(Arc::new(open(&version.data))).unwrap();
+    }
+    let mut shown = Vec::new();
+    for (key, _) in &keys {
+        let Ok(EnrollOutcome::Pending(asked)) = ask(key).await else {
+            panic!("{key} asks");
+        };
+        shown.push(asked.code);
+    }
+    let known: Vec<_> = again
+        .waiting()
+        .iter()
+        .map(|w| (w.device.clone(), w.known))
+        .collect();
+    assert!(known.contains(&("tablet".into(), true)) && known.contains(&("phone".into(), false)));
+    assert!(
+        ca.approvals().unwrap().pending().is_empty(),
+        "no admin's list has them"
+    );
+    again.accept(&shown[0], "her").unwrap();
+    again.close().unwrap();
+    assert!(!ca.pairing().asks_again_for(&line.ns));
+
+    for (i, (key, public)) in keys.iter().enumerate() {
+        let name = key.to_string();
+        let ended = crate::approval_wait::wait_for_decision(
+            &tablet,
+            &vault,
+            &name,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+            &cancel,
+        );
+        let ended = ended.await;
+        let crate::approval_wait::Waited::Ended(ended) = ended else {
+            panic!("{key}: {ended:?}");
+        };
+        let issued = matches!(ended.state, OutgoingState::Issued { .. });
+        assert_eq!(issued, i == 0, "{:?}", ended.state);
+        let held = vault.issued_certificate(key).unwrap().unwrap();
+        let held = Data::decode(held).unwrap();
+        let held = ndn_security::Certificate::decode(&held).unwrap();
+        assert_eq!(&held.public_key, public);
+        let by = ndn_security::cert_name::key_name_of(held.issuer.as_ref().unwrap());
+        assert_eq!(by == done.recovered.ca_key, issued);
+        assert!(vault.signer(key).is_ok(), "its key stays");
+    }
+    device.stop().await;
+}
+
+/// ok7-4: ended between the certificates and `N+1`. Nobody follows anything new: the version held
+/// stands, no CA's store has the certificate, and the recovery done again is as if it were the first.
+#[tokio::test]
+async fn ok7_ended_before_the_version_nothing_new_counts() {
+    let mut line = Line::new(4).await;
+    line.record_root_device().await;
+    let (laptop, its) = line.laptop_key().await;
+    let b = TempDir::new().unwrap();
+    line.keep_in(b.path(), 5);
+    verified(b.path(), &laptop, &its.cert.public_key, 500);
+    let mut device = Device::new(b.path(), None).await;
+    device.certs = vec![its.cert.clone()];
+    let Reach::Running(session) = device.reach().await.unwrap() else {
+        panic!("the device runs");
+    };
+    let lineage = ndn_cert::kit_lineage(&line.versions);
+    let adoption = Adoption::Lineage {
+        namespace: &line.ns,
+        lineage: &lineage,
+    };
+    session.adopt(&adoption).await.unwrap();
+    let asked = || {
+        let mut asked = on_held(b.path(), &line, 1_000);
+        asked.in_hand = vec![laptop.clone()];
+        asked
+    };
+    let ended = Arc::new(tokio::sync::Notify::new());
+    device.ended = Some(Arc::clone(&ended));
+    let words = secrets(&line);
+    tokio::select! {
+        _ = recover(asked(), &device, &words) => panic!("the recovery went on"),
+        () = ended.notified() => {}
+    }
+    assert_eq!(device.p.keyring().version_of(&line.ns), Some(5));
+    let held = ndn_cert::read_stored_context(b.path(), &line.ns)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.0.version(), 5);
+    let pib = ndn_security::FilePib::open(b.path(), None).unwrap();
+    assert!(
+        ndn_cert::RootStore::open_for(&pib, &line.ns)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!ndn_cert::ca_dir(b.path(), &line.ns).exists());
+
+    device.ended = None;
+    let done = recover(asked(), &device, &words).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert_eq!(done.recovered.again.len(), 1);
+    let n2 = &done.recovered.root_version.context;
+    assert_eq!(n2.version(), 7);
+    assert!(!n2.is_revoked(&laptop));
     device.stop().await;
 }

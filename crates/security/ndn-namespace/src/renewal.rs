@@ -34,15 +34,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ndn_cert::IssuedCertificate;
 use ndn_cert::report::{Detail, RenewalInfo, RenewalState, TrustRefusal, code, detail_code};
 use ndn_cert::roles::parse_device_key;
 use ndn_identity::RenewBefore;
 use ndn_identity::renewal::{Due, Failed, Now, RenewalSchedule};
 use ndn_packet::{Data, Name};
-use ndn_security::Certificate;
+use ndn_security::{Certificate, Signer};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::refresh::{LINKS_ASKED, links_to};
 use crate::words::refuse;
 use crate::{KeyVault, Participant, iso};
 
@@ -177,9 +179,31 @@ async fn renew_one(
         };
         (state, Detail::new(code, e.to_string()).with("error", &e))
     })?;
+    keep(p, vault, held, signer, &issued)?;
+    tracing::info!(
+        target: "security",
+        key = %held.key,
+        previous = %held.cert.name,
+        certificate = %issued.cert.name,
+        valid_until = %iso(issued.cert.valid_until),
+        "certificate renewed (same key); stored, served and signing with it"
+    );
+    Ok(issued.cert)
+}
+
+/// Keep `issued`, a new certificate of the key of `held`: vault, validation cache, served by
+/// name.
+fn keep(
+    p: &Participant,
+    vault: &dyn KeyVault,
+    held: &Held,
+    signer: Arc<dyn Signer>,
+    issued: &IssuedCertificate,
+) -> Result<(), (RenewalState, Detail)> {
     vault
         .store_certificate(&held.key, &issued.data)
         .map_err(|e| {
+            let failed = |why: Detail| (RenewalState::Failed, why);
             failed(
                 Detail::new(
                     detail_code::RENEWAL_NOT_STORED,
@@ -228,19 +252,73 @@ async fn renew_one(
         &held.key,
         issued.cert.valid_until,
     );
-    tracing::info!(
-        target: "security",
-        key = %held.key,
-        previous = %held.cert.name,
-        certificate = %issued.cert.name,
-        valid_until = %iso(issued.cert.valid_until),
-        "certificate renewed (same key); stored, served and signing with it"
-    );
-    Ok(issued.cert)
+    Ok(())
+}
+
+/// Look for the new certificate of every device key whose certificate a recovery ended: the held
+/// trust context revokes the CA that made it, and not the key. A recovery certifies the devices
+/// its person had in hand again, for the key they have; each link to the namespace is asked for
+/// that by the key's name. What is found is kept as a renewal's is, and returned: the device goes
+/// on with the same key and is paired with nobody. Nothing is asked while every certificate
+/// holds. For a host to call after each refresh of the trust contexts.
+pub async fn certified_again(
+    p: &Participant,
+    vault: &dyn KeyVault,
+) -> Result<Vec<Certificate>, TrustRefusal> {
+    let _one_at_a_time = p.renewing.lock().await;
+    let held = held_certificates(p, vault)
+        .map_err(|why| refuse(code::RENEWAL_KEYS_UNREADABLE, [("error", why)]))?;
+    let own = p.publisher().map(|publisher| publisher.face());
+    let mut found = Vec::new();
+    for held in &held {
+        let context = p.keyring().context_for(&held.key);
+        let issuer = held.cert.issuer.as_deref();
+        let ended = context.is_revoked(&held.cert.name)
+            || issuer.is_some_and(|issuer| context.is_revoked(issuer));
+        if !ended || context.is_revoked(&held.key) {
+            continue;
+        }
+        let Ok(signer) = vault.signer(&held.key) else {
+            continue;
+        };
+        let namespace = context.namespace();
+        let links = links_to(p.engine(), own, namespace);
+        for (link, _) in links.into_iter().take(LINKS_ASKED) {
+            let asked = ndn_identity::certified_again_over_link(
+                p.engine(),
+                p.keyring(),
+                own,
+                link,
+                namespace,
+                signer.as_ref(),
+            );
+            let kept = match asked.await {
+                Ok(issued) => keep(p, vault, held, Arc::clone(&signer), &issued)
+                    .map(|()| issued.cert)
+                    .map_err(|(_, why)| why.text),
+                Err(e) => Err(e.to_string()),
+            };
+            match kept {
+                Ok(cert) => {
+                    tracing::info!(
+                        target: "security", key = %held.key, certificate = %cert.name,
+                        "a recovery of the namespace certified this device's key again; kept"
+                    );
+                    found.push(cert);
+                    break;
+                }
+                Err(why) => tracing::debug!(
+                    target: "security", key = %held.key, %link, %why,
+                    "no new certificate for this device's key over a link"
+                ),
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The identity of the device key `key`: its name before `KEY`.
-fn key_identity(key: &Name) -> Name {
+pub(crate) fn key_identity(key: &Name) -> Name {
     let comps = key.components();
     let at = comps
         .iter()

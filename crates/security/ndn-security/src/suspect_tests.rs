@@ -925,3 +925,39 @@ async fn v17_re_marking_keeps_the_mark_s_digests() {
     assert!(w.marks.suspected_digest(&w.dev.digest()).is_some());
     assert_eq!(w.store.stored().marks[0].public_keys, vec![w.dev.digest()]);
 }
+
+/// A forwarder that only wants to know since when it knows a device: one record of each key and
+/// public key, however much passes, from when its namespace is watched.
+#[tokio::test]
+async fn only_the_first_packet_of_a_key_is_recorded_where_nothing_else_is_asked() {
+    set_now(1_000);
+    let root = Key::new("/home/bob/KEY/0", 10);
+    let devices = [4, 5].map(|i| Key::new(&format!("/home/bob/member/d{i}/KEY/4"), i));
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::new(context(&root, 1))).unwrap();
+    let certs = Arc::new(CertCache::new());
+    for dev in &devices {
+        certs.insert(dev.certified_by(&root));
+    }
+    let v = Validator::with_keyring(keyring, certs, None, 5);
+    let store = Arc::new(MemorySuspectStore::new());
+    let kept: Arc<dyn crate::SuspectStore> = Arc::clone(&store) as _;
+    let marks = SuspectMarks::open_first_seen(Arc::clone(&kept), clock).unwrap();
+    v.attach_suspect_marks(Arc::clone(&marks)).unwrap();
+    let says = async |dev: &Key, at: u64, what: &[u8]| {
+        set_now(at);
+        let data = dev.data(&format!("{}/said", dev.name), what);
+        assert!(valid(&v.validate_chain(&data).await));
+    };
+    says(&devices[0], 1_000, b"unwatched").await;
+    assert!(kept.load().unwrap().records.is_empty());
+    marks.watch(&n("/home/bob"));
+    for i in 0..5 {
+        says(&devices[0], 2_000 + i, &[i as u8]).await;
+        says(&devices[1], 3_000 + i, &[i as u8]).await;
+    }
+    let records = kept.load().unwrap().records;
+    let seen: Vec<_> = records.iter().map(|(k, r)| (k.clone(), r.at_ms)).collect();
+    let [a, b] = &devices;
+    assert_eq!(seen, [(a.name.clone(), 2_000), (b.name.clone(), 3_000)]);
+}

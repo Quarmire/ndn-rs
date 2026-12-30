@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_cert::{
     AdoptError, CaExchange, CatchUpStop, CertError, GenesisKey, LostKeys, MAX_CATCH_UP_MISSES,
-    NamespacePolicies, NewRootStore, OldRoot, RecoverySeed, RefreshError, RootStore, Unfetched,
+    NamespacePolicies, NewRootStore, RecoverySeed, RefreshError, RootStore, Unfetched,
     UpdateRefusal, VersionSource, add_recovery_anchor, adopt_by_name, follow_versions,
     init_self_certifying_in_pib_with, rdr_metadata_name, recover_namespace_in_pib, recovery_anchor,
     refresh_context,
@@ -88,7 +88,6 @@ impl Recovered {
             &with_kit,
             &seed.signer(&ns),
             "phone",
-            OldRoot::Compromised,
             &[],
             LostKeys::at(1),
             &NewRootStore::File,

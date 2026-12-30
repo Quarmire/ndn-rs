@@ -39,7 +39,9 @@ use ndn_security::Signer;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::enroll::{Enrolling, Spent, discard, expire_overdue, install, request_store};
+use crate::enroll::{
+    Enrolling, Spent, discard, expire_overdue, install, kept_with_its_certificate, request_store,
+};
 use crate::words::detail;
 use crate::{Detail, KeyVault, Participant, detail_code};
 use ndn_security::KeyUnavailable;
@@ -348,7 +350,9 @@ fn end(
     reason: &str,
 ) -> OutgoingRequest {
     let mut params = vec![("error", reason.to_owned())];
-    if let Ok(key) = request.key_name.parse::<Name>() {
+    if let Ok(key) = request.key_name.parse::<Name>()
+        && !kept_with_its_certificate(vault, &key)
+    {
         params.push(("key", key.to_string()));
         match vault.discard(&key) {
             Ok(()) => params.push(("deleted", "true".to_owned())),
@@ -510,15 +514,12 @@ async fn issue(
         }
         Err(e) if !e.is_final() => Issue::Retry(e.to_string()),
         Err(e) => {
-            discard(vault, &key);
-            let reason = detail(
-                detail_code::REQUEST_ENDED,
-                [
-                    ("error", e.to_string()),
-                    ("key", key.to_string()),
-                    ("deleted", "true".to_owned()),
-                ],
-            );
+            let mut params = vec![("error", e.to_string())];
+            if !kept_with_its_certificate(vault, &key) {
+                discard(vault, &key);
+                params.extend([("key", key.to_string()), ("deleted", "true".to_owned())]);
+            }
+            let reason = detail(detail_code::REQUEST_ENDED, params);
             tracing::warn!(target: "security", request = %id, error = %reason.text, "request for an admin's approval ended");
             request.state = OutgoingState::ended(&e, reason);
             record(store, &request);

@@ -293,16 +293,16 @@ ndn-fwd recovery-kit create --format words          # 24 BIP39 words, shown once
 ndn-fwd recovery-kit create --format file --out kit # SafeBag under a kit passphrase
 ndn-fwd recovery-kit create --format yubikey        # P-256 on a second token
 ndn-fwd recovery-kit list | check <kit> | revoke <key>
-ndn-fwd recover --kit words --old-root destroyed     # on a replacement device
+ndn-fwd recover --kit words                          # on a replacement device
 ```
 
 The recovery key is named `<ns>/KEY/r<hex>` from its public key, so a word
 list alone rebuilds it; the last word's checksum refuses a mistyped list.
 `recover` makes a new root, CA key and admin identity with fresh key ids,
 and the recovery key signs the version that lists the new root —
-keeping the old root an anchor (`--old-root destroyed`: devices keep their
-certificates and renew with the new CA) or revoking it with the old CA and
-admin keys (`--old-root compromised`: devices enroll again). The new root
+revoking the old root with the old CA and admin keys, whatever became of the
+lost device; the other devices come back with the key they have, or enroll
+again. The new root
 then signs the next version, so its fingerprint is the expected fingerprint
 of anchor links and invites from then on. Nodes that missed the recovery
 follow these versions one by one, from any node that kept them. See

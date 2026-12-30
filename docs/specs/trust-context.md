@@ -1056,9 +1056,7 @@ through the CA (`enc-unchained`).
 **Rotation.** Every version that revokes a device key of any role, the
 escrow key or the code-3 key MUST replace the code-3 entry. A builder
 refuses `enc-rotation-required` otherwise. A revoked device's rotation puts
-the old key in `Revocation`, without a cut. After a recovery, the old key
-is revoked when the old root is compromised and retired (not revoked) when
-it was destroyed. Devices keep old private halves to open old data.
+the old key in `Revocation`, without a cut. So does a recovery's. Devices keep old private halves to open old data.
 
 **Order.** The root device makes the new key durably, certifies it, seals
 one grant per target, signs the version, hands it over, then publishes the
@@ -1259,8 +1257,8 @@ outside the context, so the context stays small however long the list is.
 name of the list's index packet,
 `/<ns>/32=trust-context/32=stood/v=<version>/seg=<i>/<digest>`. Twice
 rejects the context; any other name, or a malformed one, is as if the field
-weren't there. Whoever makes a new version carries it, except a recovery from
-a compromised root (§5.3): whoever held that root may have added to it.
+weren't there. Whoever makes a new version carries it, except a recovery
+(§5.3): whoever held the lost root may have added to it.
 
 **The packets.** Data `/<ns>/32=trust-context/32=stood/v=<version>/seg=<i>`,
 `DigestSha256`, at most 8,000 octets, `v=` being the version whose list made
@@ -1331,7 +1329,7 @@ stored before the version is signed. A key is left out, and the caller told,
 when the version doesn't revoke it with a cut naming that public key. The list
 grows and never shrinks, with two exceptions: a version made by software that
 doesn't know the field has none, and the next one made here names the last list
-of the same root again; and a recovery from a compromised root (§5.3) starts
+of the same root again; and a recovery (§5.3) starts
 from the newest version this device had stored before the root was lost (its
 list, else the last one of the same root), and adds what its record gives. If
 no time of loss is named, all that is stored counts as stored before; the
@@ -1339,8 +1337,8 @@ caller is told which version's list was carried on, and when it was stored, so
 that a host can ask. An entry is carried on only if the first stored version
 that names its list already ends the key with a cut naming that public key: one
 who had the root may have listed a key that is ended only later. A list whose
-index can't be read here is named on as it is; a recovery from a compromised
-root doesn't name it, but notes it once signed, and the next version takes it
+index can't be read here is named on as it is; a recovery
+doesn't name it, but notes it once signed, and the next version takes it
 up when it has been fetched. A missing part of a tree holds nothing up. A list
 no device has any more is given up only at the person's word (`add`), and the
 last one before it that can be read takes its place. Packets no stored version
@@ -2200,7 +2198,7 @@ cut, and only a re-admission bump adds to one.
 - **Recovery (F8):** `N+1` is signed by a recovery key that is an anchor of
   `N`.
   - It adds the new root as an anchor and replaces the KeyRole `2` entries.
-  - With `--old-root compromised`, it also removes and revokes the old root,
+  - It also removes and revokes the old root,
     the old root-device keys, and the recovery anchors nobody vouched for,
     and MAY add a cut for any key it newly revokes (the old admin device's
     key, for one: its Data up to the compromise stays valid). The cuts it
@@ -2805,7 +2803,9 @@ under `<pib>/suspect/`), never on the wire. Normative (SHAPES-DATA-CORE
 3. A `Valid` Data walk that reached an anchor, of an unmarked signer under a
    watched prefix, is recorded `(name, implicit digest, signed-region digest,
    key digest, local time, seq)`; the first is kept, each key's records and
-   the total are bounded in count and octets (the oldest kept). The mark check and the record
+   the total are bounded in count and octets (the oldest kept). A forwarder that
+   keeps no data may record only the first packet of each key and public key
+   (`open_first_seen`), which tells since when it knows a device. The mark check and the record
    share one lock. While a key is marked nothing of it is recorded.
 4. A marked signer's Data is refused (`TrustError::Suspected`) unless it was
    recorded with the same key digest **before** the mark: lower seq and an

@@ -431,7 +431,7 @@ key and of every retired or revoked key the root device holds
 (trust-context.md §3.3.14); every later rotation grants to it too. A context
 lists at most one escrow key: a second escrow kit is refused
 `escrow-exists` (revoke the escrow kit first). Revoking the escrow kit, or a
-compromised recovery that does not keep it, drops code 4, revokes the escrow
+recovery that does not keep it, drops code 4, revokes the escrow
 key without a cut and rotates the person encryption key. A recovery with the
 escrow kit derives the escrow secret for that call only, never storing it on
 any device (`RecoverySeed::open_escrowed`), opens every verified grant
@@ -487,8 +487,11 @@ On the replacement device, before anything is generated or signed:
    namespace, it is the root device and there is nothing to recover; one
    for another namespace is a conflict. In ndn-fwd the PIB must also hold
    no CA certificate files.
-2. The operator MUST state what happened to the old root device:
-   `destroyed` or `compromised` (§6.4). There is no default.
+2. **What became of the old root device isn't asked.** Nobody can tell a
+   broken one from a stolen one for certain, and a broken one may be repaired
+   or thrown away with its disk. So its root and its CA end, always (§6.4).
+   What the person may say instead is which of their other devices they have
+   in their hand (§6.7).
 3. The held version MUST be the newest one (§6.2). A device that holds
    **none** of the namespace (an empty PIB) adopts it first, from the
    network (§6.2.1) or, nothing answering, from a file kit's own copy
@@ -497,7 +500,7 @@ On the replacement device, before anything is generated or signed:
    empty as it was.
 4. The held version MUST verify under its own anchors (self-consistency).
 5. The kit's public key MUST be a recovery anchor of that version (§6.3).
-   With `compromised`, every kit named to keep MUST be one too.
+   Every kit named to keep MUST be one too.
 
 ### 6.2 Anti-fork decision
 
@@ -531,10 +534,7 @@ device holds is behind, and recovering from it would fork.
 Where the version came from is reported (`Recovered.source`,
 `NewestSource`): `Network {version, via, jumped_to?}` (a node answered,
 over the device's routes and those toward `via`), `Vouched {version}`, or
-`Kit {v_kit, written_secs, jumped_to}` (§6.2.2). What the recovery took
-the old root to be is reported as `Recovered.old_root`: as asked, except
-that a jump (§6.2.1 step 4) or the kit's copy makes it `compromised`;
-hosts show this effective value. The caller says where to look
+`Kit {v_kit, written_secs, jumped_to}` (§6.2.2). The caller says where to look
 (`RecoverRequest.from`, `RecoverFrom`): `Held` (the device holds the
 namespace; none held is refused `newest-not-held`), `Network {endpoints}`
 (the default of ndn-fwd `recover`, `--endpoint` repeatable), or
@@ -589,11 +589,10 @@ a file kit's own `KitEndpoint`s.
    version that still lists the kit takes the jumped version directly by
    the continuity rule (skips are allowed), so a withheld newest converges
    instead of splitting. Because the withheld version may have revoked
-   keys, a jumped recovery is **compromised whatever was asked** (the old
-   root's certificates stop chaining, so nothing that version revoked is
-   re-admitted) and **keeps no other kit**: `kept_kits` is ignored, as in
+   keys, a jumped recovery **keeps no other kit**: `kept_kits` is ignored, as in
    §6.2.2 (the withheld version may have revoked the kit named); ndn-fwd
-   says so when `--keep-kit` was given. A device that held the namespace
+   says so when `--keep-kit` was given. Nor is any device certified again in
+   the same run (§6.7). A device that held the namespace
    already refreshes it by name and does not jump.
 
 #### 6.2.2 The kit alone
@@ -619,7 +618,7 @@ The rule (**J = 64**):
 1. The device adopts the kit's lineage offline (checked as an
    introduction's lineage is: version 1 against the self-certifying name,
    then by continuity) at `V_kit`.
-2. The recovery is **compromised and keeps nothing**, whatever was asked:
+2. The recovery **keeps nothing**:
    the old root and every other kit listed in `V_kit` are revoked, no cut
    file is taken. No certificate of the old CA chains any more, so a key
    revoked after `V_kit` (which the stale copy does not know) is not
@@ -679,12 +678,6 @@ Then:
    - **kits**: those whose key is marked `recovery-anchor`;
    - **old root keys**: every other anchor.
 
-**`destroyed`:** nothing more. Every anchor of `N` stays, including the old
-root and every kit, and no revocation is added. Naming kits to keep MUST be
-refused, and so MUST a revocation cut: this recovery revokes no key.
-
-**`compromised`:**
-
 5. The kits kept are the signing kit plus the kits the operator names. Every
    other kit is a *removed kit*. Remove its `recovery-anchor` entry.
 6. Remove from the anchor set every certificate whose key is an old root key
@@ -698,8 +691,8 @@ refused, and so MUST a revocation cut: this recovery revokes no key.
    removed kit, add a `Revocation` for the key name, unless it is already
    revoked. (The devices' keys lose their certificates with the old root;
    revoked, what they signed in shared collections is signed anew by the
-   recovering device, under its new key. The other devices are paired again
-   with new keys. The time in their cuts is when the recovering device stopped
+   recovering device, under its new key. The other devices come back by §6.7,
+   or are paired again. The time in their cuts is when the recovering device stopped
    writing; for a key first seen after the root was lost, when that was.)
    Refuse the
    whole recovery if such a name is a prefix of a remaining anchor's
@@ -761,7 +754,7 @@ Then:
 - Sign `N+1` with the recovery key, its KeyLocator being the recovery key
   name (§3.2).
 - Check that it satisfies the continuity rule against `N`. It does, because
-  the recovery key is an anchor of `N`, and with both choices it stays an
+  the recovery key is an anchor of `N`, and it stays an
   anchor of `N+1`.
 
 In an introduction's lineage, the shortest lineage
@@ -804,11 +797,60 @@ directly: `N+2` is not signed by an anchor of `N`. It walks instead.
 **Pairing codes made before a recovery** ([pairing.md](pairing.md) §9). A
 code names the anchor of its time, so a pre-recovery code names the old one;
 the new CA holds no record of its token, and through the new root nothing
-answers it (`pair-unreachable`). After a `compromised` recovery, a joiner that
+answers it (`pair-unreachable`). After a recovery, a joiner that
 reaches the still-running old root within the code's lifetime (5 minutes by
 default, at most 60) enrols there: the old root does not fetch `N+1`, so its
 CA answers with a context that does not revoke it. That is no worse than the
 old root's holder making a fresh code. After a recovery, make new codes.
+
+### 6.7 The person's other devices
+
+Every certificate of the old CA ends with it. A device whose certificate
+ended comes back in one of three ways, and the first two keep its key, so
+what it signed counts again by the new certificate.
+
+**In the person's hand: certified again in the same run.** On a device that
+had the namespace, the recovery offers the person's other devices, and they
+tick those they have in their hand (`RecoverRequest.in_hand`, from
+`root::in_hand::offered`). Offered is a key only if
+
+- this device verified something it signed, itself, **before the time of the
+  loss**, by its own record (trust-context.md, first verified);
+- no other key and no other public key is known here for a device of that
+  name, whatever its role, and it isn't this device's own name or the lost
+  root device's;
+- it isn't marked as lost here (trust-context.md §6.7);
+- no version kept here, old or new, revokes it, a certificate of it or its
+  device. A version that can't be read stops the recovery with
+  `held-context-invalid`: it may be the one that did.
+
+A certificate's own date and a link that is up prove nothing: whoever has the
+old CA makes both. A guest is never offered. The new CA certifies exactly the
+key recorded, before the kit signs `N+1`, which then doesn't revoke it,
+whatever it signed. A tick for any other key is refused
+(`device-not-offered`), every tick without a time of the loss is
+(`loss-time-missing`), and so is every tick where the newest version came
+from the endpoints alone or from the kit (§6.2.1, §6.2.2): there nothing is
+known that whoever answered didn't say. The device hears of the recovery over
+a link for the news of the trust context, asks there for the certificate of
+its own key ([ndn-link.md](ndn-link.md) §8.11), and takes one for its own
+public key only, judged by the version it holds
+(`renewal::certified_again`).
+
+**Asking by itself.** For 24 hours after a recovery, on the device recovered
+on alone, any other device may ask to be certified again with the key it has.
+It shows six digits, and the person types them there. That finds the request:
+the list of who asks shows name, role and whether this device knew the key
+before the loss, but no digits and no yes, and nothing is announced. The
+exchange is [ndncert-extensions.md](ndncert-extensions.md) §6.7. The person
+may close it, which drops what waits, and open it again for another 24 hours.
+
+A forwarder without a data layer (ndn-fwd) keeps that record too, but only the
+first packet of each key and public key: `SuspectMarks::open_first_seen`,
+watching every namespace it holds.
+
+**A code,** as for a new device, with a new key: for a device whose key is
+revoked by name, for one without a screen, and once the 24 hours are over.
 
 ## 7. Hand-over and undo rules
 
@@ -1049,7 +1091,7 @@ for another seed).
   beside the sealed key can be rewritten by whoever can write the file, so
   an ordinary namespace is adopted only with its anchor link
   (`kit-needs-anchor-link`, §6.2.1), never on what the kit file says. After
-  a `compromised` recovery the old root's holder can sign a fork; a listed
+  a recovery the old root's holder can sign a fork; a listed
   anchor proves nothing because anyone can list one.
 - **Q2 Passphrase normalization.** Encoders seal with the NFC form of a
   UTF-8 passphrase. Readers try the octets as given, then their NFC form
@@ -1132,7 +1174,7 @@ Paths are relative to the workspace root. Code in `ndn-fwd/binaries/ndn-fwd/src/
 | Version walk, 128 max | `context_update.rs:510,845-880` |
 | Kit ↔ anchor match by public key, role required | `recovery.rs:697-727`; `root_store.rs:381-393` |
 | Add / remove / reissue | `recovery.rs:731-849` |
-| Recovery version rules (`destroyed`/`compromised`, kept kits, revocations, `CoversAnchor`) | `recovery.rs:851-1031` |
+| Recovery version rules (kept kits, revocations, `CoversAnchor`) | `recovery.rs:851-1031` |
 | Revocation and AnchorSet encoded in canonical order | `trust_context/mod.rs:802-850` |
 | Unrecorded root-device keys → `<ns>/CA/KEY/ca` | `recovery.rs:1000-1004`; `ndn-rs/crates/security/ndn-cert/src/namespace.rs:59-62` |
 | Recovery in PIB: preconditions, fresh keys, CA (`NA`) / device (`NDNCERT`) certs, N+1 then N+2, undo | `recovery.rs:1069-1269`; `cert_name.rs:59-69` |
@@ -1144,5 +1186,5 @@ Paths are relative to the workspace root. Code in `ndn-fwd/binaries/ndn-fwd/src/
 | Check | `recovery_kit.rs:596-625` |
 | Anti-fork table, 60 s fetch, adopt by kit fingerprint | `recover.rs:58-164` |
 | RefreshState meanings | `ndn-rs/crates/forwarding/ndn-mgmt/src/lib.rs:596-621`; producers `context_refresh.rs:132-283` |
-| Recover CLI: `--old-root` required, root store refused, stored = newest, self-consistency, kit anchor, kept kits, N+1/N+2 hand-over, link only after N+2 | `recover.rs:166-407` |
+| Recover CLI: root store refused, stored = newest, self-consistency, kit anchor, kept kits, N+1/N+2 hand-over, link only after N+2 | `recover.rs:166-407` |
 | ndn-mobile Bag keeps namespace/fingerprint; `load_identity` refuses a recovery key; identity-level recovery | `ndn-mobile/crates/ndn-boltffi/src/trust.rs:136-145,165-200`; `ndn-mobile/crates/ndn-boltffi/src/identity_core.rs:573-610,1561-1660`; test `ndn-mobile/crates/ndn-boltffi/src/engine.rs` `load_identity_refuses_a_namespace_recovery_kit` |

@@ -35,7 +35,7 @@ fn n(s: &str) -> Name {
 }
 
 /// The `/home/bob` CA, its key in the PIB at `pib`, offering `challenges`.
-fn namespace_cfg(pib: &Path, challenges: Vec<ChallengeSpec>) -> CaHostConfig {
+pub(crate) fn namespace_cfg(pib: &Path, challenges: Vec<ChallengeSpec>) -> CaHostConfig {
     CaHostConfig {
         identity: n("/home/bob/CA"),
         prefix: n("/home/bob"),

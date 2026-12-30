@@ -64,6 +64,10 @@ pub struct EnrollmentSession {
     decryption_iv: Option<[u8; 12]>,
     /// The delivery-key Data sent in NEW ([`Self::set_enc_delivery`]).
     enc_delivery: Option<Bytes>,
+    /// Sent in NEW by a device that asks again ([`crate::asked_again`]).
+    pub(crate) number_hash: Option<[u8; 32]>,
+    /// The hash of the CA's own number, from its answer.
+    pub(crate) ca_number_hash: Option<[u8; 32]>,
     /// The person-key grant Data the CA's SUCCESS carried.
     enc_grant: Option<Bytes>,
 }
@@ -83,6 +87,8 @@ impl EnrollmentSession {
             encryption_iv: None,
             decryption_iv: None,
             enc_delivery: None,
+            number_hash: None,
+            ca_number_hash: None,
             enc_grant: None,
         }
     }
@@ -143,6 +149,7 @@ impl EnrollmentSession {
             ecdh_pub: bytes::Bytes::from(ecdh_pub_bytes),
             cert_request: cert_wire,
             enc_delivery: self.enc_delivery.clone(),
+            number_hash: self.number_hash,
         };
         Ok(tlv.encode().to_vec())
     }
@@ -167,6 +174,7 @@ impl EnrollmentSession {
 
         self.session_key = Some(session_key);
         self.request_id_bytes = Some(resp.request_id);
+        self.ca_number_hash = resp.number_hash;
         self.encryption_iv = Some(new_encryption_iv()?);
         self.state = SessionState::AwaitingChallenge {
             request_id: request_id_hex,
@@ -685,7 +693,12 @@ impl EnrollmentSession {
     /// The answer to a command Interest for `name` carrying `body` as
     /// ApplicationParameters, signed by the session's key: asked again as long
     /// as `exchange` says so ([`CaExchange::ask_again`]).
-    async fn ask<E>(&self, exchange: &mut E, name: Name, body: Vec<u8>) -> Result<Data, CertError>
+    pub(crate) async fn ask<E>(
+        &self,
+        exchange: &mut E,
+        name: Name,
+        body: Vec<u8>,
+    ) -> Result<Data, CertError>
     where
         E: CaExchange + ?Sized,
     {
@@ -719,7 +732,7 @@ async fn signed_command(
         .await?)
 }
 
-fn response_content<'a>(data: &'a Data, step: &str) -> Result<&'a [u8], CertError> {
+pub(crate) fn response_content<'a>(data: &'a Data, step: &str) -> Result<&'a [u8], CertError> {
     data.content()
         .map(|c| c.as_ref())
         .ok_or_else(|| CertError::InvalidRequest(format!("{step} response has no content")))

@@ -16,6 +16,7 @@
 //!   second YubiKey, listed as a recovery anchor by a new version), list,
 //!   check, revoke.
 //! - [`recover`]: make a replacement device the root device with a kit.
+//! - [`in_hand`]: the person's other devices a recovery may certify again.
 //! - [`key`]: where the root key lives, and moving it.
 //! - [`schema`]: the held schema as data, why a key may sign a name, and
 //!   bringing a namespace's schema up to date.
@@ -67,6 +68,7 @@ pub mod device;
 pub mod enc;
 pub mod end_keys;
 mod error;
+pub mod in_hand;
 pub mod init;
 pub mod key;
 pub mod kit;

@@ -11,7 +11,7 @@
 //! A key can only be listed when the version revokes it with a cut naming its
 //! public key: another is left out, and the result says so. A version made by
 //! software that knows no list has none; the next one made here names the
-//! last list of the same root again. After a recovery from a compromised root
+//! last list of the same root again. After a recovery
 //! only what this device held of the list before the root was lost is carried
 //! on: whoever had the root may have added to it.
 
@@ -41,7 +41,7 @@ pub struct StoodAsk<'a> {
     pub held: &'a SignedTrustContext,
     /// The device keys the version newly revokes, and since when.
     pub lost: &'a [LostKey],
-    /// A recovery from a compromised root: what is listed already and isn't
+    /// A recovery: what is listed already and isn't
     /// answered again may be gone, see [the module](self).
     pub compromised: bool,
     base: &'a Base,
@@ -64,8 +64,8 @@ impl StoodAsk<'_> {
 pub struct Stood {
     /// The list the version names, when it is another than before.
     pub list: Option<Name>,
-    /// The version whose list was started from. After a recovery from a
-    /// compromised root it tells the person what was taken for theirs: ask
+    /// The version whose list was started from. After a
+    /// recovery it tells the person what was taken for theirs: ask
     /// when the root was lost, since whoever had it may have made that list.
     pub carried_from: Option<CarriedFrom>,
     /// Per key with something added.
@@ -177,8 +177,8 @@ struct Source {
     stored_ms: Option<u64>,
 }
 
-/// The list the version after `held` starts from. `lost_at`: of a recovery
-/// from a compromised root, when that was lost: nothing stored since counts.
+/// The list the version after `held` starts from. `lost_at`: of a recovery,
+/// when the root was lost: nothing stored since counts.
 /// A version without a list has the last one of the same root, but for those
 /// `given_up` ([`add`]).
 fn source(
@@ -303,7 +303,7 @@ fn read_base(
 
 /// The list the version `version` after `held` names, which newly revokes
 /// `revoking` with `cuts`: asked of `device`, made and stored. `lost_at`: of
-/// a recovery from a compromised root, when that was lost. A cut that says no
+/// a recovery, when the root was lost. A cut that says no
 /// public key and names nothing gets the one given for its key. Never an
 /// error: a version is not held up by its list.
 pub(super) async fn prepare(
@@ -340,7 +340,7 @@ pub(super) async fn prepare(
     (StoodList::Carried, stood)
 }
 
-/// A recovery from a compromised root is signed: the list it was to carry on
+/// A recovery is signed: the list it was to carry on
 /// and couldn't is noted for the next version, since the roots change and
 /// no version leads back to it. Any earlier note goes: what a recovery that
 /// was given up would have carried on isn't.
@@ -465,7 +465,7 @@ async fn listed(
         new.push(listing);
     }
     if new.is_empty() && !base.cut {
-        // Named as it is. A recovery from a compromised root must say so, and
+        // Named as it is. A recovery must say so, and
         // a version after one without a list.
         let list = match base.root {
             Some(list) if lost_at.is_some() || held.stood_before() != Some(&list) => {

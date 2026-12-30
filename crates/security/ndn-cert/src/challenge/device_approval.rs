@@ -6,7 +6,7 @@
 //! verification code), approved (with the approval as attestation) or
 //! denied / expired (with the reason and what to do).
 
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use base64::Engine as _;
 use ndn_packet::Name;
@@ -17,6 +17,7 @@ use crate::{
         EXPIRES_PARAM, InviteClaim, IssueClaim, KEY_PROVEN_PARAM, LINK_PARAM, OpenRefusal,
         POLL_SESSION_SECS, REQUEST_PARAM, TOKEN_PARAM,
     },
+    asked_again::{AskedAgain, CA_NUMBER_PARAM},
     attestation::{AttestationSet, ChallengeAttestation},
     challenge::{
         ChallengeHandler, ChallengeOutcome, ChallengeState,
@@ -35,10 +36,13 @@ pub const APPROVER_KIND_EVIDENCE: &str = "approver_kind";
 pub const APPROVED_BY_EVIDENCE: &str = "approved_by";
 /// Attestation evidence: an invite token was redeemed with the request.
 pub const INVITE_EVIDENCE: &str = "invite";
+/// That a former certificate stood in place of the invite ([`crate::asked_again`]).
+pub const ASKED_AGAIN_EVIDENCE: &str = "asked-again";
 
 pub struct DeviceApprovalChallenge {
     store: ApprovalStore,
     invite: Option<InviteRequirement>,
+    asked_again: Option<Arc<AskedAgain>>,
 }
 
 /// Roles whose requests must also redeem an invite token.
@@ -53,6 +57,7 @@ impl DeviceApprovalChallenge {
         Self {
             store,
             invite: None,
+            asked_again: None,
         }
     }
 
@@ -72,6 +77,13 @@ impl DeviceApprovalChallenge {
             roles,
             tokens,
         });
+        self
+    }
+
+    /// After a recovery, a device asks with its former certificate in place of an invite, as
+    /// `asked_again` lets it.
+    pub fn asked_again(mut self, asked_again: Arc<AskedAgain>) -> Self {
+        self.asked_again = Some(asked_again);
         self
     }
 
@@ -261,6 +273,36 @@ impl ChallengeHandler for DeviceApprovalChallenge {
             if let Some(reason) = self.off_layout(&key) {
                 return Ok(ChallengeOutcome::Denied(reason));
             }
+            if let Some(asked) = crate::asked_again::read(parameters) {
+                let proven = parameters.get(KEY_PROVEN_PARAM) == Some(&true.into());
+                let opened = match (&self.asked_again, asked) {
+                    (_, Err(why)) => Err(why),
+                    (None, _) => {
+                        Err("this CA certifies no device again: ask with an invite".into())
+                    }
+                    (_, _) if !proven => Err("the key that asks didn't sign the CHALLENGE".into()),
+                    (Some(again), Ok(asked)) => {
+                        let own = crate::approval::hex(&asked.ca_number);
+                        let opened = again.ask(&key, &public_key, asked).await;
+                        opened.map(|record| (record, own))
+                    }
+                };
+                return Ok(match opened {
+                    Ok((record, own)) => {
+                        let mut next_state =
+                            state_of(key_uri, public_b64, Some(&record.request_id));
+                        next_state.data[CA_NUMBER_PARAM] = own.into();
+                        ChallengeOutcome::Pending {
+                            status_message:
+                                "type the digits this device shows on the recovered computer".into(),
+                            remaining_tries: 1,
+                            remaining_time_secs: POLL_SESSION_SECS,
+                            next_state,
+                        }
+                    }
+                    Err(why) => ChallengeOutcome::Denied(why),
+                });
+            }
             let resume = parameters
                 .get(REQUEST_PARAM)
                 .and_then(|v| v.as_str())
@@ -349,7 +391,14 @@ impl ChallengeHandler for DeviceApprovalChallenge {
             return out;
         };
         out.insert(REQUEST_PARAM.into(), record.request_id.into());
-        out.insert(CODE_PARAM.into(), record.code.into());
+        // Told only now that the request is counted.
+        if let Some(own) = state.data.get(CA_NUMBER_PARAM) {
+            out.insert(CA_NUMBER_PARAM.into(), own.clone());
+        }
+        // One that asks again makes its digits itself: this CA tells them to nobody.
+        if record.asked_again.is_none() {
+            out.insert(CODE_PARAM.into(), record.code.into());
+        }
         out.insert(EXPIRES_PARAM.into(), record.expires_secs.to_string().into());
         out
     }
@@ -374,6 +423,9 @@ fn attestation(record: &ApprovalRecord, by: &Approver) -> AttestationSet {
             leaf
         }
     };
+    if record.asked_again.is_some() {
+        leaf = leaf.with_evidence(ASKED_AGAIN_EVIDENCE, serde_json::json!(true));
+    }
     if record.invite_id.is_some() {
         leaf = leaf.with_evidence(INVITE_EVIDENCE, serde_json::json!(true));
     }

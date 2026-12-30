@@ -376,6 +376,16 @@ impl CertCache {
             .collect()
     }
 
+    /// [`vouched_under`](Self::vouched_under), and those unverified: for a caller to whom it is a
+    /// reason for doubt that somebody serves one.
+    pub fn all_under(&self, prefix: &Name) -> Vec<Certificate> {
+        let mut all = self.vouched_under(prefix);
+        let unverified = self.unverified.iter();
+        let under = unverified.filter(|e| e.key().has_prefix(prefix));
+        all.extend(under.map(|e| e.value().clone()));
+        all
+    }
+
     /// The newest certificate vouched for under `name` (see [`get`](Self::get)), one valid now
     /// before an expired one; never an unverified one, which anyone who is asked may have
     /// served: a lookup in what is held, never a fetch. For a caller that reads a certificate's

@@ -263,8 +263,7 @@ added as an exact entry.
 
 ## After a recovery
 
-A recovery from a compromised root (`ndn-fwd recover … --old-root
-compromised [--cut <file>]… [--lost <when>] [--recertify-cuts yes|no]`, [recovery
+A recovery (`ndn-fwd recover … [--cut <file>]… [--lost <when>] [--recertify-cuts yes|no]`, [recovery
 kits](./recovery.md)) carries every cut and may add one for each key it
 newly revokes, printing `cut = …` per cut of the new version. The old root
 may have been in a thief's hands, so a carried cut whose key is no longer

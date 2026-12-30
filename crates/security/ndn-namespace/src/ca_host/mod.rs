@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ndn_app::Producer;
+use ndn_cert::asked_again::AskedAgain;
 use ndn_cert::challenge::device_approval::DeviceApprovalChallenge;
 use ndn_cert::roles::Role;
 use ndn_cert::{
@@ -285,6 +286,7 @@ pub struct PreparedCa {
     gate: Option<Arc<PolicyGate>>,
     challenges: Vec<Box<dyn ChallengeHandler>>,
     approvals: Option<ApprovalStore>,
+    asked_again: Option<Arc<AskedAgain>>,
     invites: CaInvites,
     store: Option<Arc<dyn CaStore>>,
     pairing: Pairing,
@@ -611,7 +613,8 @@ impl PreparedCa {
             )
         });
 
-        let (challenges, approvals) = build_challenges(
+        let after_recovery = pib.as_ref().zip(namespace.as_ref());
+        let (challenges, approvals, asked_again) = build_challenges(
             cfg.challenges,
             invites.tokens(),
             namespace.as_ref().zip(approval_policy.as_ref()),
@@ -631,12 +634,24 @@ impl PreparedCa {
             },
             gate.as_ref(),
             pairing.hint_prefix().is_some().then_some(&pairing),
+            |requests| {
+                let Some((pib, ns)) = after_recovery else {
+                    return Ok(None);
+                };
+                let seen = crate::suspect_store::PibSuspectStore::new(pib.root());
+                AskedAgain::load(pib.root(), ns, requests, Arc::new(seen))
+                    .map(|again| Some(Arc::new(again)))
+                    .map_err(|e| unreadable("asked-again", e))
+            },
         )?;
         if let Some(approvals) = &approvals {
             if let Some(life) = cfg.pairing.approval_life {
                 approvals.set_invited_approval_life(life);
             }
             pairing.hold_approvals(approvals.clone());
+        }
+        if let Some(again) = &asked_again {
+            pairing.hold_asked_again(Arc::clone(again));
         }
 
         Ok(Self {
@@ -653,6 +668,7 @@ impl PreparedCa {
             gate,
             challenges,
             approvals,
+            asked_again,
             invites,
             store,
             pairing,
@@ -728,6 +744,7 @@ impl PreparedCa {
             gate,
             challenges,
             approvals,
+            asked_again,
             invites,
             store,
             pairing,
@@ -838,6 +855,14 @@ impl PreparedCa {
         let mut ca = builder.build().map_err(|e| not_started(e.to_string()))?;
 
         let state = ca.state();
+        // This device's validator finds what its own CA made without asking: whoever else is asked
+        // for the certificate of a device that a recovery certified again may still have the old
+        // one, by which its packets would be refused until the next look.
+        if let Some(validator) = engine.validator() {
+            for cert in state.certificates() {
+                validator.cert_cache().insert_unverified(cert);
+            }
+        }
         let issued =
             ndn_cert::CaIssued::new(Arc::clone(&state), prefix.clone(), issued_in, issued_roles);
         match &keyring {
@@ -891,6 +916,7 @@ impl PreparedCa {
             state,
             invites,
             approvals,
+            asked_again,
             status,
             pairing,
             hints,
@@ -937,7 +963,28 @@ async fn serve_hints(pairing: Pairing, handle: InProcHandle, prefix: Name) {
 
 /// A CA's challenge handlers in offer order, and the approval store its
 /// `device-approval` challenge reads (when it offers one).
-type Challenges = (Vec<Box<dyn ChallengeHandler>>, Option<ApprovalStore>);
+type Challenges = (
+    Vec<Box<dyn ChallengeHandler>>,
+    Option<ApprovalStore>,
+    Option<Arc<AskedAgain>>,
+);
+
+/// By this device's own record.
+impl ndn_cert::asked_again::SeenHere for crate::suspect_store::PibSuspectStore {
+    fn before(&self, key: Option<(&Name, &[u8; 32])>, lost_at: u64) -> bool {
+        self.records().iter().any(|(of, rec)| {
+            rec.at_ms < lost_at
+                && key.is_none_or(|(key, digest)| of == key && rec.key_digest == *digest)
+        })
+    }
+
+    fn marked(&self, key: &Name, public_key: &[u8; 32]) -> bool {
+        // One that can't be read may name it.
+        let is_it =
+            |m: &ndn_security::MarkEntry| m.key == *key || m.public_keys.contains(public_key);
+        self.marks().map_or(true, |marks| marks.iter().any(is_it))
+    }
+}
 
 /// A CA's challenge set in offer order ([`ndn_cert::challenge_order`]): the
 /// `specs`, then `token` over `tokens`, then — on a namespace CA whose
@@ -952,6 +999,7 @@ fn build_challenges(
     approval_store: impl FnOnce() -> Result<ApprovalStore, TrustRefusal>,
     gate: Option<&Arc<PolicyGate>>,
     pairing: Option<&Pairing>,
+    asked_again: impl FnOnce(ApprovalStore) -> Result<Option<Arc<AskedAgain>>, TrustRefusal>,
 ) -> Result<Challenges, TrustRefusal> {
     // Every namespace CA holds approvals (a trust context naming no approval roles means admins
     // and nodes by approval, `ApprovalPolicy::of_context`); a CA of no namespace holds none.
@@ -986,15 +1034,18 @@ fn build_challenges(
     let mut built: Vec<Option<Box<dyn ChallengeHandler>>> =
         specs.into_iter().map(ChallengeSpec::build).collect();
     let mut approvals = None;
-    let mut approval_store = Some(approval_store);
+    let mut again = None;
+    let mut approval_store = Some((approval_store, asked_again));
     let mut handlers: Vec<Box<dyn ChallengeHandler>> = Vec::with_capacity(order.slots.len());
     for slot in order.slots {
         let handler: Box<dyn ChallengeHandler> = match slot {
             ChallengeSlot::Configured(i) => built[i].take().expect("each spec once"),
             ChallengeSlot::Token => limited(Box::new(TokenChallenge::new(tokens.clone())), pairing),
             ChallengeSlot::DeviceApproval => {
-                let open = approval_store.take().expect("one device-approval slot");
+                let (open, asked_again) =
+                    (approval_store.take()).expect("one device-approval slot");
                 let store = open()?;
+                again = asked_again(store.clone())?;
                 let mut challenge = DeviceApprovalChallenge::new(store.clone());
                 if let Some((namespace, policy)) = approval
                     && policy.needs_invite()
@@ -1004,6 +1055,9 @@ fn build_challenges(
                         policy.roles.clone(),
                         tokens.clone(),
                     );
+                }
+                if let Some(again) = &again {
+                    challenge = challenge.asked_again(Arc::clone(again));
                 }
                 approvals = Some(store);
                 limited(Box::new(challenge), pairing)
@@ -1017,7 +1071,7 @@ fn build_challenges(
             None => handler,
         });
     }
-    Ok((handlers, approvals))
+    Ok((handlers, approvals, again))
 }
 
 /// `handler`, bounded by `pairing`'s limits when given.
@@ -1074,6 +1128,7 @@ pub struct CaHost {
     state: Arc<CaState>,
     invites: CaInvites,
     approvals: Option<ApprovalStore>,
+    asked_again: Option<Arc<AskedAgain>>,
     status: Option<ApprovalService>,
     pairing: Pairing,
     hints: Option<HintFace>,
@@ -1106,6 +1161,12 @@ impl CaHost {
     /// local operator decides them here.
     pub fn approvals(&self) -> Option<&ApprovalStore> {
         self.approvals.as_ref()
+    }
+
+    /// The devices that ask to be let in again after a recovery made on this device: who
+    /// asks, the digits the person types, opening it again and closing it.
+    pub fn asked_again(&self) -> Option<&Arc<AskedAgain>> {
+        self.asked_again.as_ref()
     }
 
     /// The approval service answering `<prefix>/CA/STATUS`, whose held
