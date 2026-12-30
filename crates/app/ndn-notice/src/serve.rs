@@ -89,9 +89,10 @@ impl Inner {
             });
         }
         if let Ok(v) = VersionName::parse(name.clone()) {
-            return told
-                .iter()
-                .any(|p| (self.policy.versions(p, Some(&v.pid())).iter()).any(|(x, _)| *x == v));
+            return told.iter().any(|p| {
+                (self.policy.versions(p, Some(&v.pid())).iter()).any(|(x, _)| *x == v)
+                    || self.policy.keeps_rules(p, &v)
+            });
         }
         let context = c.iter().position(|x| keyword(x, TRUST_CONTEXT_KEYWORD));
         if context.is_none() && !is_key_name(&name) && !is_cert_name(&name) {

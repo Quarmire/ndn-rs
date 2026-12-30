@@ -299,6 +299,7 @@ impl Policy {
         let mut seen: HashSet<Name> = HashSet::new();
         let mut per: BTreeMap<Name, VecDeque<Name>>;
         let unheard = self.unheard_revocation(p);
+        let rules = self.lacking_rules(p);
         {
             let st = self.st();
             let hold = st.auth.get(p).and_then(|a| a.hold.clone());
@@ -313,6 +314,11 @@ impl Policy {
                 .into_iter()
                 .map(|(w, ns)| (w, ns.into()))
                 .collect();
+            if !rules.is_empty() {
+                let q = per.entry(p.owner.clone()).or_default();
+                q.extend(rules);
+                q.truncate(PER_WRITER);
+            }
             // A pending copy waits for its signer or a link: before what counts already.
             // Anyone can make one in a writer's name, so they take half its places at most, and
             // when they want more, each minute the next of them.

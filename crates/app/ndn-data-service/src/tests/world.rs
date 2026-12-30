@@ -673,7 +673,12 @@ impl TestAgent {
 
 impl World {
     pub(crate) async fn new() -> World {
-        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        // It caches nothing: a packet comes only from somebody who has it.
+        let config = EngineConfig {
+            cs_capacity_bytes: 0,
+            ..EngineConfig::default()
+        };
+        let (engine, shutdown) = EngineBuilder::new(config)
             .security_profile(ndn_security::SecurityProfile::Disabled)
             .build()
             .await

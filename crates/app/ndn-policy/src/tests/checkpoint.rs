@@ -250,6 +250,53 @@ async fn pa22_what_a_key_in_doubt_signed_is_not_restated() {
     assert!(cp.writers.contains(&n("/bob")) && !cp.writers.contains(&n("/carol")));
 }
 
+/// Whoever judges what was written by a revoked key's rules needs their packet: it is kept
+/// whichever comes first, the revocation or what was written, is asked for if it isn't here, is
+/// never in force, and goes with the last version written by it.
+#[tokio::test]
+async fn pa22_rules_of_a_revoked_key_are_kept_for_what_was_written_by_them() {
+    let f = flow().await;
+    let more = body(&[&f.pp.bob, &f.pp.mallory, &f.pp.carol]);
+    let rules = f.laptop.change(&f.p, more).await;
+    let carol = Pen::new(&f.pp.carol);
+    let (hers, wire) = carol.data(&rules, &oid(&n("/carol"), "c"), b"1").await;
+    f.root.take(&[f.w(&rules)]).await;
+    set_clock(6_000);
+    let (made, ctx) = f.revoke(&f.pp.k1, 5_000, &[&f.p], 2).await;
+    let checkpoint = f.root.wire(made[0].checkpoints[0].name());
+    for data_first in [true, false] {
+        let d = Device::new(&f.pp, &f.pp.k3).await;
+        let copies = || d.objects.store().copies(rules.name()).unwrap().len();
+        d.take(&[f.w(&f.pv), f.w(&rules)]).await;
+        if data_first {
+            d.take(std::slice::from_ref(&wire)).await;
+        }
+        d.adopt(ctx.clone());
+        d.policy.refresh().await.unwrap();
+        if !data_first {
+            assert_eq!(copies(), 0, "nothing needs it");
+            assert!(!d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
+            d.take(std::slice::from_ref(&wire)).await;
+            assert!(d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
+            assert!(d.policy.takes_again(rules.name()).await);
+            d.take(&[f.w(&rules)]).await;
+        }
+        assert_eq!(copies(), 1, "{data_first}");
+        assert!(d.policy.keeps_rules(&f.p, &rules));
+        assert!(!d.policy.wanted(&f.p).iter().any(|(x, _)| x == rules.name()));
+        assert!(!d.policy.policy_heads(&f.p).await.unwrap().contains(&rules));
+        // What is stored and not looked at yet would be indexed again.
+        d.policy.refresh().await.unwrap();
+        crate::policy::unindex(&mut d.policy.st(), hers.name());
+        d.policy.refresh().await.unwrap();
+        assert_eq!(copies(), 0, "{data_first}: gone with the last");
+        // Rules that count name it: a new device begins with those.
+        d.take(&[checkpoint.clone(), f.w(&rules)]).await;
+        assert_eq!(copies(), 1, "{data_first}");
+        assert!(!d.policy.policy_heads(&f.p).await.unwrap().contains(&rules));
+    }
+}
+
 #[tokio::test]
 async fn pa23_a_merge_carries_the_entry_through_revocation_and_readmit() {
     let f = flow().await;

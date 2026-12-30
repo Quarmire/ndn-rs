@@ -613,6 +613,10 @@ pub(crate) struct State {
     /// stored and not indexed (C2).
     pub members: HashMap<PolicyId, BTreeSet<Name>>,
     pub by_key: HashMap<[u8; 32], BTreeSet<Name>>,
+    /// Per rules version, how many held data versions were written by it.
+    pub written_by: HashMap<Name, usize>,
+    /// A revoked key's rules that nothing held was written by any more, until looked at.
+    pub unnamed: BTreeSet<Name>,
     /// Per policy, by key Name: who signed its held versions, and how many.
     pub signers: HashMap<PolicyId, BTreeMap<Name, (Signer, usize)>>,
     pub unindexed: HashMap<Name, Unindexed>,
@@ -1434,6 +1438,10 @@ impl Policy {
             if !named {
                 return Ok(Some(Admitted::Pending { want: Vec::new() }));
             }
+        }
+        self.keep_packet(wire, env, &signer, copy, &p)?;
+        {
+            let st = self.st();
             // A list whose content went is taken whole again.
             if env.kind == KIND_POL && st.vers.contains_key(name) {
                 return Ok(Some(Admitted::Tombstoned(env.name.clone())));
@@ -1674,6 +1682,9 @@ impl Policy {
             }
             let whole = cut_lists
                 || (revoked && env.kind == KIND_ACL && self.keeps_list(&p, &name, &signer).await);
+            if revoked && !whole {
+                self.keep_packet(&wire, &env, &signer, copy, &p)?;
+            }
             if revoked && verified && !whole {
                 // Already in the verified set: nothing moves, nothing is written.
                 return Ok(Admitted::Verified(env.name));
@@ -1683,7 +1694,7 @@ impl Policy {
                 return Ok(self.keep_revoked(env, signer, copy, listed, &p, auth));
             }
             if revoked && tomb && !whole {
-                // A revoked key's tombstone stays one: a re-sent copy is never stored again.
+                // A revoked key's tombstone stays one, whatever is sent again.
                 return Ok(Admitted::Tombstoned(env.name));
             }
             if env.kind == KIND_POL && !revoked && !listed && !own_ratify && !held {
@@ -1923,6 +1934,9 @@ impl Policy {
             return Admitted::Tombstoned(env.name);
         }
         self.verify_name(&mut st, &name, owner, signer, p, env.kind);
+        let full = name.append_implicit_digest(copy.0);
+        let store = self.inner.objects.store();
+        let _ = store.forget(&full, ndn_object::Forget::Whole);
         Admitted::Verified(env.name)
     }
 
@@ -1934,6 +1948,89 @@ impl Policy {
             return true;
         }
         self.ensure_auth(p).await.is_ok() && self.referenced(&self.st(), p, a)
+    }
+
+    /// Whether the packet of a revoked key's rules `name` of `p` is kept, though they are in
+    /// force no more: something held was written by them, or rules that count name them. A new
+    /// device asks for them to judge what was written by them, and gets them from nobody else.
+    fn is_needed(&self, st: &State, p: &PolicyId, name: &Name) -> bool {
+        st.written_by.contains_key(name) || self.vouched(st, p, name)
+    }
+
+    /// Store the packet `wire` of a revoked key's rules, if they are [needed](Self::is_needed)
+    /// and no copy is here. They stay a tombstone.
+    fn keep_packet(
+        &self,
+        wire: &Bytes,
+        env: &ndn_object::Envelope,
+        signer: &Signer,
+        copy: ([u8; 32], [u8; 32]),
+        p: &PolicyId,
+    ) -> Result<(), Refused> {
+        let name = env.name.name();
+        let needed = {
+            let st = self.st();
+            !st.verified.contains_key(name) && self.is_needed(&st, p, name)
+        };
+        let objects = &self.inner.objects;
+        if env.kind != KIND_POL || !needed || !objects.store().copies(name)?.is_empty() {
+            return Ok(());
+        }
+        objects.admit_authenticated(wire.clone(), &signer.key_digest)?;
+        let mut st = self.st();
+        if let Some(v) = st.vers.get_mut(name) {
+            if !v.copies.contains(&copy) {
+                v.copies.push(copy);
+            }
+            let v = v.clone();
+            self.persist(&v);
+        }
+        Ok(())
+    }
+
+    fn forget_packet(&self, v: &Ver) {
+        for c in &v.copies {
+            let full = v.v.name().clone().append_implicit_digest(c.0);
+            let store = self.inner.objects.store();
+            let _ = store.forget(&full, ndn_object::Forget::Whole);
+        }
+    }
+
+    /// The packets of a revoked key's rules go with the last thing that needed them.
+    fn drop_unneeded(&self) {
+        let st = &mut *self.st();
+        for name in std::mem::take(&mut st.unnamed) {
+            let Some(v) = st.vers.get(&name).filter(|v| matches!(v.body, Body::Tomb)) else {
+                continue;
+            };
+            let needed = v.policy_id().is_none_or(|p| self.is_needed(st, &p, &name));
+            if !needed {
+                self.forget_packet(v);
+            }
+        }
+    }
+
+    /// Whether `v` are a revoked key's rules of `p` whose packet is kept for whoever has to judge
+    /// by them.
+    pub fn keeps_rules(&self, p: &PolicyId, v: &VersionName) -> bool {
+        let st = self.st();
+        let of = st.pols.get(p).is_some_and(|all| all.contains(v.name()));
+        of && is_tomb(&st, v.name())
+    }
+
+    /// The revoked keys' rules of `p` that something held was written by, and whose packet isn't
+    /// here: the revocation came first.
+    pub(crate) fn lacking_rules(&self, p: &PolicyId) -> Vec<Name> {
+        let mut out: Vec<Name> = {
+            let st = self.st();
+            let tomb = |n: &&Name| st.written_by.contains_key(*n) && is_tomb(&st, n);
+            (st.pols.get(p).into_iter().flatten().filter(tomb))
+                .cloned()
+                .collect()
+        };
+        let store = self.inner.objects.store();
+        out.retain(|n| store.copies(n).is_ok_and(|c| c.is_empty()));
+        out
     }
 
     /// Whether the version `name` is held with its body, and a copy of it is in the store.
@@ -1986,7 +2083,15 @@ impl Policy {
 
     /// Whether the content of the list `a` went with its key, and rules or a key packet that
     /// count now name it: the next copy is taken whole, though the store says it was forgotten.
+    /// Or whether `a` are a revoked key's rules that something was written by since.
     pub async fn takes_again(&self, a: &Name) -> bool {
+        {
+            let st = self.st();
+            let tomb = |v: &Ver| v.kind == KIND_POL && matches!(v.body, Body::Tomb);
+            if st.vers.get(a).is_some_and(tomb) {
+                return st.written_by.contains_key(a);
+            }
+        }
         let gone = |v: &&Ver| v.kind == KIND_ACL && matches!(v.body, Body::Tomb);
         let of = self.st().vers.get(a).filter(gone).and_then(Ver::policy_id);
         let Some(p) = of else { return false };
@@ -2328,6 +2433,7 @@ impl Policy {
     /// [`merge_base`](Self::merge_base) once [`refreshed`](Self::refreshed) says so.
     pub async fn refresh(&self) -> Result<Vec<Tainted>, Refused> {
         self.index_new().await;
+        self.drop_unneeded();
         let on_hold: BTreeSet<PolicyId> = (self.st().pending.iter())
             .filter(|p| p.held)
             .filter_map(|p| p.policy.clone())
@@ -2831,15 +2937,15 @@ impl Policy {
 
     /// Reduce the held `pol`, `acl` and `key` envelopes of `p` signed by revoked keys to
     /// tombstones (in admission order, each kind under its own cap; past it, verified Names,
-    /// every copy forgotten but of rules that others name). A list or `pol` version whose full
-    /// Name the key's revocation
-    /// cut lists keeps its body (§13.4 RK6); so does a list version recorded before its
-    /// key's bound or named by an authenticated reference (`p`'s in-force set is up to
-    /// date). Whoever may sign `O`'s rules, and so may have to restate them, keeps the bodies
-    /// of a key it marked until the flow naming that key is done for every policy `O` owns
-    /// (`ratify`'s `Kpre` and `not_adopted`, A4; the re-signing of key packets), and the key's
-    /// pre-bound `pol` bodies until a held revocation cut of the key lists `pol` versions (RK6
-    /// signed); a body arriving after the mark is a tombstone already (`store`).
+    /// every copy forgotten but of rules that something [needs](Self::is_needed)). A list or
+    /// `pol` version whose full Name the key's revocation cut lists keeps its body (§13.4 RK6);
+    /// so does a list version recorded before its key's bound or named by an authenticated
+    /// reference (`p`'s in-force set is up to date). Whoever may sign `O`'s rules, and so may
+    /// have to restate them, keeps the bodies of a key it marked until the flow naming that key
+    /// is done for every policy `O` owns (`ratify`'s `Kpre` and `not_adopted`, A4; the
+    /// re-signing of key packets), and the key's pre-bound `pol` bodies until a held revocation
+    /// cut of the key lists `pol` versions (RK6 signed); a body arriving after the mark is a
+    /// tombstone already (`store`).
     fn convert(&self, p: &PolicyId, revoked: &HashMap<[u8; 32], Option<Refused>>) {
         let marked: Vec<[u8; 32]> = if self.inner.trust.signs_rules(&p.owner) {
             revoked
@@ -2917,18 +3023,15 @@ impl Policy {
                 .get(&(p.owner.clone(), k, kind))
                 .copied()
                 .unwrap_or(0);
-            // Rules that others name: a new device asks for them, to judge what was written by
-            // them, and gets them from nobody else.
-            let named = kind == KIND_POL && self.vouched(&st, p, &n);
-            if let Some(v) = st.vers.get(&n).filter(|_| !named) {
-                for c in &v.copies {
-                    let f = v.v.name().clone().append_implicit_digest(c.0);
-                    let _ = self
-                        .inner
-                        .objects
-                        .store()
-                        .forget(&f, ndn_object::Forget::Whole);
-                }
+            let needed = kind == KIND_POL && self.is_needed(&st, p, &n);
+            if let Some(v) = st.vers.get(&n).filter(|_| !needed) {
+                self.forget_packet(v);
+            }
+            // What it named may be named by nothing that counts any more.
+            if kind == KIND_POL
+                && let Some(parents) = st.vers.get(&n).map(|v| v.parents.clone())
+            {
+                st.unnamed.extend(parents);
             }
             if listed || cnt < st.caps.tombs_per_key {
                 if !listed {
@@ -4030,6 +4133,26 @@ pub(crate) fn unverify(st: &mut State, name: &Name) -> Option<StoreOp> {
     Some(StoreOp::Remove(key("vset", Some(name))))
 }
 
+fn is_tomb(st: &State, name: &Name) -> bool {
+    (st.vers.get(name)).is_some_and(|v| matches!(v.body, Body::Tomb))
+}
+
+/// Count a data version into (or out of) those written by the rules it names.
+fn written_key(st: &mut State, v: &Ver, add: bool) {
+    let Some(rules) = v.policy.as_ref().filter(|_| v.kind >= KIND_DATA_MIN) else {
+        return;
+    };
+    if add {
+        *st.written_by.entry(rules.clone()).or_default() += 1;
+    } else if let Some(n) = st.written_by.get_mut(rules) {
+        *n -= 1;
+        if *n == 0 {
+            st.written_by.remove(rules);
+            st.unnamed.insert(rules.clone());
+        }
+    }
+}
+
 /// Add `v` to the in-memory index; a verified Name it was is taken out of the set (the
 /// record to remove is returned).
 pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
@@ -4087,10 +4210,12 @@ pub(crate) fn index(st: &mut State, v: Ver) -> Option<StoreOp> {
         pol_key(st, &old, false);
         list_key(st, &old, false);
         piece_key(st, &old, false);
+        written_key(st, &old, false);
     }
     pol_key(st, &v, true);
     list_key(st, &v, true);
     piece_key(st, &v, true);
+    written_key(st, &v, true);
     crate::said_again::moved(st, &v);
     st.vers.insert(name, v);
     unverified
@@ -4397,6 +4522,7 @@ pub(crate) fn unindex(st: &mut State, name: &Name) {
     pol_key(st, &v, false);
     list_key(st, &v, false);
     piece_key(st, &v, false);
+    written_key(st, &v, false);
     for q in &v.parents {
         if let Some(c) = st.children.get_mut(q) {
             c.remove(name);

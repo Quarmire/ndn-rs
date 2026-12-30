@@ -236,8 +236,10 @@ change a verdict, or now while something waits for no Name.
   evicts a `pol` tombstone), past that a **verified-Name set** of 4,096 per (`O`, key, kind),
   oldest out (manifest Names never evicted; awaited Names pinned, ≤ 4,096 pins). Conversion
   forgets every held copy; a re-sent copy of a tombstoned Name stays a tombstone (no second
-  count), but for a `pol` that another held version names: its packet stays, and is served, for
-  a new device has to judge by it what was written under it. A `pol` tombstone keeps its `P_ACL`
+  count), but for a `pol` that held data was written by, or that rules which count name: its packet
+  stays, and is given to whoever asks for it by name, for a new device has to judge by it what was
+  written under it. It goes with the last of these. If the revocation came before the data, the
+  packet is asked for (`wanted`) and kept. It is never in force. A `pol` tombstone keeps its `P_ACL`
   (J1). A `pol` or `acl` envelope keeps its body
   when the key's revocation cut lists that copy's full Name in its exact list
   (SHAPES-DATA-CORE §13.4 RK6), at conversion and on admit; it stays out of force (K4) and
