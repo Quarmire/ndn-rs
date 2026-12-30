@@ -465,7 +465,8 @@ pub const KIT_COPY_OCTETS_MAX: usize = 44 * 1024;
 
 /// The lineage a file kit carries, from the versions of its namespace held
 /// (oldest first, ending with the newest, the kit's version):
-/// [`crate::shortest_lineage`] then the newest. Over [`KIT_LINEAGE_MAX`]
+/// [`crate::shortest_lineage`] then the newest. What tells how a kit came is
+/// left out before anything else. Over [`KIT_LINEAGE_MAX`]
 /// versions, what is adopted offline ([`LINEAGE_OCTETS_MAX`] before the
 /// newest) or what a frame to the running device holds
 /// ([`KIT_COPY_OCTETS_MAX`]), the newest alone (never a lineage cut short):
@@ -476,11 +477,13 @@ pub fn kit_lineage(versions: &[Data]) -> Vec<Data> {
         return Vec::new();
     };
     let newest = Data::decode(newest.raw().clone()).expect("a Data decodes from its own wire");
-    let mut lineage = crate::shortest_lineage(versions);
+    let before = KIT_COPY_OCTETS_MAX.saturating_sub(newest.raw().len());
+    let before = before.min(LINEAGE_OCTETS_MAX);
+    let mut lineage = crate::onboarding::lineage_within(versions, KIT_LINEAGE_MAX - 1, before);
     let octets: usize = lineage.iter().map(|d| d.raw().len()).sum();
     if lineage.len() + 1 > KIT_LINEAGE_MAX
-        || octets > LINEAGE_OCTETS_MAX
-        || octets + newest.raw().len() > KIT_COPY_OCTETS_MAX
+        || octets > before
+        || newest.raw().len() > KIT_COPY_OCTETS_MAX
     {
         return vec![newest];
     }
@@ -670,6 +673,25 @@ impl FileKit {
             .first()
             .and_then(crate::context_update::version_of)
             == Some(1)
+    }
+
+    /// Whether somebody who has this file's versions and no others finds that
+    /// the kit counts ([`ndn_security::Kits`]): whoever recovers with it on an empty
+    /// computer, and whom that computer tells. If not, though it counts by
+    /// the versions a device keeps, [`refresh_file_kit`] there writes what is
+    /// missing; every file made before 2026-12-31 of a person whose kit
+    /// wasn't listed in version 2 lacks it.
+    pub fn counts_alone(&self) -> bool {
+        let lineage = &self.public.lineage;
+        let opened = lineage.iter().map(crate::open_signed_context);
+        let Ok(opened) = opened.collect::<Result<Vec<_>, _>>() else {
+            return false;
+        };
+        let versions = opened.iter().map(|(version, _)| version).zip(lineage);
+        crate::judge_in_order(None, versions, None);
+        let newest = opened.last().map(|(newest, _)| newest);
+        self.carries_lineage_from_genesis()
+            && newest.is_some_and(|newest| newest.kits().counts(&self.public_key))
     }
 
     /// Unseal the kit's seed with the kit passphrase: as given, then (a kit

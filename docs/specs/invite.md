@@ -898,8 +898,8 @@ offer's name is a `BadRequest` too (§6.2).
    §12); a refusal is `Local` (fix the host and join again with the same code: the
    same key asking again is answered again). A self-certifying inviter namespace
    `/user/<h>` not held is adopted **with no network**, from the lineage the answer
-   carried (its shortest lineage, oldest first: version 1 and each version the next one's
-   signer needs, §12 `anchor`; empty when the presented version is 1): version 1 checked
+   carried (its shortest lineage, oldest first: version 1, each version the next one's
+   signer needs and what tells of the recovery kits, §12 `anchor`; empty when the presented version is 1): version 1 checked
    against the name — its root key's digest is `<h>` and it signs itself — then each
    carried version, strictly newer, by continuity from the one carried before it, and the
    presented context from the last (trust-context.md §4.5.3). The device checks
@@ -1597,7 +1597,7 @@ pub type FirstDialing<'a> = BoxFuture<'a, Result<[u8; 32], String>>;
 
 | Method | When the crate calls it | What it MUST do | Default |
 |---|---|---|---|
-| `anchor` | to give credentials: an `Anchor` — the signed trust-context Data of this device's namespace, whole, as the host adopted it (what an inline anchor link carries), and, for a self-certifying namespace, its `lineage`: its shortest lineage (`ndn_cert::shortest_lineage` of the versions the host keeps): version 1 and each version the next one's signer needs, oldest first (empty for any other namespace, and at version 1) — by `offer`, a join, an answer and a hint record | return it, or `None` when none can be made: `offer` and `join` then refuse with `Local` (fix the host's enrollment), and a hint request is met with silence. A lineage over its bounds (§16.4) is refused by the crate with `Local` | — (required) |
+| `anchor` | to give credentials: an `Anchor` — the signed trust-context Data of this device's namespace, whole, as the host adopted it (what an inline anchor link carries), and, for a self-certifying namespace, its `lineage`: its shortest lineage (`ndn_cert::shortest_lineage` of the versions the host keeps): version 1, each version the next one's signer needs, and each that lists a new recovery kit with the one right before it ([trust-context.md](trust-context.md) §1), oldest first (empty for any other namespace, and at version 1) — by `offer`, a join, an answer and a hint record | return it, or `None` when none can be made: `offer` and `join` then refuse with `Local` (fix the host's enrollment), and a hint request is met with silence. A lineage over its bounds (§16.4) is refused by the crate with `Local` | — (required) |
 | `adopt(adoption)` | after the crate checked it: an `Adoption` — the inline anchor link (`TrustEnvelope::Anchor`: namespace, fingerprint, signed context) and the lineage the verified ask or answer carried; only this crate makes one, so a lineage never arrives by a QR code or a URI — by the joiner at §8.2 step 5, by the inviter at §9.3 step 2 | `Ok` once this device's validator trusts the namespace; a `TrustRefusal` (code, next step) says why not. With no network (`ndn_namespace::keep::adopt_introduced`): a self-certifying `/user/<h>` not held from the lineage, version 1 checked against the name and each carried version by continuity from the one carried before it, up to the presented one, under a durable offline mark (the digests of every version taken, kept right before the keyring takes it; nothing adopted when it cannot be kept) confirmed by name, each taken version fetched by its number, at the first refresh — another line found then changes nothing and is told (`other-line`); a namespace held from its held context, never moved back; any other from the link's context. A host on a forwarder adopts through it (mgmt-trust.md `context-adopt` with `ContextLineage`) so the forwarder also validates and routes the namespace | — (required) |
 | `link_hint` | once per `offer`, and once for each hint record made on request (§7.1 item 4) | the device's link key and at most `LINK_HINT_CANDIDATES_MAX` candidates, so a joiner with no routes and no daemon dials this device by key | `None`: the code carries no hint |
 | `dial(hint, inviter, within)` | by the joiner, once per `join`, before any Interest (§8.2 step 0, §8.3 S6) | try `hint.candidates` in order and link only to the device whose key is `hint.key` (the handshake proves it; an address that answers with another key is no link), within `within` in all. `Ok` once a link is up that carries `inviter`'s introduction names to it, **in transit** (§12.1). Send nothing of the code's secret | an error saying the host has no link layer to dial with and what to do |
@@ -1855,7 +1855,7 @@ read only by a device that implements this specification.
 | 0x056B | `TRIES` | NonNegativeInteger: in an offer, the wrong tries that close it (≥ 1); in a refusal, those left |
 | 0x056D | `INTRO_REFUSED` | NonNegativeInteger: 1 unknown, 2 used, 3 expired, 4 closed, 5 wrong proof (then `TRIES`, left), 6 conflict (the code a joiner's own `Hint` refusal would have: it is never sent) |
 | 0x056F | `CREDENTIALS` | octets: whole Data packets, a signed trust context then the certificates of its signer key's chain to that context's anchor, at most 8 |
-| 0x05B1 | `LINEAGE` | octets: whole Data packets, the presenter's self-certifying namespace's shortest lineage before the version `CREDENTIALS` carries (§12 `anchor`: version 1 and each version the next one's signer needs, strictly increasing), oldest first; at least one when present, absent when there are none (any other namespace, or version 1). After `CREDENTIALS` in an ask and an acceptance, so inside the bytes the asker's proof packet and the answer proof cover. Critical (odd): a reader passing over it would adopt a self-certifying namespace it cannot check. The one odd number of the block 0x05B0–0x05BF (§16.2) |
+| 0x05B1 | `LINEAGE` | octets: whole Data packets, the presenter's self-certifying namespace's shortest lineage before the version `CREDENTIALS` carries (§12 `anchor`, strictly increasing), oldest first; at least one when present, absent when there are none (any other namespace, or version 1). After `CREDENTIALS` in an ask and an acceptance, so inside the bytes the asker's proof packet and the answer proof cover. Critical (odd): a reader passing over it would adopt a self-certifying namespace it cannot check. The one odd number of the block 0x05B0–0x05BF (§16.2) |
 | 0x052A | `ADMITTED` | one nested TLV naming the members entry that admitted the asker: `Name` (the owner device that signed it), `SEQ` (0x0526), `DIGEST` (0x055E; the entry's signed-region digest, heap.md §1.5), each exactly once; an answer's field, optional in the grammar (`None` in an answer that names none), written after `ROLE` and before `CREDENTIALS`, so inside the bytes the answer proof covers. The number is the old `Revision`'s, a NonNegativeInteger there; the proof labels of §4.5 already keep an answer of one crate from verifying in the other (§20) |
 | 0x0526 | `SEQ` | NonNegativeInteger: a sequence number; only inside `ADMITTED` (the data layer's `Seq` number, reused) |
 | 0x052E | `KEEP_UNTIL` | NonNegativeInteger, ms since the Unix epoch; an offer's expiry |
@@ -1913,7 +1913,7 @@ the offer's name and in `ADMITTED`'s shape (§20).
 7. A `LINEAGE` is Data packets, whole, at least one, at most `LINEAGE_VERSIONS_MAX` (16) of them in at most
    `LINEAGE_OCTETS_MAX` (40 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
    the answer does not read. The bounds count the versions carried, the shortest lineage: a person whose versions are all
-   signed by the genesis root carries version 1 alone, however long the history; each authority change (a rotation, a
+   signed by the genesis root carries version 1 and at most two for each recovery kit listed, however long the history; each authority change (a rotation, a
    recovery) adds one or two versions, each with every key removed until then: about 5 KB each for a `/user/<h>` with three
    kits, and 0.25 KB more for each device removed. 40 KiB hold two recoveries that remove 20 devices. Until 2026-12-30 the
    bound was 24 KiB: a reader of then refuses a longer lineage. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`), before
@@ -2107,10 +2107,10 @@ first, and the ones that changed say so.
   with his own version N signed by it, makes the honest adoption contested: the namespace stays, and is told of. Both stand by the owner's decision to fetch the taken versions only (trust-context.md
   §4.5.3). The first needs the removed key and an invite code, or the trust-admin gate (`security/context-adopt`, below); the
   second needs the removed key and a route the confirmation is answered over.
-- **What a lineage shows a code holder.** Whoever completes an introduction receives the presenter's lineage: version 1 and
-  each version the next one's signer needs, its shortest lineage (§12 `anchor`). Each carried version shows that time's
+- **What a lineage shows a code holder.** Whoever completes an introduction receives the presenter's lineage: version 1,
+  each version the next one's signer needs and what tells of the recovery kits, its shortest lineage (§12 `anchor`). Each carried version shows that time's
   anchors, KeyRole entries, relays and schema, its revocations (with their cuts) and when it was made. A person whose versions
-  are all signed by the genesis root shows version 1 and the presented context alone. A rotation or a recovery shows the version
+  are all signed by the genesis root shows version 1, those in which a kit was listed with the ones right before, and the presented context. A rotation or a recovery shows the version
   before the first one its new signer signed, with what it listed and when. Revocation entries are cumulative, so the
   presented context already names every key revoked: a lineage adds earlier states and their times, never a key the newest
   version hides, and the order and dates of device changes between authority changes are not shown. Before introducing

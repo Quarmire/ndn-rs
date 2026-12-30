@@ -17,6 +17,7 @@
 //! keyring. See `docs/wiki/src/reference/trust-policies.md` and
 //! `docs/wiki/src/reference/context-adoption.md`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -786,15 +787,26 @@ pub async fn lineage_reaches(
 /// `anchor`, trust-context.md §1): from `versions`, the versions held
 /// oldest first ending with the one presented, version 1 and each version
 /// whose successor is signed by a key that is not an anchor of the version
-/// kept before it. Every kept version follows the one kept before it by the
-/// continuity rule (§5.2), and the presented version follows the last one
-/// kept, so the result reaches it ([`adopt_introduced`]). A person whose
-/// versions are all signed by the genesis root gets version 1 alone; each
-/// authority change (a rotation, a recovery) keeps one or two more. Empty
-/// when only version 1 is held (it is presented with no lineage). A
-/// version that does not open as a signed context counts as signed by no
-/// anchor, so the version before it is kept.
+/// kept before it; and each version that lists a new recovery kit, with the
+/// one right before it, for a kit counts only where nothing is missing
+/// between the two ([`Kits`](ndn_security::Kits)). Every kept version follows the one kept
+/// before it by the continuity rule (§5.2), and the presented version follows
+/// the last one kept, so the result reaches it ([`adopt_introduced`]). A
+/// person whose versions are all signed by the genesis root gets version 1
+/// and what tells of the kits. What tells of a kit is left out where the
+/// result would be over [`LINEAGE_VERSIONS_MAX`](ndn_security::self_certifying::LINEAGE_VERSIONS_MAX) or
+/// [`LINEAGE_OCTETS_MAX`](ndn_security::self_certifying::LINEAGE_OCTETS_MAX), of the first kit last: the
+/// later ones count by it. Empty when only version 1 is held (it is presented
+/// with no lineage). A version that does not open as a signed context counts
+/// as signed by no anchor, so the version before it is kept.
 pub fn shortest_lineage(versions: &[Data]) -> Vec<Data> {
+    use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
+    lineage_within(versions, LINEAGE_VERSIONS_MAX, LINEAGE_OCTETS_MAX)
+}
+
+/// [`shortest_lineage`], with what tells of the kits only as far as it stays
+/// within `most` versions of `octets` together.
+pub(crate) fn lineage_within(versions: &[Data], most: usize, octets: usize) -> Vec<Data> {
     if versions.len() < 2 {
         return Vec::new();
     }
@@ -802,23 +814,54 @@ pub fn shortest_lineage(versions: &[Data]) -> Vec<Data> {
         .iter()
         .map(|d| open_signed_context(d).ok())
         .collect();
-    let copy = |d: &Data| Data::decode(d.raw().clone()).expect("a Data decodes from its own wire");
-    let mut kept = vec![copy(&versions[0])];
-    let mut last = 0;
-    for x in 1..versions.len() {
-        let signed_by_kept = match (&opened[last], &opened[x]) {
-            (Some((held, _)), Some((_, signer))) => held
-                .anchors()
-                .iter()
-                .any(|a| a.value().public_key == signer.public_key),
-            _ => false,
-        };
-        if !signed_by_kept && x - 1 != last {
-            last = x - 1;
-            kept.push(copy(&versions[last]));
+    let signed_by = |kept: usize, x: usize| match (&opened[kept], &opened[x]) {
+        (Some((held, _)), Some((_, signer))) => held
+            .anchors()
+            .iter()
+            .any(|a| a.value().public_key == signer.public_key),
+        _ => false,
+    };
+    let newest = versions.len() - 1;
+    // What must be kept beside `with`.
+    let line = |with: &BTreeSet<usize>| {
+        let mut kept = vec![0];
+        let mut last = 0;
+        for x in 1..=newest {
+            if last != x - 1 && !signed_by(last, x) {
+                last = x - 1;
+                kept.push(last);
+            }
+            if x < newest && with.contains(&x) {
+                last = x;
+                kept.push(last);
+            }
         }
+        kept
+    };
+    let fits = |kept: &[usize]| {
+        kept.len() <= most && kept.iter().map(|i| versions[*i].raw().len()).sum::<usize>() <= octets
+    };
+    let adds_kit = |x: &usize| match (&opened[x - 1], &opened[*x]) {
+        (Some((before, _)), Some((version, _))) => before.adds_kit(version),
+        _ => false,
+    };
+    let mut with = BTreeSet::new();
+    let mut kept = line(&with);
+    for x in (1..=newest).filter(adds_kit) {
+        let more = &with | &BTreeSet::from([x - 1, x]);
+        let longer = line(&more);
+        // Not a later one instead: without the first, nothing would say that there was a kit before
+        // it, and one that only the root signed for would count.
+        if !fits(&longer) {
+            break;
+        }
+        (with, kept) = (more, longer);
     }
-    kept
+    let copy = |i: usize| Data::decode(versions[i].raw().clone());
+    let copies = kept.into_iter().map(copy);
+    copies
+        .map(|d| d.expect("a Data decodes from its own wire"))
+        .collect()
 }
 
 /// The walk of [`adopt_introduced`]: version 1 checked as `namespace`'s
@@ -2007,5 +2050,72 @@ mod tests {
         ] {
             assert!(AnchorLink::from_uri(&envelope.to_uri()).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod lineage_tests {
+    use super::*;
+    use ndn_security::{Ed25519Signer, KeyRole, Signer};
+
+    /// Her kit is listed in version 3 and gone in 5; the root alone signs version 6, which lists a
+    /// thief's. Where what tells of hers is too large, and what tells of his would fit, neither is
+    /// kept: with his alone nothing would say that there was a kit before, and his would count.
+    #[tokio::test]
+    async fn a_later_kit_is_not_told_without_the_first() {
+        let ns: Name = "/a".parse().unwrap();
+        let key = |i: u8| -> Arc<dyn Signer> {
+            let name = ns.clone().append("KEY").append([i]);
+            Arc::new(Ed25519Signer::from_seed(&[i; 32], name))
+        };
+        let (root, hers, his) = (key(1), key(2), key(3));
+        let version = async |v: u64, kit: Option<&Arc<dyn Signer>>, large: bool| {
+            let mut ctx = SignedTrustContext::hierarchical(ns.clone()).with_version(v);
+            for i in 0..u8::from(large) * 40 {
+                ctx = ctx.with_ca_endpoint(ns.clone().append([i; 50]));
+            }
+            if let Some(kit) = kit {
+                ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.key_name().clone());
+            }
+            for key in [Some(&root), kit].into_iter().flatten() {
+                let anchor = crate::recovery_anchor(Arc::clone(key)).await.unwrap();
+                assert!(ctx.add_anchor(anchor));
+            }
+            ctx.sign_into_data(root.as_ref()).unwrap()
+        };
+        let line = [
+            version(1, None, false).await,
+            version(2, None, true).await,
+            version(3, Some(&hers), true).await,
+            version(4, Some(&hers), false).await,
+            version(5, None, false).await,
+            version(6, Some(&his), false).await,
+            version(7, Some(&his), false).await,
+        ];
+        let numbers = |octets| {
+            let kept = lineage_within(&line, 16, octets);
+            let numbers = kept.iter().filter_map(crate::context_update::version_of);
+            numbers.collect::<Vec<_>>()
+        };
+        let octets = |of: &[usize]| of.iter().map(|i| line[*i].raw().len()).sum::<usize>();
+        let (first, later) = (octets(&[0, 1, 2]), octets(&[0, 4, 5]));
+        assert!(later < first);
+        assert_eq!(numbers(first - 1), [1]);
+        assert_eq!(numbers(first), [1, 2, 3]);
+        assert_eq!(numbers(first + later), [1, 2, 3, 5, 6]);
+
+        let opened = |of: &[usize]| {
+            let version = |i: &usize| (open_signed_context(&line[*i]).unwrap().0, &line[*i]);
+            let versions: Vec<_> = of.iter().map(version).collect();
+            crate::judge_in_order(None, versions.iter().map(|(v, d)| (v, *d)), None);
+            versions.last().unwrap().0.kits()
+        };
+        let his = his.public_key().unwrap();
+        assert!(!opened(&[0, 6]).counts(&his));
+        assert!(!opened(&[0, 1, 2, 4, 5, 6]).counts(&his));
+        assert!(
+            opened(&[0, 4, 5, 6]).counts(&his),
+            "why the first goes first"
+        );
     }
 }

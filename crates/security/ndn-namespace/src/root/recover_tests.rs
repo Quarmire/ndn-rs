@@ -460,9 +460,8 @@ impl RunningDevice for Device {
     async fn collections(
         &self,
         lost: &[LostKey],
-        new_enc: Option<&ndn_security::Certificate>,
+        _: Option<&ndn_security::Certificate>,
     ) -> Result<Vec<KeptOfKey>, RootError> {
-        assert!(new_enc.is_none(), "these namespaces list no encryption key");
         if let Some(ended) = &self.ended {
             ended.notify_one();
             std::future::pending::<()>().await;
@@ -2510,5 +2509,145 @@ async fn ok7_a_thiefs_hubs_crowd_out_no_real_one() {
         assert_eq!(cut.key_digest(), Some(&digest));
     }
     assert!(!n2.context.is_revoked(&alias.0));
+    device.stop().await;
+}
+
+/// No program runs on this computer.
+struct Off;
+
+#[async_trait::async_trait]
+impl RunningDevice for Off {
+    fn address(&self) -> String {
+        "off".into()
+    }
+    async fn reach(&self) -> Result<Reach, RootError> {
+        Ok(Reach::NotRunning {
+            error: "nothing listens".into(),
+        })
+    }
+    async fn collections(
+        &self,
+        _: &[LostKey],
+        _: Option<&ndn_security::Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        Ok(Vec::new())
+    }
+    fn collections_done(&self, _: bool) {}
+}
+
+/// The versions of `ns` kept in `pib`, oldest first.
+fn kept(pib: &Path, ns: &Name) -> Vec<Data> {
+    let versions = ndn_cert::read_stored_versions(pib, ns).unwrap();
+    versions.into_iter().map(|(_, v)| v.unwrap().1).collect()
+}
+
+/// Whether the kit with this public key counts for a program that has these versions, oldest first,
+/// and nobody who says where the history starts: one that runs without an agent.
+fn kit_counts(versions: &[Data], kit: &[u8]) -> bool {
+    let opened: Vec<_> = versions.iter().map(open).collect();
+    ndn_cert::judge_in_order(None, opened.iter().zip(versions), None);
+    opened.last().unwrap().kits().counts(kit)
+}
+
+/// The kit file `uri` without `version` in its copy.
+fn without_a_version(uri: &str, version: &Data) -> String {
+    use ndn_trust_envelope::TrustEnvelope;
+    let mut envelope = TrustEnvelope::from_uri(uri.trim()).unwrap();
+    let TrustEnvelope::Bag { lineage, .. } = &mut envelope else {
+        panic!("a kit");
+    };
+    let before = lineage.len();
+    lineage.retain(|wire| wire != version.raw());
+    assert_eq!(lineage.len() + 1, before);
+    envelope.to_uri()
+}
+
+/// A person as an app makes one, and the first kit in a file: the encryption key is listed in a
+/// version of its own before the kit. Her only computer is lost and she recovers on an empty one with
+/// the file alone. Whoever knew nothing of her, and meets her by an introduction or by her name,
+/// finds that her kit counts, and so do the programs on her own new computer.
+#[tokio::test]
+async fn who_meets_her_after_a_recovery_finds_that_her_kit_counts() {
+    use super::init::{InitNamespace, InitRequest, init};
+    use super::kit::{self, KitRequest};
+    use ndn_cert::KitFormat;
+    let (lost, kit_dir) = dirs();
+    let kit_file = kit_dir.path().join("kit");
+    let blank = Secrets {
+        words: String::new(),
+    };
+    let made = InitRequest {
+        pib_dir: lost.path().to_path_buf(),
+        namespace: InitNamespace::self_certifying(None).unwrap(),
+        device: "laptop".into(),
+        force: false,
+        stated: Default::default(),
+        root: RootStoreChoice::File,
+        keeper: None,
+        key_store: Some(ndn_security::KeyStore::File),
+    };
+    let made = init(made, &blank)
+        .await
+        .unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let ns = made.persisted.init.context.namespace().clone();
+    let make = |format, out| KitRequest {
+        pib_dir: lost.path().to_path_buf(),
+        keeper: None,
+        namespace: Some(ns.clone()),
+        format,
+        out,
+        yubikey: ndn_cert::YubikeyKit {
+            serial: None,
+            slot: ndn_cert::recovery::DEFAULT_KIT_SLOT.into(),
+            touch_policy: "always".into(),
+        },
+        replace_slot: false,
+        escrow: false,
+    };
+    let device = Off;
+    let file = make(KitFormat::File, Some(kit_file.clone()));
+    let created = kit::create(file, super::end_keys::Ending::none(), &device, &blank).await;
+    let created = created.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert_eq!(created.version, 3);
+    let kit = ndn_cert::FileKit::read(&kit_file).unwrap();
+    assert!(kit.counts_alone());
+    // A file from before says that it lacks that version, and has it once it is brought up to date.
+    let older = kit_dir.path().join("older");
+    let line = kept(lost.path(), &ns);
+    let envelope = std::fs::read_to_string(&kit_file).unwrap();
+    std::fs::write(&older, without_a_version(&envelope, &line[1])).unwrap();
+    assert!(!ndn_cert::FileKit::read(&older).unwrap().counts_alone());
+    ndn_cert::refresh_file_kit(&older, lost.path()).unwrap();
+    assert!(ndn_cert::FileKit::read(&older).unwrap().counts_alone());
+
+    let b = tempfile::tempdir().unwrap();
+    let device = Device::new(b.path(), None).await;
+    let asked = request(
+        b.path(),
+        KitSpec::File(kit_file.clone()),
+        None,
+        else_kit(Some(3)),
+    );
+    let done = recover(asked, &device, &blank).await;
+    done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let versions = kept(b.path(), &ns);
+    assert!(kit_counts(&versions, &kit.public_key), "hers");
+
+    // What an introduction and a code carry.
+    let mut introduced = ndn_cert::shortest_lineage(&versions);
+    introduced.extend(versions.into_iter().next_back());
+    assert!(kit_counts(&introduced, &kit.public_key), "introduced");
+
+    let c = tempfile::tempdir().unwrap();
+    let reader = Device::new(c.path(), None).await;
+    reader.reaches(b.path());
+    let Reach::Running(session) = reader.reach().await.unwrap() else {
+        panic!("it runs");
+    };
+    let by_name = Adoption::Network { namespace: &ns };
+    let read = session.adopt(&by_name).await;
+    read.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert!(kit_counts(&kept(c.path(), &ns), &kit.public_key), "by name");
+    reader.stop().await;
     device.stop().await;
 }

@@ -46,7 +46,7 @@ recorded with the decision taken under §12 "Decisions".
 | held version | The version of a namespace's context this node currently has adopted. |
 | continuity rule | Version `M > N` is accepted on top of held version `N` only if a key that is an anchor of `N` signed `M` (§5.2). |
 | walk / catch-up | Following versions `N+1 … M` one by one, each under the continuity rule from the one before it (§5.4). |
-| shortest lineage | Of versions 1 … N of a self-certifying namespace, N presented: version 1 and each version `v(x−1)` whose successor `vx` is signed by a key that is not an anchor of the version kept before it (ndn-cert `shortest_lineage`). Each kept version follows the one kept before it under the continuity rule, and N follows the last. A person whose versions are all signed by the genesis root has version 1 alone (§4.5.3). |
+| shortest lineage | Of versions 1 … N of a self-certifying namespace, N presented: version 1 and each version `v(x−1)` whose successor `vx` is signed by a key that is not an anchor of the version kept before it; and each version that lists a new recovery kit together with the one right before it, since a kit counts only where no version is missing between the two (§5.2) (ndn-cert `shortest_lineage`). Each kept version follows the one kept before it under the continuity rule, and N follows the last. A person whose versions are all signed by the genesis root has version 1 and what tells of the kits (§4.5.3). What tells of a kit is left out where the whole would be over 16 versions or 40 KiB, that of the first kit last, as the later ones count by it. Programs before 2026-12-31 left it out always; a reader takes both. |
 | keep | Persist a version and publish it (§7). |
 | enroll, invite, link, relay, route, approval, recovery kit | As in the "Terms used throughout" table of [personal-namespace.md](personal-namespace.md). |
 
@@ -1599,8 +1599,9 @@ checked by §4.5.2 alone, and the adoption says so
 (`LinkAdoption::offline_genesis`, `LinkAdoption::OFFLINE_GENESIS_NOTE`:
 "adopted from the link's own version 1 without checking the network; …").
 An introduction never takes an inline version 1 alone either: it carries the
-namespace's **lineage** — its shortest lineage (§1: version 1 and each
-version the next one's signer needs, oldest first; ndn-cert
+namespace's **lineage** — its shortest lineage (§1: version 1, each
+version the next one's signer needs and what tells of the recovery kits,
+oldest first; ndn-cert
 `shortest_lineage`) before the presented one ([invite.md](invite.md) §16.1
 `LINEAGE`, at most 16 versions in 40 KiB, counting the versions carried) —
 and the host adopts a `/user/<h>` it does not hold from it with no network

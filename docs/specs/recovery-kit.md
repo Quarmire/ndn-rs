@@ -229,7 +229,9 @@ TrustEnvelope (0x0470) {
   anchor. At most 16 versions in at most 64 KiB together (24 until
   2026-12-30); a decoder MUST refuse more before keeping any. ndn-rs writes
   one with at most 40 KiB before the last version and 44 KiB in all, which
-  the running device takes in one message. A longer one is left out, and
+  the running device takes in one message. What tells how a kit came (each
+  version that lists a new one, with the one right before it) goes first
+  where it doesn't fit; what is longer without it is left out, and
   the kit then recovers from the network only (§6.2.2 needs it). The
   lineage authenticates itself: version 1 against the self-certifying name
   (an ordinary namespace's lineage is used only on a device that holds a
@@ -259,7 +261,11 @@ TrustEnvelope (0x0470) {
   prompts for a refresh: the trust event `kit-refresh-due`
   ([mgmt-trust.md](mgmt-trust.md) Notifications) `{namespace, version,
   removed}`, emitted when the root device takes such a version. Versions
-  that only add keys need none.
+  that only add keys need none. A file made before 2026-12-31 lacks the
+  version before the one that lists the kit, unless that is version 1: whoever
+  has only what a recovery on an empty computer kept then finds that the kit
+  doesn't count (trust-context.md §5.2). `ndn_cert::FileKit::counts_alone` says
+  so; a refresh on a device that has the version, as the root device does, mends it.
 
 #### 4.2.2 SafeBag
 
