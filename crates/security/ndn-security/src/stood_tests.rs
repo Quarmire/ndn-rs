@@ -16,7 +16,8 @@ use crate::cut_manifest::MAX_PACKET_SIZE;
 use crate::safe_data::TrustPath;
 use crate::signer::{Ed25519Signer, Signer};
 use crate::stood::{
-    self, BuiltList, FETCHES_A_MINUTE, LEAF_DIGESTS, Listing, StoodError, StoodLists, build,
+    self, AskedDigest, BuiltList, FETCHES_A_MINUTE, LEAF_DIGESTS, Listing, ShownDigest, StoodError,
+    StoodLists, build,
 };
 use crate::trust_context::tlv;
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
 
 const PHONE: &str = "/home/bob/member/phone/KEY/k1";
 const CA: &str = "/home/bob/CA/KEY/ca";
+const FILL: stood::Fill = stood::Fill::new([1; 32]);
 const LOST: u64 = 1_790_000_000_000;
 
 fn n(s: &str) -> Name {
@@ -74,7 +76,7 @@ fn listing(by: &Ed25519Signer, things: &[Data]) -> Listing {
 }
 
 fn list_of(by: &Ed25519Signer, things: &[Data]) -> BuiltList {
-    build(&n("/home/bob"), 2, vec![listing(by, things)], vec![]).unwrap()
+    build(&n("/home/bob"), 2, vec![listing(by, things)], vec![], &FILL).unwrap()
 }
 
 /// `key` revoked with a cut that names `by`'s public key and admits nothing.
@@ -344,7 +346,7 @@ fn versions_made_by_apps_count() {
             lost_at: LOST,
             digests: packets.iter().map(Data::implicit_digest).collect(),
         };
-        let list = build(&ns, 2, vec![all], vec![]).unwrap();
+        let list = build(&ns, 2, vec![all], vec![], &FILL).unwrap();
         let lists = StoodLists::default();
         for wire in &list.packets {
             lists.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
@@ -441,7 +443,7 @@ async fn junk_costs_few_fetches() {
     let mut many = listing(&phone, &things);
     many.digests
         .extend((0..190 * LEAF_DIGESTS).map(|i| public_key_digest(&i.to_be_bytes())));
-    let list = build(&n("/home/bob"), 2, vec![many], vec![]).unwrap();
+    let list = build(&n("/home/bob"), 2, vec![many], vec![], &FILL).unwrap();
     let reader = Reader::new(removed(&list), false).serve(&list);
     let forger = signer(PHONE, 99);
     for i in 0..100 {
@@ -557,7 +559,14 @@ fn the_field_names_a_packet_of_this_namespace_or_is_lost() {
     let kept = field(&list.root, 1).unwrap();
     assert_eq!(kept.stood_before(), Some(&list.root));
     assert!(field(&list.root, 2).is_err());
-    let elsewhere = build(&n("/home/eve"), 2, vec![listing(&phone(), &[])], vec![]).unwrap();
+    let elsewhere = build(
+        &n("/home/eve"),
+        2,
+        vec![listing(&phone(), &[])],
+        vec![],
+        &FILL,
+    )
+    .unwrap();
     for name in [n("/home/bob/x"), elsewhere.root.clone()] {
         assert_eq!(field(&name, 1).unwrap().stood_before(), None);
         assert!(context(2).with_stood_before(Some(name)).is_err());
@@ -588,7 +597,7 @@ fn a_list_of_many_keys_is_made_and_read() {
             listing(&key, &[thing(i)])
         })
         .collect();
-    let list = build(&ns, 3, new, carried.clone()).unwrap();
+    let list = build(&ns, 3, new, carried.clone(), &FILL).unwrap();
     put(&list);
     assert!(held.missing(&ns, &list.root).is_empty());
     let keys = held.keys(&ns, &list.root).unwrap();
@@ -610,12 +619,12 @@ fn the_bounds_and_the_filling() {
             .collect()
     };
     assert!(matches!(
-        build(&ns, 2, many(stood::MAX_KEYS + 1), vec![]),
+        build(&ns, 2, many(stood::MAX_KEYS + 1), vec![], &FILL),
         Err(StoodError::TooMany { .. })
     ));
     let twice = vec![listing(&phone(), &[]), listing(&phone(), &[])];
     assert!(matches!(
-        build(&ns, 2, twice, vec![]),
+        build(&ns, 2, twice, vec![], &FILL),
         Err(StoodError::Malformed(_))
     ));
     let packets = |n: usize| {
@@ -623,7 +632,10 @@ fn the_bounds_and_the_filling() {
         one.digests = (0..n as u64)
             .map(|i| crate::public_key_digest(&i.to_be_bytes()))
             .collect();
-        build(&ns, 2, vec![one], vec![]).unwrap().packets.len()
+        build(&ns, 2, vec![one], vec![], &FILL)
+            .unwrap()
+            .packets
+            .len()
     };
     assert_eq!(packets(0), packets(LEAF_DIGESTS));
     assert_eq!(packets(2 * LEAF_DIGESTS + 1), packets(4 * LEAF_DIGESTS));
@@ -709,10 +721,127 @@ async fn of_two_keys_of_one_name_the_cuts_counts() {
         listing(&first, &[thing(1)]),
         listing(&second, std::slice::from_ref(&old)),
     ];
-    let list = build(&ns, 2, both, vec![]).unwrap();
+    let list = build(&ns, 2, both, vec![], &FILL).unwrap();
     let reader = Reader::new(removed(&list), false).hold(&list);
     assert!(stands(&reader.judge(&thing(1)).await));
     assert!(!stands(&reader.judge(&old).await));
+}
+
+/// J7: a reader with the context alone judges by the packets it is shown, and
+/// by no others; what isn't held is named, never "not listed".
+#[tokio::test]
+async fn what_is_shown_is_enough_for_another_reader() {
+    let things: Vec<Data> = (0..600).map(thing).collect();
+    let list = list_of(&phone(), &things[..599]);
+    let ctx = removed(&list);
+    let here = StoodLists::default();
+    let key = phone().key_name().clone();
+    let public_key = public_key_digest(&public(&phone()));
+    let one = |data: &Data| AskedDigest {
+        key: key.clone(),
+        public_key,
+        digest: data.implicit_digest(),
+    };
+    let mut living = one(&things[3]);
+    living.key = n("/home/bob/member/tablet/KEY/t");
+    let nothing = here.shown(&ctx, &[one(&things[3]), living]);
+    let root = ctx.stood_before().unwrap().clone();
+    let missing = ShownDigest::Missing(root.clone());
+    assert_eq!(nothing.answers, [missing, ShownDigest::NotListed]);
+    assert!(nothing.index.is_empty());
+    for wire in &list.packets {
+        here.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
+    }
+    let asked = [one(&things[3]), one(&things[599])];
+    let shown = here.shown(&ctx, &asked);
+    assert_eq!(shown.index[0].name, root);
+    assert_eq!(shown.answers[1], ShownDigest::NotListed);
+    let ShownDigest::Listed(parts) = &shown.answers[0] else {
+        panic!("{:?}", shown.answers[0]);
+    };
+    assert!(parts.len() < list.packets.len() - shown.index.len());
+
+    let there = Reader::new(removed(&list), true);
+    for packet in shown.index.iter().chain(parts) {
+        assert_eq!(full_name(&packet.wire), packet.name);
+        let data = Data::decode(packet.wire.clone()).unwrap();
+        there.v.cert_cache().stood().insert(&data).unwrap();
+    }
+    assert!(stands(&there.judge(&things[3]).await));
+
+    // A key that isn't ended by the listed public key is listed for nobody.
+    let (mut another, mut thiefs) = (one(&things[3]), one(&things[3]));
+    another.key = n("/home/bob/member/tablet/KEY/t");
+    thiefs.public_key = [9; 32];
+    let answers = here.shown(&ctx, &[another, thiefs]).answers;
+    assert_eq!(answers, [ShownDigest::NotListed, ShownDigest::NotListed]);
+    let living = with_list(context(9), &list);
+    let answers = here.shown(&living, &asked[..1]).answers;
+    assert_eq!(answers, [ShownDigest::NotListed]);
+    // A leaf that isn't here is named.
+    let less = StoodLists::default();
+    let leaf = &parts.last().unwrap().name;
+    for wire in list.packets.iter().filter(|w| full_name(w) != *leaf) {
+        less.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
+    }
+    let answers = less.shown(&ctx, &asked[..1]).answers;
+    assert_eq!(answers, [ShownDigest::Missing(leaf.clone())]);
+}
+
+/// Looking for digests somebody made up uses up nobody's fetches; what the
+/// caller lets be fetched is.
+#[tokio::test(start_paused = true)]
+async fn looking_fetches_nothing() {
+    let phone = phone();
+    let mut many = listing(&phone, &[thing(1)]);
+    let filling = (0..190 * LEAF_DIGESTS).map(|i| public_key_digest(&i.to_be_bytes()));
+    many.digests.extend(filling);
+    let list = build(&n("/home/bob"), 2, vec![many], vec![], &FILL).unwrap();
+    let ctx = removed(&list);
+    let reader = Reader::new(removed(&list), false).serve(&list);
+    let lists = reader.v.cert_cache().stood();
+    // All but the leaves is held.
+    let key = {
+        let whole = StoodLists::default();
+        for wire in &list.packets {
+            whole.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
+        }
+        let asked = AskedDigest {
+            key: phone.key_name().clone(),
+            public_key: public_key_digest(&public(&phone)),
+            digest: thing(1).implicit_digest(),
+        };
+        let shown = whole.shown(&ctx, std::slice::from_ref(&asked));
+        let ShownDigest::Listed(parts) = &shown.answers[0] else {
+            panic!("{:?}", shown.answers[0]);
+        };
+        for packet in shown.index.iter().chain(&parts[..parts.len() - 1]) {
+            let data = Data::decode(packet.wire.clone()).unwrap();
+            lists.insert(&data).unwrap();
+        }
+        asked
+    };
+    let made_up: Vec<AskedDigest> = (0..5_000u32)
+        .map(|i| AskedDigest {
+            digest: public_key_digest(&[&i.to_be_bytes()[..], b"made up"].concat()),
+            ..key.clone()
+        })
+        .collect();
+    let answers = lists.shown(&ctx, &made_up).answers;
+    let missing: Vec<&Name> = (answers.iter())
+        .filter_map(|a| match a {
+            ShownDigest::Missing(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert!(missing.len() > FETCHES_A_MINUTE as usize);
+    assert!(missing.iter().all(|name| !lists.may_fetch(name)));
+    lists.fetch_for(&key, missing[0]);
+    assert!(lists.may_fetch(missing[0]));
+    assert!(
+        stands(&reader.judge(&thing(1)).await),
+        "its part is fetched"
+    );
 }
 
 /// A packet that breaks a rule lists nothing, whoever signed the context.

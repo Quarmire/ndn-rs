@@ -292,6 +292,9 @@ pub struct Recovered {
     /// The person encryption key's rotation in `N+1` (`None`: the
     /// namespace listed no key).
     pub enc: Option<super::enc::EncRotated>,
+    /// What the keys `N+1` revokes had signed for apps before and goes on
+    /// counting ([`super::stood`]).
+    pub stood: super::stood::Stood,
 }
 
 impl Recovered {
@@ -543,7 +546,7 @@ pub async fn recover(
         without_escrow,
     )
     .await;
-    let (recovered, enc, told, own_keys) = match prepared {
+    let (recovered, enc, (told, stood), own_keys) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return Err(forget(e).await),
     };
@@ -678,6 +681,7 @@ pub async fn recover(
         root_handed,
         recertified,
         enc,
+        stood,
     })
 }
 
@@ -1000,8 +1004,14 @@ struct Asking<'a, 'd> {
     until_answered: &'a [Name],
     /// The new encryption key and its public key.
     new_enc: Option<(&'a Name, &'a [u8; 32])>,
-    /// What came of it: the certificate, and who hears whether the version was signed.
-    done: parking_lot::Mutex<Option<(Option<Data>, Told<'d>)>>,
+    pib_dir: &'a Path,
+    /// The version to be signed.
+    version: u64,
+    /// When a compromised root was lost.
+    root_lost: Option<u64>,
+    /// What came of it: the certificate, who hears whether the version was signed, and the list
+    /// of what stood before.
+    done: parking_lot::Mutex<Option<(Option<Data>, Told<'d>, super::stood::Stood)>>,
 }
 
 impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
@@ -1027,18 +1037,30 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
             for cut in cuts.iter_mut().filter(own) {
                 cut.set_lost_at(now);
             }
-            *self.done.lock() = Some((cert, told));
-            Ok(cuts)
+            let (list, stood) = super::stood::prepare(
+                self.device,
+                self.pib_dir,
+                self.held,
+                self.version,
+                revoking,
+                &mut cuts,
+                self.root_lost,
+            )
+            .await;
+            let asked = ndn_cert::AskedCuts { cuts, stood: list };
+            *self.done.lock() = Some((cert, told, stood));
+            Ok(asked)
         })
     }
 }
 
 /// What [`prepare`] made: the recovered namespace, the encryption key's rotation, who hears
-/// whether the version was signed, and the keys this device had until now.
+/// whether the version was signed with the list of what stood before, and the keys this device
+/// had until now.
 type Prepared<'a> = (
     RecoveredNamespace,
     Option<super::enc::EncRotated>,
-    Told<'a>,
+    (Told<'a>, super::stood::Stood),
     Vec<Name>,
 );
 
@@ -1171,6 +1193,9 @@ async fn prepare<'a>(
         held: &held,
         until_answered: &until_answered,
         new_enc: rotation.as_ref().map(|(r, public)| (&r.new_key, public)),
+        pib_dir,
+        version: at.unwrap_or(version.saturating_add(1)),
+        root_lost: (old_root == OldRoot::Compromised).then_some(lost_at),
         done: parking_lot::Mutex::default(),
     };
     let lost = LostKeys {
@@ -1196,7 +1221,8 @@ async fn prepare<'a>(
     drop(root);
     drop(opened);
     let recovered = recovered?;
-    let (new_cert, told) = (asking.done.into_inner()).expect("asked before the version was signed");
+    let (new_cert, told, stood) =
+        (asking.done.into_inner()).expect("asked before the version was signed");
     // The cuts' manifest packets go beside the contexts before N+1 is
     // handed over, so the running device serves them with it.
     for file in cut_files {
@@ -1234,7 +1260,10 @@ async fn prepare<'a>(
         }
         None => None,
     };
-    Ok((recovered, enc, told, own_keys))
+    if old_root == OldRoot::Compromised {
+        super::stood::note_unread(pib_dir, namespace, &stood);
+    }
+    Ok((recovered, enc, (told, stood), own_keys))
 }
 
 /// The person dismissed the kit-alone mark of `namespace` (the line the

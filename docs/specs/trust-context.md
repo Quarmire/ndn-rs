@@ -1286,9 +1286,12 @@ leaf      = 0x087A TLV-LENGTH 1*32OCTET        ; implicit digests of Data
 - At most 1,024 keys, 16 index packets, 1,048,576 digests by the counts of the
   whole index, and 4 packets from a tree's root to a leaf. A tree or index packet that breaks a rule lists nothing; an index
   that breaks one, or a bound, lists nothing at all.
-- A tree is filled up with random digests, which admit nothing, to full
-  leaves, and those to 1, 2, 4 … 64, then to a multiple of 64: its size, and
-  the number of digests given, tell only roughly how much there is.
+- A tree is filled up with digests of nothing to full leaves, and those to
+  1, 2, 4 … 64, then to a multiple of 64: its size, and the number of digests
+  given, tell only roughly how much there is. Only the maker can tell them
+  from the others (`SHA-256(secret ‖ SHA-256 of the public key ‖ i)`), and they
+  stay the same from version to version: new ones each time would show by what
+  stays how many are real.
 
 **What it admits.** Only Data by the durable rule (§6.3), and only when the
 ordinary walk doesn't accept it (a reader that holds the index may look here
@@ -1318,6 +1321,30 @@ manifest packet does; the Data is not called revoked. It is fetched as one,
 but no more than 120 packets of one key's tree in a minute: who has the lost
 key can sign as much junk as they like. Junk with a bad signature costs no
 fetch but the index's.
+
+**Making it** (ndn-rs: `ndn_namespace::root::stood`). Every version the root or
+a kit signs asks the running device what apps had signed with a key it ends, or
+an earlier one ended, before that was lost, and adds it: at most 262,144
+digests for a key, and never an index over the total of 1,048,576; what doesn't
+fit is left out, the newest first, and the caller told how many. The packets are
+stored before the version is signed. A key is left out, and the caller told,
+when the version doesn't revoke it with a cut naming that public key. The list
+grows and never shrinks, with two exceptions: a version made by software that
+doesn't know the field has none, and the next one made here names the last list
+of the same root again; and a recovery from a compromised root (§5.3) starts
+from the newest version this device had stored before the root was lost (its
+list, else the last one of the same root), and adds what its record gives. If
+no time of loss is named, all that is stored counts as stored before; the
+caller is told which version's list was carried on, and when it was stored, so
+that a host can ask. An entry is carried on only if the first stored version
+that names its list already ends the key with a cut naming that public key: one
+who had the root may have listed a key that is ended only later. A list whose
+index can't be read here is named on as it is; a recovery from a compromised
+root doesn't name it, but notes it once signed, and the next version takes it
+up when it has been fetched. A missing part of a tree holds nothing up. A list
+no device has any more is given up only at the person's word (`add`), and the
+last one before it that can be read takes its place. Packets no stored version
+leads to are removed by a later operation, after a day.
 
 **Keeping it.** The person's own devices, those that sign in the namespace,
 SHOULD keep the whole list and serve it as they do the cut manifests, but

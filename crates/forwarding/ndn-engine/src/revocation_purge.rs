@@ -796,7 +796,14 @@ mod tests {
             lost_at: 1,
             digests: vec![listed.implicit_digest()],
         };
-        let list = stood::build(&n("/home/bob"), 2, vec![listing], vec![]).unwrap();
+        let list = stood::build(
+            &n("/home/bob"),
+            2,
+            vec![listing],
+            vec![],
+            &stood::Fill::new([1; 32]),
+        )
+        .unwrap();
         let version = |v: u64, list: Option<&stood::BuiltList>| {
             let mut cut = ndn_security::RevocationCut::new(d.name.clone());
             cut.set_key_digest(ndn_security::public_key_digest(&public_key));

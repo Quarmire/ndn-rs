@@ -429,6 +429,8 @@ pub struct Ended {
     pub handed_over: HandedOver,
     /// The person encryption key's rotation this version carries.
     pub enc: Option<super::enc::EncRotated>,
+    /// As [`super::revoke::Revoked::stood`].
+    pub stood: super::stood::Stood,
 }
 
 /// Sign and hand over `planned` on the PIB at `pib_dir`: one version
@@ -455,7 +457,7 @@ pub async fn end(
         )
         .with("version", held_version));
     }
-    let (bump, handed_over, enc) = sign_revoking(
+    let (bump, handed_over, enc, stood) = sign_revoking(
         &root,
         &[],
         (None, None),
@@ -475,6 +477,7 @@ pub async fn end(
         ended: ending,
         handed_over,
         enc,
+        stood,
     })
 }
 

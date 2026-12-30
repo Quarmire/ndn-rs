@@ -357,6 +357,34 @@ pub struct ContextBump {
 pub struct KeysToEnd {
     pub keys: Vec<Name>,
     pub cuts: Vec<RevocationCut>,
+    /// The list of what stood before that the version names.
+    pub stood: StoodList,
+}
+
+/// The list of what stood before that a new version names
+/// ([`ndn_security::stood`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StoodList {
+    /// The one of the version before; after a recovery from a compromised
+    /// root, none.
+    #[default]
+    Carried,
+    Named(Name),
+    /// None any more.
+    Gone,
+}
+
+impl StoodList {
+    pub(crate) fn apply(
+        &self,
+        next: SignedTrustContext,
+    ) -> Result<SignedTrustContext, SignedTrustContextError> {
+        match self {
+            Self::Carried => Ok(next),
+            Self::Named(list) => next.with_stood_before(Some(list.clone())),
+            Self::Gone => next.with_stood_before(None),
+        }
+    }
 }
 
 /// The keys of `revoke` a version after `ctx` adds to its revocations
@@ -590,7 +618,8 @@ impl KeysToEnd {
         enc: Option<&EncRotation>,
     ) -> Result<SignedTrustContext, BumpError> {
         let cuts: &[RevocationCut] = if added.is_empty() { &[] } else { &self.cuts };
-        with_revocations(ctx, next, added, cuts, enc)
+        let next = with_revocations(ctx, next, added, cuts, enc)?;
+        Ok(self.stood.apply(next)?)
     }
 }
 
@@ -827,24 +856,41 @@ pub async fn bump_context_revoking(
     cuts: &[RevocationCut],
     enc: Option<&EncRotation>,
 ) -> Result<Option<ContextBump>, BumpError> {
+    let ending = KeysToEnd {
+        keys: revoke.to_vec(),
+        cuts: cuts.to_vec(),
+        stood: StoodList::Carried,
+    };
+    bump_context_ending(signer, held, &ending, enc).await
+}
+
+/// [`bump_context_revoking`] of the keys of `ending`, naming its list of what
+/// stood before ([`KeysToEnd::stood`]) too: a version is signed when it adds
+/// a key or names another list than `held`.
+pub async fn bump_context_ending(
+    signer: &dyn Signer,
+    held: &Data,
+    ending: &KeysToEnd,
+    enc: Option<&EncRotation>,
+) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
     ensure_anchor(signer, &ctx)?;
 
-    let added = revocations_with_cuts(&ctx, revoke, cuts)?;
-    if added.is_empty() {
+    let added = ending.to_add(&ctx)?;
+    let relisted = match &ending.stood {
+        StoodList::Carried => false,
+        StoodList::Named(list) => ctx.stood_before() != Some(list),
+        StoodList::Gone => ctx.stood_before().is_some(),
+    };
+    if added.is_empty() && !relisted {
         return Ok(None);
     }
 
     let version = next_version(&ctx)?;
     // `held` verified above, so its Content is present and decodes.
     let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let next = with_revocations(
-        &ctx,
-        SignedTrustContext::decode_content(content, version)?,
-        &added,
-        cuts,
-        enc,
-    )?;
+    let next = SignedTrustContext::decode_content(content, version)?;
+    let next = ending.apply(&ctx, next, &added, enc)?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,

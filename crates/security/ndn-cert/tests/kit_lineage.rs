@@ -345,6 +345,7 @@ async fn a_recovery_signs_at_the_version_asked() {
         device_keys: &[],
         cuts: &[],
         lost_at: 1,
+        stood: ndn_cert::StoodList::Carried,
         at,
     };
     let kit = bob.seed.signer(&n("/home/bob"));

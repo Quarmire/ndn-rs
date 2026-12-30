@@ -119,6 +119,8 @@ pub struct Readmitted {
     pub handed_over: HandedOver,
     /// The person encryption key's rotation (when the version ends a key).
     pub enc: Option<super::enc::EncRotated>,
+    /// As [`super::revoke::Revoked::stood`].
+    pub stood: super::stood::Stood,
 }
 
 /// Sign and hand over the re-admission `planned` (on the PIB at
@@ -165,6 +167,7 @@ pub async fn readmit(
         new_enc,
     )
     .await?;
+    let stood = super::stood::of_version(device, pib_dir, &root.context, &mut to_end).await;
     let signer = unlock_root(
         &root.store,
         secrets,
@@ -206,5 +209,6 @@ pub async fn readmit(
         ended: ending,
         handed_over,
         enc,
+        stood,
     })
 }

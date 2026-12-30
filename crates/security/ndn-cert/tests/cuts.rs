@@ -142,7 +142,14 @@ fn list() -> Name {
         digests: vec![[7; 32]],
     };
     let prefix = stood::stood_prefix(&n("/home/bob"));
-    let built = stood::build(&n("/home/bob"), 2, vec![listing], vec![]).unwrap();
+    let built = stood::build(
+        &n("/home/bob"),
+        2,
+        vec![listing],
+        vec![],
+        &stood::Fill::new([1; 32]),
+    )
+    .unwrap();
     assert!(built.root.has_prefix(&prefix));
     built.root
 }
@@ -223,6 +230,7 @@ fn recovery_plan<'a>(
         device_keys: &[],
         cuts,
         lost_at: LOST_AT,
+        stood: ndn_cert::StoodList::Carried,
         at: None,
     }
 }
@@ -1435,7 +1443,7 @@ async fn x8_every_revoking_version_rotates_the_person_encryption_key() {
     let held = list_role(&root_dev, &v3, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
     let end_phone = KeysToEnd {
         keys: vec![phone()],
-        cuts: vec![],
+        ..KeysToEnd::default()
     };
 
     // bump_context_revoking
@@ -1692,7 +1700,7 @@ async fn ending_the_escrow_key_drops_code_4_and_rotates() {
     let held = list_role(&root_dev, &v3, KeyRole::ESCROW, ESCROW).await;
     let ending = KeysToEnd {
         keys: vec![n(ESCROW)],
-        cuts: vec![],
+        ..KeysToEnd::default()
     };
     match remove_recovery_anchor(root.as_ref(), &held, &kit.key_name(), &ending, None).await {
         Err(RecoveryError::EncRotation(err)) => assert_rotation_required(&err),

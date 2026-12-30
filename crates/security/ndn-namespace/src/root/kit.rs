@@ -229,6 +229,8 @@ pub struct KitCreated {
     pub escrow: Option<Name>,
     /// The person encryption key's rotation (when the version ends a key).
     pub enc: Option<super::enc::EncRotated>,
+    /// As [`super::revoke::Revoked::stood`].
+    pub stood: super::stood::Stood,
 }
 
 /// One kit of [`create_several`]; its fields are [`KitRequest`]'s.
@@ -286,6 +288,8 @@ pub struct KitsCreated {
     pub ended: Ending,
     pub handed: Result<(HandedOver, usize), RootError>,
     pub enc: Option<super::enc::EncRotated>,
+    /// As [`super::revoke::Revoked::stood`].
+    pub stood: super::stood::Stood,
 }
 
 /// Make a recovery kit of the namespace `request` names (else of the only
@@ -331,6 +335,7 @@ pub async fn create(
         handed: made.handed,
         escrow: kit.escrow,
         enc: made.enc,
+        stood: made.stood,
     })
 }
 
@@ -510,6 +515,7 @@ pub async fn create_several(
     let told = Told::tell(device, &ctx, &to_end.keys, &mut to_end.cuts, new_enc)
         .await
         .map_err(not_added)?;
+    let stood = super::stood::of_version(device, &pib_dir, &ctx, &mut to_end).await;
     let signed = async {
         let change = VersionChange::AddKit {
             namespace: namespace.clone(),
@@ -628,6 +634,7 @@ pub async fn create_several(
         ended: ending,
         handed,
         enc,
+        stood,
     })
 }
 
@@ -849,6 +856,8 @@ pub struct KitRevoked {
     /// The person encryption key's rotation: revoking the escrow kit (or
     /// ending a key) rotates it.
     pub enc: Option<super::enc::EncRotated>,
+    /// As [`super::revoke::Revoked::stood`].
+    pub stood: super::stood::Stood,
     /// The recovery kits the new version lists.
     pub recovery_kits: usize,
 }
@@ -919,6 +928,7 @@ pub async fn revoke(
     let rotation = super::enc::rotation_for(&pib, &ctx, &revoking).await?;
     let new_enc = rotation.as_ref().map(|r| &r.cert);
     let told = Told::tell(device, &ctx, &to_end.keys, &mut to_end.cuts, new_enc).await?;
+    let stood = super::stood::of_version(device, pib_dir, &ctx, &mut to_end).await;
     let root = unlock_root(
         &store,
         secrets,
@@ -955,6 +965,7 @@ pub async fn revoke(
         ended: ending,
         handed_over,
         enc,
+        stood,
         recovery_kits: bump
             .context
             .keys_with_role(KeyRole::RECOVERY_ANCHOR)

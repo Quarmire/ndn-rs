@@ -16,7 +16,7 @@ use bytes::Bytes;
 use ndn_app::EngineAppExt;
 use ndn_engine::ForwarderEngine;
 use ndn_packet::{Data, Name};
-use ndn_security::stood::{PACKETS_MAX, StoodLists};
+use ndn_security::stood::{PACKETS_MAX, StoodLists, is_stood_part};
 use tokio_util::sync::CancellationToken;
 
 use crate::ContextStore;
@@ -37,7 +37,11 @@ pub(crate) fn keep(
     namespace: &Name,
     root: Option<&Name>,
 ) {
-    let Some(root) = root else {
+    let unfinished = match root {
+        Some(_) => None,
+        None => store.unfinished_list(namespace),
+    };
+    let Some(root) = root.or(unfinished.as_ref()) else {
         return;
     };
     let own = (engine.security()).is_some_and(|m| m.signing_identity_for(namespace).is_ok());
@@ -48,7 +52,7 @@ pub(crate) fn keep(
         Some(validator) => validator.cert_cache_arc(),
         None => Arc::new(ndn_security::CertCache::new()),
     };
-    if take_stored(store.as_ref(), held.stood(), namespace, root) {
+    if take_stored(store.as_ref(), held.stood(), publisher, namespace, root) {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -89,12 +93,16 @@ pub(crate) fn keep(
     });
 }
 
-/// Take what `store` has of the list into `held`; whether that is all.
-fn take_stored(store: &dyn ContextStore, held: &StoodLists, namespace: &Name, root: &Name) -> bool {
-    let mut missing = held.missing(namespace, root);
-    if missing.is_empty() {
-        return true;
-    }
+/// Take what `store` has of the list into `held`, and serve it: the device
+/// that made the list stored it before it signed the version. Whether that is
+/// all of it.
+fn take_stored(
+    store: &dyn ContextStore,
+    held: &StoodLists,
+    publisher: Option<&PublishedContexts>,
+    namespace: &Name,
+    root: &Name,
+) -> bool {
     let stored = store.stored_cut_manifests(namespace).unwrap_or_else(|e| {
         tracing::warn!(
             target: "security",
@@ -107,19 +115,14 @@ fn take_stored(store: &dyn ContextStore, held: &StoodLists, namespace: &Name, ro
     let stored: HashMap<Name, Data> = (stored.into_iter())
         .filter_map(|wire| Data::decode(wire).ok())
         .map(|data| (full_name(&data), data))
+        .filter(|(name, _)| is_stood_part(name))
         .collect();
-    loop {
-        let mut found = false;
-        for name in &missing {
-            if let Some(data) = stored.get(name) {
-                found |= held.insert(data).is_ok();
-            }
-        }
-        if !found {
-            return missing.is_empty();
-        }
-        missing = held.missing(namespace, root);
+    if let Some(publisher) = publisher {
+        let wires: Vec<Bytes> = stored.values().map(|d| d.raw().clone()).collect();
+        publisher.publish_cut_manifests(namespace, &wires);
     }
+    let again = |name: &Name| Data::decode(stored.get(name)?.raw().clone()).ok();
+    held.take(namespace, root, again).is_empty()
 }
 
 fn full_name(data: &Data) -> Name {
@@ -243,7 +246,7 @@ mod tests {
                 .map(|i| ndn_security::public_key_digest(&i.to_be_bytes()))
                 .collect(),
         };
-        let list = stood::build(&ns, 2, vec![listing], vec![]).unwrap();
+        let list = stood::build(&ns, 2, vec![listing], vec![], &stood::Fill::new([1; 32])).unwrap();
 
         // Who serves it: a device that has it stored.
         let dir = tempfile::tempdir().unwrap();
@@ -304,7 +307,7 @@ mod tests {
             assert_eq!(stored(), if keeps { list.packets.len() } else { 0 });
             if keeps {
                 let again = StoodLists::default();
-                assert!(take_stored(store.as_ref(), &again, &ns, &list.root));
+                assert!(take_stored(store.as_ref(), &again, None, &ns, &list.root));
                 assert!(again.missing(&ns, &list.root).is_empty());
             }
             down.shutdown().await;

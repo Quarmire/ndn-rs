@@ -69,6 +69,9 @@ pub enum VersionChange {
     /// Setting which device roles of `namespace` sign Data accepted only
     /// while a certificate is valid, or under a cut (DataRequiresCut).
     DataRequiresCut { namespace: Name },
+    /// Letting more of what a removed device of `namespace` made before it
+    /// was lost count again.
+    StoodBefore { namespace: Name },
 }
 
 /// What a secret is asked for.

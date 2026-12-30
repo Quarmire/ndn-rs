@@ -77,6 +77,9 @@ mod recover_tests;
 pub mod revoke;
 pub mod schema;
 mod secret;
+pub mod stood;
+#[cfg(test)]
+mod stood_tests;
 #[cfg(test)]
 mod tests;
 

@@ -59,6 +59,8 @@ pub const LEAF_DIGESTS: usize = 240;
 pub const FETCHES_A_MINUTE: u32 = 120;
 /// Most digests a list has, those its trees are filled up with too.
 pub const MAX_DIGESTS: u64 = 1 << 20;
+/// Most digests a list is made with for one key.
+pub const MAX_OF_KEY: usize = 1 << 18;
 
 /// Packets a [`StoodLists`] holds, and the most anybody keeps of one list:
 /// room for [`MAX_DIGESTS`], and more.
@@ -166,8 +168,6 @@ pub enum StoodError {
         "the list of what stood before has {what}, more than the {most} it may have; list fewer"
     )]
     TooMany { what: &'static str, most: usize },
-    #[error("no random octets to fill the list up with: {0}")]
-    NoRandom(String),
 }
 
 /// One key of a list.
@@ -349,6 +349,12 @@ fn parse(data: &Data) -> Result<Part, StoodError> {
 /// A whole index, by key name; empty when it breaks a rule or a bound.
 type Index = HashMap<Name, Vec<StoodKey>>;
 
+/// A list packet held: what it carries, and itself.
+struct Held {
+    part: Part,
+    wire: Bytes,
+}
+
 /// What the tree of a key says of a digest.
 enum Found {
     Yes,
@@ -400,7 +406,7 @@ struct Fetches {
 pub struct StoodLists {
     /// Whether any packet was ever put here.
     any: AtomicBool,
-    parts: Bounded<Part>,
+    parts: Bounded<Held>,
     indexes: Bounded<Arc<Index>>,
     fetches: Mutex<Fetches>,
 }
@@ -432,13 +438,83 @@ impl StoodLists {
         let digest = data.implicit_digest();
         let parsed = parse(data);
         let error = parsed.as_ref().err().cloned();
-        self.parts.insert(digest, parsed.unwrap_or(Part::Nothing));
+        let held = Held {
+            part: parsed.unwrap_or(Part::Nothing),
+            wire: data.raw().clone(),
+        };
+        self.parts.insert(digest, held);
         self.any.store(true, Ordering::Release);
         self.fetches().wanted.remove(&digest);
         match error {
             Some(e) => Err(e),
             None => Ok(data.name.as_ref().clone().append_implicit_digest(digest)),
         }
+    }
+
+    /// Take from `stored` what is missing of the list `root` names, as far as
+    /// it goes; what is still missing then.
+    pub fn take(
+        &self,
+        namespace: &Name,
+        root: &Name,
+        stored: impl Fn(&Name) -> Option<Data>,
+    ) -> Vec<Name> {
+        loop {
+            let missing = self.missing(namespace, root);
+            let mut found = false;
+            for name in &missing {
+                if let Some(data) = stored(name) {
+                    found |= self.insert(&data).is_ok();
+                }
+            }
+            if !found {
+                return missing;
+            }
+        }
+    }
+
+    /// The packets held of the list `root` names.
+    pub fn reached(&self, namespace: &Name, root: &Name) -> Vec<Name> {
+        let mut reached: Vec<Name> = (self.index_packets(root).into_iter())
+            .filter(|(_, digest)| self.parts.held.contains_key(digest))
+            .map(|(name, _)| name)
+            .collect();
+        if let Ok(index) = self.index(namespace, root) {
+            self.walk(namespace, &index, |name, held| {
+                if held {
+                    reached.push(name);
+                }
+            });
+        }
+        reached
+    }
+
+    /// Every digest in the tree of `key`, those it is filled up with too;
+    /// `None` when a packet of it isn't held or lists nothing.
+    pub fn digests(&self, key: &StoodKey) -> Option<Vec<[u8; 32]>> {
+        let mut all = Vec::with_capacity((key.count as usize).min(MAX_OF_KEY));
+        let mut queue = vec![(key.root, 1)];
+        while let Some((digest, depth)) = queue.pop() {
+            match &self.parts.held.get(&digest)?.part {
+                Part::Leaf(digests) => {
+                    all.extend(digests.chunks_exact(32).map(|d| {
+                        let d: [u8; 32] = d.try_into().expect("32 octets");
+                        d
+                    }));
+                    if all.len() as u64 > MAX_DIGESTS {
+                        return None;
+                    }
+                }
+                Part::Interior(children) if depth < MAX_DEPTH => {
+                    queue.extend(children.chunks_exact(CHILD).map(|c| {
+                        let child: [u8; 32] = c[36..].try_into().expect("32 octets of 68");
+                        (child, depth + 1)
+                    }));
+                }
+                _ => return None,
+            }
+        }
+        Some(all)
     }
 
     /// Whether any packet of any list may be held.
@@ -491,8 +567,14 @@ impl StoodLists {
         *n <= FETCHES_A_MINUTE
     }
 
-    /// The whole index `root` names, or its first packet not held.
+    /// The whole index `root` names, or its first packet not held, which may
+    /// then be fetched.
     fn index(&self, namespace: &Name, root: &Name) -> Result<Arc<Index>, Name> {
+        (self.held_index(namespace, root)).map_err(|(name, digest)| self.want(name, digest, None))
+    }
+
+    /// The whole index `root` names, or its first packet not held.
+    fn held_index(&self, namespace: &Name, root: &Name) -> Result<Arc<Index>, (Name, [u8; 32])> {
         let Some(first) = part_digest(root) else {
             return Ok(Arc::default());
         };
@@ -508,9 +590,9 @@ impl StoodLists {
         while let Some((name, digest)) = at.take() {
             packets += 1;
             let Some(part) = self.parts.held.get(&digest) else {
-                return Err(self.want(name, digest, None));
+                return Err((name, digest));
             };
-            let Part::Index { keys, more } = part.value() else {
+            let Part::Index { keys, more } = &part.part else {
                 all.clear();
                 break;
             };
@@ -541,20 +623,36 @@ impl StoodLists {
         Ok(index)
     }
 
-    /// Whether the tree of `key` in `namespace`'s list has `digest`.
+    /// Whether the tree of `key` in `namespace`'s list has `digest`; a packet
+    /// not held may then be fetched.
     fn find(&self, namespace: &Name, key: &StoodKey, digest: &[u8; 32]) -> Found {
+        let found = self.descend(namespace, key, digest, |_, _, _| {});
+        if let Found::Missing(name) = &found
+            && let Some(missing) = part_digest(name)
+        {
+            let of = public_key_digest(&key.public_key);
+            self.want(name.clone(), missing, Some(of));
+        }
+        found
+    }
+
+    /// [`find`](Self::find) by looking alone, telling `passed` the segment,
+    /// digest and packet of each step from the root down.
+    fn descend(
+        &self,
+        namespace: &Name,
+        key: &StoodKey,
+        digest: &[u8; 32],
+        mut passed: impl FnMut(u32, [u8; 32], &Bytes),
+    ) -> Found {
         let (mut segment, mut at) = (key.root_segment, key.root);
         for _ in 0..MAX_DEPTH {
             let Some(part) = self.parts.held.get(&at) else {
                 let prefix = stood_prefix(namespace);
-                let name = part_name(&prefix, key.tree_version, segment, at);
-                return Found::Missing(self.want(
-                    name,
-                    at,
-                    Some(public_key_digest(&key.public_key)),
-                ));
+                return Found::Missing(part_name(&prefix, key.tree_version, segment, at));
             };
-            match part.value() {
+            passed(segment, at, &part.wire);
+            match &part.part {
                 Part::Leaf(digests) => {
                     let i = first_at_least(digests, 32, digest);
                     let found = digests.get(i * 32..(i + 1) * 32) == Some(digest.as_slice());
@@ -587,8 +685,19 @@ impl StoodLists {
             Ok(index) => index,
             Err(name) => return vec![name],
         };
-        let prefix = stood_prefix(namespace);
         let mut missing = Vec::new();
+        self.walk(namespace, &index, |name, held| {
+            if !held {
+                missing.push(name);
+            }
+        });
+        missing
+    }
+
+    /// Every packet of the trees of `index` once, and whether it is held, as
+    /// far as the held ones lead.
+    fn walk(&self, namespace: &Name, index: &Index, mut each: impl FnMut(Name, bool)) {
+        let prefix = stood_prefix(namespace);
         // One who names the same child again and again names it once.
         let mut seen: HashSet<[u8; 32]> = HashSet::new();
         for key in index.values().flatten() {
@@ -597,19 +706,123 @@ impl StoodLists {
                 if !seen.insert(digest) {
                     continue;
                 }
-                match self.parts.held.get(&digest).as_deref() {
-                    None => missing.push(part_name(&prefix, key.tree_version, segment, digest)),
-                    Some(Part::Interior(children)) if depth < MAX_DEPTH => {
-                        for c in children.chunks_exact(CHILD) {
-                            let digest = c[36..].try_into().expect("32 octets of 68");
-                            queue.push((be32(&c[32..36]), digest, depth + 1));
-                        }
+                let part = self.parts.held.get(&digest);
+                let name = part_name(&prefix, key.tree_version, segment, digest);
+                each(name, part.is_some());
+                if let Some(Part::Interior(children)) = part.as_deref().map(|held| &held.part)
+                    && depth < MAX_DEPTH
+                {
+                    for c in children.chunks_exact(CHILD) {
+                        let digest = c[36..].try_into().expect("32 octets of 68");
+                        queue.push((be32(&c[32..36]), digest, depth + 1));
                     }
-                    Some(_) => {}
                 }
             }
         }
-        missing
+    }
+
+    /// Whether packets are listed by `ctx`, the context of the person whose
+    /// keys signed them, and what a reader who keeps that context for itself
+    /// needs to see it. From what is held here; what isn't is named, and
+    /// fetched only once the caller says so ([`fetch_for`](Self::fetch_for)).
+    /// The names the packets have, and whose they are, are the asker's to
+    /// look at ([`is_app_name`]), and so are their signatures. Many answers
+    /// name the same packets: send each once.
+    pub fn shown(&self, ctx: &SignedTrustContext, asked: &[AskedDigest]) -> Shown {
+        let ended = |asked: &AskedDigest| {
+            let cut = ctx.revocation_cut(&asked.key);
+            ctx.is_revoked(&asked.key)
+                && cut.and_then(|cut| cut.key_digest()) == Some(&asked.public_key)
+        };
+        let not_here = |missing: Name| {
+            let answer = |asked: &AskedDigest| match ended(asked) {
+                true => ShownDigest::Missing(missing.clone()),
+                false => ShownDigest::NotListed,
+            };
+            Shown {
+                index: Vec::new(),
+                answers: asked.iter().map(answer).collect(),
+            }
+        };
+        let Some(root) = ctx.stood_before().filter(|_| asked.iter().any(ended)) else {
+            return Shown {
+                index: Vec::new(),
+                answers: vec![ShownDigest::NotListed; asked.len()],
+            };
+        };
+        let ns = ctx.namespace();
+        let index = match self.held_index(ns, root) {
+            Ok(index) => index,
+            Err((missing, _)) => return not_here(missing),
+        };
+        // One read whole may have been forgotten since, packet by packet.
+        let mut packets = Vec::new();
+        for (name, digest) in self.index_packets(root) {
+            match self.parts.held.get(&digest) {
+                Some(held) => packets.push(ListPacket {
+                    name,
+                    wire: held.wire.clone(),
+                }),
+                None => return not_here(name),
+            }
+        }
+        let prefix = stood_prefix(ns);
+        let answer = |asked: &AskedDigest| {
+            let entry = (index.get(&asked.key).into_iter().flatten())
+                .find(|k| public_key_digest(&k.public_key) == asked.public_key);
+            let Some(listed) = entry.filter(|_| ended(asked)) else {
+                return ShownDigest::NotListed;
+            };
+            let mut parts = Vec::with_capacity(MAX_DEPTH);
+            let passed = |segment, at, wire: &Bytes| {
+                parts.push(ListPacket {
+                    name: part_name(&prefix, listed.tree_version, segment, at),
+                    wire: wire.clone(),
+                });
+            };
+            match self.descend(ns, listed, &asked.digest, passed) {
+                Found::Yes => ShownDigest::Listed(parts),
+                Found::No => ShownDigest::NotListed,
+                Found::Missing(name) => ShownDigest::Missing(name),
+            }
+        };
+        Shown {
+            index: packets,
+            answers: asked.iter().map(answer).collect(),
+        }
+    }
+
+    /// Let the packet that [`shown`](Self::shown) named missing for `asked`
+    /// be fetched, as one of the 120 a minute of that key. Nobody has checked
+    /// a signature for it, so an asker with digests made up could use those
+    /// up: bound what each may have fetched, and never fetch for a website.
+    pub fn fetch_for(&self, asked: &AskedDigest, missing: &Name) {
+        if let Some(digest) = part_digest(missing) {
+            self.want(missing.clone(), digest, Some(asked.public_key));
+        }
+    }
+
+    /// The index packets of the list `root` names, as far as the held ones
+    /// lead: the last may not be held.
+    fn index_packets(&self, root: &Name) -> Vec<(Name, [u8; 32])> {
+        let prefix = root.components()[..root.len().saturating_sub(2)].iter();
+        let prefix = Name::from_components(prefix.cloned());
+        let mut packets = Vec::new();
+        let mut at = part_digest(root).map(|digest| (root.clone(), digest));
+        while let Some((name, digest)) = at.take() {
+            packets.push((name, digest));
+            if packets.len() < MAX_INDEX_PACKETS
+                && let Some(held) = self.parts.held.get(&digest)
+                && let Part::Index {
+                    more: Some((segment, digest)),
+                    ..
+                } = &held.part
+            {
+                let name = prefix.clone().append_segment((*segment).into());
+                at = Some((name.append_implicit_digest(*digest), *digest));
+            }
+        }
+        packets
     }
 
     /// The keys of the list `root` names; `None` while its index isn't held.
@@ -634,6 +847,46 @@ fn first_at_least(entries: &[u8], each: usize, digest: &[u8; 32]) -> usize {
         }
     }
     low
+}
+
+/// A packet asked about ([`StoodLists::shown`]).
+#[derive(Clone, Debug)]
+pub struct AskedDigest {
+    /// The key that signed it.
+    pub key: Name,
+    /// SHA-256 of the public key its signature was checked with
+    /// ([`public_key_digest`]).
+    pub public_key: [u8; 32],
+    /// Its implicit digest.
+    pub digest: [u8; 32],
+}
+
+/// A list packet, by its full name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListPacket {
+    pub name: Name,
+    pub wire: Bytes,
+}
+
+/// What shows that packets are listed ([`StoodLists::shown`]).
+#[derive(Clone, Debug)]
+pub struct Shown {
+    /// The whole index; empty when no packet can be listed or it isn't here.
+    pub index: Vec<ListPacket>,
+    /// One for each asked, in their order.
+    pub answers: Vec<ShownDigest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShownDigest {
+    /// With its tree's packets from the root down to the leaf: several asked
+    /// share the upper ones.
+    Listed(Vec<ListPacket>),
+    /// Or the context doesn't revoke the key with a cut naming that public
+    /// key.
+    NotListed,
+    /// That can't be told before this packet is here.
+    Missing(Name),
 }
 
 /// What a context's list says of a packet.
@@ -721,6 +974,57 @@ pub struct BuiltList {
     pub packets: Vec<Bytes>,
 }
 
+/// What a list's trees are filled up with: digests only who knows the secret
+/// can tell from those of Data. They stay the same from version to version;
+/// new ones each time would show, by what goes and what stays, how many are
+/// real.
+pub struct Fill([u8; 32]);
+
+impl Fill {
+    pub const fn new(secret: [u8; 32]) -> Self {
+        Self(secret)
+    }
+
+    /// The `i`th of the tree of the key with [`public_key_digest`] `key`.
+    fn digest(&self, key: &[u8; 32], i: u32) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.0);
+        hash.update(key);
+        hash.update(i.to_be_bytes());
+        hash.finalize().into()
+    }
+
+    /// `digests`, all of the tree of the key `public_key`, without what
+    /// fills it up.
+    pub fn removed(&self, public_key: &[u8], mut digests: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+        let key = public_key_digest(public_key);
+        let fill: HashSet<[u8; 32]> = (0..digests.len() as u32)
+            .map(|i| self.digest(&key, i))
+            .collect();
+        digests.retain(|d| !fill.contains(d));
+        digests
+    }
+}
+
+/// How many digests a tree made with `n` has.
+pub fn filled(n: usize) -> usize {
+    leaves_for(n.div_ceil(LEAF_DIGESTS).max(1)) * LEAF_DIGESTS
+}
+
+/// How many more digests fit a key's tree made with `n` so far, when the
+/// whole list may still grow by `left` ([`MAX_DIGESTS`]).
+pub fn room(n: usize, left: usize) -> usize {
+    let now = if n == 0 { 0 } else { filled(n) };
+    let leaves = (now + left).min(filled(MAX_OF_KEY)) / LEAF_DIGESTS;
+    let leaves = if leaves < 64 {
+        leaves.checked_ilog2().map_or(0, |log| 1 << log)
+    } else {
+        leaves / 64 * 64
+    };
+    (leaves * LEAF_DIGESTS).min(MAX_OF_KEY).saturating_sub(n)
+}
+
 /// How many leaves are made for `n` full ones, so that the size doesn't tell
 /// how much there is: 1, 2, 4 … 64, then a multiple of 64.
 fn leaves_for(n: usize) -> usize {
@@ -748,13 +1052,14 @@ fn element(typ: u64, value: &[u8]) -> Bytes {
 }
 
 /// The list version `version` of `namespace`'s context names: `new` keys with
-/// trees made now, filled up with random digests (which admit nothing), and
-/// `carried` ones whose trees stand as they are.
+/// trees made now, filled up by `fill`, and `carried` ones whose trees stand
+/// as they are.
 pub fn build(
     namespace: &Name,
     version: u64,
     new: Vec<Listing>,
     carried: Vec<StoodKey>,
+    fill: &Fill,
 ) -> Result<BuiltList, StoodError> {
     let prefix = stood_prefix(namespace).append_version(version);
     // What a packet has room for beside its own fields, its lengths at most.
@@ -777,14 +1082,10 @@ pub fn build(
         digests.dedup();
         let per_leaf = LEAF_DIGESTS.min(room / 32);
         let full = leaves_for(digests.len().div_ceil(per_leaf).max(1)) * per_leaf;
-        while digests.len() < full {
-            let from = digests.len();
-            digests.resize(full, [0; 32]);
-            getrandom::getrandom(digests[from..].as_flattened_mut())
-                .map_err(|e| StoodError::NoRandom(e.to_string()))?;
-            digests.sort_unstable();
-            digests.dedup();
-        }
+        let key = public_key_digest(&listing.public_key);
+        let more = full - digests.len();
+        digests.extend((0..more as u32).map(|i| fill.digest(&key, i)));
+        digests.sort_unstable();
         let count = u32::try_from(digests.len()).map_err(|_| StoodError::TooMany {
             what: "too many digests",
             most: u32::MAX as usize,
@@ -808,6 +1109,14 @@ pub fn build(
         return Err(StoodError::TooMany {
             what: "more keys",
             most: MAX_KEYS,
+        });
+    }
+    // A reader takes nothing from an index over the total: every list that
+    // stands would go with it.
+    if keys.iter().map(|k| u64::from(k.count)).sum::<u64>() > MAX_DIGESTS {
+        return Err(StoodError::TooMany {
+            what: "more digests",
+            most: MAX_DIGESTS as usize,
         });
     }
 

@@ -98,6 +98,14 @@ pub trait ContextStore: Send + Sync {
     /// Every cut manifest packet kept for `namespace` (Data wires).
     fn stored_cut_manifests(&self, namespace: &Name) -> Result<Vec<Bytes>, String>;
 
+    /// A list of what stood before that no version names yet: a recovery was
+    /// to carry it on and couldn't read it here
+    /// ([`ndn_cert::persist_unfinished_list`]). The device fetches it, for
+    /// the next version it makes. None for a store without root operations.
+    fn unfinished_list(&self, _namespace: &Name) -> Option<Name> {
+        None
+    }
+
     /// Keep the person encryption packet `wire` (a Data wire: a certificate,
     /// grant set or grant under `<ns>/32=enc`, or this device's own
     /// delivery key) of `namespace`, durably, so the device serves it again
@@ -348,6 +356,10 @@ impl ContextStore for PibContextStore {
         ndn_cert::persist_cut_manifest_packet(&self.root, namespace, wire)
             .map(|path| path.display().to_string())
             .map_err(|e| e.to_string())
+    }
+
+    fn unfinished_list(&self, namespace: &Name) -> Option<Name> {
+        ndn_cert::read_unfinished_list(&self.root, namespace)
     }
 
     fn stored_cut_manifests(&self, namespace: &Name) -> Result<Vec<Bytes>, String> {

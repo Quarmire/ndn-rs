@@ -2021,6 +2021,10 @@ pub mod detail_code {
     /// The signature verifies and the chain reaches a trust anchor.
     /// Params: `signer`, `namespace` (when a held context covers the name).
     pub const DATA_VALID: &str = "data-valid";
+    /// This packet counts, and nothing else its signer signs: the key is
+    /// revoked, and the trust context lists the packet among what it signed
+    /// before it was lost. Params: `signer`, `namespace`.
+    pub const DATA_PACKET_ONLY: &str = "data-packet-only";
     /// The Data carries a SHA-256 digest that matches: its bytes are intact,
     /// but no signer vouches for it.
     pub const DATA_DIGEST_ONLY: &str = "data-digest-only";

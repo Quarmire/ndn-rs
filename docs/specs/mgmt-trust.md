@@ -1198,6 +1198,7 @@ Unix socket of any other user, is validated even to a loopback address (trust-co
 | code | where | params | meaning |
 |---|---|---|---|
 | `data-valid` | `DataInspection.detail` | `signer`, `namespace`?; `cut_key`?, `cut_tips`? | the signature verifies and the chain reaches a trust anchor (verdict `valid`) |
+| `data-packet-only` | 〃 | `signer`, `namespace`? | the signer's key is revoked, and the trust context lists this Data among what it signed before it was lost (trust-context.md §3.3.15; verdict `valid`): this packet counts, nothing else of the key does |
 | `data-digest-only` | 〃 | — | the Data carries a matching SHA-256 digest: intact, but no signer vouches for it (verdict `valid`) |
 | `data-invalid` | 〃 | `error`; `cut_key`?, `cut_tips`? | the Data fails validation: bad signature, revoked key, a signer the trust context does not authorize, an untrusted root, an expired certificate (verdict `invalid`) |
 | `data-refused` | 〃 | `refusal` (`chain`, `revoked`, `bad-signature`, `schema`, `untrusted-root`, `context`, `unverifiable`), `final` (`true`/`false`) | the device's forwarder refused the Data that answered, so it was not kept to inspect (verdict `invalid`, or `pending` when not final) |
@@ -1205,7 +1206,7 @@ Unix socket of any other user, is validated even to a loopback address (trust-co
 | `data-unchecked` | 〃 | — | the device validates nothing: validation is disabled (verdict `unchecked`) |
 
 `cut_key` and `cut_tips` are set on those three codes (not on `data-refused`,
-`data-digest-only` or `data-unchecked`) when the Data names its signer's key
+`data-packet-only`, `data-digest-only` or `data-unchecked`) when the Data names its signer's key
 (KeyLocator) and the trust context covering its name holds a revocation cut
 for that key that names tips (trust-context.md §3.3.12): `cut_key` is the
 key, `cut_tips` its tips as `<log prefix> seq=<n> digest=<hex>` joined by

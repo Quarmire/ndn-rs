@@ -463,7 +463,13 @@ fn remove_stored(pib_root: &Path, namespace: &Name) -> Result<(), RemoveError> {
     for dir in [
         context_versions_dir(pib_root, namespace),
         cut_manifests_dir(pib_root, namespace),
+        unfinished_list_path(pib_root, namespace),
+        lists_given_up_path(pib_root, namespace),
     ] {
+        if dir.is_file() {
+            std::fs::remove_file(&dir).map_err(|e| RemoveError::Leftover(io(dir)(e)))?;
+            continue;
+        }
         match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(RemoveError::Leftover(io(dir)(e)));
@@ -803,6 +809,89 @@ pub fn persist_cut_manifest_packet(
         ndn_security::secure_fs::write_private(&path, wire).map_err(io(&path))?;
     }
     Ok(path)
+}
+
+/// `<pib_root>/contexts/<hex of the namespace URI>.stood`: the list of what
+/// stood before that a recovery was to carry on and couldn't read
+/// ([`persist_unfinished_list`]).
+pub fn unfinished_list_path(pib_root: &Path, namespace: &Name) -> PathBuf {
+    stood_path(pib_root, namespace, "stood")
+}
+
+/// `<pib_root>/contexts/<hex of the namespace URI>.stood-gone`: the lists the
+/// person went on without ([`persist_lists_given_up`]).
+fn lists_given_up_path(pib_root: &Path, namespace: &Name) -> PathBuf {
+    stood_path(pib_root, namespace, "stood-gone")
+}
+
+fn stood_path(pib_root: &Path, namespace: &Name, ext: &str) -> PathBuf {
+    let stem = namespace_hex(namespace);
+    pib_root.join(CONTEXTS_DIR).join(format!("{stem}.{ext}"))
+}
+
+fn write_names(path: PathBuf, names: &[Name]) -> Result<(), ContextStoreError> {
+    let octets: Vec<u8> = names.iter().flat_map(Name::encode_to_tlv).collect();
+    ndn_security::secure_fs::write_private(&path, octets)
+        .map_err(|source| ContextStoreError::Io { path, source })
+}
+
+fn read_names(path: &Path) -> Vec<Name> {
+    let mut octets = Bytes::from(std::fs::read(path).unwrap_or_default());
+    let mut names = Vec::new();
+    while let Ok(name) = Name::decode_from_tlv(octets.clone()) {
+        let read = name.encode_to_tlv().len();
+        if read > octets.len() || read == 0 {
+            break;
+        }
+        octets = octets.slice(read..);
+        names.push(name);
+        if octets.is_empty() {
+            break;
+        }
+    }
+    names
+}
+
+/// Note `list` of `namespace` for the next version made here: after a
+/// recovery the roots are others, and no version leads back to it.
+pub fn persist_unfinished_list(
+    pib_root: &Path,
+    namespace: &Name,
+    list: &Name,
+) -> Result<(), ContextStoreError> {
+    let path = unfinished_list_path(pib_root, namespace);
+    write_names(path, std::slice::from_ref(list))
+}
+
+/// What [`persist_unfinished_list`] noted.
+pub fn read_unfinished_list(pib_root: &Path, namespace: &Name) -> Option<Name> {
+    read_names(&unfinished_list_path(pib_root, namespace)).pop()
+}
+
+/// Take back what [`persist_unfinished_list`] noted.
+pub fn remove_unfinished_list(pib_root: &Path, namespace: &Name) -> Result<(), ContextStoreError> {
+    let path = unfinished_list_path(pib_root, namespace);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(ContextStoreError::Io { path, source: e })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Note that the person went on without `lists`: no version made here starts
+/// from them again.
+pub fn persist_lists_given_up(
+    pib_root: &Path,
+    namespace: &Name,
+    lists: &[Name],
+) -> Result<(), ContextStoreError> {
+    write_names(lists_given_up_path(pib_root, namespace), lists)
+}
+
+/// What [`persist_lists_given_up`] noted.
+pub fn read_lists_given_up(pib_root: &Path, namespace: &Name) -> Vec<Name> {
+    read_names(&lists_given_up_path(pib_root, namespace))
 }
 
 /// One stored cut manifest packet: its file, and its bytes or why that

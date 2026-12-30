@@ -1120,6 +1120,7 @@ mod tests {
             device_keys: &[],
             cuts: &[],
             lost_at: 1,
+            stood: ndn_cert::StoodList::Carried,
             at: None,
         };
         let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)
@@ -1253,6 +1254,7 @@ mod tests {
             device_keys: &[],
             cuts: &[],
             lost_at: 1,
+            stood: ndn_cert::StoodList::Carried,
             at: None,
         };
         let v3 = ndn_cert::recovery_version(recovery.as_ref(), &v2.data, &plan, None)

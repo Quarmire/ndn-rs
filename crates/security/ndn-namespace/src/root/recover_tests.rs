@@ -354,6 +354,8 @@ struct Device {
     told: Mutex<Vec<String>>,
     keeps: Option<Keeps>,
     others: Vec<OtherDevice>,
+    /// What it says apps had signed before.
+    stood: Mutex<Vec<ndn_security::stood::Listing>>,
 }
 
 type Keeps = Box<dyn Fn(&[LostKey]) -> Result<Vec<KeptOfKey>, RootError> + Send + Sync>;
@@ -394,6 +396,7 @@ impl Device {
             told: Mutex::default(),
             keeps: None,
             others: Vec::new(),
+            stood: Mutex::default(),
         }
     }
 
@@ -447,6 +450,13 @@ impl RunningDevice for Device {
 
     fn collections_done(&self, signed: bool) {
         self.told.lock().push(format!("done {signed}"));
+    }
+
+    async fn stood(
+        &self,
+        _: &super::stood::StoodAsk<'_>,
+    ) -> Result<Vec<ndn_security::stood::Listing>, RootError> {
+        Ok(std::mem::take(&mut *self.stood.lock()))
     }
 
     async fn reach(&self) -> Result<Reach, RootError> {
@@ -786,6 +796,73 @@ async fn a_recovery_revokes_the_other_devices_known() {
             assert!(done.revoked.contains(&revoked));
         }
         assert_eq!(*device.told.lock(), ["3 lost", "done true"]);
+        device.stop().await;
+    }
+}
+
+/// sb4: what another device had apps sign before the recovery counts in both versions it makes,
+/// though its CA is gone and it isn't paired again; what it signed and nobody listed doesn't.
+#[tokio::test]
+async fn a_recovery_lists_what_other_devices_had_signed() {
+    for listed in [true, false] {
+        let mut line = Line::new(4).await;
+        line.record_root_device().await;
+        let (key, laptop) = line.laptop_key().await;
+        let b = TempDir::new().unwrap();
+        let mut device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        device.others = vec![OtherDevice {
+            key: key.clone(),
+            digest: ndn_security::public_key_digest(&laptop.cert.public_key),
+            lost_at: None,
+        }];
+        if listed {
+            device.stood.lock().push(ndn_security::stood::Listing {
+                key: key.clone(),
+                sig_type: ndn_packet::SignatureType::SignatureEd25519,
+                public_key: laptop.cert.public_key.clone(),
+                lost_at: super::enc::now_ms(),
+                digests: vec![laptop.data.implicit_digest()],
+            });
+        }
+        let from = RecoverFrom::Held;
+        let mut asked = request(b.path(), KitSpec::Words, Some(line.ns.clone()), from);
+        asked.from_held = true;
+        // What a recovery that was given up would have carried on.
+        let noted: Name = "/an/earlier/list".parse().unwrap();
+        ndn_cert::persist_unfinished_list(b.path(), &line.ns, &noted).unwrap();
+        let done = recover(asked, &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+        let noted = ndn_cert::read_unfinished_list(b.path(), &line.ns);
+        assert_eq!(noted, None, "the note is this recovery's now");
+        assert_eq!(done.stood.added.len(), usize::from(listed));
+        let genesis = ndn_security::self_certifying::Genesis::open_stored(&line.versions[0]);
+        let genesis = genesis.await.unwrap();
+        for data in [
+            &done.recovered.version.bump.data,
+            &done.recovered.root_version.data,
+        ] {
+            let ctx = open(data);
+            assert_eq!(ctx.stood_before(), done.stood.list.as_ref());
+            let keyring = Arc::new(Keyring::new());
+            keyring.adopt_genesis(&genesis, Arc::new(ctx)).unwrap();
+            let certs = Arc::new(ndn_security::CertCache::new());
+            for (_, wire) in ndn_cert::read_cut_manifest_packets(b.path(), &line.ns).unwrap() {
+                let part = Data::decode(wire.unwrap()).unwrap();
+                let _ = certs.stood().insert(&part);
+            }
+            let v = ndn_security::Validator::with_keyring(keyring, certs, None, 8);
+            let valid = |r| matches!(r, ndn_security::ValidationResult::Valid(_));
+            assert_eq!(valid(v.validate_durable(&laptop.data).await), listed);
+            assert!(!valid(v.validate_chain(&laptop.data).await), "nothing live");
+        }
         device.stop().await;
     }
 }

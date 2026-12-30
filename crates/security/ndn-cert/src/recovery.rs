@@ -83,8 +83,8 @@ use zeroize::Zeroizing;
 
 use crate::ca::{deserialize_cert, serialize_cert};
 use crate::context_update::{
-    BumpError, ContextBump, EncRotation, KeysToEnd, UpdateRefusal, check_cut, open_context_by_hand,
-    with_enc_rotation, with_revocations,
+    BumpError, ContextBump, EncRotation, KeysToEnd, StoodList, UpdateRefusal, check_cut,
+    open_context_by_hand, with_enc_rotation, with_revocations,
 };
 use crate::error::CertError;
 use crate::namespace::{
@@ -1345,6 +1345,9 @@ pub struct RecoveryPlan<'a> {
     /// When the device keys `N+1` newly revokes were lost (ms since the Unix epoch), for the
     /// ones whose cut says no time ([`crate::with_loss_times`]).
     pub lost_at: u64,
+    /// The list of what stood before that `N+1` names. Carried: the one `N`
+    /// names, or none with [`OldRoot::Compromised`].
+    pub stood: StoodList,
     /// The version signed: `None`, `N+1`; else this one, after `N` — a
     /// recovery that jumps (recovery-kit.md §6.6), so a holder of a version
     /// between whose anchors still list the kit takes it directly.
@@ -1377,10 +1380,18 @@ impl LostKeys<'_> {
     }
 }
 
+/// What `N+1` says of the keys it newly revokes.
+#[derive(Debug, Default)]
+pub struct AskedCuts {
+    pub cuts: Vec<RevocationCut>,
+    /// As [`RecoveryPlan::stood`].
+    pub stood: StoodList,
+}
+
 /// What a [`BeforeRecovery`] comes to.
 pub type CutsAsked<'a> = std::pin::Pin<
     Box<
-        dyn Future<Output = Result<Vec<RevocationCut>, Box<dyn std::error::Error + Send + Sync>>>
+        dyn Future<Output = Result<AskedCuts, Box<dyn std::error::Error + Send + Sync>>>
             + Send
             + 'a,
     >,
@@ -1660,6 +1671,7 @@ pub async fn recovery_version(
         // before: it isn't carried unseen (trust-context.md §3.3.15).
         next = next.with_stood_before(None)?;
     }
+    next = plan.stood.apply(next)?;
     let next = with_enc_rotation(&ctx, next, enc, Some(plan.old_root)).map_err(refused_bump)?;
     // The cuts carried from `N` are checked again: `N` may have been signed
     // by whoever held a compromised root. One no revocation of `N` names
@@ -2143,14 +2155,17 @@ pub async fn recover_namespace_in_pib(
             NDNCERT_ISSUER,
         )
         .await?;
-        let cuts = match lost.asked {
-            None => cuts.clone(),
+        let asked = match lost.asked {
+            None => AskedCuts {
+                cuts,
+                stood: StoodList::Carried,
+            },
             Some(asked) => {
                 let ca = pib.get_signer(&ca_key)?;
-                let cuts = asked.cuts(ca, &newly, cuts.clone()).await;
-                let cuts = cuts.map_err(RecoveryError::Asked)?;
-                check_recovery_cuts(&ctx, old_root, &newly, &cuts)?;
-                cuts
+                let asked = asked.cuts(ca, &newly, cuts).await;
+                let asked = asked.map_err(RecoveryError::Asked)?;
+                check_recovery_cuts(&ctx, old_root, &newly, &asked.cuts)?;
+                asked
             }
         };
         let version = recovery_version(
@@ -2162,8 +2177,9 @@ pub async fn recover_namespace_in_pib(
                 old_root,
                 kept_kits,
                 device_keys: &others,
-                cuts: &cuts,
+                cuts: &asked.cuts,
                 lost_at: lost.lost_at,
+                stood: asked.stood,
                 at,
             },
             enc,

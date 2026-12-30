@@ -242,10 +242,11 @@ async fn judge(
             TrustPath::StoodBefore { key } => {
                 let text = format!(
                     "signed by {key}, which is revoked: the trust context lists this Data among \
-                     what that key signed before it was lost"
+                     what that key signed before it was lost. Only this packet counts, not the \
+                     key"
                 );
-                let mut detail =
-                    Detail::new(detail_code::DATA_VALID, text).with("signer", key.to_string());
+                let mut detail = Detail::new(detail_code::DATA_PACKET_ONLY, text)
+                    .with("signer", key.to_string());
                 if let Some(ns) = namespace {
                     detail = detail.with("namespace", ns);
                 }
@@ -463,7 +464,10 @@ mod tests {
     use bytes::Bytes;
     use ndn_engine::{EngineBuilder, EngineConfig};
     use ndn_packet::encode::DataBuilder;
-    use ndn_security::{Ed25519Signer, SignWith, Signer, TrustSchema};
+    use ndn_security::stood::{Fill, Listing, build};
+    use ndn_security::{
+        Ed25519Signer, RevocationCut, SignWith, SignedTrustContext, Signer, TrustSchema,
+    };
 
     use super::*;
 
@@ -542,6 +546,49 @@ mod tests {
         assert!(got.chain.len() >= 2, "{:?}", got.chain);
         // Not a certificate: no validity.
         assert_eq!((got.valid_from, got.valid_until), (None, None));
+    }
+
+    /// A yes by the list of what stood before has a code of its own: it is no
+    /// trust in the key.
+    #[tokio::test]
+    async fn what_a_revoked_key_signed_before_counts_alone() {
+        let key = Ed25519Signer::from_seed(&[42; 32], n("/root/p/KEY/k"));
+        let signed = |name: &str| {
+            let data = DataBuilder::new(n(name), b"hello").sign_with_sync(&key);
+            Data::decode(data.unwrap()).unwrap()
+        };
+        let (listed, other) = (signed("/root/p/listed"), signed("/root/p/other"));
+        let public_key = key.public_key().unwrap();
+        let mut cut = RevocationCut::new(key.key_name().clone());
+        cut.set_key_digest(ndn_security::public_key_digest(&public_key));
+        let listing = Listing {
+            key: key.key_name().clone(),
+            sig_type: SignatureType::SignatureEd25519,
+            public_key,
+            lost_at: 1,
+            digests: vec![listed.implicit_digest()],
+        };
+        let fill = Fill::new([1; 32]);
+        let list = build(&n("/root"), 2, vec![listing], vec![], &fill).unwrap();
+        let ctx = SignedTrustContext::hierarchical(n("/root"))
+            .with_version(2)
+            .with_revocation(key.key_name().clone())
+            .with_revocation_cut(cut)
+            .with_stood_before(Some(list.root))
+            .unwrap();
+        let validator = Validator::new(TrustSchema::accept_all());
+        validator.keyring().adopt(Arc::new(ctx)).unwrap();
+        for wire in list.packets {
+            let part = Data::decode(wire).unwrap();
+            validator.cert_cache().stood().insert(&part).unwrap();
+        }
+        let budget = Duration::from_millis(200);
+        let got = inspect_data(&listed, Some(&validator), later(budget), budget).await;
+        assert_eq!(got.verdict, DataVerdict::Valid);
+        assert_eq!(got.detail.code, detail_code::DATA_PACKET_ONLY);
+        assert_eq!(got.detail.param("signer"), Some("/root/p/KEY/k"));
+        let got = inspect_data(&other, Some(&validator), later(budget), budget).await;
+        assert_ne!(got.verdict, DataVerdict::Valid);
     }
 
     #[tokio::test]

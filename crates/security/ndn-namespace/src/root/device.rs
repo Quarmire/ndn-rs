@@ -18,10 +18,12 @@ use ndn_cert::ContextBump;
 use ndn_cert::report::{ContextRefreshInfo, code};
 use ndn_packet::{Data, Name};
 use ndn_security::Certificate;
+use ndn_security::stood::Listing;
 use ndn_trust_envelope::TrustEnvelope;
 
 use super::RootError;
 use super::collections::{KeptOfKey, LostKey, OtherDevice};
+use super::stood::StoodAsk;
 use crate::admin::{ContextUpdateSink, HandedOver, NotTaken, SinkError};
 use crate::host::PibContextStore;
 
@@ -87,6 +89,20 @@ pub trait RunningDevice: Send + Sync {
         lost: &[LostKey],
         new_enc: Option<&Certificate>,
     ) -> Result<Vec<KeptOfKey>, RootError>;
+
+    /// What apps on the person's devices signed before a key ended, for the
+    /// list that keeps it counting ([`super::stood`]): what is to be added,
+    /// per key, oldest first; what is listed already doesn't matter. Called
+    /// once for every version the root (or a kit) is about to sign, after
+    /// [`Self::collections`] and before the secret is asked for. An error
+    /// holds nothing up: the version is signed with the list there is, and
+    /// the result says why. A listing's public key is taken for the key's
+    /// where the cut doesn't say one: it must come from a certificate checked
+    /// here, never from what another device offers. Nothing for a device that
+    /// keeps no such record.
+    async fn stood(&self, _ask: &StoodAsk<'_>) -> Result<Vec<Listing>, RootError> {
+        Ok(Vec::new())
+    }
 
     /// Once after every call of [`Self::collections`], whatever came of it:
     /// whether the version was signed and may be in force. `false` also when
