@@ -32,7 +32,7 @@ slow-timeout = { period = "240s", terminate-after = 2 }
 
 # Whole recoveries, killed at each step, and thousands of names: the same.
 [[profile.ci.overrides]]
-filter = "package(ndn-data-service) and (test(sr24_) or test(sx5_))"
+filter = "package(ndn-data-service) and (test(sr24_) or test(sw14_) or test(sx5_))"
 slow-timeout = { period = "240s", terminate-after = 2 }
 
 [profile.ci.junit]
