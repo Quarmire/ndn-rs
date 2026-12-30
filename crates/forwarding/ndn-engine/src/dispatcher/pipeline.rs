@@ -546,6 +546,15 @@ impl PacketDispatcher {
                     .collect(),
             });
 
+        // An Interest for one face, by its asker's word or a reverse route, asks no other when that
+        // one refuses: what another says is no answer to it. While somebody else waits on the
+        // entry too, theirs goes on.
+        let for_one = self
+            .strategy
+            .pit
+            .with_entry(&token, |e| e.pinned && e.in_records.len() < 2);
+        let strategy_fib = strategy_fib.filter(|_| for_one != Some(true));
+
         // See StrategyStage::process — skip the per-packet AnyMap when no
         // enricher is registered (known signals come from `signals`).
         let built_extensions;

@@ -341,17 +341,21 @@ async fn failover_sends_the_pits_interest_not_the_nacks() {
 }
 
 /// An Interest pinned to a face (`NextHopFaceId`) bypasses the strategy, but
-/// that face holds an out-record too: its Nack is accepted.
+/// that face holds an out-record too: its Nack is accepted. It is that face's
+/// word that was asked for, so no route is tried in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pinned_upstream_may_nack() {
     let (consumer_face, consumer) = InProcFace::new(FaceId(CONSUMER), 64);
     let (up_face, upstream) = InProcFace::new(FaceId(UPSTREAM), 64);
+    let (spare_face, spare) = InProcFace::new(FaceId(SPARE), 64);
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
         .face(consumer_face)
         .face(up_face)
+        .face(spare_face)
         .build()
         .await
         .expect("engine build");
+    engine.fib().add_nexthop(&n("/t"), FaceId(SPARE), 0);
     engine.set_local_fields(FaceId(CONSUMER), true);
     let interest = InterestBuilder::new(n("/t/pinned"))
         .lifetime(Duration::from_secs(4))
@@ -370,5 +374,7 @@ async fn a_pinned_upstream_may_nack() {
         .await
         .expect("the consumer hears back");
     assert_eq!(nack_reason(&got), Some(NackReason::NoRoute));
+    let other = recv_timeout(&spare, 200).await;
+    assert!(other.is_none(), "another was asked in its place");
     shutdown.shutdown().await;
 }
