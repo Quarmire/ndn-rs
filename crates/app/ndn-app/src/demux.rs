@@ -420,7 +420,11 @@ impl DemuxConnection {
         Fut: Future<Output = ()> + Send,
     {
         let (_, mut rx) = self.register(prefix.clone());
-        self.inner.register_prefix(&prefix).await?;
+        {
+            // After a withdrawal of the same prefix under way, which would undo it.
+            let _one = self.names.lock().await;
+            self.inner.register_prefix(&prefix).await?;
+        }
         while let Some((interest, wire, lp)) = rx.recv().await {
             let responder =
                 Responder::new(self.clone() as Arc<dyn Connection>, wire, None).arriving(lp);
@@ -575,7 +579,10 @@ impl Drop for ServeGuard {
         crate::rt::spawn(async move {
             let _one = names.lock().await;
             // Served by somebody else over this connection, perhaps since.
-            if serves.lock().iter().any(|(p, _, _)| *p == prefix) {
+            let serves_it = |(p, _, tx): &(Name, u64, mpsc::UnboundedSender<Served>)| {
+                *p == prefix && !tx.is_closed()
+            };
+            if serves.lock().iter().any(serves_it) {
                 return;
             }
             if let Err(e) = inner.unregister_prefix(&prefix).await {
@@ -605,10 +612,45 @@ mod tests {
             self.0.lock().push(prefix.clone());
             Ok(())
         }
+        /// It takes the forwarder a moment.
         async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
             self.0.lock().retain(|p| p != prefix);
             Ok(())
         }
+    }
+
+    /// A withdrawal is under way when the prefix is served anew, until the connection closes: the
+    /// forwarder hears of the two in that order. A serving that ended keeps no prefix registered.
+    #[tokio::test]
+    async fn serving_waits_for_a_withdrawal_under_way() {
+        let silent = Arc::new(Silent::default());
+        let demux = DemuxConnection::new(silent.clone());
+        let name: Name = "/a".parse().unwrap();
+        let known = || silent.0.lock().contains(&name);
+        let guard = demux.serve_registered(name.clone(), |_, _| async {});
+        drop(guard.await.unwrap());
+        tokio::task::yield_now().await;
+        let settled = async || {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let serving = {
+            let (demux, name) = (Arc::clone(&demux), name.clone());
+            tokio::spawn(async move { demux.serve(name, |_, _| async {}).await })
+        };
+        settled().await;
+        assert!(known(), "served, and not registered");
+
+        serving.abort();
+        let _ = serving.await;
+        let guard = demux.serve_registered(name.clone(), |_, _| async {});
+        drop(guard.await.unwrap());
+        settled().await;
+        assert!(!known(), "nobody serves it any more");
     }
 
     /// The forwarder is told that a prefix is served no more, but not while another serves it.
