@@ -32,7 +32,7 @@ inviting device, `J` the joining device, `p` the collection: its policy (`O`, `p
 | 0x0895 | `J_SEALED` | nonce 12 ‖ tag 16 ‖ ciphertext. In an ask it holds `J_CREDENTIALS`, `J_LINEAGE`?, `J_PROOF`; in an answer `J_RESULT` and, when it lets in, `J_CREDENTIALS`, `J_LINEAGE`? |
 | 0x0897 | `JOIN_ANSWER` | the answer's Content is exactly one: `J_SEALED` |
 | 0x0899 | `J_CREDENTIALS` | whole Data packets: the person's signed trust context, the certificates from the device's key to that context's anchor (at most 8), and in an ask last the certificate of the person's encryption key |
-| 0x089B | `J_LINEAGE` | whole Data packets, oldest first, of a self-certifying person only; at most 16 and 24 KiB |
+| 0x089B | `J_LINEAGE` | whole Data packets, oldest first, of a self-certifying person only; at most 16 and 40 KiB |
 | 0x089D | `J_PROOF` | one Data packet, the asker's proof |
 | 0x089F | `J_RESULT` | a reason, u16 big-endian ([next-step.md](next-step.md) §3). 0 lets in and is followed by the role (u8: 1 read, 2 write) and the Name TLV of the policy version that let the person in; any other value ends the answer |
 

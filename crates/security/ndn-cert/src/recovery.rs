@@ -71,14 +71,13 @@ use std::sync::Arc;
 use ndn_packet::{Data, Name};
 use ndn_security::cert_name::{DEFAULT_ISSUER, NDNCERT_ISSUER, key_name_of, new_key_name};
 use ndn_security::safebag::SafeBag;
+use ndn_security::self_certifying::LINEAGE_OCTETS_MAX;
 use ndn_security::{
     Certificate, Ed25519Signer, FilePib, KeyRole, OpenContextError, PibError, RevocationCut,
     SecurityManager, SignedTrustContext, SignedTrustContextError, Signer, TrustError,
     public_key_digest,
 };
-use ndn_trust_envelope::{
-    KIT_ENDPOINTS_MAX, KIT_LINEAGE_MAX, KIT_LINEAGE_OCTETS_MAX, TrustEnvelope,
-};
+use ndn_trust_envelope::{KIT_ENDPOINTS_MAX, KIT_LINEAGE_MAX, TrustEnvelope};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -458,21 +457,31 @@ pub fn kit_written_date(written_secs: u64) -> String {
     )
 }
 
+/// The most octets a file kit is written with, all versions together: it is
+/// handed to the running device in one message of 64 KiB, with the rest of it
+/// and at worst in base64 (4 octets for 3). A reader takes more
+/// ([`KIT_LINEAGE_OCTETS_MAX`](ndn_trust_envelope::KIT_LINEAGE_OCTETS_MAX)).
+pub const KIT_COPY_OCTETS_MAX: usize = 44 * 1024;
+
 /// The lineage a file kit carries, from the versions of its namespace held
 /// (oldest first, ending with the newest, the kit's version):
 /// [`crate::shortest_lineage`] then the newest. Over [`KIT_LINEAGE_MAX`]
-/// versions or [`KIT_LINEAGE_OCTETS_MAX`] octets, the newest alone (never a
-/// lineage cut short): the kit's version stays a floor of what a recovery
-/// fetches, and the kit then recovers from the network only. Empty when no
-/// version is given.
+/// versions, what is adopted offline ([`LINEAGE_OCTETS_MAX`] before the
+/// newest) or what a frame to the running device holds
+/// ([`KIT_COPY_OCTETS_MAX`]), the newest alone (never a lineage cut short):
+/// the kit's version stays a floor of what a recovery fetches, and the kit
+/// then recovers from the network only. Empty when no version is given.
 pub fn kit_lineage(versions: &[Data]) -> Vec<Data> {
     let Some(newest) = versions.last() else {
         return Vec::new();
     };
     let newest = Data::decode(newest.raw().clone()).expect("a Data decodes from its own wire");
     let mut lineage = crate::shortest_lineage(versions);
-    let octets: usize = lineage.iter().map(|d| d.raw().len()).sum::<usize>() + newest.raw().len();
-    if lineage.len() + 1 > KIT_LINEAGE_MAX || octets > KIT_LINEAGE_OCTETS_MAX {
+    let octets: usize = lineage.iter().map(|d| d.raw().len()).sum();
+    if lineage.len() + 1 > KIT_LINEAGE_MAX
+        || octets > LINEAGE_OCTETS_MAX
+        || octets + newest.raw().len() > KIT_COPY_OCTETS_MAX
+    {
         return vec![newest];
     }
     lineage.push(newest);

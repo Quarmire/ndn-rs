@@ -221,7 +221,7 @@ the joiner check `PairContext` against the namespace's name with nothing routed
 to `/<ns>` (§6.1 step 6). The CA builds it from the versions its context store
 keeps before the newest, version 1 first; a stored version that does not read,
 or no version 1, answers nothing (`ca-store-unreadable` at `make`). It travels
-within invite.md §16.4's bounds (16 versions, 24 KiB): `make` refuses a code
+within invite.md §16.4's bounds (16 versions, 40 KiB): `make` refuses a code
 whose lineage is over them with `lineage-too-long` (adopt the namespace by its
 link on the new device first, then pair: a joiner holding the namespace adopts
 nothing). A record answered after the namespace moved past the bound still
@@ -435,7 +435,7 @@ texts are in [mgmt-trust.md](mgmt-trust.md).
 | `request-denied`, `request-expired` | joiner, waiting | denied at the panel (reason) / no decision in time; a request made by a code ends with the code (§2.5) (request, error) | `Enroll` (pair again) |
 | `pair-request-expired` | CA device, `approve`/`deny` | the request was made by a code whose life ended (§2.5): it is no longer pending (request, expired) | `GetInvite` (make a new code; they pair again) |
 | `approval-expired` | CA device, `approve`/`deny` | a request made without a code expired undecided (request, expired) | `None` (the device must ask again) |
-| `lineage-too-long` | CA device, make; joiner, step 6 | the namespace's shortest lineage is over 16 versions or 24 KiB (namespace, error) | `Adopt` (adopt it by its link on the new device, then pair) |
+| `lineage-too-long` | CA device, make; joiner, step 6 | the namespace's shortest lineage is over 16 versions or 40 KiB (namespace, error) | `Adopt` (adopt it by its link on the new device, then pair) |
 | `pair-busy` | CA, CHALLENGE with a code's token | per-minute or per-code bound of §2.5 (limit, max, retry after) | `RetryLater` |
 | `pair-too-many-open` | CA device, make | `open_max` codes open (open, max) | `FixRequest` (withdraw one or let it expire) |
 | `pair-no-contact` | CA device, make | §5: no relay and no reachable candidate | `FixLocal` (add a relay, or pair on the same network) |

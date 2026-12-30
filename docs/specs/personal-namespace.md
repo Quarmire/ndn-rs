@@ -667,7 +667,7 @@ alone rebuilds it. All formats are supported equally; several may coexist:
   (PBES2 as the root store), in an `ndn-trust://bag` envelope that also
   carries, outside the sealed key, the namespace, its expected fingerprint,
   the kit's own copy of the namespace (its shortest lineage up to the kit's
-  version, at most 16 versions in 24 KiB) and the Hub's endpoints, written
+  version, at most 16 versions in 64 KiB) and the Hub's endpoints, written
   `0600`. `recovery-kit refresh <file>` rewrites those without the
   passphrase; the root device's host is prompted to (`kit-refresh-due`)
   after every version that removes a key.

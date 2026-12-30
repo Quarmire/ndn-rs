@@ -116,8 +116,9 @@ const T_KIT_ENDPOINT: u64 = 0x049A; // bag: one endpoint of the person's Hub, ad
 /// written, and refused when read.
 pub const KIT_LINEAGE_MAX: usize = 16;
 
-/// The most octets a kit file's lineage carries, all versions together.
-pub const KIT_LINEAGE_OCTETS_MAX: usize = 24 * 1024;
+/// The most octets a kit file's lineage carries, all versions together: an
+/// introduction's, and the kit's own version, the last one, on top.
+pub const KIT_LINEAGE_OCTETS_MAX: usize = 64 * 1024;
 
 /// The most Hub endpoints a kit file carries (a node's R42 endpoints).
 pub const KIT_ENDPOINTS_MAX: usize = 8;

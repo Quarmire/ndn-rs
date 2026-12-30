@@ -1068,7 +1068,7 @@ again). For a self-certifying namespace the record carries its shortest
 lineage (`PairLineage`), so the joiner adopts with no network, as an
 introduction does; `make` refuses `lineage-too-long` when that lineage (the
 versions carried before the presented one, not the namespace's version count)
-is over 16 versions or 24 KiB. The CA device's links ask `Pairing::lists_hint`
+is over 16 versions or 40 KiB. The CA device's links ask `Pairing::lists_hint`
 (whether a name is exactly the record of a code still listed, open or ended,
 within the 30 days ended invites are kept: first contacts reach only those, so
 an ended code's signed reason reaches the joiner), `Pairing::code_open_for`

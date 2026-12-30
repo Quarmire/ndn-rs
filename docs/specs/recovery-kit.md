@@ -226,8 +226,10 @@ TrustEnvelope (0x0470) {
 - `KitLineage` is the kit's **own copy of the namespace**: the shortest
   lineage of versions `1 … V_kit` (`ndn_cert::kit_lineage`, trust-context.md
   §1), its last version `V_kit` a version that lists the kit as a recovery
-  anchor. At most 16 versions in at most 24 KiB together; a decoder MUST
-  refuse more before keeping any. A lineage over the bound is left out, and
+  anchor. At most 16 versions in at most 64 KiB together (24 until
+  2026-12-30); a decoder MUST refuse more before keeping any. ndn-rs writes
+  one with at most 40 KiB before the last version and 44 KiB in all, which
+  the running device takes in one message. A longer one is left out, and
   the kit then recovers from the network only (§6.2.2 needs it). The
   lineage authenticates itself: version 1 against the self-certifying name
   (an ordinary namespace's lineage is used only on a device that holds a

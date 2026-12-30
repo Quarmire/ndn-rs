@@ -1593,7 +1593,7 @@ An introduction never takes an inline version 1 alone either: it carries the
 namespace's **lineage** — its shortest lineage (§1: version 1 and each
 version the next one's signer needs, oldest first; ndn-cert
 `shortest_lineage`) before the presented one ([invite.md](invite.md) §16.1
-`LINEAGE`, at most 16 versions in 24 KiB, counting the versions carried) —
+`LINEAGE`, at most 16 versions in 40 KiB, counting the versions carried) —
 and the host adopts a `/user/<h>` it does not hold from it with no network
 (ndn-cert `adopt_introduced`, ndn-namespace `keep::adopt_introduced`;
 invite.md §8.2 step 5, §9.3 step 2): version 1 checked by §4.5.2, then each

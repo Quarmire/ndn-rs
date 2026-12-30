@@ -46,13 +46,14 @@ pub fn personal_prefix() -> Name {
 pub const LINEAGE_VERSIONS_MAX: usize = 16;
 
 /// The most octets the versions of a lineage take in all (whole Data
-/// packets): invite.md §16.4. The kept versions count, so this holds version
-/// 1 and about 7 more of the ~3.4 KB a real trust context takes, about 6
-/// authority changes; beyond that a person is adopted by name. An ask or an
-/// answer carrying it, with the longest chain of credentials, fits one
-/// introduction packet (`ndn_invite::wire::INTRO_PACKET_MAX`, the local
-/// path's 64 KiB frame).
-pub const LINEAGE_OCTETS_MAX: usize = 24 * 1024;
+/// packets): invite.md §16.4. The kept versions count, those a root or a kit
+/// changed after, each with every removed key it names: of a `/user/<h>` with
+/// three kits, version 1 and one recovery that removed 20 devices take 21 KB,
+/// two recoveries about 34 KB. Beyond the bound a person is adopted by name.
+/// An ask or an answer carrying it, with the longest chain of credentials,
+/// fits one introduction packet (`ndn_invite::wire::INTRO_PACKET_MAX`, the
+/// local path's 64 KiB frame).
+pub const LINEAGE_OCTETS_MAX: usize = 40 * 1024;
 
 /// SHA-256 of a raw 32-byte Ed25519 public key: the value of its
 /// self-certifying component.

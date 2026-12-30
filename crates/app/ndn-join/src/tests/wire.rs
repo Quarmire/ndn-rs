@@ -114,7 +114,8 @@ fn jw1_what_an_ask_seals() {
     let half = p(1).slice(..p(1).len() - 1);
     broken(read(&[&c, &tlv(J_PROOF, &half)]));
     broken(read(&[&c, &tlv(J_PROOF, &tlv(0x05, b"x"))]));
-    let long = ndn_packet::encode::DataBuilder::new(n("/l"), &[0; 24 * 1024]).build();
+    let long = [0; ndn_security::self_certifying::LINEAGE_OCTETS_MAX];
+    let long = ndn_packet::encode::DataBuilder::new(n("/l"), &long).build();
     broken(read(&[&c, &tlv(J_LINEAGE, &long), &proof]));
 }
 

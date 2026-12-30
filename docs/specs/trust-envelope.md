@@ -142,7 +142,7 @@ trust-context range `0x0410`–`0x041F`. The types have meaning only inside an e
 | `0x0493` | — | — | unassigned | — |
 | `0x0494` | RelayWire | in Body, repeatable | a relative name (§4.4): the device name of a relay that reaches the inviter | intro (optional; replaces RelayHint) |
 | `0x0495` | — | — | unassigned | — |
-| `0x0496` | KitLineage | in Body, repeatable (at most 16, at most 24 KiB together) | full NDN Data wire of one signed trust-context version: a recovery kit's own copy of its namespace, oldest first ([recovery-kit.md](recovery-kit.md) §4.2.1) | bag (optional) |
+| `0x0496` | KitLineage | in Body, repeatable (at most 16, at most 64 KiB together) | full NDN Data wire of one signed trust-context version: a recovery kit's own copy of its namespace, oldest first ([recovery-kit.md](recovery-kit.md) §4.2.1) | bag (optional) |
 | `0x0497` | — | — | unassigned | — |
 | `0x0498` | KitLineageAt | in Body | u64: when KitLineage was written (Unix seconds) | bag (optional) |
 | `0x0499` | — | — | unassigned | — |

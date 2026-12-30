@@ -1422,6 +1422,54 @@ async fn recover_from_file_kit_alone() {
     device.stop().await;
 }
 
+/// A kit's copy as large as one is written, more than a kit before 2026-12-30 carried: an empty
+/// computer recovers from it with no network. With more, the kit has the newest version alone.
+#[tokio::test]
+async fn a_kit_at_the_writers_bound_recovers_alone() {
+    use ndn_security::self_certifying::LINEAGE_OCTETS_MAX as BEFORE;
+    // The line: version 1, a version that adds a root, and one that root signs.
+    let build = async |octets: usize| {
+        let mut line = Line::new(3).await;
+        let second = Ed25519Signer::from_seed(&[8; 32], line.ns.clone().append("KEY").append("r2"));
+        let second: Arc<dyn Signer> = Arc::new(second);
+        let root = ndn_cert::recovery_anchor(Arc::clone(&second))
+            .await
+            .unwrap();
+        let next = |version: u64| {
+            let next = open(line.versions.last().unwrap()).with_version(version);
+            assert!(next.add_anchor(root.clone()));
+            next
+        };
+        let mut large = next(4);
+        for i in 0u32.. {
+            if large.encode_content().len() + line.versions[0].raw().len() + 700 > octets {
+                break;
+            }
+            let ca = line.ns.clone().append([7; 40]).append(i.to_be_bytes());
+            large = large.with_ca_endpoint(ca);
+        }
+        let large = large.sign_into_data_async(line.genesis.as_ref()).await;
+        let last = next(5).sign_into_data_async(second.as_ref()).await;
+        line.versions.extend([large.unwrap(), last.unwrap()]);
+        line
+    };
+    let line = build(BEFORE).await;
+    let copy = ndn_cert::kit_lineage(&line.versions);
+    let before: usize = copy[..2].iter().map(|d| d.raw().len()).sum();
+    assert!(copy.len() == 3 && before > BEFORE - 1024, "{before}");
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
+    let done = recover(asked, &device, &secrets(&line)).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    assert_eq!(done.recovered.root_version.context.version(), 70);
+    device.stop().await;
+
+    let over = build(BEFORE + 2048).await;
+    assert_eq!(ndn_cert::kit_lineage(&over.versions).len(), 1);
+}
+
 /// The old master revoked the laptop key at `V_kit + 3`, then was lost; the
 /// network is blocked, so the recovery downgrades to the kit's copy (v5,
 /// which does not know the revocation). The laptop's certificate does not

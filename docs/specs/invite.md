@@ -1911,11 +1911,12 @@ the offer's name and in `ADMITTED`'s shape (§20).
    refused.
 6. Credentials are Data packets, whole, and at least one.
 7. A `LINEAGE` is Data packets, whole, at least one, at most `LINEAGE_VERSIONS_MAX` (16) of them in at most
-   `LINEAGE_OCTETS_MAX` (24 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
+   `LINEAGE_OCTETS_MAX` (40 KiB) octets (`ndn_security::self_certifying`): one more version, or one octet more, and the ask or
    the answer does not read. The bounds count the versions carried, the shortest lineage: a person whose versions are all
    signed by the genesis root carries version 1 alone, however long the history; each authority change (a rotation, a
-   recovery) adds one or two versions, so 24 KiB holds version 1 and about 7 more of the ~3.4 KB a real trust context takes,
-   about 6 authority changes. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`), before
+   recovery) adds one or two versions, each with every key removed until then: about 5 KB each for a `/user/<h>` with three
+   kits, and 0.25 KB more for each device removed. 40 KiB hold two recoveries that remove 20 devices. Until 2026-12-30 the
+   bound was 24 KiB: a reader of then refuses a longer lineage. A presenter whose lineage is longer gives none and refuses with `Local` (§12 `anchor`), before
    anything is sent: its next step is to have the person adopt it by name. An ask or an answer at the lineage bound, with a
    chain of `CHAIN_MAX` (8) certificates
    of 2 KiB each, fits one packet (rule 8).
