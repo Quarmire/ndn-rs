@@ -162,13 +162,13 @@ pub(super) struct Made {
 }
 
 impl Made {
-    fn of(list: StoodList, stood: Stood) -> Self {
+    fn of(from: Option<Name>, list: StoodList, stood: Stood) -> Self {
         Self {
             list,
             stood,
             packets: Vec::new(),
             new_fill: None,
-            from: None,
+            from,
         }
     }
 
@@ -178,10 +178,10 @@ impl Made {
         let stood = Stood {
             failed: Some(why),
             unread,
-            not_carried: from,
+            not_carried: from.clone(),
             ..Stood::default()
         };
-        Self::of(StoodList::Carried, stood)
+        Self::of(from, StoodList::Carried, stood)
     }
 
     /// Store it, once the key that signs the version is unlocked and before
@@ -190,7 +190,9 @@ impl Made {
     /// again; else they go after a day ([`remove_unreached`]). What can't be
     /// stored isn't named: the version names what there was.
     pub(super) fn keep(self, pib_dir: &Path, ns: &Name) -> (StoodList, Stood) {
-        let tidied = stored_parts(pib_dir, ns).and_then(|p| remove_unreached(pib_dir, ns, &p));
+        let from = self.from.as_ref();
+        let tidied =
+            stored_parts(pib_dir, ns).and_then(|p| remove_unreached(pib_dir, ns, &p, from));
         if let Err(e) = tidied {
             tracing::warn!(target: "security", namespace = %ns, error = %e, "list packets no version names any more were not removed");
         }
@@ -214,6 +216,12 @@ impl Made {
     fn store(&self, pib_dir: &Path, ns: &Name) -> Result<(), String> {
         if let Some(secret) = &self.new_fill {
             let path = fill_path(pib_dir);
+            // A version may be signed that was filled up with it.
+            if kept_fill(pib_dir)?.is_some() {
+                return Err(
+                    "another operation made its list meanwhile; try again to add to it".into(),
+                );
+            }
             ndn_security::secure_fs::write_private(&path, secret)
                 .map_err(|e| format!("{} can't be written: {e}", path.display()))?;
         }
@@ -274,7 +282,7 @@ fn source(
         .filter_map(|(path, read)| Some((read.ok()?.0, written_ms(&path))))
         .filter(|(ctx, at)| ctx.version() <= held.version() && before(*at))
         .collect();
-    // Its own file may be missing: the newest is stored apart, and first.
+    // Its own file may be missing or damaged: the newest is stored apart too.
     if lost_at.is_none() && !kept.iter().any(|(ctx, _)| ctx.version() == held.version()) {
         let held = SignedTrustContext::decode_content(&held.encode_content(), held.version());
         kept.push((held.map_err(|e| e.to_string())?, None));
@@ -409,10 +417,7 @@ pub(super) async fn prepare(
     };
     let made = made.await;
     match made {
-        Ok(made) => Made {
-            from: named,
-            ..made
-        },
+        Ok(made) => made,
         Err(NotListed::Unread(list, why)) => Made::failed(held.namespace(), why, Some(list), named),
         Err(NotListed::Failed(why)) => Made::failed(held.namespace(), why, None, named),
     }
@@ -492,6 +497,7 @@ async fn listed(
         }
     };
 
+    let from = base.root.clone();
     let mut left = base.left();
     let mut new: Vec<Listing> = Vec::new();
     for mut listing in given {
@@ -547,7 +553,7 @@ async fn listed(
             }
             _ => StoodList::Carried,
         };
-        return Ok(Made::of(list, stood));
+        return Ok(Made::of(from, list, stood));
     }
     let remade =
         |k: &StoodKey| (new.iter()).any(|l| l.key == k.key && l.public_key == k.public_key);
@@ -556,7 +562,7 @@ async fn listed(
         .filter(|k| !remade(k))
         .collect();
     if new.is_empty() && carried.is_empty() {
-        return Ok(Made::of(StoodList::Gone, stood));
+        return Ok(Made::of(from, StoodList::Gone, stood));
     }
     let (fill, new_fill) = match fill {
         Some(fill) => (fill, None),
@@ -571,7 +577,7 @@ async fn listed(
     Ok(Made {
         packets: built.packets,
         new_fill,
-        ..Made::of(StoodList::Named(built.root), stood)
+        ..Made::of(from, StoodList::Named(built.root), stood)
     })
 }
 
@@ -579,14 +585,19 @@ async fn listed(
 /// stored them, and is about to sign.
 const LEFTOVER_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Remove the list packets of `parts` that no version stored here leads to:
-/// of an operation that was given up.
-fn remove_unreached(pib_dir: &Path, ns: &Name, parts: &Parts) -> Result<(), String> {
+/// Remove the list packets of `parts` that no version stored here leads to,
+/// nor the list the next one starts `from`: of an operation that was given up.
+fn remove_unreached(
+    pib_dir: &Path,
+    ns: &Name,
+    parts: &Parts,
+    from: Option<&Name>,
+) -> Result<(), String> {
     if parts.is_empty() {
         return Ok(());
     }
     let stored = read_stored_versions(pib_dir, ns).map_err(|e| e.to_string())?;
-    let mut lists: HashSet<Name> = HashSet::new();
+    let mut lists: HashSet<Name> = from.cloned().into_iter().collect();
     for (_, read) in stored {
         // One that can't be read may name what looks unreached.
         let (ctx, _) = read.map_err(|e| e.to_string())?;

@@ -733,8 +733,8 @@ async fn an_entry_is_judged_by_the_first_version_that_names_its_list() {
     assert_eq!(keys, [n(PHONE)]);
 }
 
-/// The newest version is stored apart, and first: without its own file its
-/// list is the one to start from all the same.
+/// The newest version is stored apart too: without its own file its list is
+/// the one to start from all the same.
 #[tokio::test]
 async fn the_held_version_counts_without_its_file() {
     let made = Made::new();
@@ -747,6 +747,56 @@ async fn the_held_version_counts_without_its_file() {
     let (list, stood) = made.next(&held, &[], None).await;
     assert_eq!((list, stood.failed), (StoodList::Carried, None));
     assert_eq!(stood.carried_from.unwrap().version, 6);
+}
+
+/// What is kept for the next version is never what it is about to name: its
+/// parts stay, though only the held version names them and they are old.
+#[tokio::test]
+async fn what_is_carried_on_is_no_leftover() {
+    let made = Made::new();
+    let list = made.list(5, vec![things(PHONE, 0..300)]);
+    let held = made.version(5, OLD_ROOT, &[PHONE, TABLET], Some(&list), 5_000);
+    let path = ndn_cert::context_version_path(made.pib(), held.namespace(), 5);
+    std::fs::remove_file(path).unwrap();
+    for (path, _) in packets(&made) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        file.set_modified(old).unwrap();
+    }
+    let says = Says::these(vec![things(TABLET, 0..1)]);
+    let next = stood::prepare(&says, made.pib(), &held, 6, &[], &mut [], None).await;
+    let (next, _) = next.keep(made.pib(), held.namespace());
+    let StoodList::Named(next) = next else {
+        panic!("{next:?}");
+    };
+    // Whole, or this panics.
+    let (_, keys) = read_list(made.pib(), &next);
+    assert_eq!(keys.len(), 2);
+}
+
+/// Of two operations at once each made a secret of its own: the one kept
+/// first stays, and what the other filled up isn't named.
+#[tokio::test]
+async fn a_secret_that_is_there_is_never_replaced() {
+    let made = Made::new();
+    let held = made.version(5, OLD_ROOT, &[PHONE], None, 5_000);
+    let make = async || {
+        let says = Says::these(vec![things(PHONE, 0..1)]);
+        stood::prepare(&says, made.pib(), &held, 6, &[], &mut [], None).await
+    };
+    let (one, other) = (make().await, make().await);
+    let (list, _) = one.keep(made.pib(), held.namespace());
+    assert!(matches!(list, StoodList::Named(_)));
+    let fill = made.pib().join(ndn_cert::CONTEXTS_DIR);
+    let fill = fill.join("stood-before.fill");
+    let secret = std::fs::read(&fill).unwrap();
+    let (list, stood) = other.keep(made.pib(), held.namespace());
+    assert_eq!(list, StoodList::Carried);
+    assert!(stood.failed.unwrap().contains("try again"));
+    assert_eq!(std::fs::read(&fill).unwrap(), secret);
+    // Tried again it goes by the one there.
+    let (list, _) = make().await.keep(made.pib(), held.namespace());
+    assert!(matches!(list, StoodList::Named(_)));
 }
 
 /// Packets of an operation that was given up go with a later one, but not
