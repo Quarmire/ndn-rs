@@ -352,6 +352,11 @@ pub struct CaPairingConfig {
     /// The most requesting devices one code is tried by. Default 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_per_code: Option<usize>,
+    /// Within how many minutes of its approval a device that came with a code
+    /// or another invite must fetch its certificate; after that it needs a new
+    /// one. Unset: `[ca] approval_request_ttl_days`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_minutes: Option<u64>,
 }
 
 /// One `[[ca.relay]]` entry: a relay the namespace advertises.

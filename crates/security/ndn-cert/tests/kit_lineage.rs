@@ -281,6 +281,7 @@ async fn a_refreshed_kit_names_only_relays_not_revoked() {
             state: ndn_cert::ApprovalState::Approved {
                 by: ndn_cert::Approver::LocalOperator { who: "bob".into() },
                 at_secs: at,
+                issued: None,
             },
         };
     for r in [

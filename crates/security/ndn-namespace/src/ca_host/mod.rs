@@ -633,6 +633,9 @@ impl PreparedCa {
             pairing.hint_prefix().is_some().then_some(&pairing),
         )?;
         if let Some(approvals) = &approvals {
+            if let Some(life) = cfg.pairing.approval_life {
+                approvals.set_invited_approval_life(life);
+            }
             pairing.hold_approvals(approvals.clone());
         }
 

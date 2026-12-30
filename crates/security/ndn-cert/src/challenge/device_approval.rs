@@ -14,8 +14,8 @@ use ndn_packet::Name;
 use crate::{
     approval::{
         ApprovalRecord, ApprovalState, ApprovalStore, Approver, CODE_PARAM, DEVICE_APPROVAL,
-        EXPIRES_PARAM, InviteClaim, KEY_PROVEN_PARAM, LINK_PARAM, OpenRefusal, POLL_SESSION_SECS,
-        REQUEST_PARAM, TOKEN_PARAM,
+        EXPIRES_PARAM, InviteClaim, IssueClaim, KEY_PROVEN_PARAM, LINK_PARAM, OpenRefusal,
+        POLL_SESSION_SECS, REQUEST_PARAM, TOKEN_PARAM,
     },
     attestation::{AttestationSet, ChallengeAttestation},
     challenge::{
@@ -223,6 +223,14 @@ fn state_of(key: &str, public_key: &str, request: Option<&str>) -> ChallengeStat
 impl ChallengeHandler for DeviceApprovalChallenge {
     fn challenge_type(&self) -> &'static str {
         DEVICE_APPROVAL
+    }
+
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim> {
+        (attestation.leaves.iter())
+            .filter(|leaf| leaf.kind == DEVICE_APPROVAL)
+            .filter_map(|leaf| leaf.evidence.get("request_id")?.as_str())
+            .map(|id| IssueClaim::new(&self.store, id))
+            .collect()
     }
 
     fn begin<'a>(

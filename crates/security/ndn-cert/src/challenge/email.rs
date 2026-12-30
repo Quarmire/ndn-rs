@@ -10,6 +10,8 @@ use web_time::{SystemTime, UNIX_EPOCH};
 use sha2::Digest;
 
 use crate::{
+    approval::IssueClaim,
+    attestation::AttestationSet,
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState},
     error::CertError,
     protocol::CertRequest,
@@ -52,6 +54,10 @@ impl EmailChallenge {
 impl ChallengeHandler for EmailChallenge {
     fn challenge_type(&self) -> &'static str {
         "email"
+    }
+
+    fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+        Vec::new()
     }
 
     fn begin<'a>(

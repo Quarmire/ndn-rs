@@ -464,8 +464,8 @@ A CA MUST keep, durably, per request: request id; CA prefix (URI); key name
 the role layout); verification code; created and expires times (Unix
 seconds); the id of the invite redeemed with it and the device name that
 invite suggested (absent when none); and the state. The state is
-pending, approved (by whom, when) or denied (by whom, when, reason). The
-JSON form is in §11.3.
+pending, approved (by whom, when; and, once its certificate is issued, when
+and which) or denied (by whom, when, reason). The JSON form is in §11.3.
 
 - The request id is 8 random bytes in lowercase hex. It MUST be unique
   among the CA's records. The bytes MUST come from a working RNG: a CA
@@ -477,8 +477,15 @@ JSON form is in §11.3.
 - When a request is decided, its `expires` becomes `decision time + ttl`:
   the CA keeps the decision that long so that a requester that was offline
   still learns it.
-- The CA prunes a decided record after its `expires`, and a pending record
-  `ttl` after its `expires`. Until a pending record is pruned, it is
+- The device of an approved request fetches its certificate until `expires`.
+  For a request that came with an invite a CA MAY set a shorter time from the
+  approval (ndn-fwd: `[ca.pairing] approval_minutes`; default `ttl`). After it
+  the approval ran out: nothing is certified by it, and the request is reported
+  expired with a reason that says to ask again, with a new code or invite when
+  it had one. When the certificate is issued, `expires` becomes `issue time +
+  ttl`.
+- The CA prunes a decided record after its `expires`, and a pending record or
+  an approval that ran out `ttl` after its `expires`. Until then it is
   reported as expired.
 
 ### 6.3 Opening a request
@@ -505,6 +512,20 @@ remove the record. A storage failure therefore never spends the invite.
 
 The approved poll goes through §3.1 item 7 and §4.4. The CA does not
 re-check the decision Data at issuance; it trusts its record.
+
+Before it signs, the CA MUST mark the record issued, durably, in one step with
+checking that it is still approved and has not run out; then it signs, and adds
+the certificate's name. A record that is marked but names no certificate (the CA
+stopped, or could not sign, in between) counts as issued: the device gets its
+certificate when it asks again. A device that asks again under a record that
+names a certificate the CA still serves gets that one.
+
+**Withdrawal.** Until the record is marked, a local operator of the CA host can
+withdraw the approval, by request id or key name: the request becomes denied,
+with a reason, and its device is told as of any denial. A request still pending
+is denied the same way. After the mark a withdrawal is refused
+(`approval-issued`): the key is revoked instead, which also stops a marked
+approval that gave no certificate yet.
 
 ### 6.5 Who decides
 
@@ -755,7 +776,8 @@ Tagged by `outcome`:
 
 State fields, flattened into the record:
 
-- `approved` adds `"by":<Approver>,"at_secs":<u64>`.
+- `approved` adds `"by":<Approver>,"at_secs":<u64>`, and once issued
+  `"issued":{"at_secs":<u64>[,"certificate":"<uri>"]}`.
 - `denied` adds `"by":<Approver>,"at_secs":<u64>,"reason":"…"`.
 - Approver is tagged by `kind`:
   - `{"kind":"local-operator","who":"uid 1000 (alice)"}`

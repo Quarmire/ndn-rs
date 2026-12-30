@@ -1132,6 +1132,11 @@ async fn a_self_certifying_namespace_pairs() {
     assert_eq!(namespace, ns);
     assert_eq!(identity, ns.clone().append("member").append("phone"));
     assert!(phone.p.held_context(&ns).is_some(), "adopted");
+    // The CA's gate and its pairing limit wrap the challenge: the yes is marked issued all the same.
+    let approvals = laptop.host.approvals().unwrap();
+    let yes = &approvals.records()[0].request_id;
+    let refused = approvals.withdraw(yes, "uid 1000 (bob)", "doubts");
+    assert_eq!(refused.unwrap_err().code, "approval-issued");
     phone.shutdown.shutdown().await;
     laptop.stop().await;
 }

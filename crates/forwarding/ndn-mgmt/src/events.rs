@@ -225,6 +225,7 @@ mod tests {
                 ApprovalState::Approved {
                     by: by.clone(),
                     at_secs: 3,
+                    issued: None,
                 },
                 "approval-decided",
             ),

@@ -13,6 +13,7 @@
 use std::{future::Future, pin::Pin};
 
 use crate::{
+    approval::IssueClaim,
     attestation::{AttestationSet, ChallengeAttestation, Combinator},
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState, leaves_or_default},
     error::CertError,
@@ -217,6 +218,13 @@ pub struct AllOf {
     subs: Vec<Box<dyn ChallengeHandler>>,
 }
 
+fn approvals_of(
+    subs: &[Box<dyn ChallengeHandler>],
+    attestation: &AttestationSet,
+) -> Vec<IssueClaim> {
+    subs.iter().flat_map(|s| s.approvals(attestation)).collect()
+}
+
 impl AllOf {
     pub fn new(subs: Vec<Box<dyn ChallengeHandler>>) -> Self {
         assert!(
@@ -238,6 +246,10 @@ impl AllOf {
 impl ChallengeHandler for AllOf {
     fn challenge_type(&self) -> &'static str {
         "all-of"
+    }
+
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim> {
+        approvals_of(&self.subs, attestation)
     }
 
     fn begin<'a>(
@@ -309,6 +321,10 @@ impl ChallengeHandler for NofM {
         "nofm"
     }
 
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim> {
+        approvals_of(&self.subs, attestation)
+    }
+
     fn begin<'a>(
         &'a self,
         req: &'a CertRequest,
@@ -368,6 +384,10 @@ impl AnyOf {
 impl ChallengeHandler for AnyOf {
     fn challenge_type(&self) -> &'static str {
         "any-of"
+    }
+
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim> {
+        approvals_of(&self.subs, attestation)
     }
 
     fn begin<'a>(
@@ -449,6 +469,9 @@ mod tests {
     impl ChallengeHandler for CannedChallenge {
         fn challenge_type(&self) -> &'static str {
             self.ty
+        }
+        fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+            Vec::new()
         }
         fn begin<'a>(
             &'a self,

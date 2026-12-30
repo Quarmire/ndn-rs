@@ -17,9 +17,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use ndn_cert::approval::IssueClaim;
 use ndn_cert::challenge::{ChallengeOutcome, ChallengeState};
 use ndn_cert::protocol::CertRequest;
-use ndn_cert::{ApprovalPolicy, CertError, ChallengeHandler, PolicyInput};
+use ndn_cert::{ApprovalPolicy, AttestationSet, CertError, ChallengeHandler, PolicyInput};
 use ndn_packet::Name;
 use ndn_security::Keyring;
 
@@ -180,5 +181,9 @@ impl ChallengeHandler for Gated {
         state: &ChallengeState,
     ) -> serde_json::Map<String, serde_json::Value> {
         self.inner.pending_parameters(state)
+    }
+
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim> {
+        self.inner.approvals(attestation)
     }
 }

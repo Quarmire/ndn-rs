@@ -6,6 +6,8 @@
 use std::{future::Future, pin::Pin};
 
 use crate::{
+    approval::IssueClaim,
+    attestation::AttestationSet,
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState},
     error::CertError,
     protocol::CertRequest,
@@ -77,6 +79,10 @@ fn verify_hotp(seed: &[u8], counter: u64, window: u64, otp: u32) -> Option<u64> 
 impl ChallengeHandler for YubikeyHotpChallenge {
     fn challenge_type(&self) -> &'static str {
         "yubikey-hotp"
+    }
+
+    fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+        Vec::new()
     }
 
     fn begin<'a>(

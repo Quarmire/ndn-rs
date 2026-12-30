@@ -1159,6 +1159,10 @@ impl CaState {
                     )
                 });
                 attestation_set.stamp(now_secs());
+                let approvals: Vec<_> = (self.config.challenges.iter())
+                    .filter(|c| c.challenge_type() == challenge_type)
+                    .flat_map(|c| c.approvals(&attestation_set))
+                    .collect();
 
                 let issuance_ctx = IssuanceContext {
                     cert_request: &pending.cert_request,
@@ -1185,17 +1189,36 @@ impl CaState {
                                     ),
                                 ),
                             ),
-                            None => {
-                                let issued = self
-                                    .issue(&pending.cert_request, validity, &attestation_set)
-                                    .await?;
-                                self.with_grant(
-                                    issued,
-                                    &pending.cert_request,
-                                    pending.enc_delivery.as_ref(),
-                                )
-                                .await
-                            }
+                            None => match self.claim(&approvals) {
+                                Err(refusal) => refusal,
+                                Ok(before) => {
+                                    let issued = match before {
+                                        Some(certificate) => {
+                                            self.may_certify(&pending.cert_request.name)?;
+                                            issued_answer(certificate)
+                                        }
+                                        None => {
+                                            self.issue(
+                                                &pending.cert_request,
+                                                validity,
+                                                &attestation_set,
+                                            )
+                                            .await?
+                                        }
+                                    };
+                                    for (approval, name) in
+                                        approvals.iter().zip(issued.issued_cert_name.iter().cycle())
+                                    {
+                                        approval.issued(name);
+                                    }
+                                    self.with_grant(
+                                        issued,
+                                        &pending.cert_request,
+                                        pending.enc_delivery.as_ref(),
+                                    )
+                                    .await
+                                }
+                            },
                         }
                     }
                     IssuanceDecision::Deny(reason) => ChallengeResponseTlv {
@@ -1473,6 +1496,27 @@ impl CaState {
         }
     }
 
+    /// Mark `approvals` issued before the certificate is signed: none can be
+    /// withdrawn any more. The certificate one of them gave already, when this CA
+    /// still serves it and it is valid: a device that asks again gets the same.
+    /// Refused, in the answer's words, when one was withdrawn or ran out.
+    #[allow(clippy::result_large_err)]
+    fn claim(
+        &self,
+        approvals: &[crate::approval::IssueClaim],
+    ) -> Result<Option<String>, ChallengeResponseTlv> {
+        let mut before = None;
+        for approval in approvals {
+            let given = approval.begin().map_err(|(code, why)| refused(code, why))?;
+            before = before.or(given);
+        }
+        Ok(before.filter(|name| {
+            (self.served_certs.get(name))
+                .and_then(|wire| deserialize_cert(&wire))
+                .is_some_and(|cert| cert.is_valid_now())
+        }))
+    }
+
     /// Mint, persist and serve the certificate for an approved request. It is
     /// named `<key>/NDNCERT/<version>` (NDN Certificate Format v2), so every
     /// certificate of a key — a renewal's included — has a name of its own and
@@ -1504,11 +1548,7 @@ impl CaState {
             observer(&cert);
         }
 
-        Ok(ChallengeResponseTlv {
-            status: STATUS_SUCCESS,
-            issued_cert_name: Some(cert_name_str),
-            ..Default::default()
-        })
+        Ok(issued_answer(cert_name_str))
     }
 
     /// `response` (a SUCCESS for `req`) with the person-key grant of the
@@ -1857,6 +1897,15 @@ struct InFlight<'a> {
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         self.set.remove(&self.identity);
+    }
+}
+
+/// The CHALLENGE response naming the certificate a request got.
+fn issued_answer(certificate: String) -> ChallengeResponseTlv {
+    ChallengeResponseTlv {
+        status: STATUS_SUCCESS,
+        issued_cert_name: Some(certificate),
+        ..Default::default()
     }
 }
 

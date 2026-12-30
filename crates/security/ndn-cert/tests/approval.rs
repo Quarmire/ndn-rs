@@ -16,6 +16,9 @@ use ndn_cert::approval::{
 };
 use ndn_cert::ca::{CaConfig, CaState};
 use ndn_cert::challenge::ChallengeHandler;
+use ndn_cert::challenge::combinator::AllOf;
+use ndn_cert::challenge::nop::NopChallenge;
+use ndn_cert::policy::{IssuanceContext, IssuanceDecision, IssuancePolicy};
 use ndn_cert::{
     ApprovalEnrollError, ApprovalPoll, ApprovalRecord, ApprovalService, ApprovalState,
     ApprovalStore, Approver, ApproverError, AttestationSet, CaExchange, CaStore, CertError,
@@ -161,6 +164,16 @@ impl RootDevice {
         ttl: Duration,
         edit: impl FnOnce(DeviceApprovalChallenge) -> DeviceApprovalChallenge,
     ) -> CaWire {
+        self.start_ca_deciding(ttl, edit, |_| Box::new(RolePolicy::new(ns())))
+    }
+
+    /// [`Self::start_ca_asking`], issuing by what `issuance` makes.
+    fn start_ca_deciding(
+        &self,
+        ttl: Duration,
+        edit: impl FnOnce(DeviceApprovalChallenge) -> DeviceApprovalChallenge,
+        issuance: impl FnOnce(&ApprovalStore) -> Box<dyn IssuancePolicy>,
+    ) -> CaWire {
         let store = Arc::new(FileCaStore::open(self.dir.path().join("ca")).unwrap());
         let approvals = ApprovalStore::with_store(ns(), Some(ns()), ttl, store.clone()).unwrap();
         let challenges: Vec<Box<dyn ChallengeHandler>> = vec![Box::new(edit(
@@ -176,7 +189,7 @@ impl RootDevice {
         )
         .with_signing_key(ca_key_name(&ns()))
         .emit_attestations(true);
-        config.issuance = Box::new(RolePolicy::new(ns()));
+        config.issuance = issuance(&approvals);
         let ca = Arc::new(CaState::with_store(config, Arc::clone(&self.mgr), store).unwrap());
         CaWire {
             service: ApprovalService::new(
@@ -1735,6 +1748,257 @@ async fn a_node_join_records_its_signed_endpoints_and_a_members_are_refused() {
         matches!(&denied, Err(ApprovalEnrollError::Denied(_))),
         "{denied:?}"
     );
+}
+
+const BOB: &str = "uid 1000 (bob)";
+
+/// The certificate `id`'s record names, when it says one was issued.
+fn issued_by(ca: &CaWire, id: &str) -> Option<Option<String>> {
+    match ca.approvals.get(id).unwrap().state {
+        ApprovalState::Approved { issued, .. } => issued.map(|i| i.certificate),
+        other => panic!("approved: {other:?}"),
+    }
+}
+
+/// Yes, then a doubt, while the device hasn't fetched its certificate: the withdrawal, by request
+/// id or key name, is a denial. The device is told, nothing is certified.
+#[tokio::test]
+async fn a_withdrawn_yes_certifies_nothing() {
+    let rd = RootDevice::new().await;
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    let by_key = |key: &Arc<dyn Signer>| key.key_name().to_string();
+    for (seed, name, named_by_key) in [(41, "phone", false), (42, "tablet", true)] {
+        let phone = key("member", name, seed);
+        let (id, _) = request(&rd, &ca, &phone).await;
+        ca.approvals
+            .decide_locally(&id, Decision::Approve, BOB)
+            .unwrap();
+        assert_eq!(issued_by(&ca, &id), None);
+        let target = if named_by_key {
+            by_key(&phone)
+        } else {
+            id.clone()
+        };
+        let record = ca.approvals.withdraw(&target, BOB, "not mine").unwrap();
+        assert!(matches!(record.state, ApprovalState::Denied { .. }));
+
+        let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+        match ca.approvals.status(&id) {
+            RequestStatus::Denied { reason, .. } => assert!(reason.contains("not mine")),
+            other => panic!("the device is told: {other:?}"),
+        }
+        let polled = poll(&rd, &ca, &phone, Some(&id)).await;
+        assert!(
+            matches!(polled, Err(ApprovalEnrollError::Denied(_))),
+            "{polled:?}"
+        );
+        assert!(ca.ca.issued_under(phone.key_name()).is_empty());
+    }
+    // One that still waits ends too; one that ended, or never was, isn't withdrawn.
+    let hub = key("node", "hub", 43);
+    let (id, _) = request(&rd, &ca, &hub).await;
+    ca.approvals.withdraw(&by_key(&hub), BOB, "no").unwrap();
+    let again = ca.approvals.withdraw(&id, BOB, "no").unwrap_err();
+    assert_eq!(again.code, "approval-decided");
+    let unknown = ca.approvals.withdraw("0000", BOB, "no").unwrap_err();
+    assert_eq!(unknown.kind, RefusalKind::NotFound);
+}
+
+/// Once the certificate is issued the record names it, a withdrawal says to revoke the key, and
+/// the device that asks again gets the same certificate; all of it after a restart too.
+#[tokio::test]
+async fn a_yes_that_gave_a_certificate_is_not_withdrawn() {
+    let rd = RootDevice::new().await;
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    let phone = key("member", "phone", 44);
+    let (id, _) = request(&rd, &ca, &phone).await;
+    ca.approvals
+        .decide_locally(&id, Decision::Approve, BOB)
+        .unwrap();
+    let certificate = issued(&rd, &ca, &phone, &id).await.data.name.to_string();
+    for ca in [ca, rd.start_ca(DEFAULT_REQUEST_TTL)] {
+        assert_eq!(issued_by(&ca, &id), Some(Some(certificate.clone())));
+        let refused = ca.approvals.withdraw(&id, BOB, "doubts").unwrap_err();
+        assert_eq!(refused.code, "approval-issued");
+        assert!(refused.reason.contains("revoke the key"), "{refused:?}");
+        assert_eq!(refused.params["certificate"], certificate);
+        assert_eq!(refused.params["key"], phone.key_name().to_string());
+        let again = issued(&rd, &ca, &phone, &id).await;
+        assert_eq!(again.data.name.to_string(), certificate);
+        assert_eq!(ca.ca.issued_under(phone.key_name()).len(), 1);
+    }
+}
+
+/// A policy that has the approval of `/…/phone` withdrawn when the CA decides what to certify:
+/// between the challenge's yes and the signature.
+struct Doubts(ApprovalStore, RolePolicy);
+
+impl IssuancePolicy for Doubts {
+    fn decide(&self, ctx: &IssuanceContext<'_>) -> IssuanceDecision {
+        let key = &ctx.cert_request.name;
+        self.0.withdraw(key, BOB, "doubts").unwrap();
+        self.1.decide(ctx)
+    }
+}
+
+/// A withdrawal after the challenge passed and before the CA signs still counts.
+#[tokio::test]
+async fn a_yes_withdrawn_just_before_the_signature_certifies_nothing() {
+    let rd = RootDevice::new().await;
+    let ca = rd.start_ca_deciding(
+        DEFAULT_REQUEST_TTL,
+        |c| c,
+        |approvals| Box::new(Doubts(approvals.clone(), RolePolicy::new(ns()))),
+    );
+    let phone = key("member", "phone", 45);
+    let (id, _) = request(&rd, &ca, &phone).await;
+    ca.approvals
+        .decide_locally(&id, Decision::Approve, BOB)
+        .unwrap();
+    let polled = poll(&rd, &ca, &phone, Some(&id)).await;
+    assert!(
+        matches!(&polled, Err(ApprovalEnrollError::Denied(why)) if why.contains("doubts")),
+        "{polled:?}"
+    );
+    assert!(ca.ca.issued_under(phone.key_name()).is_empty());
+}
+
+/// A CA that stopped after it marked the record and before it signed: the yes counts as used. It
+/// isn't withdrawn, and the device gets its certificate when it asks again. One that stopped, or
+/// was an older version, after it signed finds the certificate's name at its next start.
+#[tokio::test]
+async fn a_stop_between_the_mark_and_the_signature_counts_as_issued() {
+    let rd = RootDevice::new().await;
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    let phone = key("member", "phone", 46);
+    let (id, _) = request(&rd, &ca, &phone).await;
+    let mut record = ca
+        .approvals
+        .decide_locally(&id, Decision::Approve, BOB)
+        .unwrap();
+    let mark = |record: &mut ApprovalRecord, mark| match &mut record.state {
+        ApprovalState::Approved { issued, .. } => *issued = mark,
+        other => panic!("{other:?}"),
+    };
+    let disk = FileCaStore::open(rd.dir.path().join("ca")).unwrap();
+    let stopped = ndn_cert::approval::Issued {
+        at_secs: record.created_secs,
+        certificate: None,
+    };
+    mark(&mut record, Some(stopped));
+    disk.record_approval(&record).unwrap();
+
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    assert_eq!(issued_by(&ca, &id), Some(None));
+    let refused = ca.approvals.withdraw(&id, BOB, "doubts").unwrap_err();
+    assert_eq!(refused.code, "approval-issued");
+    let certificate = issued(&rd, &ca, &phone, &id).await.data.name.to_string();
+    assert_eq!(issued_by(&ca, &id), Some(Some(certificate.clone())));
+
+    mark(&mut record, None);
+    disk.record_approval(&record).unwrap();
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    assert_eq!(issued_by(&ca, &id), Some(Some(certificate)));
+}
+
+/// An approval inside a composite challenge is marked too, whichever part is met last.
+#[tokio::test]
+async fn an_approval_in_a_composite_challenge_is_claimed() {
+    let approvals = ApprovalStore::new(ns(), Some(ns()), DEFAULT_REQUEST_TTL);
+    let all = AllOf::new(vec![
+        Box::new(DeviceApprovalChallenge::new(approvals)),
+        Box::new(NopChallenge),
+    ]);
+    let mut leaf = ndn_cert::ChallengeAttestation::of_kind("device-approval");
+    leaf = leaf.with_evidence("request_id", "r1".into());
+    let nop = ndn_cert::ChallengeAttestation::of_kind("nop");
+    let set = AttestationSet::new(ndn_cert::Combinator::AllOf, vec![leaf, nop]);
+    assert_eq!(all.approvals(&set).len(), 1);
+}
+
+/// The yes to a request that came with a code lives as long as the CA says. After that the device
+/// is told to ask with a new code, for as long as an undecided request's is, and does.
+#[tokio::test]
+async fn an_invited_yes_that_ran_out_asks_for_a_new_code() {
+    let rd = RootDevice::new().await;
+    let tokens = ndn_cert::TokenStore::new();
+    for token in ["first", "second"] {
+        let scope = "/home/bob/member".parse().unwrap();
+        tokens.add_scoped(token, None, Some(scope)).unwrap();
+    }
+    let start = || {
+        let ca = rd.start_ca_asking(DEFAULT_REQUEST_TTL, |challenge| {
+            challenge.requiring_invite(ns(), vec![ndn_cert::roles::Role::Member], tokens.clone())
+        });
+        ca.approvals
+            .set_invited_approval_life(Duration::from_secs(600));
+        ca
+    };
+    let phone = key("member", "phone", 47);
+    let ask = |ca: &CaWire, resume: Option<String>, token: Option<&'static str>| {
+        let (mut ca, phone, keyring) = (ca.clone(), phone.clone(), rd.keyring.clone());
+        async move {
+            poll_approval(
+                &mut ca,
+                &keyring,
+                &ns(),
+                &ns(),
+                phone,
+                resume.as_deref(),
+                token,
+                None,
+                None,
+            )
+            .await
+        }
+    };
+    let ca = start();
+    let Ok(ApprovalPoll::Pending(first)) = ask(&ca, None, Some("first")).await else {
+        panic!("a pending request");
+    };
+    let id = first.request_id;
+    let mut record = ca
+        .approvals
+        .decide_locally(&id, Decision::Approve, BOB)
+        .unwrap();
+    let ApprovalState::Approved { at_secs, .. } = record.state else {
+        panic!("{record:?}");
+    };
+    assert_eq!(record.expires_secs, at_secs + 600);
+
+    record.expires_secs = at_secs - 1;
+    let disk = FileCaStore::open(rd.dir.path().join("ca")).unwrap();
+    disk.record_approval(&record).unwrap();
+    let ca = start();
+    let told = |why: &str| why.contains("ran out") && why.contains("new code");
+    for resume in [Some(id.clone()), None] {
+        let polled = ask(&ca, resume, None).await;
+        assert!(
+            matches!(&polled, Err(ApprovalEnrollError::Expired(why)) if told(why)),
+            "{polled:?}"
+        );
+        assert!(
+            matches!(ca.approvals.status(&id), RequestStatus::Expired { reason, .. } if told(&reason))
+        );
+    }
+    assert!(ca.ca.issued_under(phone.key_name()).is_empty());
+    let Ok(ApprovalPoll::Pending(second)) = ask(&ca, None, Some("second")).await else {
+        panic!("a new request");
+    };
+    assert_ne!(second.request_id, id);
+    assert!(ca.approvals.get(&id).is_none());
+
+    // A request without an invite keeps the CA's usual time.
+    let ca = rd.start_ca(DEFAULT_REQUEST_TTL);
+    ca.approvals
+        .set_invited_approval_life(Duration::from_secs(600));
+    let hub = key("node", "hub", 48);
+    let (id, _) = request(&rd, &ca, &hub).await;
+    let record = ca
+        .approvals
+        .decide_locally(&id, Decision::Approve, BOB)
+        .unwrap();
+    assert!(record.expires_secs >= at_secs + DEFAULT_REQUEST_TTL.as_secs());
 }
 
 /// A context names its CA endpoints, and an enrollment asks the first: one

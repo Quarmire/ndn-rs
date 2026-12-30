@@ -13,6 +13,7 @@ pub mod yubikey;
 use std::{future::Future, pin::Pin};
 
 use crate::{
+    approval::IssueClaim,
     attestation::{AttestationSet, ChallengeAttestation},
     error::CertError,
     protocol::CertRequest,
@@ -89,6 +90,12 @@ pub trait ChallengeHandler: Send + Sync {
         let _ = state;
         serde_json::Map::new()
     }
+
+    /// The admins' approvals among what `attestation`, of an approved outcome,
+    /// says: the CA marks each issued before it signs, unless one was withdrawn
+    /// meanwhile. No default: a handler that wraps another passes its on, or a
+    /// withdrawn approval would be certified.
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim>;
 }
 
 /// The leaves of `attestation`, or a single kind-only leaf naming

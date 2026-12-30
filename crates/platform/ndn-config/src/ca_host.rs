@@ -112,6 +112,9 @@ impl CaTomlConfig {
             new_per_minute: p.new_per_minute.unwrap_or(defaults.new_per_minute),
             sessions_per_code: p.sessions_per_code.unwrap_or(defaults.sessions_per_code),
             short_width: defaults.short_width,
+            approval_life: p
+                .approval_minutes
+                .map(|m| Duration::from_secs(m.saturating_mul(60))),
         };
         pairing.check()?;
         Ok(CaHostConfig {
@@ -293,6 +296,15 @@ mod tests {
         cfg.approval_request_ttl_days = 0;
         let err = cfg.host_config(Path::new("/pib"), &logging).err().unwrap();
         assert!(err.is(code::CA_LIFETIME_ZERO), "{err:?}");
+
+        let mut cfg = entry();
+        cfg.pairing.approval_minutes = Some(10);
+        let host = cfg.host_config(Path::new("/pib"), &logging).unwrap();
+        let ten = Duration::from_secs(600);
+        assert_eq!(host.pairing.approval_life, Some(ten));
+        cfg.pairing.approval_minutes = Some(0);
+        let err = cfg.host_config(Path::new("/pib"), &logging).err().unwrap();
+        assert!(err.is(code::CA_CONFIG_INVALID), "{err:?}");
 
         let mut cfg = entry();
         cfg.renewable_roles = vec!["emperor".into()];

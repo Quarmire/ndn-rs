@@ -28,12 +28,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ndn_cert::approval::IssueClaim;
 use ndn_cert::challenge::{ChallengeOutcome, ChallengeState};
 use ndn_cert::protocol::CertRequest;
 use ndn_cert::roles::token_expired;
 use ndn_cert::{
-    ApprovalPolicy, ApprovalState, ApprovalStore, CaInvites, CertError, ChallengeHandler,
-    InviteEntry, InvitePairing, InviteState, Role,
+    ApprovalPolicy, ApprovalState, ApprovalStore, AttestationSet, CaInvites, CertError,
+    ChallengeHandler, InviteEntry, InvitePairing, InviteState, Role,
 };
 use ndn_packet::{Name, NameComponent};
 use ndn_pair_code::{Contact, HintKind, LinkHint, SECRET_LEN};
@@ -70,6 +71,11 @@ pub struct PairingPolicy {
     /// self-certifying person's fingerprint are the same in every code of a
     /// device: a bound near a usual code's length denies some people every code.
     pub short_width: usize,
+    /// Within what time of a person's yes the device that came with a code, or
+    /// another invite, fetches its certificate: after that it needs a new one.
+    /// `None`: as long as the CA keeps any decision
+    /// ([`approval_request_ttl`](crate::ca_host::CaHostConfig::approval_request_ttl)).
+    pub approval_life: Option<Duration>,
 }
 
 impl Default for PairingPolicy {
@@ -80,6 +86,7 @@ impl Default for PairingPolicy {
             new_per_minute: 30,
             sessions_per_code: 3,
             short_width: 1024,
+            approval_life: None,
         }
     }
 }
@@ -114,6 +121,9 @@ impl PairingPolicy {
             if value == 0 {
                 return Err(invalid(key, "must be above 0".into()));
             }
+        }
+        if self.approval_life.is_some_and(|life| life.as_secs() == 0) {
+            return Err(invalid("approval_life", "must be a second or more".into()));
         }
         Ok(())
     }
@@ -1112,6 +1122,10 @@ impl ChallengeHandler for PairLimited {
         state: &ChallengeState,
     ) -> serde_json::Map<String, serde_json::Value> {
         self.inner.pending_parameters(state)
+    }
+
+    fn approvals(&self, attestation: &AttestationSet) -> Vec<IssueClaim> {
+        self.inner.approvals(attestation)
     }
 }
 

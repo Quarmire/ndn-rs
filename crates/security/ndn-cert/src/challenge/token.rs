@@ -34,7 +34,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use ndn_packet::Name;
 
 use crate::{
-    approval::now_secs,
+    approval::{IssueClaim, now_secs},
     attestation::{AttestationSet, ChallengeAttestation},
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState},
     error::CertError,
@@ -485,6 +485,10 @@ impl TokenChallenge {
 impl ChallengeHandler for TokenChallenge {
     fn challenge_type(&self) -> &'static str {
         "token"
+    }
+
+    fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+        Vec::new()
     }
 
     fn begin<'a>(

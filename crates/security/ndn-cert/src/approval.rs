@@ -53,6 +53,14 @@
 //! approval_request_ttl_days`); the requester is then told so, with what to
 //! do. A decided record is kept one TTL after the decision, so a requester
 //! that was offline still learns the outcome.
+//!
+//! A yes can be taken back until its certificate is issued
+//! ([`ApprovalStore::withdraw`]). The CA marks the record issued before it signs
+//! ([`IssueClaim`]), under the lock a withdrawal takes: one of the two happens,
+//! never both. The record names the certificate from then on. A yes whose
+//! certificate nobody fetched in time ends too: as long as any other decision is
+//! kept, or, for a request that came with an invite, as long as the CA says
+//! ([`ApprovalStore::set_invited_approval_life`]).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -73,6 +81,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::{CaExchange, ChallengeExchange};
 use crate::error::CertError;
 use crate::invite::{IssuedCertificate, check_chain, check_issued};
+use crate::protocol::ErrorCode;
 use crate::store::CaStore;
 
 /// Name component of an admin's signed approval: `<key>/ndncert-approve/<id>`.
@@ -227,7 +236,8 @@ pub struct ApprovalRecord {
     /// Pending: when it expires undecided — the CA's request lifetime after
     /// it was made, or the pairing code's expiry when it redeemed one and
     /// that comes first. Decided: until when the decision is kept for the
-    /// requester to learn.
+    /// requester to learn; approved, until when the certificate must be
+    /// fetched, and once it is issued until when the record is kept.
     pub expires_secs: u64,
     /// The expiry `U` of the pairing code it redeemed, when it redeemed one:
     /// its pending life ended at `U`, and a decision (which moves
@@ -267,12 +277,27 @@ pub enum ApprovalState {
     Approved {
         by: Approver,
         at_secs: u64,
+        /// Set before the CA signs the certificate: from then on the approval
+        /// is not withdrawn, the key is revoked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued: Option<Issued>,
     },
     Denied {
         by: Approver,
         at_secs: u64,
         reason: String,
     },
+}
+
+/// That an approval's certificate was issued ([`ApprovalState::Approved`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Issued {
+    pub at_secs: u64,
+    /// The certificate's name. Absent when the CA stopped, or could not sign,
+    /// between marking the record and issuing: the device gets it when it asks
+    /// again, and revoking the key by its name ends that too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
 }
 
 impl ApprovalState {
@@ -325,8 +350,15 @@ impl ApprovalRecord {
     }
 
     /// Whether a new request of its key, with a live invite, takes its place.
-    fn gives_way(&self) -> bool {
-        self.is_pending() || self.is_denied()
+    fn gives_way(&self, now: u64) -> bool {
+        self.is_pending() || self.is_denied() || self.ran_out(now)
+    }
+
+    /// Whether it was approved and its certificate not fetched in time: nothing
+    /// is certified by it any more.
+    pub fn ran_out(&self, now: u64) -> bool {
+        matches!(self.state, ApprovalState::Approved { issued: None, .. })
+            && now > self.expires_secs
     }
 
     /// Until when (Unix s) the requester's link to the CA's device is kept for this request
@@ -481,6 +513,8 @@ struct StoreInner {
     /// for a namespace CA); `None` when keys follow no layout.
     namespace: Option<Name>,
     ttl: Duration,
+    /// See [`ApprovalStore::set_invited_approval_life`].
+    invited_life: std::sync::OnceLock<Duration>,
     records: Mutex<HashMap<String, ApprovalRecord>>,
     persist: Option<Arc<dyn CaStore>>,
     /// Bumped whenever a record is decided or removed: held status
@@ -490,6 +524,42 @@ struct StoreInner {
     observer: parking_lot::RwLock<Option<ApprovalObserver>>,
     /// What the store judges expiries by ([`ApprovalStore::set_clock`]).
     clock: parking_lot::RwLock<Clock>,
+}
+
+/// An approved request about to be certified: what the `device-approval`
+/// challenge hands the CA with its approval
+/// ([`ChallengeHandler::approvals`](crate::challenge::ChallengeHandler::approvals)).
+pub struct IssueClaim {
+    store: ApprovalStore,
+    request_id: String,
+}
+
+impl IssueClaim {
+    pub(crate) fn new(store: &ApprovalStore, request_id: &str) -> Self {
+        Self {
+            store: store.clone(),
+            request_id: request_id.to_owned(),
+        }
+    }
+
+    /// Mark the approval issued, durably, right before its certificate is
+    /// signed: from now on it is not withdrawn. The certificate it gave
+    /// already, if the device asks again. Refused when it was withdrawn
+    /// meanwhile, or ran out.
+    pub(crate) fn begin(&self) -> Result<Option<String>, (ErrorCode, String)> {
+        self.store.begin_issue(&self.request_id)
+    }
+
+    /// `certificate` is the one it gave.
+    pub(crate) fn issued(&self, certificate: &str) {
+        self.store.note_issued(&self.request_id, certificate);
+    }
+}
+
+impl std::fmt::Debug for IssueClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("IssueClaim").field(&self.request_id).finish()
+    }
 }
 
 /// Told of a request record the moment it is opened (pending) or decided
@@ -506,18 +576,52 @@ impl ApprovalStore {
     }
 
     /// Records persisted in `store` ([`CaStore::record_approval`]) and loaded
-    /// from it now, so pending requests survive a restart of the CA.
+    /// from it now, so pending requests survive a restart of the CA. An
+    /// approval whose record doesn't name the certificate that the store holds
+    /// of its key (made before records did, or the CA stopped in between) is
+    /// marked issued.
     pub fn with_store(
         ca_prefix: Name,
         namespace: Option<Name>,
         ttl: Duration,
         store: Arc<dyn CaStore>,
     ) -> Result<Self, CertError> {
-        let records = store
+        let mut records: HashMap<String, ApprovalRecord> = store
             .approval_records()?
             .into_iter()
             .map(|r| (r.request_id.clone(), r))
             .collect();
+        let unnamed = |r: &ApprovalRecord| match &r.state {
+            ApprovalState::Approved { issued, .. } => {
+                issued.as_ref().is_none_or(|i| i.certificate.is_none())
+            }
+            _ => false,
+        };
+        if records.values().any(unnamed) {
+            let certificates: Vec<Name> = (store.load()?.issued.iter())
+                .filter_map(|(name, _)| name.parse().ok())
+                .collect();
+            for record in records.values_mut().filter(|r| unnamed(r)) {
+                let Ok(key) = record.key_name.parse::<Name>() else {
+                    continue;
+                };
+                let certificate = certificates.iter().filter(|c| c.has_prefix(&key)).max();
+                if let (
+                    Some(name),
+                    ApprovalState::Approved {
+                        at_secs, issued, ..
+                    },
+                ) = (certificate, &mut record.state)
+                {
+                    let at_secs = issued.as_ref().map_or(*at_secs, |i| i.at_secs);
+                    *issued = Some(Issued {
+                        at_secs,
+                        certificate: Some(name.to_string()),
+                    });
+                    store.record_approval(record)?;
+                }
+            }
+        }
         let me = Self::build(ca_prefix, namespace, ttl, records, Some(store));
         me.drop_replaced();
         me.prune();
@@ -528,18 +632,19 @@ impl ApprovalStore {
     /// stopped, or its disk failed, before it was removed
     /// ([`Self::open_request`]). The newest of a key is the one that counts.
     fn drop_replaced(&self) {
+        let now = self.now();
         let mut records = self.lock();
         let of_key = |r: &ApprovalRecord| (r.key_name.clone(), r.public_key_sha256.clone());
         // Within one second, one that waits is the later.
         let age = |r: &ApprovalRecord| (r.created_secs, r.is_pending());
         let mut newest = HashMap::new();
-        for r in records.values().filter(|r| r.gives_way()) {
+        for r in records.values().filter(|r| r.gives_way(now)) {
             let at = newest.entry(of_key(r)).or_insert_with(|| age(r));
             *at = age(r).max(*at);
         }
         let replaced: Vec<String> = records
             .values()
-            .filter(|r| r.gives_way() && newest.get(&of_key(r)).is_some_and(|at| age(r) < *at))
+            .filter(|r| r.gives_way(now) && newest.get(&of_key(r)).is_some_and(|at| age(r) < *at))
             .map(|r| r.request_id.clone())
             .collect();
         for id in replaced {
@@ -559,6 +664,7 @@ impl ApprovalStore {
                 ca_prefix,
                 namespace,
                 ttl,
+                invited_life: std::sync::OnceLock::new(),
                 records: Mutex::new(records),
                 persist,
                 changed: tokio::sync::watch::Sender::new(0),
@@ -581,6 +687,20 @@ impl ApprovalStore {
     /// How long a request waits for a decision.
     pub fn ttl(&self) -> Duration {
         self.inner.ttl
+    }
+
+    /// Within what time of its approval the device of a request that came with
+    /// an invite fetches its certificate; set once, before the CA runs. Unset:
+    /// within [`ttl`](Self::ttl), as the device of any other request.
+    pub fn set_invited_approval_life(&self, life: Duration) {
+        let _ = self.inner.invited_life.set(life);
+    }
+
+    /// How long `record`'s approval waits for its device.
+    fn approval_life(&self, record: &ApprovalRecord) -> Duration {
+        (record.invite_id.as_ref())
+            .and_then(|_| self.inner.invited_life.get().copied())
+            .unwrap_or(self.inner.ttl)
     }
 
     /// Judge every expiry by `clock` from now on (the system clock until
@@ -645,6 +765,12 @@ impl ApprovalStore {
                 reason: gone_reason(&self.inner.ca_prefix, request_id),
             };
         };
+        if record.ran_out(self.now()) {
+            return RequestStatus::Expired {
+                reason: ran_out_reason(&record),
+                request_id: record.request_id,
+            };
+        }
         let request_id = record.request_id;
         let key_name = record.key_name;
         match record.state {
@@ -729,8 +855,9 @@ impl ApprovalStore {
         }
     }
 
-    /// Drop decided records past their keep time, and pending ones one TTL
-    /// past their expiry (until then a poll is told the request expired).
+    /// Drop decided records past their keep time, and pending ones and
+    /// approvals that ran out one TTL past their expiry (until then a poll is
+    /// told so).
     pub fn prune(&self) {
         let now = self.now();
         let grace = self.inner.ttl.as_secs();
@@ -738,7 +865,7 @@ impl ApprovalStore {
         let stale: Vec<String> = records
             .values()
             .filter(|r| {
-                let keep_until = if r.is_pending() {
+                let keep_until = if r.is_pending() || r.ran_out(now) {
                     r.expires_secs.saturating_add(grace)
                 } else {
                     r.expires_secs
@@ -804,6 +931,9 @@ impl ApprovalStore {
                     record.expires_secs,
                 )));
             }
+            if record.ran_out(now) {
+                return Err(OpenRefusal::Expired(ran_out_reason(&record)));
+            }
             return Ok(record);
         }
         let current = records
@@ -814,6 +944,9 @@ impl ApprovalStore {
         if let Some(record) = current {
             if record.is_pending() && now > record.expires_secs {
                 self.forget(&mut records, &record.request_id);
+            } else if record.ran_out(now) {
+                // It gives way to a new one, or is what the device is told.
+                claim = invite().map_err(|_| OpenRefusal::Expired(ran_out_reason(&record)))?;
             } else {
                 if record.is_denied() || (record.is_pending() && proven) {
                     claim = invite().ok().flatten();
@@ -924,7 +1057,7 @@ impl ApprovalStore {
         let replaced: Vec<String> = records
             .values()
             .filter(|r| {
-                r.gives_way()
+                r.gives_way(now)
                     && r.key_name == record.key_name
                     && r.public_key_sha256 == record.public_key_sha256
             })
@@ -971,7 +1104,7 @@ impl ApprovalStore {
         by: Approver,
     ) -> Result<ApprovalRecord, ApprovalRefusal> {
         let now = self.now();
-        let mut records = self.lock();
+        let records = self.lock();
         let Some(current) = records.get(request_id) else {
             return Err(refuse(
                 RefusalKind::NotFound,
@@ -980,37 +1113,122 @@ impl ApprovalStore {
             .with("target", request_id));
         };
         if !current.is_pending() {
-            return Err(refuse_as(
-                RefusalKind::Conflict,
-                crate::report::code::APPROVAL_DECIDED,
-                format!(
-                    "request {request_id} is already {}; a decision is final",
-                    current.state.as_str()
-                ),
-            )
-            .with("request", request_id)
-            .with("state", current.state.as_str()));
+            return Err(decided_refusal(current));
         }
         if now > current.expires_secs {
             return Err(expired_refusal(current));
         }
         let mut record = current.clone();
+        let mut kept = self.inner.ttl;
         record.state = match decision {
-            Decision::Approve => ApprovalState::Approved { by, at_secs: now },
+            Decision::Approve => {
+                kept = self.approval_life(&record);
+                ApprovalState::Approved {
+                    by,
+                    at_secs: now,
+                    issued: None,
+                }
+            }
             Decision::Deny { reason } => ApprovalState::Denied {
                 by,
                 at_secs: now,
                 reason,
             },
         };
+        record.expires_secs = now.saturating_add(kept.as_secs());
+        self.decided(records, record)
+    }
+
+    /// End the request `target` (request id or key name) before anything was
+    /// certified, as the CA host's local operator `who`, whom the caller
+    /// authenticated: approved or still waiting, it is denied for `reason`, and
+    /// its device is told so. Of a key's requests the approved one is meant
+    /// first. Refused `approval-issued` once the CA issued the certificate, or
+    /// is about to: the key is revoked then.
+    pub fn withdraw(
+        &self,
+        target: &str,
+        who: &str,
+        reason: &str,
+    ) -> Result<ApprovalRecord, ApprovalRefusal> {
+        let now = self.now();
+        let records = self.lock();
+        let rank = |r: &ApprovalRecord| match r.state {
+            ApprovalState::Approved { .. } => 0,
+            ApprovalState::Pending => 1,
+            ApprovalState::Denied { .. } => 2,
+        };
+        let named = |r: &&ApprovalRecord| r.request_id == target || r.key_name == target;
+        let first = records.values().filter(named).map(rank).min();
+        let mut meant = (records.values().filter(named)).filter(|r| Some(rank(r)) == first);
+        let Some(current) = meant.next() else {
+            return Err(refuse(
+                RefusalKind::NotFound,
+                format!("no request {target}, by id or key name, at this CA"),
+            )
+            .with("target", target));
+        };
+        if let Some(other) = meant.next() {
+            let matches = format!("{}, {}", current.request_id, other.request_id);
+            return Err(refuse_as(
+                RefusalKind::Conflict,
+                crate::report::code::APPROVAL_AMBIGUOUS,
+                format!("several requests are for {target} ({matches}): name one by its id"),
+            )
+            .with("target", target)
+            .with("matches", matches));
+        }
+        match &current.state {
+            ApprovalState::Denied { .. } => return Err(decided_refusal(current)),
+            ApprovalState::Pending if now > current.expires_secs => {
+                return Err(expired_refusal(current));
+            }
+            ApprovalState::Approved {
+                issued: Some(issued),
+                ..
+            } => {
+                let mut refusal = refuse_as(
+                    RefusalKind::Conflict,
+                    crate::report::code::APPROVAL_ISSUED,
+                    format!(
+                        "request {} was approved and its certificate issued: revoke the key {}",
+                        current.request_id, current.key_name
+                    ),
+                )
+                .with("request", &current.request_id)
+                .with("key", &current.key_name);
+                if let Some(certificate) = &issued.certificate {
+                    refusal = refusal.with("certificate", certificate);
+                }
+                return Err(refusal);
+            }
+            ApprovalState::Pending | ApprovalState::Approved { issued: None, .. } => {}
+        }
+        let mut record = current.clone();
+        record.state = ApprovalState::Denied {
+            by: Approver::LocalOperator {
+                who: who.to_owned(),
+            },
+            at_secs: now,
+            reason: reason.to_owned(),
+        };
         record.expires_secs = now.saturating_add(self.inner.ttl.as_secs());
+        self.decided(records, record)
+    }
+
+    /// Keep `record` as decided, in `records`, and tell of it.
+    fn decided(
+        &self,
+        mut records: std::sync::MutexGuard<'_, HashMap<String, ApprovalRecord>>,
+        record: ApprovalRecord,
+    ) -> Result<ApprovalRecord, ApprovalRefusal> {
         self.save(&record).map_err(|e| {
             refuse(
                 RefusalKind::Storage,
                 format!("the CA could not record the decision durably ({e}); nothing changed"),
             )
         })?;
-        records.insert(request_id.to_owned(), record.clone());
+        records.insert(record.request_id.clone(), record.clone());
         drop(records);
         // Held status Interests for it are answered now.
         self.changed();
@@ -1022,6 +1240,77 @@ impl ApprovalStore {
             "approval request decided"
         );
         Ok(record)
+    }
+
+    /// [`IssueClaim::begin`].
+    fn begin_issue(&self, request_id: &str) -> Result<Option<String>, (ErrorCode, String)> {
+        let now = self.now();
+        let mut records = self.lock();
+        let Some(record) = records.get_mut(request_id) else {
+            return Err((
+                ErrorCode::RunOutOfTime,
+                gone_reason(&self.inner.ca_prefix, request_id),
+            ));
+        };
+        if record.ran_out(now) {
+            return Err((ErrorCode::RunOutOfTime, ran_out_reason(record)));
+        }
+        let mut marked = record.clone();
+        match &mut marked.state {
+            ApprovalState::Approved {
+                issued: Some(issued),
+                ..
+            } => return Ok(issued.certificate.clone()),
+            ApprovalState::Approved { issued, .. } => {
+                *issued = Some(Issued {
+                    at_secs: now,
+                    certificate: None,
+                });
+            }
+            ApprovalState::Denied { by, reason, .. } => {
+                return Err((
+                    ErrorCode::RunOutOfTries,
+                    denial_reason(request_id, by, reason),
+                ));
+            }
+            ApprovalState::Pending => {
+                return Err((
+                    ErrorCode::RunOutOfTries,
+                    format!("request {request_id} is not approved"),
+                ));
+            }
+        }
+        marked.expires_secs = now.saturating_add(self.inner.ttl.as_secs());
+        self.save(&marked).map_err(|e| {
+            (
+                ErrorCode::RunOutOfTries,
+                format!(
+                    "the CA could not record durably that it certifies the key ({e}); nothing was \
+                     certified: ask again once the CA operator has fixed its storage"
+                ),
+            )
+        })?;
+        *record = marked;
+        Ok(None)
+    }
+
+    /// [`IssueClaim::issued`].
+    fn note_issued(&self, request_id: &str, name: &str) {
+        let mut records = self.lock();
+        let Some(record) = records.get_mut(request_id) else {
+            return;
+        };
+        if let ApprovalState::Approved {
+            issued: Some(issued),
+            ..
+        } = &mut record.state
+            && issued.certificate.as_deref() != Some(name)
+        {
+            issued.certificate = Some(name.to_owned());
+            if let Err(e) = self.save(record) {
+                tracing::warn!(request = request_id, certificate = name, error = %e, "could not record which certificate an approval gave; it is found again at the next start");
+            }
+        }
     }
 
     /// Record a decision an admin device signed (see [`decision_data`]):
@@ -1204,6 +1493,33 @@ fn gone_reason(ca_prefix: &Name, id: &str) -> String {
          replaced since. Nothing is pending any more; ask again and have an admin approve the \
          new request"
     )
+}
+
+/// Why the approved `record`, whose certificate nobody fetched in time, ended.
+fn ran_out_reason(record: &ApprovalRecord) -> String {
+    format!(
+        "the approval of request {} ran out at {} before its certificate was fetched. Nothing was \
+         certified; ask again{}, and have an admin approve the new request",
+        record.request_id,
+        iso_secs(record.expires_secs),
+        if record.invite_id.is_some() {
+            " with a new code or invite"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The refusal of deciding `record`, decided already.
+fn decided_refusal(record: &ApprovalRecord) -> ApprovalRefusal {
+    let (id, state) = (&record.request_id, record.state.as_str());
+    refuse_as(
+        RefusalKind::Conflict,
+        crate::report::code::APPROVAL_DECIDED,
+        format!("request {id} is already {state}, and is decided once"),
+    )
+    .with("request", id)
+    .with("state", state)
 }
 
 /// Why request `id`, pending until `expires_secs`, ended.

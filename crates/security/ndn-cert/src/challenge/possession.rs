@@ -8,6 +8,8 @@ use base64::Engine;
 use ndn_security::{Certificate, Ed25519Verifier, Verifier, VerifyOutcome};
 
 use crate::{
+    approval::IssueClaim,
+    attestation::AttestationSet,
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState},
     error::CertError,
     protocol::CertRequest,
@@ -30,6 +32,10 @@ impl PossessionChallenge {
 impl ChallengeHandler for PossessionChallenge {
     fn challenge_type(&self) -> &'static str {
         "possession"
+    }
+
+    fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+        Vec::new()
     }
 
     fn begin<'a>(

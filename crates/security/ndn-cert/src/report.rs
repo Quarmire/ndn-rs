@@ -390,10 +390,14 @@ pub mod code {
     /// A conflicting decision (generic, from a CA naming no code).
     pub const APPROVAL_CONFLICT: RefusalCode =
         RefusalCode::new("approval-conflict", 409, false, NextStep::None);
-    /// The request is decided already; a decision is final. Params:
+    /// The request is decided already, and is decided once. Params:
     /// `request`, `state`.
     pub const APPROVAL_DECIDED: RefusalCode =
         RefusalCode::new("approval-decided", 409, false, NextStep::None);
+    /// An approval is not withdrawn once its certificate was issued: revoke
+    /// the key. Params: `request`, `key`, `certificate` when it is known.
+    pub const APPROVAL_ISSUED: RefusalCode =
+        RefusalCode::new("approval-issued", 409, false, NextStep::None);
     /// The request expired undecided: the device must ask again. Params:
     /// `request`, `expired` (ISO 8601).
     pub const APPROVAL_EXPIRED: RefusalCode =
@@ -1444,6 +1448,7 @@ impl From<crate::approval::ApprovalRefusal> for TrustRefusal {
             code::APPROVAL_NO_CODE_MATCH,
             code::APPROVAL_AMBIGUOUS,
             code::APPROVAL_DECIDED,
+            code::APPROVAL_ISSUED,
             code::APPROVAL_EXPIRED,
             code::PAIR_REQUEST_EXPIRED,
         ];

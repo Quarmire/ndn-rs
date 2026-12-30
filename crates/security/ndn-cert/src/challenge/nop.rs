@@ -5,6 +5,8 @@
 use std::{future::Future, pin::Pin};
 
 use crate::{
+    approval::IssueClaim,
+    attestation::AttestationSet,
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState},
     error::CertError,
     protocol::CertRequest,
@@ -22,6 +24,10 @@ impl NopChallenge {
 impl ChallengeHandler for NopChallenge {
     fn challenge_type(&self) -> &'static str {
         "nop"
+    }
+
+    fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+        Vec::new()
     }
 
     fn begin<'a>(

@@ -179,6 +179,11 @@ invite or pairing code; without one the CA repeats the denial for
 waits, too: the device then shows other digits, and those are the ones to
 approve.
 
+An approval that no device used in time runs out, and the device is told to ask
+again: after `approval_request_ttl_days`, or, for a device that came with a code
+or another invite, after `[ca.pairing] approval_minutes` when it is set. It then
+needs a new code or invite.
+
 ## Wire
 
 | Packet | Name | Content |

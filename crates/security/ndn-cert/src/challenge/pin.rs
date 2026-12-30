@@ -6,6 +6,8 @@
 use std::{future::Future, pin::Pin};
 
 use crate::{
+    approval::IssueClaim,
+    attestation::AttestationSet,
     challenge::{ChallengeHandler, ChallengeOutcome, ChallengeState},
     error::CertError,
     protocol::CertRequest,
@@ -34,6 +36,10 @@ impl PinChallenge {
 impl ChallengeHandler for PinChallenge {
     fn challenge_type(&self) -> &'static str {
         "pin"
+    }
+
+    fn approvals(&self, _: &AttestationSet) -> Vec<IssueClaim> {
+        Vec::new()
     }
 
     fn begin<'a>(

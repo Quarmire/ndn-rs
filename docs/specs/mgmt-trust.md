@@ -548,7 +548,8 @@ generic code of its kind.
 | `approval-not-pending` | 404 | no | fix-request | `target`, `scope` (`local-and-administered`, `administered`), `unasked`? (`; `-separated) | no pending request shows it at the CAs asked; with `unasked` the status is the first unasked CA's |
 | `approval-ambiguous` | 409 | no | fix-request | `code`, or `target` and `matches` (`, `-separated `<id> (<CA>)`) | several pending requests show it: decide by request id |
 | `approval-conflict` | 409 | no | none | — | a conflicting decision (generic) |
-| `approval-decided` | 409 | no | none | `request`, `state` | decided already; a decision is final |
+| `approval-decided` | 409 | no | none | `request`, `state` | decided already, and decided once |
+| `approval-issued` | 409 | no | none | `request`, `key`, `certificate`? | an approval is not withdrawn once its certificate was issued: revoke the key |
 | `approval-expired` | 409 | no | none | `request`, `expired` | expired undecided; the device must ask again. Also the answer to deciding a request, by id or code, that expired undecided (not `approval-no-code-match`) |
 | `pair-request-expired` | 409 | no | get-invite | `request`, `expired` | a request made with a pairing code expired undecided: its life ended with the code's; make a new code and ask them to pair again |
 | `approval-unauthorized` | 403 | no | use-other-device | `error` | the signer may not decide or list |
@@ -1080,7 +1081,9 @@ them), and, unless denied, their polls and keys' names,
 while one is pending or for 240 s after its decision). A stored link hint that does not read is refused at the
 CA (`ca-store-unreadable`): the record is not answered without it.
 `[ca.pairing]` bounds it (`ttl_minutes` 1–60, default 5;
-`open_max` 4; `new_per_minute` 30; `sessions_per_code` 3).
+`open_max` 4; `new_per_minute` 30; `sessions_per_code` 3). `approval_minutes`
+is within how long of its approval a device that came with a code or another
+invite fetches its certificate (default: `[ca] approval_request_ttl_days`).
 
 `pair-lan-only` is a warning carried beside a made code, never a refusal. The
 joiner's codes are reported by the device that reads a code. When the CA
@@ -1584,7 +1587,7 @@ Trust stream:
 | `kind` | Fields | When |
 |---|---|---|
 | `approval-requested` | `ca`, `request`, `role`? | a device asked a CA of this node for an admin's approval |
-| `approval-decided` | `ca`, `request`, `decision`: `approved` \| `denied` | a request at a CA of this node was decided (here or by an admin device) |
+| `approval-decided` | `ca`, `request`, `decision`: `approved` \| `denied` | a request at a CA of this node was decided (here or by an admin device); `denied` after `approved`: the approval was withdrawn before anything was certified |
 | `invite-created` | `ca`, `id`, `role`? | a CA of this node made an invite |
 | `invite-withdrawn` | `ca`, `id` | an invite was withdrawn before it was used |
 | `invite-redeemed` | `ca`, `id`, `role`? | a device redeemed an invite |
