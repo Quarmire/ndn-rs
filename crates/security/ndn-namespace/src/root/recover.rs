@@ -585,6 +585,14 @@ pub async fn recover(
     //    undoes steps 1 and 3: without an answer it may still adopt N+1,
     //    which names the new root.
     let next = recovered.version.bump.context.version();
+    // Once it is taken a device that wasn't ticked asks here by itself, and if this process ends
+    // before it hears so.
+    let now = super::enc::now_ms() / 1000;
+    if let Err(e) =
+        ndn_cert::asked_again::open_after_recovery(&pib_dir, &namespace, start.version, lost, now)
+    {
+        tracing::warn!(target: "security", %namespace, error = %e, "devices can't ask to be let in again after this recovery: each needs a code");
+    }
     let handed = hand_over(device, &pib_dir, &recovered.version.bump).await;
     told.handed(&handed);
     let handed = match handed {
@@ -605,19 +613,15 @@ pub async fn recover(
                 return Err(e);
             }
             recovered.undo(&pib);
+            if let Err(e) = ndn_cert::asked_again::not_recovered(&pib_dir, &namespace) {
+                tracing::warn!(target: "security", %namespace, error = %e, "that devices may ask again after a recovery not taken was not taken back");
+            }
             if kit_alone && let Err(e) = ndn_cert::remove_kit_alone_mark(&pib_dir, &namespace) {
                 tracing::warn!(target: "security", %namespace, error = %e, "the kit-alone mark of a recovery not taken was not removed");
             }
             return Err(forget(e).await);
         }
     };
-    // From now on a device that wasn't ticked asks here by itself.
-    let now = super::enc::now_ms() / 1000;
-    if let Err(e) =
-        ndn_cert::asked_again::open_after_recovery(&pib_dir, &namespace, start.version, lost, now)
-    {
-        tracing::warn!(target: "security", %namespace, error = %e, "devices can't ask to be let in again after this recovery: each needs a code");
-    }
     if adopted_here && let Err(e) = ndn_cert::remove_recovery_adoption(&pib_dir, &namespace) {
         tracing::warn!(target: "security", %namespace, error = %e, "the recovery-adoption mark of a recovery taken was not removed: the next recovery of it is refused as the root device's");
     }
@@ -1151,7 +1155,9 @@ async fn prepare<'a>(
     )
     .await?;
     let kit_public = kit_public_key(&opened)?;
-    kit_anchor(&held, &kit_public)?;
+    let kit_key = kit_anchor(&held, &kit_public)?;
+    let kits: Vec<&Name> = kept_kits.iter().chain([&kit_key]).collect();
+    let (held, _) = ndn_cert::recovered_from(held, &kits);
     // A kit made with escrow opens every key sealed to its escrow key from
     // the grants this device keeps: checked now, opened and stored only
     // once the recovery version is signed, so a refused recovery keeps

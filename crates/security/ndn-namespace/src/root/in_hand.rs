@@ -216,6 +216,10 @@ pub async fn offered(
         out_of_it.extend(lost.filter_map(label));
         // A key or a certificate of it, or all of the device.
         for revoked in ctx.revocations() {
+            // A thief's: it says nothing of a device.
+            if !ndn_cert::revokes_a_key(namespace, revoked) {
+                continue;
+            }
             let of = |key: &&Name| key.has_prefix(revoked);
             out_of_it.extend(seen.keys().filter(of).filter_map(label));
             out_of_it.extend(label(revoked));

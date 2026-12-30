@@ -4214,6 +4214,9 @@ async fn a_device_hands_the_earlier_keys_up_to_a_recovered_root_device() {
         device.refresh().await;
     }
     let signer = |d: &Device| d.vault.signer(&device_key(d)).unwrap();
+    // What its first pairing noted is the lost root device.
+    let stale = laptop.p.paired_by_code(&ns(), &device_key(&laptop));
+    assert!(stale.is_err());
 
     // Another device approved there: the root device serves what hand-ups are sealed to.
     let desk = Device::new(&root.engine, "/home/bob/admin/desk2", true).await;

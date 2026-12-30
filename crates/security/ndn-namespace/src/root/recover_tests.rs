@@ -241,21 +241,28 @@ impl Line {
     /// A key of the old root device's line, certified by the genesis root:
     /// its certificate, and a Data it signed.
     async fn laptop_key(&self) -> (Name, Laptop) {
+        let laptop = self.laptop_by(Arc::clone(&self.genesis), "l1").await;
+        (laptop.cert.key_name(), laptop)
+    }
+
+    /// The laptop with the key `id`, certified by `issuer`.
+    async fn laptop_by(&self, issuer: Arc<dyn Signer>, id: &str) -> Laptop {
         let key = self
             .ns
             .clone()
             .append("member")
             .append("laptop")
             .append("KEY")
-            .append("l1");
+            .append(id);
         let laptop = Ed25519Signer::from_seed(&[5; 32], key.clone());
         let mgr = SecurityManager::new();
-        mgr.register_signer(self.genesis.key_name().clone(), Arc::clone(&self.genesis));
+        let by = issuer.key_name().clone();
+        mgr.register_signer(by.clone(), issuer);
         let cert = mgr
             .certify_as(
                 &key,
                 bytes::Bytes::copy_from_slice(&laptop.public_key_bytes()),
-                self.genesis.key_name(),
+                &by,
                 30 * 86_400 * 1000,
                 ndn_security::cert_name::NDNCERT_ISSUER,
                 None,
@@ -274,7 +281,7 @@ impl Line {
             laptop.sign_sync(region).unwrap()
         });
         let data = Data::decode(wire).unwrap();
-        (key, Laptop { cert, data })
+        Laptop { cert, data }
     }
 }
 
@@ -350,6 +357,8 @@ struct Device {
     /// The device adopts, but its answer never reaches the recovery (a
     /// timed-out exchange: `device-failed`).
     adopt_answer_lost: bool,
+    /// What it says to a version handed over, in place of taking it.
+    no_take: Option<fn() -> SinkError<RootError>>,
     /// What the program that keeps the collections heard, and answers.
     told: Mutex<Vec<String>>,
     /// What it says apps had signed before.
@@ -397,6 +406,7 @@ impl Device {
             routed: Arc::new(Mutex::new(false)),
             unrouted: Arc::new(Mutex::new(Vec::new())),
             adopt_answer_lost: false,
+            no_take: None,
             told: Mutex::default(),
             stood: Mutex::default(),
             keeps: None,
@@ -484,6 +494,7 @@ impl RunningDevice for Device {
             routed: Arc::clone(&self.routed),
             unrouted: Arc::clone(&self.unrouted),
             adopt_answer_lost: self.adopt_answer_lost,
+            no_take: self.no_take,
         })))
     }
 }
@@ -495,6 +506,8 @@ struct Session {
     routed: Arc<Mutex<bool>>,
     unrouted: Arc<Mutex<Vec<RecoveryLink>>>,
     adopt_answer_lost: bool,
+    /// What it says to a version handed over, in place of taking it.
+    no_take: Option<fn() -> SinkError<RootError>>,
 }
 
 #[async_trait::async_trait]
@@ -504,6 +517,9 @@ impl DeviceSession for Session {
     }
 
     async fn take(&self, data: &Data) -> Result<ContextRefreshInfo, SinkError<RootError>> {
+        if let Some(why) = self.no_take {
+            return Err(why());
+        }
         crate::keep::apply_update(&self.p, data.raw().clone())
             .await
             .map_err(SinkError::Refused)
@@ -1083,10 +1099,26 @@ async fn ok7_who_is_not_offered_is_refused_and_nothing_stays() {
 /// though its CA is gone and it isn't paired again; what it signed and nobody listed doesn't.
 #[tokio::test]
 async fn a_recovery_lists_what_other_devices_had_signed() {
-    for listed in [true, false] {
+    for (listed, ended) in [
+        (true, None),
+        (false, None),
+        (true, Some("")),
+        (true, Some("/member/laptop")),
+    ] {
         let mut line = Line::new(4).await;
         line.record_root_device().await;
         let (key, laptop) = line.laptop_key().await;
+        let mut last = open(line.versions.last().unwrap());
+        last = last.with_ca_endpoint(line.ns.clone().append("CA"));
+        if let Some(below) = ended {
+            // The thief of the root: no key under that name is to count again.
+            let name: Name = format!("{}{below}", line.ns).parse().unwrap();
+            last = last.with_revocation(name);
+        }
+        let version = last.version() + 1;
+        let last = last.with_version(version);
+        let last = last.sign_into_data_async(line.genesis.as_ref()).await;
+        line.versions.push(last.unwrap());
         let b = TempDir::new().unwrap();
         let mut device = Device::new(b.path(), None).await;
         let Reach::Running(session) = device.reach().await.unwrap() else {
@@ -1142,6 +1174,22 @@ async fn a_recovery_lists_what_other_devices_had_signed() {
             assert_eq!(valid(v.validate_durable(&laptop.data).await), listed);
             assert!(!valid(v.validate_chain(&laptop.data).await), "nothing live");
         }
+        // Paired again under its old name, it counts.
+        let ca = done.recovered.ca_key.clone();
+        let pib = super::open_pib(b.path(), None).unwrap();
+        let again = line.laptop_by(pib.get_signer(&ca).unwrap(), "l2").await;
+        let certs = Arc::new(ndn_security::CertCache::new());
+        certs.insert_unverified(again.cert.clone());
+        certs.insert_unverified(done.recovered.ca_cert.clone());
+        let keyring = Arc::new(Keyring::new());
+        let now = open(&done.recovered.root_version.data);
+        keyring.adopt_genesis(&genesis, Arc::new(now)).unwrap();
+        let v = ndn_security::Validator::with_keyring(keyring, certs, None, 8);
+        let live = v.validate_chain_cached(&again.data).await.0;
+        assert!(
+            matches!(live, ndn_security::ValidationResult::Valid(_)),
+            "{ended:?}: {live:?}"
+        );
         device.stop().await;
     }
 }
@@ -1372,6 +1420,48 @@ async fn a_lost_adoption_answer_keeps_the_recovery_adoption_mark() {
         done.source
     );
     device.stop().await;
+}
+
+/// That devices may ask again is kept before the version is handed over: whoever stops waiting for
+/// the answer, or is killed, has it once the version is taken. Of one refused nothing is left.
+#[tokio::test]
+async fn devices_may_ask_again_though_no_answer_came() {
+    let refused = || {
+        let why = "no".to_string();
+        SinkError::Refused(ndn_cert::report::TrustRefusal::new(
+            code::UPDATE_REFUSED,
+            why,
+        ))
+    };
+    for (says, may) in [
+        (
+            (|| SinkError::NoAnswer) as fn() -> SinkError<RootError>,
+            true,
+        ),
+        (refused, false),
+    ] {
+        let line = Line::new(4).await;
+        let b = TempDir::new().unwrap();
+        let mut device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        device.no_take = Some(says);
+        let asked = on_held(b.path(), &line, super::enc::now_ms() - 60_000);
+        let e = recover(asked, &device, &secrets(&line)).await.err();
+        assert!(
+            e.is_some_and(|e| e.param("root_key").is_some()),
+            "handed over"
+        );
+        let kept = ndn_cert::ca_dir(b.path(), &line.ns).join("asked-again.json");
+        assert_eq!(kept.exists(), may);
+        device.stop().await;
+    }
 }
 
 /// No Hub answers: a file kit carrying its lineage (made at v5) recovers

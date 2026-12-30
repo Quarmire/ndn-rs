@@ -701,11 +701,18 @@ Then:
    certificate name. Revocation entries are encoded in canonical name
    order ([trust-context.md](trust-context.md) §3.2), so the order in which
    they are added does not matter.
+   A thief of the old root may have revoked, in `N`, a name above keys that come later. So `N+1` MUST
+   carry only the revocations that name a key of the namespace (`…/KEY/<id>`, or the escrow key
+   `<ns>/32=enc/ESCROW/<id>`), as every removal does: none of the namespace, its CA, a role or a
+   device's name. Nor one of the kit that signs or of a kit kept. What isn't carried is told (ndn-rs:
+   `not_carried = …`).
 9. The cuts carried from `N` were signed by the old root, which a thief may
    have held. The recovery MUST check each of them again — its key revoked
    by `N+1`, its names inside the key's device log — and MUST drop any cut
    that fails, reporting it with why (ndn-rs: `dropped_cut = <key>:
-   <reason>`).
+   <reason>`). A `CutLostAt` later than the loss this recovery names is
+   lowered to it (without one, to the moment of the recovery): only a thief
+   can have signed a later one.
 10. A revocation cut the operator gives (`--cut <file>`, the
    `RevocationCut` TLV `0x0428` with its manifest, or with its tips, one
    `CutTip` per log and no manifest) is added for its key.

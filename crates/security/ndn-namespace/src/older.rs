@@ -513,8 +513,13 @@ impl Participant {
     /// pairing that was stopped, or whose digits nobody compared: the CA alone can approve.
     pub fn paired_by_code(&self, ns: &Name, device: &Name) -> Result<(), String> {
         let mut paired = self.store().paired(ns)?;
+        // One noted before a recovery is of a root device that is gone.
+        let ctx = self.held_context(ns);
+        let stands = |root: &PairedRoot| {
+            ctx.is_some_and(|ctx| ctx.has_key_role(&root.key, KeyRole::ROOT_DEVICE))
+        };
         match &paired.last {
-            Some((of, root)) if of == device => {
+            Some((of, root)) if of == device && stands(root) => {
                 paired.root = Some(root.clone());
                 paired.settled = false;
             }

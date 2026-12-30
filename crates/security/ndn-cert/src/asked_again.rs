@@ -152,8 +152,8 @@ fn store(pib_root: &Path, namespace: &Name, window: &Window) -> Result<(), CertE
 }
 
 /// Open the window after a recovery of `namespace` onto the PIB at `pib_root`, which started
-/// from `from_version`: the CA that runs there from now on lets devices ask. `lost_at`: when the
-/// person said the old root device was lost.
+/// from `from_version`: the CA that runs there once the recovery is taken lets devices ask.
+/// `lost_at`: when the person said the old root device was lost.
 pub fn open_after_recovery(
     pib_root: &Path,
     namespace: &Name,
@@ -168,6 +168,17 @@ pub fn open_after_recovery(
         asked: 0,
     };
     store(pib_root, namespace, &window)
+}
+
+/// Take back [`open_after_recovery`], of a recovery that isn't taken.
+pub fn not_recovered(pib_root: &Path, namespace: &Name) -> Result<(), CertError> {
+    let path = path(pib_root, namespace);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(CertError::Storage(format!("{}: {e}", path.display())))
+        }
+        _ => Ok(()),
+    }
 }
 
 impl AskedAgain {
@@ -244,6 +255,14 @@ impl AskedAgain {
             return Vec::new();
         }
         self.requests.asked_again()
+    }
+
+    /// Who shows `digits`: the one [`accept`](Self::accept) would certify, if any.
+    pub fn asks_with(&self, digits: &str) -> Option<AskingAgain> {
+        let mut waiting = self.waiting();
+        let id = self.requests.asks_again_with(digits)?;
+        let at = waiting.iter().position(|a| a.request_id == id)?;
+        Some(waiting.swap_remove(at))
     }
 
     /// Certify the device that shows `digits`, as the person `who` typed them. Refused when no
@@ -586,10 +605,12 @@ mod tests {
             (requests.open_asked_again(&key, &[1; 32], mark, until, MAX_AT_ONCE)).unwrap()
         };
         late();
-        assert_eq!(again.waiting().len(), 1);
+        assert_eq!(again.asks_with("123456").as_ref(), again.waiting().first());
+        assert!(again.waiting().len() == 1 && again.asks_with("123457").is_none());
         again.close().unwrap();
         late();
-        assert!(again.waiting().is_empty() && again.accept("123456", "her").is_err());
+        assert!(again.waiting().is_empty() && again.asks_with("123456").is_none());
+        assert!(again.accept("123456", "her").is_err());
         assert!(again.open_again().unwrap());
         assert!(again.waiting().is_empty() && again.accept("123456", "her").is_err());
         late();

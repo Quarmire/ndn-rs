@@ -1383,6 +1383,28 @@ pub struct RecoveryVersion {
     /// The cuts `N` held that `N+1` does not carry ([`DroppedCut`]): orphan
     /// cuts and cuts listing names outside their key's device log.
     pub dropped_cuts: Vec<DroppedCut>,
+    /// The revocations of `N` that `N+1` doesn't carry: whoever held the lost root made them, and
+    /// they would end what the recovery makes ([`recovered_from`]).
+    pub not_carried: Vec<Name>,
+}
+
+/// Whether the revocation `name` is one a version made here has: of a key of `namespace`, by the
+/// key's name ([`crate::revocations_to_add`]). One of anything above it, all of the namespace, its
+/// CA, a role, a device's name, is a thief's of its root, to end every key that comes after.
+pub fn revokes_a_key(namespace: &Name, name: &Name) -> bool {
+    let a_key = || crate::key_name_of(name).as_ref() == Some(name);
+    name.has_prefix(namespace) && (ndn_security::is_escrow_key_name(namespace, name) || a_key())
+}
+
+/// `ctx`, a version recovered from, without what the recovery doesn't carry, and that
+/// ([`RecoveryVersion::not_carried`]): each revocation that isn't of a key ([`revokes_a_key`]), and
+/// of the kits the recovery counts on, `kits`.
+pub fn recovered_from(ctx: SignedTrustContext, kits: &[&Name]) -> (SignedTrustContext, Vec<Name>) {
+    let namespace = ctx.namespace().clone();
+    let ends = |name: &Name| !revokes_a_key(&namespace, name) || kits.contains(&name);
+    let ended = ctx.revocations().iter().filter(|name| ends(name));
+    let ended: Vec<Name> = ended.cloned().collect();
+    (ctx.without_revocations(ends), ended)
 }
 
 /// The anchors of `N` a recovery sorts: the old root's, the recovery
@@ -1532,6 +1554,9 @@ pub async fn recovery_version(
     let recovery_pk = recovery.public_key().unwrap_or_default();
     let recovery_key = kit_anchor(&ctx, &recovery_pk)?;
     let (ctx, next) = open_next(recovery, held, plan.at).await?;
+    let kits: Vec<&Name> = plan.kept_kits.iter().chain([&recovery_key]).collect();
+    let (ctx, not_carried) = recovered_from(ctx, &kits);
+    let next = next.without_revocations(|name| not_carried.contains(name));
 
     let split = split_anchors(&ctx, &recovery_key, plan.kept_kits)?;
     let (newly, old_root_device_keys, root_device_keys_unrecorded) =
@@ -1589,6 +1614,14 @@ pub async fn recovery_version(
             }
         }
     }
+    // Nor did anybody but its thief sign a time after the loss into `N`: all that the key signed
+    // until then would count as from before.
+    let late = |c: &&RevocationCut| c.lost_at().is_some_and(|at| at > plan.lost_at);
+    for cut in ctx.revocation_cuts().iter().filter(late) {
+        let mut cut = cut.clone();
+        cut.set_lost_at(plan.lost_at);
+        next = next.with_revocation_cut(cut);
+    }
     for cut in &cuts {
         next = next.with_revocation_cut(cut.clone());
     }
@@ -1615,6 +1648,7 @@ pub async fn recovery_version(
         kept_kits,
         removed_kits,
         dropped_cuts,
+        not_carried,
     })
 }
 
@@ -2021,6 +2055,8 @@ pub async fn recover_namespace_in_pib(
         });
     }
     let recovery_key = kit_anchor(&ctx, &recovery.public_key().unwrap_or_default())?;
+    let kits: Vec<&Name> = kept_kits.iter().chain([&recovery_key]).collect();
+    let (ctx, _) = recovered_from(ctx, &kits);
     let split = split_anchors(&ctx, &recovery_key, kept_kits)?;
     let mut others = own_device_keys(pib, &namespace)?;
     for key in lost.others {

@@ -1202,19 +1202,23 @@ impl ApprovalStore {
         all
     }
 
-    pub(crate) fn accept_asked_again(
-        &self,
-        typed: &str,
-        who: &str,
-    ) -> Result<ApprovalRecord, ApprovalRefusal> {
+    /// The request that shows the digits `typed`.
+    pub(crate) fn asks_again_with(&self, typed: &str) -> Option<String> {
         let now = self.now();
         let digits = normalize_code(typed);
         let of = |r: &&ApprovalRecord| {
             let mark = r.asked_again.as_ref();
             r.asks_again() && now <= r.expires_secs && digits == mark.map(|m| m.digits.clone())
         };
-        let found = self.lock().values().find(of).map(|r| r.request_id.clone());
-        let id = found.ok_or_else(no_such_digits)?;
+        self.lock().values().find(of).map(|r| r.request_id.clone())
+    }
+
+    pub(crate) fn accept_asked_again(
+        &self,
+        typed: &str,
+        who: &str,
+    ) -> Result<ApprovalRecord, ApprovalRefusal> {
+        let id = self.asks_again_with(typed).ok_or_else(no_such_digits)?;
         let who = who.to_owned();
         self.record_decision(&id, Decision::Approve, Approver::LocalOperator { who })
     }

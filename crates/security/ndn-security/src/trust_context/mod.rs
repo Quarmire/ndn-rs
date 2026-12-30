@@ -1513,6 +1513,11 @@ impl SignedTrustContext {
         self.revocations.push(name);
         self
     }
+    /// Without the revocations `drop` selects.
+    pub fn without_revocations(mut self, drop: impl Fn(&Name) -> bool) -> Self {
+        self.revocations.retain(|name| !drop(name));
+        self
+    }
     /// Add `cut` (where the revoked key `cut.key()` stopped), replacing a
     /// cut this context holds for the same key. The key's Revocation entry
     /// is added separately ([`with_revocation`](Self::with_revocation)): a
