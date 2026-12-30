@@ -1,6 +1,7 @@
 //! The person lost their computer, which made their trust context and their collections, and set
 //! up a new, empty one with their recovery kit.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,8 +89,8 @@ async fn writers(d: &Dev, p: &PolicyId) -> Vec<Name> {
 /// sr8: her phone comes on later. The collection stands again everywhere, with what each of them
 /// wrote, Bob goes on in it, and the new computer follows it and writes in it. What the phone
 /// writes counts again once it has a certificate of the new root. If the kit didn't have the key
-/// that opens what was shared before, the new computer isn't given that: somebody else may have
-/// the kit.
+/// that opens what was shared before, the new computer isn't given that, for somebody else may
+/// have the kit, and says so, until the person paired the phone with it by a code.
 #[tokio::test(start_paused = true)]
 async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
     for (sharing, opens) in [
@@ -121,7 +122,7 @@ async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
             }
             let all = [alice.clone(), bob.clone()];
             assert_eq!(writers(d, &p).await.len(), all.len(), "{sharing:?}");
-            assert!(alerts(d).is_empty(), "{:?}", alerts(d));
+            assert!(!opened || alerts(d).is_empty(), "{:?}", alerts(d));
         }
         // What she made on her phone alone is on the new computer too.
         let taxes = id_of(&alice, [5; 16], Sharing::Private);
@@ -132,9 +133,24 @@ async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
         f.writes(&new, "/new", "the new one's", &everybody).await;
         f.writes(&f.phone, "/phone", "hers again", &everybody).await;
         if !opens {
-            tokio::time::sleep(Duration::from_secs(1_200)).await;
+            tokio::time::sleep(Duration::from_secs(1_800)).await;
             assert_eq!(at(&new, &p, "/laptop").await, None);
             assert_eq!(at(&new, &taxes, "/a").await, None);
+            let missing = What::SharedMissing {
+                collections: BTreeSet::from([p.prefix(), taxes.prefix()])
+                    .into_iter()
+                    .collect(),
+                things: 2,
+            };
+            assert_eq!(alerts(&new), [missing]);
+            let person = &f.w.people["alice"];
+            *kept.agent().accepted.lock() = Some(person.enc_public());
+            kept.agent().gets_certificate(person).await;
+            let theirs = Some(("laptop's".to_owned(), alice.clone(), 1));
+            until(60, async || at(&new, &p, "/laptop").await == theirs).await;
+            let hers = Some(("hers".to_owned(), alice.clone(), 1));
+            until(60, async || at(&new, &taxes, "/a").await == hers).await;
+            until(60, async || alerts(&new).is_empty()).await;
         }
     }
 }

@@ -185,6 +185,10 @@ impl Person {
         (self.enc.name.clone(), self.enc.seed)
     }
 
+    pub(crate) fn enc_public(&self) -> [u8; 32] {
+        RecipientKey::from_bytes(self.enc.seed).public()
+    }
+
     pub(crate) fn enc_key(&self) -> Name {
         self.enc.name.clone()
     }
@@ -342,6 +346,8 @@ pub(crate) struct TestAgent {
     engine: ForwarderEngine,
     held: HeldPersonKeys,
     pub(crate) chain: Mutex<Vec<Bytes>>,
+    /// The encryption key the person accepted as they paired this device again.
+    pub(crate) accepted: Mutex<Option<[u8; 32]>>,
     pub(crate) contexts: watch::Sender<Arc<Vec<Bytes>>>,
     pub(crate) events: Mutex<Option<mpsc::Sender<Event>>>,
     pub(crate) marks: Mutex<Vec<(Name, u64)>>,
@@ -504,6 +510,9 @@ impl Agent for TestAgent {
     }
     fn chain(&self) -> BoxFuture<'_, Result<Vec<Bytes>, Refused>> {
         Box::pin(async move { Ok(self.chain.lock().clone()) })
+    }
+    fn accepted_key(&self) -> BoxFuture<'_, Result<Option<[u8; 32]>, Refused>> {
+        Box::pin(async { Ok(*self.accepted.lock()) })
     }
     fn contexts(&self) -> watch::Receiver<Arc<Vec<Bytes>>> {
         self.contexts.subscribe()
@@ -816,6 +825,7 @@ impl World {
                 key.name.clone(),
             ),
             chain: Mutex::new(vec![key.certified(&person.root).await]),
+            accepted: Mutex::default(),
             contexts: watch::Sender::new(self.contexts(knows)),
             events: Mutex::default(),
             marks: Mutex::default(),

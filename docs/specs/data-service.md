@@ -110,7 +110,7 @@ in words, each thing once in a run:
 | `Unrecorded` | no more of what the person's devices write can be noted (§7c) | end what writes so much; told no more once there is room |
 | `SharedComing` | §7f: after a recovery here, before all is signed anew | what was shared is coming; told no more once it is done |
 | `SharedKept` | all of it stands again | in how many collections; once |
-| `SharedMissing` | something that stood before doesn't | how many things, in which collections; told no more once they stand |
+| `SharedMissing` | something that stood before doesn't; or, on a device no recovery was begun on, things of the own collections didn't open at two rounds, as they lie under lists made for an encryption key it never had | how many things, in which collections; told no more once they stand, or open |
 
 **After a device was put back from a backup** it gets back what the person did since from any device
 it had heard in the collection before and that is on: one of theirs, or of anybody in it. If there
@@ -356,10 +356,12 @@ the alert `Unrecorded` says so, until something went.
   computer or a stolen kit, can list a key of theirs, and leave this computer named as the one
   that makes it. The note is written when a revocation begun here (`Revoking` with a new key, then
   the context held here revokes the lost keys and lists exactly that key) is over, by the sync that
-  removes `revoking`; and once for a recovery begun here (§7f), when it is in force. Any other key
-  listed later, or one listed when no such thing was begun here, is given nothing older. *So
-  after a recovery on an empty computer with a kit that doesn't open what was shared before, that
-  stays closed there.*
+  removes `revoking`; and once for a recovery begun here (§7f), when it is in force. Beside it
+  counts the key the person accepted when they paired this device again by a code and compared the
+  digits (`Agent::accepted_key`, asked at an opening and at each `Chain`): so what was shared
+  before a recovery on an empty computer opens there once a device that had it is paired with it,
+  also with a kit that doesn't open it. Each counts while it is the current key. Any other key
+  listed later, or one listed when no such thing was done here, is given nothing older.
 - `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
   marks go. `Revoked(true)`: everything waits for the new trust context, which is then taken at
   once. If it isn't here after 10 minutes that is undone too, and it is one made elsewhere (B)

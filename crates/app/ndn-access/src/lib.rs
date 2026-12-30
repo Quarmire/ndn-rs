@@ -17,7 +17,7 @@ mod rekey;
 mod seal;
 pub mod wire;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -74,11 +74,13 @@ pub struct Access {
     unfinished: Mutex<HashMap<Name, Claim>>,
     /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
     pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
-    /// The key of this person's that the host gives older lists to (`Access::gives_older_to`).
-    pub(crate) older_to: Mutex<Option<[u8; 32]>>,
+    /// The keys of this person's that the host gives older lists to (`Access::gives_older_to`).
+    pub(crate) older_to: Mutex<BTreeSet<[u8; 32]>>,
     /// What an earlier list version is to a key of this person's, so that it is opened once to
     /// know it.
     pub(crate) older: Mutex<HashMap<(ListName, Name), Older>>,
+    /// The earlier list versions that opened here once.
+    pub(crate) opened: Mutex<HashSet<ListName>>,
     pub(crate) held: held::State,
     /// Held for the whole of every call that signs a list, a key packet or a policy change:
     /// what one of them read about the readers and the removals is still so when it signs.
@@ -117,7 +119,8 @@ impl Access {
             instance,
             unfinished: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
-            older_to: Mutex::new(None),
+            older_to: Mutex::new(BTreeSet::new()),
+            opened: Mutex::new(HashSet::new()),
             older: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),

@@ -142,7 +142,7 @@ that is gone would be keys for somebody not let in.
   earlier version this device cannot open is named in `pending` with `UseOtherDevice` 1.
   `O`'s own current key gets a packet, before all readers, under every earlier held version of the
   list that was made for a key of `O`'s revoked since, that this device can open and that has none
-  for it, at a change of the list and at each `wrap_pending`, while the current key is the one the
+  for it, at a change of the list and at each `wrap_pending`, while the current key is one the
   host gave with `gives_older_to`: one that came of what the person did on this device
   (data-service.md §7c), as whoever can sign `O`'s trust context can list a key of theirs. It is
   told by its public key: they can certify another under the same name. Else a
@@ -391,7 +391,8 @@ refusals ([next-step.md](next-step.md) §6).
   is closed: packets and list versions travel by [notices](notice.md) and as held copies. R4f
   `P_ACL` may name an unpublished list version. R4g new devices never receive retired keys, so what lies under
   a list version is unreadable there until the device that retired the key gave the current one a
-  packet (L4); after a recovery on an empty computer, for good, unless the kit opens it. R4h hold proofs assume `k` honest lowest-ranked holders; a
+  packet (L4), or after a recovery one that the person paired again. `shut(p)` counts what stands
+  there and doesn't open. R4h hold proofs assume `k` honest lowest-ranked holders; a
   member may grind a device name; proofs are lost on restart. R4i `O`'s other devices open
   re-keyed lists only after `N+1` and their grant. R4j anything sealed through `agree` is outside
   M3. R4k under D3.10 a `Pv` known only as a Name gives J1 the heads' `P_ACL`. R4l a thief may

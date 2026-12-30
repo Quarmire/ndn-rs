@@ -282,6 +282,12 @@ pub trait Agent: Send + Sync {
     /// This device's certificate, then its issuers'.
     fn chain(&self) -> BoxFuture<'_, Result<Vec<Bytes>, Refused>>;
 
+    /// The person's X25519 public encryption key that was listed when they last paired this device
+    /// again by a code given here, and the digits agreed: in the trust context the code led to, and
+    /// in the one held here at the end. Never one that came by a renewal, a link or a new version
+    /// alone. [`Event::Chain`] comes after it changed.
+    fn accepted_key(&self) -> BoxFuture<'_, Result<Option<[u8; 32]>, Refused>>;
+
     /// The trust contexts of every person the agent keeps, as they were signed: the newest, and
     /// the first one of a person whose name proves their key.
     fn contexts(&self) -> watch::Receiver<Arc<Vec<Bytes>>>;

@@ -235,6 +235,27 @@ impl Alerts {
         self.told(Alert::new(what, why));
     }
 
+    /// So many things don't open here, by the prefix of their collection: they were saved for an
+    /// encryption key this device never had.
+    pub(crate) fn older_shut(&self, shut: &BTreeMap<Name, usize>) {
+        let things = shut.values().sum();
+        let what = What::SharedMissing {
+            collections: shut.keys().cloned().collect(),
+            things,
+        };
+        if self.st.lock().known.contains(&what) {
+            return;
+        }
+        self.shared_over();
+        let why = format!(
+            "in {} of your collections, {things} things from before your encryption key was changed \
+             do not open on this device; if your identity was recovered here, pair a device that \
+             had them with this one again, else start the device you made the change on",
+            shut.len()
+        );
+        self.told(Alert::new(what, why));
+    }
+
     /// It can't be told what stands after a recovery.
     pub(crate) fn shared_unknown(&self, e: &Refused) {
         self.shared_over();

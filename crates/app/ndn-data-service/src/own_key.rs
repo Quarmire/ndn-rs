@@ -1,15 +1,20 @@
 //! The encryption key of this person's that the lists made for a revoked one may be given to
 //! (`docs/specs/data-service.md`, §7c). Whoever can sign the person's trust context can list a key of
 //! theirs in it, or certify one under the name of hers, so what the context lists is not enough:
-//! the key itself has to come of something the person did on this device. It is kept in `own-key`,
-//! with what it came of.
+//! the key itself has to come of something the person did on this device. That is a removal or a
+//! recovery, kept in `own-key` with what it came of, or a pairing by a code, which the agent keeps.
+
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use ndn_packet::Name;
 use ndn_packet::fields::{FieldError, Fields, write_name};
 use ndn_security::{KeyRole, PersonEncKey};
 use ndn_tlv::TlvWriter;
+use parking_lot::Mutex;
 
+use crate::index::is_index;
+use crate::recovering::is_noted;
 use crate::service::Parts;
 use crate::store::record;
 
@@ -38,6 +43,21 @@ impl OwnKey {
     }
 }
 
+/// The keys there are, and what is known of the things that don't open.
+#[derive(Default)]
+pub(crate) struct OwnKeys {
+    /// The one of the last pairing by a code.
+    accepted: Mutex<Option<[u8; 32]>>,
+    shut: Mutex<Shut>,
+}
+
+#[derive(Default)]
+struct Shut {
+    /// Something didn't open at the last round.
+    seen: bool,
+    told: bool,
+}
+
 impl Parts {
     /// The key that is kept. A damaged note is none: it only gives.
     fn own_key(&self) -> Option<OwnKey> {
@@ -46,10 +66,51 @@ impl Parts {
             .ok()
     }
 
-    /// At a start: what is kept counts again.
-    pub(crate) fn takes_own_key(&self) {
+    /// What is kept here and by the agent counts from now on.
+    pub(crate) async fn takes_own_key(&self) {
+        match self.agent.accepted_key().await {
+            Ok(key) => *self.own_keys.accepted.lock() = key,
+            Err(e) => {
+                tracing::warn!(why = %e.why, "whether this device was paired again is not known");
+            }
+        }
+        self.gives_older();
+    }
+
+    fn gives_older(&self) {
+        let own = self.own_key().map(|own| own.key);
+        let accepted = *self.own_keys.accepted.lock();
         self.access
-            .gives_older_to(self.own_key().map(|own| own.key));
+            .gives_older_to(own.into_iter().chain(accepted).collect());
+    }
+
+    /// Tell what doesn't open here for want of an older key, once it didn't at two rounds, as the
+    /// key packets may be on their way; and no more once it opens. `round`: this is one. Not while
+    /// a recovery begun here is looked at, which tells more.
+    pub(crate) async fn tell_shut(&self, round: bool) {
+        if (!round && !self.own_keys.shut.lock().told) || is_noted(&self.ds) {
+            return;
+        }
+        let mut shut = BTreeMap::new();
+        for p in self.own().iter().filter(|p| !is_index(p)) {
+            let things = self.access.shut(p).await.unwrap_or(0);
+            if things > 0 {
+                shut.insert(p.prefix(), things);
+            }
+        }
+        let now = Shut {
+            seen: !shut.is_empty(),
+            told: false,
+        };
+        let was = std::mem::replace(&mut *self.own_keys.shut.lock(), now);
+        if shut.is_empty() {
+            if was.told {
+                self.alerts.shared_over();
+            }
+        } else if was.seen {
+            self.own_keys.shut.lock().told = true;
+            self.alerts.older_shut(&shut);
+        }
     }
 
     /// A removal the person made here revoked `after` and lists `key`. Not synced yet.
@@ -86,6 +147,6 @@ impl Parts {
             after: after.clone(),
         };
         self.ds.insert(record("own-key"), own.encode());
-        self.access.gives_older_to(Some(own.key));
+        self.gives_older();
     }
 }

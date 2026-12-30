@@ -132,7 +132,7 @@ struct Duties {
 
 impl Parts {
     /// The collections of this person's own that are held here.
-    fn own(&self) -> Vec<PolicyId> {
+    pub(crate) fn own(&self) -> Vec<PolicyId> {
         let mut all = self.policy.policies();
         all.retain(|p| p.owner == self.me.person);
         all
@@ -147,6 +147,7 @@ impl Parts {
                 let Some(me) = me.upgrade() else { return };
                 me.end_what_waits().await;
                 me.round().await;
+                me.tell_shut(true).await;
                 if me.records_fill() || looked.is_none_or(|at| at.elapsed() >= DAY) {
                     me.drop_old_records();
                     looked = Some(Instant::now());
@@ -209,6 +210,7 @@ impl Parts {
                 ticks.borrow_and_update();
                 moved.borrow_and_update();
                 duties.see_persons(&me).await;
+                me.tell_shut(false).await;
                 duties.see_lists(&me).await
             };
             let due = async {

@@ -1074,12 +1074,52 @@ impl Access {
         Ok(left)
     }
 
-    /// The X25519 public key of this person's that every earlier list version may be given to, while
-    /// it is their current one: one that the host knows to have come of what the person did on this
-    /// device. Whoever can sign the person's trust context can list a key of their own there, and
-    /// certify one under the same name.
-    pub fn gives_older_to(&self, key: Option<[u8; 32]>) {
-        *self.older_to.lock() = key;
+    /// The X25519 public keys of this person's that every earlier list version may be given to, each
+    /// while it is their current one: those that the host knows to have come of what the person did
+    /// on this device. Whoever can sign the person's trust context can list a key of their own
+    /// there, and certify one under the same name.
+    pub fn gives_older_to(&self, keys: BTreeSet<[u8; 32]>) {
+        *self.older_to.lock() = keys;
+    }
+
+    /// How many of the things that stand in this person's own `p` don't open here, as they lie
+    /// under a list version made for a key this device never had.
+    pub async fn shut(&self, p: &PolicyId) -> Result<usize, Refused> {
+        self.owner_only(p)?;
+        let context = self.keys.held(&p.owner);
+        let list = ListName {
+            owner: p.owner.clone(),
+            lid: lid_of(p),
+            vd: [0; 32],
+        };
+        if context.is_none_or(|c| !revokes_enc_key(&c, &p.owner)) {
+            return Ok(0);
+        }
+        let mut shut = BTreeSet::new();
+        for old in self.history_of(p, &list, From::History).await? {
+            if self.opened.lock().contains(&old) {
+                continue;
+            }
+            match self.open_list(&old, |_| no_packet(&old)).await {
+                Ok(Got::Yes(_)) => {
+                    self.opened.lock().insert(old);
+                }
+                Err(e) if is(&e, NextStep::UseOtherDevice, 1) => {
+                    shut.insert(old.name());
+                }
+                // On its way, or damaged.
+                Ok(Got::Want(_)) | Err(_) => {}
+            }
+        }
+        if shut.is_empty() {
+            return Ok(0);
+        }
+        let heads = self.data_heads(p).await?;
+        let of: BTreeSet<Name> = (heads.into_iter())
+            .filter(|(_, e)| e.acl.as_ref().is_some_and(|a| shut.contains(a)))
+            .map(|(v, _)| v.pid())
+            .collect();
+        Ok(of.len())
     }
 
     /// Wrap the CK of every earlier list version made for a key of this person's that is revoked
@@ -1095,16 +1135,12 @@ impl Access {
         list: &ListName,
         budget: &mut usize,
     ) -> Result<(Vec<VersionName>, u32), Refused> {
-        let revoked = |context: &SignedTrustContext, key: &Name| {
-            is_enc_key_name(&p.owner, key) && context.is_revoked(key)
-        };
-        let context = (self.keys.held(&p.owner))
-            .filter(|c| c.revocations().iter().any(|key| revoked(c, key)));
+        let context = (self.keys.held(&p.owner)).filter(|c| revokes_enc_key(c, &p.owner));
         let (Some(context), KeyAnswer::Key(own)) = (context, self.keys.current(&p.owner).await)
         else {
             return Ok((Vec::new(), 0));
         };
-        if *self.older_to.lock() != Some(own.public) {
+        if !self.older_to.lock().contains(&own.public) {
             return Ok((Vec::new(), 0));
         }
         let mut wrapped = Vec::new();
@@ -1126,7 +1162,7 @@ impl Access {
                 self.older.lock().insert(at, Older::Shut(with));
                 continue;
             };
-            if !revoked(&context, &rl.own_key) {
+            if !context.is_revoked(&rl.own_key) {
                 self.older.lock().insert(at, Older::Kept);
                 continue;
             }
@@ -1576,6 +1612,12 @@ pub(crate) fn intersect(sets: &[BTreeMap<Name, From>], added: &BTreeSet<Name>) -
         confirm,
         elsewhere,
     }
+}
+
+/// Whether `context` revokes an encryption key of `owner`'s.
+fn revokes_enc_key(context: &SignedTrustContext, owner: &Name) -> bool {
+    let mut revoked = context.revocations().iter();
+    revoked.any(|key| is_enc_key_name(owner, key))
 }
 
 /// No packet of this person's keys held here is under `old`.

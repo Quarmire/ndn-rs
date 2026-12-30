@@ -489,7 +489,7 @@ impl Parts {
 
     /// The lists are made anew and count: whoever is in one without a key gets theirs, without
     /// waiting for the next round.
-    async fn give_keys(&self) {
+    pub(crate) async fn give_keys(&self) {
         let given = async {
             for p in self.own_policies() {
                 for person in self.access.keyless(&p).await.unwrap_or_default() {

@@ -44,6 +44,7 @@ use crate::host::{Hosted, Hosting};
 use crate::index::{Reasons, is_index};
 use crate::keys::AgentKeys;
 use crate::live::Lives;
+use crate::own_key::OwnKeys;
 use crate::peer::Peer;
 use crate::places::Places;
 use crate::recovering::{Pen, Signed};
@@ -177,6 +178,7 @@ pub(crate) struct Parts {
     pub(crate) apps: Apps,
     pub(crate) lives: Lives,
     pub(crate) keeps_syncing: KeepsSyncing,
+    pub(crate) own_keys: OwnKeys,
     /// How often this device got another certificate.
     pub(crate) renewals: AtomicU64,
     pub(crate) places: Places,
@@ -467,6 +469,7 @@ impl Service {
             keeps_syncing: KeepsSyncing::open(&ds, of.leaves_after),
             apps: Apps::new(serving.allowed),
             renewals: AtomicU64::new(0),
+            own_keys: OwnKeys::default(),
             me,
             agent,
             ds,
@@ -819,7 +822,7 @@ impl Parts {
     ) -> Result<(), Refused> {
         self.serve().await?;
         self.serve_lists().await;
-        self.takes_own_key();
+        self.takes_own_key().await;
         self.end_what_was_left().await;
         self.renew_anchor().await;
         let me = Arc::downgrade(self);
@@ -1353,6 +1356,9 @@ impl Parts {
                 }
                 Some(Event::Chain) => {
                     let done = me.renewed().await;
+                    me.takes_own_key().await;
+                    let of = Arc::clone(&me);
+                    me.run(async move { of.give_keys().await });
                     me.renewals.fetch_add(1, Ordering::SeqCst);
                     me.feed.turn();
                     done

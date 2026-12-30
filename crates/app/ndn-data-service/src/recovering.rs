@@ -192,6 +192,11 @@ impl Note {
     }
 }
 
+/// Whether what a recovery begun here has to bring back is still looked at.
+pub(crate) fn is_noted(ds: &Arc<dyn ndn_sync::DataStore>) -> bool {
+    ds.contains(&record("recovery"))
+}
+
 /// Note `oid` as one that stood in the collection with this prefix.
 #[cfg(test)]
 pub(crate) fn also_stood(ds: &Arc<dyn ndn_sync::DataStore>, prefix: &Name, oid: &Name) {

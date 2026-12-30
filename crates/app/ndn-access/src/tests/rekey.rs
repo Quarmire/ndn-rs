@@ -162,13 +162,15 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
     let has_new = async || own_packet(&phone, &by_new, kc.version.name()).await;
     phone.access.wrap_pending(&photos_p).await.unwrap();
     assert!(has_new().await.is_none(), "nobody said where E′ comes from");
-    phone.access.gives_older_to(Some(old.public()));
+    phone.access.gives_older_to(BTreeSet::from([old.public()]));
     phone.access.wrap_pending(&photos_p).await.unwrap();
     assert!(
         has_new().await.is_none(),
         "another key than the current one"
     );
-    phone.access.gives_older_to(Some(e2.public()));
+    phone
+        .access
+        .gives_older_to(BTreeSet::from([old.public(), e2.public()]));
     phone.access.wrap_pending(&photos_p).await.unwrap();
     let (_, wire) = own_packet(&phone, &by_new, kc.version.name())
         .await
@@ -225,7 +227,7 @@ async fn ar1_another_key_under_the_same_name_gets_nothing_older() {
         a.listed = 1;
     });
     phone.adopt(&ctx);
-    phone.access.gives_older_to(Some(e2.public()));
+    phone.access.gives_older_to(BTreeSet::from([e2.public()]));
     let theirs = Enc {
         key: e2.key.clone(),
         secret: [7; 32],
