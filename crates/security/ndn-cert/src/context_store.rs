@@ -131,7 +131,7 @@ fn stored_newest_version(pib_root: &Path, namespace: &Name) -> Option<u64> {
 /// `pib_root`: as version `N` of its namespace, and as the namespace's
 /// newest version unless a newer one is stored — the newest file only moves
 /// forward, so storing the versions a node walked through, in any order,
-/// never takes it back. Returns the newest file when this version is the
+/// never takes it back, and is written last. Returns the newest file when this version is the
 /// newest stored, else its version file. Each write is atomic (temp file +
 /// rename) so a crash never leaves a truncated context, and owner-only like
 /// the rest of the PIB (`ndn_security::secure_fs`).
@@ -150,14 +150,16 @@ pub fn persist_context(
     let newest = context_file_path(pib_root, namespace);
     let is_newest =
         stored_newest_version(pib_root, namespace).is_none_or(|stored| stored <= context.version());
-    if is_newest {
-        if context.starts_history() && !kept_versions(pib_root, namespace).is_empty() {
-            start_history(pib_root, namespace, context_data)?;
-        }
-        write_anew(&newest, context_data.raw()).map_err(io(&newest))?;
+    if is_newest && context.starts_history() && !kept_versions(pib_root, namespace).is_empty() {
+        start_history(pib_root, namespace, context_data)?;
     }
+    // Among the versions first: what is the newest is replaced by the next, and a version kept
+    // nowhere else would be gone, with a kit that only it lists.
     let version = context_version_path(pib_root, namespace, context.version());
     write_anew(&version, context_data.raw()).map_err(io(&version))?;
+    if is_newest {
+        write_anew(&newest, context_data.raw()).map_err(io(&newest))?;
+    }
     Ok(if is_newest { newest } else { version })
 }
 
@@ -1590,6 +1592,27 @@ mod held_tests {
             .iter()
             .map(|a| ndn_security::anchor_fingerprint(a.value()))
             .collect()
+    }
+
+    /// Where keeping a version is interrupted, the newest stored has a file among the versions:
+    /// else the one after it takes its place, and a kit that only it lists is known no more.
+    #[test]
+    fn a_version_is_the_newest_only_once_it_is_among_the_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (keys, root) = root();
+        persist_context(dir.path(), &root.context, &root.context_data).unwrap();
+        let ns = root.context.namespace();
+        let next = root.context.version() + 1;
+        let (ctx, data) = signed(&keys, &root.anchor_key, &root.context, next);
+        // Nothing can be written there.
+        let file = context_version_path(dir.path(), ns, next);
+        std::fs::create_dir(&file).unwrap();
+        persist_context(dir.path(), &ctx, &data).unwrap_err();
+        let newest = || read_stored_context(dir.path(), ns).unwrap().unwrap().0;
+        assert_eq!(newest().version(), root.context.version());
+        std::fs::remove_dir(&file).unwrap();
+        persist_context(dir.path(), &ctx, &data).unwrap();
+        assert_eq!(newest().version(), next);
     }
 
     /// Invariant: a stored copy never replaces a held namespace's anchors.
