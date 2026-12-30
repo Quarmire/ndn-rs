@@ -1889,10 +1889,13 @@ mod tests {
             assert_eq!(asked(), before, "a look began meanwhile");
         }
         looks(asked() + 1).await;
+        // The wait for the look alone: what is stored after it takes the disk's time.
         let began = std::time::Instant::now();
+        drop(p.turns.first().await);
+        let waited = began.elapsed();
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
         let taken = crate::keep::apply_update(&p, v2.data.raw().clone()).await;
         assert_eq!(taken.unwrap().state, RefreshState::Updated);
-        assert!(began.elapsed() < Duration::from_secs(1));
         assert_eq!(p.keyring().version_of(&ns), Some(2));
         cancel.cancel();
         tasks.close();
