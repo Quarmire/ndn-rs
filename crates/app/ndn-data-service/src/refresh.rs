@@ -94,6 +94,13 @@ impl Parts {
             && held.is_some_and(|c| c.has_key_role(&self.me.key, KeyRole::ROOT_DEVICE))
     }
 
+    /// Have the certificate of the own person's key: of a new store it isn't here yet.
+    pub(crate) async fn has_key_certificate(&self) {
+        if self.access.own_current().await.is_err() {
+            self.fetch_key(&self.me.person).await;
+        }
+    }
+
     /// Get the certificate of the encryption key `person` lists, if it isn't here: first from
     /// the devices of the collections they are in.
     pub(crate) async fn fetch_key(&self, person: &Name) {

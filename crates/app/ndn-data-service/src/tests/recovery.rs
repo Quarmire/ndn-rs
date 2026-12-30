@@ -599,6 +599,48 @@ async fn sw14_no_collection_is_denied_after_a_recovery() {
     }
 }
 
+/// sr24: whoever saves while all of it is still being signed anew has nothing to do but wait.
+#[tokio::test(start_paused = true)]
+async fn sr24_a_save_meanwhile_passes_by_itself() {
+    for sharing in [Sharing::Public, Sharing::Shared] {
+        let m = moved(sharing).await;
+        let _online = m.f.w.publishes("alice").await;
+        // The keyring takes its time with the first signature.
+        let gate = &m.phone.agent().signs;
+        let signs = gate.holds_the_next();
+        let phone = m.phone.open().await.unwrap();
+        until(60, async || gate.holds()).await;
+        let (mut early, mut saved) = (Vec::new(), 0);
+        for p in &m.all {
+            for path in ["/new", "/phone", "/laptop", "/bob"] {
+                let within = Duration::from_secs(20);
+                match tokio::time::timeout(within, put(&phone, p, path, "on")).await {
+                    Ok(Err(e)) => early.push(e),
+                    Ok(Ok(_)) => saved += 1,
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(saved < 12);
+        for e in early {
+            assert_eq!(e.reason.next(), NextStep::RetryLater, "{e}");
+        }
+        signs.notify_one();
+        for path in ["/new", "/phone", "/laptop", "/bob"] {
+            for p in m.all.iter().rev() {
+                until(600, async || match put(&phone, p, path, "on").await {
+                    Ok(_) => true,
+                    Err(e) => {
+                        assert_eq!(e.reason.next(), NextStep::RetryLater, "{path}: {e}");
+                        false
+                    }
+                })
+                .await;
+            }
+        }
+    }
+}
+
 /// sr24: a recovery that isn't signed after all changes nothing, whether it is given up or the
 /// phone is killed; with more devices revoked in it than a removal may.
 #[tokio::test(start_paused = true)]

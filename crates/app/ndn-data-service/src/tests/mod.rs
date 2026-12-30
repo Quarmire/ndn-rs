@@ -352,6 +352,24 @@ async fn greets(d: &Dev, p: &PolicyId, to: &Dev) {
     until(120, there).await;
 }
 
+/// A person made just now, whose store has nothing yet, not their own key's certificate either,
+/// joins at the first try.
+#[tokio::test(start_paused = true)]
+async fn a_new_store_joins_at_once() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", &["alice", "bob"]).await;
+    let bob = w.kept("bob", "member/phone", &["alice", "bob"]).await;
+    let bob = bob.open().await.unwrap();
+    let p = laptop.service.create([1; 16], crate::Sharing::Shared).await;
+    let p = p.unwrap();
+    let code = laptop.service.invite(&p, ndn_join::Offer::default()).await;
+    // What the device looked for by itself at its start wasn't there yet.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let _online = w.publishes("bob").await;
+    let joined = bob.service.join(&code.unwrap().text).await.unwrap();
+    assert_eq!(joined.collection, p);
+}
+
 /// An owner's only device is put back to before they let the only other member go. That person's
 /// device was never heard here, so nothing tells of it, and they are in again; let go once more
 /// they are out, for everybody.

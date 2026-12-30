@@ -678,7 +678,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 
 | Reason | When, and what to do |
 |---|---|
-| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, the forwarder takes no name, the person's identity is being recovered here (§7f), or it isn't known yet which collections there are: the person's list is here and can't be read, or a revocation waits for what it tears (§7c), as right after a recovery; ask again |
+| `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, the forwarder takes no name, the person's identity is being recovered here (§7f), what a revoked key of theirs signed isn't signed anew yet, or it isn't known yet which collections there are: the person's list is here and can't be read, or a revocation waits for what it tears (§7c), as right after a recovery; ask again |
 | `RetryLater` 195 | the service ended before a code could be shown; close it in the list, make a new one |
 | `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
 | `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams; read or close some, then ask again |

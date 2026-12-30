@@ -201,6 +201,7 @@ impl Parts {
             pid: Name::root(),
         };
         self.has_room(&group_of(&one)).await?;
+        self.has_key_certificate().await;
         let mut before: BTreeSet<PolicyId> = self.policy.policies().into_iter().collect();
         before.extend(joins.joined().into_iter().map(|j| j.joined.collection));
         let done = {

@@ -703,9 +703,7 @@ impl Parts {
 
     /// Whether this device can open what is sealed for its person.
     async fn has_own_key(&self) -> bool {
-        if self.access.own_current().await.is_err() {
-            self.fetch_key(&self.me.person).await;
-        }
+        self.has_key_certificate().await;
         let Ok(key) = self.access.own_current().await else {
             return false;
         };

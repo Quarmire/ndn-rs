@@ -88,6 +88,12 @@ pub(crate) fn not_all_read() -> Refused {
     of(NextStep::RetryLater, 192, why.into())
 }
 
+/// `RetryLater` 192: what a revoked key of this person signed isn't signed anew yet.
+pub(crate) fn not_anew_yet() -> Refused {
+    let why = "what you share is being signed anew after a recovery or a removal; save again soon";
+    of(NextStep::RetryLater, 192, why.into())
+}
+
 /// The day of `ms` in UTC.
 fn day(ms: u64) -> String {
     let at = ndn_security::iso8601::format_iso_basic(ms.saturating_mul(1_000_000));

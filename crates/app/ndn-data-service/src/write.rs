@@ -248,18 +248,31 @@ impl Parts {
         self.may(who, p, Right::Write)?;
         let asked = Asked { who, id };
         let place = self.places.of(p);
-        let written = match again {
-            true => match self.written(p, asked, value).await? {
-                Some(v) => Some(v),
-                None => self.write(p, &place, path, value, asked).await?,
-            },
-            false => self.write(p, &place, path, value, asked).await?,
+        let known = match again {
+            true => self.written(p, asked, value).await?,
+            false => None,
+        };
+        let written = match known {
+            Some(v) => Some(v),
+            None => {
+                (self.write(p, &place, path, value, asked).await).map_err(|e| self.may_pass(e))?
+            }
         };
         drop(turn);
         if written.is_some() {
             self.synced().await?;
         }
         Ok(written)
+    }
+
+    /// `e`, or that it passes by itself: while a revocation of this person's own keys waits here,
+    /// what they signed is refused, and signed anew.
+    fn may_pass(&self, e: Refused) -> Refused {
+        let revoked = e.reason == Reason::new(NextStep::AskOwner, 38);
+        match revoked && self.persons.held_back().is_some() {
+            true => refusal::not_anew_yet(),
+            false => e,
+        }
     }
 
     /// The version that the `put` `asked` made, if it came so far. `RetryLater` 196 when nothing
