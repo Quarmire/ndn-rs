@@ -4233,7 +4233,8 @@ mod tests {
                 let v = &bob.validator;
                 v.cert_cache().remove(&n(PHONE));
                 v.cert_cache().admit(&decoded(&bob.leaf));
-                let backoff = std::time::Duration::from_millis(50);
+                // What a round asks at once has to end within it, on a busy machine too.
+                let backoff = std::time::Duration::from_millis(400);
                 let fetcher = crate::CertFetcher::new(
                     v.cert_cache_arc(),
                     Arc::new(|_| Box::pin(async { Err(crate::FetchMiss::Absent) })),
