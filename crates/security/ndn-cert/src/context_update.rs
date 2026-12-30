@@ -2552,9 +2552,10 @@ async fn adopt_reached(
 }
 
 /// The last version that follows from `held` with the same roots, of those that
-/// `exchange` gives by name one after the other; `None`: not one. It ends before
-/// the first recovery, at the first one missing, and after `within`. Adopts
-/// nothing.
+/// `exchange` has; `None`: not one. That is its newest, if that follows from
+/// `held` at once, whatever it lacks in between. Else they are asked for by name
+/// one after the other, up to the first recovery or the first one missing. Ends
+/// after `within`. Adopts nothing.
 pub async fn last_of_these_roots<E>(
     forwarder: Option<&Validator>,
     exchange: &mut E,
@@ -2565,6 +2566,13 @@ where
     E: CaExchange + Send + ?Sized,
 {
     let until = tokio::time::Instant::now() + within;
+    let newest = crate::onboarding::fetch_context(exchange, held.namespace());
+    if let Ok(newest) = tokio::time::timeout_at(until, newest).await.ok()?
+        && let Ok((next, _)) = open_context_update(held, &newest).await
+        && !held.changes_roots(&next)
+    {
+        return Some(Arc::new(next));
+    }
     let mut versions = ByName::new(exchange, forwarder, held, within);
     let mut last: Option<Arc<SignedTrustContext>> = None;
     loop {

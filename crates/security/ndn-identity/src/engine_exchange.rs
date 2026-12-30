@@ -128,7 +128,9 @@ impl EngineExchange {
     }
 
     /// [`fetching_past`](Self::fetching_past) `own` from whoever is behind the
-    /// face `link` alone.
+    /// face `link` alone. While somebody else on this node asks for the same name,
+    /// what another link answers may still come here: what comes counts by its
+    /// signatures, not by where it came from.
     pub(crate) fn fetching_over(
         engine: &ForwarderEngine,
         own: Option<FaceId>,

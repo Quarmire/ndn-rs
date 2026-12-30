@@ -1403,6 +1403,15 @@ mod tests {
                 true,
             ),
             (
+                // It doesn't have the version that removed the kit, only the one after.
+                vec![
+                    (Says::Newest, vec![&v1, &stolen]),
+                    (Says::Newest, vec![&v1, &bumped]),
+                ],
+                3,
+                true,
+            ),
+            (
                 vec![
                     (Says::Newest, vec![&v1, &stolen]),
                     (Says::Mute, vec![]),
