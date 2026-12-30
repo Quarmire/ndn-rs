@@ -5,20 +5,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use ndn_channel::{Core as _, LocalCore, Object};
 use ndn_notice::Changed;
-use ndn_packet::Name;
+use ndn_packet::{Name, NameComponent};
 use ndn_policy::PolicyId;
 use ndn_refusal::Refused;
+use ndn_sync::DataStore;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use crate::feed::Changes;
-use crate::refusal;
+use crate::{refusal, store};
 
 /// How long what couldn't be read of where it lies isn't read again when somebody asks, though
-/// nothing moved: that this person's key came moves nothing.
+/// nothing moved: that this person's key came moves nothing. Twice as long each time, up to the
+/// second.
 const AGAIN: Duration = Duration::from_secs(2);
+const AGAIN_MAX: Duration = Duration::from_secs(60);
+
+/// For how long after this device first met something it can't open nobody is told that there is
+/// nothing at a path. Its key comes within that or for good not, and a save loses nothing.
+pub(crate) const WAITS: Duration = Duration::from_secs(600);
 
 /// How many collections are remembered; the one used longest ago goes first.
 const KEPT: usize = 32;
@@ -44,7 +52,9 @@ struct Index {
     /// Those of which it couldn't be read yet: they are read again when the epoch moved, or from
     /// `again` on.
     later: BTreeSet<Name>,
-    again: Option<Instant>,
+    again: Option<(Instant, Duration)>,
+    /// Since when there is any such (ms), as it is on the disk; looked up once.
+    since: Option<Option<u64>>,
     epoch: Option<u64>,
 }
 
@@ -72,6 +82,8 @@ pub(crate) struct There {
     pub(crate) objects: Vec<Object>,
     /// Something else is in the collection of which it can't be read where it lies: maybe here.
     pub(crate) hides: bool,
+    /// That was met not long ago, or it lay here before.
+    pub(crate) waits: bool,
 }
 
 /// One collection written or read here in this run.
@@ -95,15 +107,65 @@ pub(crate) struct Places {
     core: Arc<LocalCore>,
     changes: Changes,
     of: Mutex<Used>,
+    ds: Arc<dyn DataStore>,
+    clock: fn() -> u64,
+}
+
+/// Where it says since when something in `p` can't be opened here.
+fn shut_at(p: &PolicyId) -> Name {
+    store::record("shut").append_component(NameComponent::generic(p.prefix().encode_to_tlv()))
 }
 
 impl Places {
-    pub(crate) fn new(core: Arc<LocalCore>, changes: Changes) -> Places {
+    pub(crate) fn new(
+        core: Arc<LocalCore>,
+        changes: Changes,
+        ds: Arc<dyn DataStore>,
+        clock: fn() -> u64,
+    ) -> Places {
         Places {
             core,
             changes,
             of: Mutex::default(),
+            ds,
+            clock,
         }
+    }
+
+    /// Whether something in `p` can't be opened (`hides`) and that was met not longer ago than
+    /// [`WAITS`]. What else comes meanwhile that can't be opened starts nothing anew, nor does a
+    /// restart: only once there was none.
+    async fn waits(
+        &self,
+        p: &PolicyId,
+        since: &mut Option<Option<u64>>,
+        hides: bool,
+    ) -> Result<bool, Refused> {
+        let at = shut_at(p);
+        let known = *since.get_or_insert_with(|| {
+            let kept = self.ds.get(&at)?;
+            Some(u64::from_be_bytes(kept[..].try_into().ok()?))
+        });
+        if !hides {
+            if known.is_some() {
+                self.ds.remove(&at);
+                *since = Some(None);
+            }
+            return Ok(false);
+        }
+        let now = (self.clock)();
+        // One of a time to come was written by a clock that went wrong.
+        let from = match known.filter(|met| *met <= now) {
+            Some(met) => met,
+            None => {
+                self.ds
+                    .insert(at, Bytes::copy_from_slice(&now.to_be_bytes()));
+                store::sync(&self.ds).await?;
+                *since = Some(Some(now));
+                now
+            }
+        };
+        Ok(now - from < WAITS.as_millis() as u64)
     }
 
     pub(crate) fn of(&self, p: &PolicyId) -> Arc<Place> {
@@ -178,8 +240,7 @@ impl Places {
         let mut index = place.index.lock().await;
         let epoch = Some(self.core.epoch_of(p)());
         let now = Instant::now();
-        if index.epoch != epoch || index.again.is_some_and(|at| at <= now) {
-            index.again = None;
+        if index.epoch != epoch || index.again.is_some_and(|(at, _)| at <= now) {
             let later = std::mem::take(&mut index.later);
             let mut due = place.due.lock();
             later.into_iter().for_each(|oid| due.add(oid));
@@ -196,9 +257,15 @@ impl Places {
             return Err(e);
         }
         let hides = !index.later.is_empty();
-        if hides && index.again.is_none() {
-            index.again = Some(now + AGAIN);
-        }
+        index.again = match index.again {
+            _ if !hides => None,
+            Some((at, pause)) if at > now => Some((at, pause)),
+            last => {
+                let pause = last.map_or(AGAIN, |(_, pause)| (pause * 2).min(AGAIN_MAX));
+                Some((now + pause, pause))
+            }
+        };
+        let waits = self.waits(p, &mut index.since, hides).await?;
         let mut oids: Vec<Name> = index.at.get(path).into_iter().flatten().cloned().collect();
         drop(index);
         let plain = p.pid.components().iter().chain(path.components()).cloned();
@@ -208,8 +275,11 @@ impl Places {
         }
         let mut found = self.objects(p, Some(&oids)).await?;
         found.objects.retain(|o| o.path == *path);
+        // Those lay at this path: that nothing is here is wrong, however long it takes.
+        let lay_here = !found.later.is_empty();
         Ok(There {
-            hides: hides || !found.later.is_empty(),
+            hides: hides || lay_here,
+            waits: waits || lay_here,
             objects: found.objects,
         })
     }
@@ -229,6 +299,8 @@ impl Places {
                 let found = self.objects(p, None).await?;
                 *index = Index {
                     epoch: index.epoch,
+                    again: index.again,
+                    since: index.since,
                     ..Index::default()
                 };
                 found
@@ -237,7 +309,9 @@ impl Places {
             Due::These(these) => {
                 let of: Vec<Name> = these.iter().cloned().collect();
                 let found = self.objects(p, Some(&of)).await?;
-                these.iter().for_each(|oid| index.remove(oid));
+                // What can't be read now lies where it did, as far as anybody can tell.
+                let shut = |oid: &&Name| found.later.contains(oid);
+                (these.iter().filter(|oid| !shut(oid))).for_each(|oid| index.remove(oid));
                 found
             }
         };

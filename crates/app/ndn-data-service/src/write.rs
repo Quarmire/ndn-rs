@@ -654,8 +654,9 @@ impl Parts {
 }
 
 impl Parts {
-    /// What stands of all objects at `path` of `p` together; `None` for nothing, `RetryLater` 67
-    /// while something may be there that can't be opened here.
+    /// What stands of all objects at `path` of `p` together; `None` for nothing. `RetryLater` 67
+    /// when something may be there that can't be opened here, for 10 minutes since the first such
+    /// was met; for the empty path, where nothing lies, as long as there is any.
     pub(crate) async fn stands_at(
         &self,
         p: &PolicyId,
@@ -669,7 +670,9 @@ impl Parts {
             .map(|o| o.oid.clone())
             .collect();
         match live.is_empty() {
-            true if there.hides => Err(refusal::hidden(&p.owner)),
+            true if there.waits || (there.hides && path.is_empty()) => {
+                Err(refusal::hidden(&p.owner))
+            }
             true => Ok(None),
             false => core.together(p, &live).await,
         }

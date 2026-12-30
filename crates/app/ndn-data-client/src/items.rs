@@ -36,7 +36,8 @@ const AGAIN_MAX: Duration = Duration::from_secs(60);
 ///   be read is told ([`Notice::Unreadable`]) and given if it can be later.
 /// * **What can't be opened here yet has no path.** Then [`Notice::Unreadable`] comes once with the
 ///   empty path, whatever was asked for: something is there, and it may be this, so what isn't
-///   given is not to be taken for empty. When that is over, the empty path is given with no value.
+///   given is not to be taken for empty. When that is over comes [`Notice::NoneHidden`]. What is
+///   given as [`Got::Kept`] always has a path.
 /// * [`Notice::Lagged`] tells how many messages were left out. A program that runs with the
 ///   person's login misses none by being slow, and holds up what its own connection carries; for
 ///   an app in a sandbox up to 1 MiB of messages wait, and then the oldest go.
@@ -347,7 +348,10 @@ impl Resumes {
         self.forget(&kept.path);
         if kept.version.is_none() {
             if self.told.remove(&kept.path).is_some() {
-                self.out.push_back(Ok(Got::Kept(kept)));
+                self.out.push_back(match kept.path.is_empty() {
+                    true => Err(Notice::NoneHidden),
+                    false => Ok(Got::Kept(kept)),
+                });
             }
             return;
         }

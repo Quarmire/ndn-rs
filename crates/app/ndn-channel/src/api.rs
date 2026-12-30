@@ -73,7 +73,8 @@ pub enum Got {
 pub struct Kept {
     /// Where in the collection. **Empty: something stands in it, and where it lies can't be read
     /// here yet**, so it may be what was asked for. Then `version` is one such, without a value,
-    /// and once there is none any more, the empty path is told as one where nothing stands.
+    /// and once there is none any more, the empty path is told as one where nothing stands. It is
+    /// never a value; the streams of `ndn-data-client` give notices instead.
     pub path: Name,
     /// The value, empty when somebody removed it. `None`, with no `version`: nothing stands here
     /// any more.

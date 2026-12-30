@@ -648,19 +648,88 @@ async fn sw15_what_cannot_be_opened_is_not_nothing() {
     // The key comes: what was hidden is read, and nothing is any more.
     pad.kept.agent().gets_secret(&before.0, &before.1);
     let hers = Some(("hers".to_owned(), 1));
-    until(10, async || !hidden("/none").await).await;
+    until(130, async || !hidden("/none").await).await;
     assert_eq!(read(&pad, &p, "/settings").await, hers);
     assert_eq!(read(&pad, &p, "/none").await, None);
     let mut given = Vec::new();
     while given.len() < 2 {
         let next = tokio::time::timeout(Duration::from_secs(60), items.next()).await;
-        if let Some(Ok(Got::Kept(k))) = next.unwrap() {
-            given.push((k.path.to_string(), k.value.is_some()));
-        }
+        given.push(match next.unwrap() {
+            Some(Ok(Got::Kept(k))) if k.value.is_some() => k.path.to_string(),
+            Some(Err(Notice::NoneHidden)) => "none hidden".to_owned(),
+            other => panic!("{other:?}"),
+        });
     }
     given.sort();
-    let want = [("/", false), ("/settings", true)];
-    assert_eq!(given, want.map(|(path, is)| (path.to_owned(), is)));
+    assert_eq!(given, ["/settings", "none hidden"]);
+}
+
+/// sw15: the key to what is there doesn't come. 10 minutes after the first such was met a path is
+/// empty for a reader, and more of it that comes begins nothing anew, nor does a restart. Nobody is
+/// told that something was removed, and a stream says for as long that something is hidden. The key
+/// opens it still.
+#[tokio::test(start_paused = true)]
+async fn sw15_what_never_opens_blocks_nobody_for_good() {
+    use futures::StreamExt;
+    use ndn_channel::Select;
+    use ndn_data_client::{Notice, Options};
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.service.create([7; 16], Sharing::Private).await;
+    let p = p.unwrap();
+    put(&laptop, &p, "/settings", "hers").await.unwrap();
+    let alice = w.people.get_mut("alice").unwrap();
+    let before = alice.enc_secret();
+    alice.change_key(2).await;
+    let pad = w.device("alice", "admin/pad", EVERYBODY).await;
+    let want = heads(&laptop, &p).await;
+    let by = laptop.device();
+    pad.service.follow(&p, &want, &by).await.unwrap();
+    let wait = Reason::new(NextStep::RetryLater, 67);
+    let path: Name = "/settings".parse().unwrap();
+    let hidden = async |d: &Dev| {
+        let got = d.service.read(&p, &path).await;
+        got.is_err_and(|e| e.reason == wait)
+    };
+    until(60, async || hidden(&pad).await).await;
+    // It lasts over a restart, and not from there on.
+    let kept = pad.kept.clone();
+    pad.service.close().await.unwrap();
+    let mut pad = kept.open().await.unwrap();
+    until(60, async || hidden(&pad).await).await;
+    hours_pass(1);
+    for i in 0..3 {
+        assert_eq!(read(&pad, &p, "/settings").await, None);
+        let more = put(&laptop, &p, &format!("/more/{i}"), "x").await.unwrap();
+        let store = pad.service.parts().objects.store();
+        until(60, async || store.fetch(more.name()).unwrap().is_some()).await;
+        if i == 1 {
+            let kept = pad.kept.clone();
+            pad.service.close().await.unwrap();
+            pad = kept.open().await.unwrap();
+        }
+    }
+    assert_eq!(read(&pad, &p, "/settings").await, None);
+    let nothing = Bytes::new();
+    let gone = pad.service.put(&p, &path, &nothing, &id(), false).await;
+    assert_eq!(gone.unwrap_err().reason, wait);
+    let data = pad.service.data(Options::default()).await.unwrap();
+    let c = data.open_collection(&p.prefix()).await.unwrap();
+    let all = c.get(Select::Prefix(Name::root())).await.unwrap();
+    let mut items = std::pin::pin!(all);
+    let first = tokio::time::timeout(Duration::from_secs(60), items.next()).await;
+    assert!(
+        matches!(first.unwrap(), Some(Err(Notice::Unreadable { path, .. })) if path.is_empty())
+    );
+    let next = tokio::time::timeout(Duration::from_secs(600), items.next()).await;
+    assert!(next.is_err(), "{next:?}");
+
+    pad.kept.agent().gets_secret(&before.0, &before.1);
+    until(130, async || read(&pad, &p, "/settings").await.is_some()).await;
+    // The next that can't be opened is waited for anew.
+    until(130, async || !hidden(&pad).await).await;
+    let since = crate::store::record("shut");
+    assert!(pad.service.parts().ds.scan_under(&since, 1).is_empty());
 }
 
 /// sw15: she has a new key, and a list was made for it. A device that has only that one can write

@@ -365,10 +365,9 @@ impl LocalCore {
                         found.later.push(oid);
                     }
                 }
-                // An owner may still give this person the list, or say that it stands.
-                Err(why)
-                    if matches!(why.reason.next(), NextStep::RetryLater | NextStep::AskOwner) =>
-                {
+                // Not `AskOwner`: that isn't for this person. If an owner changes that, there are
+                // other rules, and all is read again.
+                Err(why) if why.reason.next() == NextStep::RetryLater => {
                     if !self.is_removed(&stands, &envelope).await? {
                         found.later.push(oid);
                     }

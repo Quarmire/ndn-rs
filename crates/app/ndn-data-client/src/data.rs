@@ -506,7 +506,7 @@ impl Collection {
     }
 
     /// Remove what stands at `path`, as [`put`](Self::put) saves. If nothing does, nothing is
-    /// done; if that can't be told, it is refused as [`read`](Self::read) is.
+    /// done; if that can't be told, it is refused `RetryLater` 67, however long that lasts.
     pub async fn remove(&self, path: &Name) -> Result<(), Refused> {
         let done = self.shared.put(&self.id, path, Bytes::new()).await;
         done.map(drop)
@@ -517,7 +517,9 @@ impl Collection {
     ///
     /// **Not `None` but `RetryLater` 67** while something in the collection can't be opened here
     /// yet, as on a new device before its keys come: it doesn't even say where it lies, so it may
-    /// be this. What the program would save where there is nothing it must not save then.
+    /// be this. What the program would save where there is nothing it must not save then. The key
+    /// may never come, so 10 minutes after the first such was met here it is `None` all the same: a
+    /// save then stands beside it.
     ///
     /// **[`Kept::by`] is who wrote the value.** When a person removes one of their devices,
     /// another of theirs may save a value of somebody else's again, for it would be lost or show

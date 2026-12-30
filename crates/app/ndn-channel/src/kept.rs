@@ -89,7 +89,13 @@ impl Shelves {
             Changed::All => true,
             Changed::These(these) => {
                 for (policy, oid) in these {
-                    changed.entry(policy).or_default().add(oid);
+                    let rules = oid == policy.pid;
+                    let owed = changed.entry(policy).or_default();
+                    // Other rules may give this person what wasn't theirs.
+                    match rules {
+                        true => *owed = Owed::All,
+                        false => owed.add(oid),
+                    }
                 }
                 false
             }

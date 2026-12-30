@@ -448,7 +448,12 @@ impl Service {
         let unasked = Unasked(Arc::clone(&ds));
         let feed = Feed::new(core, unasked.clone());
         let parts = Arc::new(Parts {
-            places: Places::new(Arc::clone(feed.local()), feed.changes()),
+            places: Places::new(
+                Arc::clone(feed.local()),
+                feed.changes(),
+                Arc::clone(&ds),
+                of.clock,
+            ),
             intents: Intents::open(&ds),
             syncs: Syncs::default(),
             making: tokio::sync::Mutex::default(),

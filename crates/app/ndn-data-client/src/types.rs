@@ -167,12 +167,17 @@ pub enum Notice {
     Gap,
     /// The value that stands at `path` can't be read, and why. It is tried again now and then,
     /// and given if it can be. With the **empty path**: something is in the collection of which
-    /// nobody here can say yet where, `version` for one (`RetryLater` 67).
+    /// nobody here can say yet where, `version` for one (`RetryLater` 67), until
+    /// [`NoneHidden`](Self::NoneHidden).
     Unreadable {
         path: Name,
         version: VersionName,
         why: Refused,
     },
+    /// Nothing is in the collection any more of which nobody can say where it lies, as
+    /// [`Unreadable`](Self::Unreadable) with the empty path had said: what isn't given isn't
+    /// there.
+    NoneHidden,
     /// The messages `from` to `to` of this channel were given and are **not proven** to be the
     /// device's: they are not to be shown as its.
     Retracted {

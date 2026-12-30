@@ -617,11 +617,18 @@ is asked for again at once, then after 2 s, up to 60 s, for ever.
 - **What can't be opened here has no path either**, for that is sealed too: on a new device before
   the person's key comes, or after a recovery with a kit that lacks it. While there is any,
   `read` of a path where nothing else is known to stand is `RetryLater` 67, not nothing, and so is
-  a removal there. A stream tells it once with the empty path, `RetryLater` 67 and one such version
-  (`Notice::Unreadable`), whatever paths it is for, and gives the empty path without a value once
-  there is none any more. Only who may read the collection hears of it, and what was removed
-  doesn't count. It is tried again when something moves, when somebody asks (each 2 s at most), and
-  for a stream after 2 s and up to 60 s.
+  a removal there. **For a read that ends after 10 minutes**, or an app that looks for its settings
+  first would be shut out for good by a key that is lost, or by a writer who means to: from then on
+  it is nothing. They count from when something here was first asked for and met such a thing,
+  written down on the disk; what comes on top of it doesn't begin them anew, nor does a restart,
+  only that there was none any more. A removal is refused for as long as it lasts, for what it was
+  to remove would stand elsewhere, and so is a read where such a thing lay before. A stream tells it
+  once with the empty path, `RetryLater` 67 and one such version (`Notice::Unreadable`), whatever
+  paths it is for, and `Notice::NoneHidden` once there is none any more. Only who may read the
+  collection hears of it, and what was removed doesn't count, nor what is refused with `AskOwner`:
+  that isn't for this person. It is tried again when something moves, and when somebody asks or
+  listens after 2 s and up to 60 s. Of the person's own collections they are told what is missing
+  and what helps (`SharedMissing`).
 - A save at such a path isn't refused: nobody could ever make something new where the key is lost.
   It can't name as its parent what can't be seen, so **both stand**: who can open both gets them as
   two `heads`, and their next save joins them. A program saves no default of its own there.
@@ -810,7 +817,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw6`, `sw7` | P4, P2, P7 |
 | `sw12` | P4: an owner saves at once under a stale list, on two devices, without a network |
 | `sw8` | M1, M2: killed at every write; one too many |
-| `sw15` | §7d: a device without its person's key says that something is there, as an answer and in a stream, and not that a path is empty; it reads it once the key comes, with nothing else moving; a save over it stands beside it, and the other device sees both |
+| `sw15` | §7d: a device without its person's key says that something is there, as an answer and in a stream, and not that a path is empty; it reads it once the key comes, with nothing else moving; one that never comes blocks reads for 10 minutes, whatever else can't be opened comes meanwhile and over a restart, and removals for as long; a save over it stands beside it, and the other device sees both |
 | `sw14` | §7e, §7f: asked all along from the start after a recovery: a collection the list names, one made just before the recovery that it doesn't, one there never was; and after a restart |
 | `sw13` | M3: only the first rules are there: of a private one, a shared one, the list of collections |
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |

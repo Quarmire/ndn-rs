@@ -1050,10 +1050,11 @@ async fn that_something_has_no_path_yet_is_told_once() {
             kept.push(match items.next().await.unwrap() {
                 Ok(Got::Kept(k)) => (k.path.to_string(), k.value.is_some()),
                 Err(Notice::Gap) => ("gap".into(), true),
+                Err(Notice::NoneHidden) => ("none hidden".into(), true),
                 other => panic!("{other:?}"),
             });
         }
-        let want = [("/b", true), ("gap", true), ("/", false)];
+        let want = [("/b", true), ("gap", true), ("none hidden", true)];
         assert_eq!(kept, want.map(|(path, is)| (path.to_owned(), is)));
     };
     tokio::join!(service, program);
