@@ -61,6 +61,7 @@
 //! See `docs/wiki/src/reference/revocation.md` and
 //! `docs/wiki/src/reference/context-updates.md`.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -69,9 +70,9 @@ use bytes::Bytes;
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_security::self_certifying::{Genesis, GenesisError, self_certifying_digest};
 use ndn_security::{
-    AdvertisedRelay, Certificate, EnrollmentHint, ExpectContextError, Keyring, LinkPolicy,
-    LvsModel, OpenContextError, RevocationCut, SchemaBlob, SchemaFormat, SchemaRule, ScopedContext,
-    SignedTrustContext, SignedTrustContextError, Signer, Validator,
+    AdvertisedRelay, Certificate, EnrollmentHint, Keyring, LinkPolicy, LvsModel, OpenContextError,
+    RevocationCut, SchemaBlob, SchemaFormat, SchemaRule, ScopedContext, SignedTrustContext,
+    SignedTrustContextError, Signer, Validator,
 };
 
 use crate::client::CaExchange;
@@ -1679,8 +1680,6 @@ pub enum CatchUpStop {
     },
     #[error("v{version} could not be fetched ({reason}); retry once it is reachable")]
     Unreachable { version: u64, reason: String },
-    #[error("{0}")]
-    InProgress(#[from] ExpectContextError),
 }
 
 /// One version a walk went through ([`follow_versions`]).
@@ -1738,8 +1737,6 @@ pub enum Unfetched {
     MissingUntil { next: u64, reason: String },
     /// Something arrived, and this node's forwarder dropped it: why.
     Dropped(String),
-    /// Another adoption or update of the namespace runs on this node.
-    InProgress(ExpectContextError),
 }
 
 /// Where [`follow_versions`] gets the signed context Data of each position
@@ -1795,20 +1792,6 @@ pub enum RefreshError {
         held: u64,
         #[source]
         refusal: UpdateRefusal,
-    },
-    #[error("{0}")]
-    InProgress(#[from] ExpectContextError),
-    /// The held version changed while the refresh fetched and checked the
-    /// newest one against it (another command adopted a version), so
-    /// nothing was adopted from this refresh.
-    #[error(
-        "the held trust context of {namespace} changed from v{held} to v{now} during the \
-         refresh; nothing was adopted from it — the next refresh starts from v{now}"
-    )]
-    ChangedMeanwhile {
-        namespace: String,
-        held: u64,
-        now: u64,
     },
 }
 
@@ -1993,7 +1976,6 @@ enum UpdateFetchError {
     Fetch(FetchContextError),
     /// Something answered, and this node's forwarder dropped it: why.
     Dropped(String),
-    InProgress(ExpectContextError),
 }
 
 impl From<UpdateFetchError> for Unfetched {
@@ -2001,7 +1983,6 @@ impl From<UpdateFetchError> for Unfetched {
         match e {
             UpdateFetchError::Fetch(source) => Unfetched::Missing(source.to_string()),
             UpdateFetchError::Dropped(reason) => Unfetched::Dropped(reason),
-            UpdateFetchError::InProgress(e) => Unfetched::InProgress(e),
         }
     }
 }
@@ -2022,10 +2003,7 @@ async fn fetch_update<E>(
 where
     E: CaExchange + ?Sized,
 {
-    let expectation = forwarder
-        .map(|v| v.expect_context_update(from, CONTEXT_EXPECTATION_TTL))
-        .transpose()
-        .map_err(UpdateFetchError::InProgress)?;
+    let expectation = forwarder.map(|v| v.expect_context_update(from, CONTEXT_EXPECTATION_TTL));
     let fetched = fetch_versioned_context(exchange, versioned).await;
     let outcome = expectation.map(|e| e.finish()).unwrap_or_default();
     fetched.map_err(|source| match (outcome.refused, source) {
@@ -2145,7 +2123,6 @@ where
                     return Ok(Some(position));
                 }
             }
-            Err(Unfetched::InProgress(e)) => return Err(e.into()),
             Err(missing @ Unfetched::Missing(_)) => {
                 near.insert(position, Err(missing));
                 return Ok(None);
@@ -2305,7 +2282,6 @@ where
                 Err(refusal) => Ok(refusal),
             },
             Err(Unfetched::Dropped(reason)) => Ok(UpdateRefusal::DroppedByForwarder(reason)),
-            Err(Unfetched::InProgress(e)) => return Err(e.into()),
             Err(Unfetched::Missing(reason)) if position < last => Err(reason),
             // Passed over up to `next`, never past the last position, which
             // must be fetched.
@@ -2441,6 +2417,30 @@ pub async fn refresh_context_within<E>(
 where
     E: CaExchange + Send + ?Sized,
 {
+    // Another adoption that came first is no failure: what is still newer than
+    // what it brought is fetched from there. Each time round a newer version is
+    // held than before.
+    loop {
+        let once = refresh_once(keyring, forwarder, exchange, namespace, newest, patience);
+        if let Some(refreshed) = once.await? {
+            return Ok(refreshed);
+        }
+    }
+}
+
+/// [`refresh_context_within`], once from the version held now. `None`: another
+/// one is held meanwhile, still older than the newest fetched.
+async fn refresh_once<E>(
+    keyring: &Keyring,
+    forwarder: Option<&Validator>,
+    exchange: &mut E,
+    namespace: &Name,
+    newest: std::time::Duration,
+    patience: std::time::Duration,
+) -> Result<Option<ContextRefresh>, RefreshError>
+where
+    E: CaExchange + Send + ?Sized,
+{
     let held = keyring
         .contexts()
         .into_iter()
@@ -2510,13 +2510,13 @@ where
         .and_then(NameComponent::as_version)
         .unwrap_or_default();
     if offered == held.version() {
-        return Ok(ContextRefresh::Current { version: offered });
+        return Ok(Some(ContextRefresh::Current { version: offered }));
     }
     if offered < held.version() {
-        return Ok(ContextRefresh::UpstreamOlder {
+        return Ok(Some(ContextRefresh::UpstreamOlder {
             held: held.version(),
             offered,
-        });
+        }));
     }
 
     let mut versions = ByName::new(exchange, forwarder, &held, patience);
@@ -2528,20 +2528,20 @@ where
             refused(refusal)
         }
         Unreached::Fetch(source) => fetch_failed(source),
-        Unreached::InProgress(e) => e.into(),
     })?;
 
     adopt_reached(keyring, &held, newest, walk).await
 }
 
 /// Adopt `newest`, reached from the held version `held` through `walk`, unless a
-/// recovery in it is refused ([`check_recoveries`]).
+/// recovery in it is refused ([`check_recoveries`]). Where another adoption came
+/// first: what `newest` is beside the version held now, `None` when it is newer.
 async fn adopt_reached(
     keyring: &Keyring,
     held: &Arc<SignedTrustContext>,
     newest: ContextStep,
     walk: Walk,
-) -> Result<ContextRefresh, RefreshError> {
+) -> Result<Option<ContextRefresh>, RefreshError> {
     let namespace = held.namespace();
     if let Err(refusal) = check_recoveries(keyring, held, &walk.steps, &newest).await {
         tell_refused(keyring, held, Some(&newest.data), &refusal);
@@ -2556,23 +2556,25 @@ async fn adopt_reached(
         data,
         signer,
     } = newest;
-    keyring
-        .adopt_update_from(held, Arc::clone(&context))
-        .map_err(|now_held| match now_held {
-            Some(now) => RefreshError::ChangedMeanwhile {
-                namespace: namespace.to_string(),
-                held: held.version(),
-                now,
-            },
-            None => RefreshError::NotHeld(namespace.to_string()),
-        })?;
+    let offered = context.version();
+    match keyring.adopt_update_from(held, Arc::clone(&context)) {
+        Ok(()) => {}
+        Err(None) => return Err(RefreshError::NotHeld(namespace.to_string())),
+        Err(Some(now)) => {
+            return Ok(match now.cmp(&offered) {
+                Ordering::Less => None,
+                Ordering::Equal => Some(ContextRefresh::Current { version: now }),
+                Ordering::Greater => Some(ContextRefresh::UpstreamOlder { held: now, offered }),
+            });
+        }
+    }
     let revoked = context
         .revocations()
         .iter()
         .filter(|r| !held.revocations().contains(r))
         .cloned()
         .collect();
-    Ok(ContextRefresh::Updated(ContextUpdate {
+    Ok(Some(ContextRefresh::Updated(ContextUpdate {
         previous: held.version(),
         context,
         data,
@@ -2580,7 +2582,7 @@ async fn adopt_reached(
         revoked,
         walked: walk.steps,
         refused: walk.refused,
-    }))
+    })))
 }
 
 /// The last version that follows from `held` with the same roots, of those that
@@ -2658,12 +2660,10 @@ where
     E: CaExchange + Send + ?Sized,
 {
     async fn get(&mut self, name: &Name) -> Result<Data, FetchContextError> {
-        // Without it a validating forwarder drops what no root held here signed. While
-        // another adoption has one, what it admits is what comes.
-        let expected = self.forwarder.and_then(|v| {
+        // Without it a validating forwarder drops what no root held here signed.
+        let expected = self.forwarder.map(|v| {
             let namespace = self.namespace.clone();
             v.expect_any_context(namespace, crate::onboarding::CONTEXT_EXPECTATION_TTL)
-                .ok()
         });
         let got = fetch_versioned_context(&mut *self.exchange, name).await;
         drop(expected);
@@ -2898,7 +2898,6 @@ where
                 Err(refusal) => Some(refusal),
             },
             Err(_) | Ok(Err(Unfetched::MissingUntil { .. })) => break,
-            Ok(Err(Unfetched::InProgress(e))) => return Err(e.into()),
             Ok(Err(Unfetched::Dropped(reason))) => Some(UpdateRefusal::DroppedByForwarder(reason)),
             Ok(Err(Unfetched::Missing(_))) => None,
         };
@@ -2915,7 +2914,6 @@ where
 enum Unreached {
     Refused(UpdateRefusal),
     Fetch(FetchContextError),
-    InProgress(ExpectContextError),
 }
 
 /// From `from`, the newest version `offered`, named `pointer`: fetched as
@@ -2952,7 +2950,6 @@ where
             })
         }
         Err(UpdateFetchError::Dropped(reason)) => Err(UpdateRefusal::DroppedByForwarder(reason)),
-        Err(UpdateFetchError::InProgress(e)) => return Err(Unreached::InProgress(e)),
         Err(UpdateFetchError::Fetch(source)) => return Err(Unreached::Fetch(source)),
     };
     let opened = direct.as_ref().map(|step| step.context.as_ref());
@@ -3036,7 +3033,6 @@ where
                     namespace: namespace.to_string(),
                     reason,
                 },
-                UpdateFetchError::InProgress(e) => e.into(),
             })?;
         let (context, _) = SignedTrustContext::open_received(&data).await?;
         // The held version as is, else refused (a fork).
@@ -3061,7 +3057,6 @@ where
         .map_err(|unreached| match unreached {
             Unreached::Refused(refusal) => not_continuous(refusal),
             Unreached::Fetch(source) => fetch_failed(source),
-            Unreached::InProgress(e) => e.into(),
         })?;
     check_recoveries(keyring, &held, &walk.steps, &newest)
         .await
@@ -3239,9 +3234,8 @@ where
         None => None,
     };
 
-    let expectation = forwarder
-        .map(|v| v.expect_context(namespace.clone(), digest, CONTEXT_EXPECTATION_TTL))
-        .transpose()?;
+    let expectation =
+        forwarder.map(|v| v.expect_context(namespace.clone(), digest, CONTEXT_EXPECTATION_TTL));
     let fetched = async {
         let genesis =
             fetch_versioned_context(&mut *exchange, &rdr_prefix(namespace).append_version(1))
@@ -3303,7 +3297,6 @@ where
                 offered,
                 source: Box::new(source),
             },
-            Unreached::InProgress(e) => e.into(),
         })?;
         if let Some(refused) = &walk.refused {
             refused.warn(namespace);
@@ -3371,9 +3364,8 @@ where
         self_certifying_digest(&namespace)?.ok_or_else(|| GenesisError::NotSelfCertifying {
             namespace: namespace.to_string(),
         })?;
-    let expectation = forwarder
-        .map(|v| v.expect_context(namespace.clone(), digest, CONTEXT_EXPECTATION_TTL))
-        .transpose()?;
+    let expectation =
+        forwarder.map(|v| v.expect_context(namespace.clone(), digest, CONTEXT_EXPECTATION_TTL));
     let fetched =
         fetch_versioned_context(&mut *exchange, &rdr_prefix(&namespace).append_version(1)).await;
     let outcome = expectation.map(|e| e.finish()).unwrap_or_default();
@@ -3436,7 +3428,6 @@ where
                     UpdateFetchError::Dropped(reason) => {
                         format!("this node's forwarder refused the reply: {reason}")
                     }
-                    UpdateFetchError::InProgress(e) => e.to_string(),
                 })
             })?;
         if fetched.content() != mine.content() {

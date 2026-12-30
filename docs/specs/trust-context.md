@@ -3007,6 +3007,14 @@ reason for the adopter. A fetcher asks again for a `bad-signature` answer
 arrives does the adoption or refresh end, saying why. Before this rule one
 forged copy of a version under fault ended an adoption by name.
 
+**None waits for another (ndn-rs).** Adoptions, refreshes and readings of one
+namespace run side by side: a forwarder admits a version that one of them expects,
+each is told only what became of its own expectation, and each checks what it fetched
+by its own rule (§4.4, §5.2). So news of a removal waits neither for somebody who reads
+another line of the person nor for another refresh. A refresh that finds a newer
+version held meanwhile goes on from that one. At most 32 stand at once for a
+namespace; the oldest goes beyond that, a reading first.
+
 **Asking again under loss (normative for ndn-rs).** Each fetch of steps 1
 and 4 — in an adoption by name, a scoped adoption and a refresh — is one
 *ask* lasting the Interest's lifetime (at least the consumer's 4.5 s),

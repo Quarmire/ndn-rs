@@ -167,10 +167,6 @@ pub mod code {
     /// The trust context could not be fetched. Params: `namespace`, `error`.
     pub const CONTEXT_UNREACHABLE: RefusalCode =
         RefusalCode::new("context-unreachable", 504, true, NextStep::RetryLater);
-    /// Another adoption or update of the namespace runs on this device.
-    /// Params: `error`.
-    pub const TRUST_CHANGE_IN_PROGRESS: RefusalCode =
-        RefusalCode::new("trust-change-in-progress", 409, true, NextStep::Wait);
     /// The trust context failed its checks (fingerprint, signature,
     /// version). Params: `namespace`, `error`.
     pub const CONTEXT_REFUSED: RefusalCode =

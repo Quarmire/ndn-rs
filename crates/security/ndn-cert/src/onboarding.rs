@@ -27,7 +27,7 @@ use ndn_security::self_certifying::{
     Genesis, GenesisError, SelfCertifyingNameError, self_certifying_digest,
 };
 use ndn_security::{
-    AdoptRefusal, Certificate, ExpectContextError, Keyring, OpenContextError, SignedTrustContext,
+    AdoptRefusal, Certificate, Keyring, OpenContextError, SignedTrustContext,
     SignedTrustContextError, Validator,
 };
 use ndn_tlv::TlvReader;
@@ -198,8 +198,6 @@ pub enum AdoptError {
          you scanned the right code"
     )]
     WrongContext { namespace: String, reason: String },
-    #[error("{0}")]
-    InProgress(#[from] ExpectContextError),
     /// A self-certifying namespace whose genesis is refused.
     #[error(transparent)]
     Genesis(#[from] GenesisError),
@@ -923,15 +921,13 @@ pub(crate) async fn adopt_fetched<E>(
 where
     E: CaExchange + ?Sized,
 {
-    let expectation = forwarder
-        .map(|v| {
-            v.expect_context(
-                link.namespace.clone(),
-                link.expected_fingerprint,
-                CONTEXT_EXPECTATION_TTL,
-            )
-        })
-        .transpose()?;
+    let expectation = forwarder.map(|v| {
+        v.expect_context(
+            link.namespace.clone(),
+            link.expected_fingerprint,
+            CONTEXT_EXPECTATION_TTL,
+        )
+    });
     let fetched = fetch_context(exchange, &link.namespace).await;
     let outcome = expectation.map(|e| e.finish()).unwrap_or_default();
     let data = fetched.map_err(|source| match outcome.refused.clone() {
@@ -1581,14 +1577,7 @@ mod tests {
 
         let fp = anchor_fingerprint(&genuine.anchor);
         {
-            let expectation = v
-                .expect_context(ns.clone(), fp, Duration::from_secs(30))
-                .unwrap();
-            // A second adoption of the same namespace cannot overwrite it.
-            assert!(
-                v.expect_context(ns.clone(), [0; 32], Duration::from_secs(30))
-                    .is_err()
-            );
+            let expectation = v.expect_context(ns.clone(), fp, Duration::from_secs(30));
             assert!(matches!(
                 verdict(&v, &forged.context_data),
                 ndn_security::ValidationResult::Invalid(_)
@@ -1622,7 +1611,7 @@ mod tests {
         ));
 
         // An expired expectation admits nothing.
-        let _expired = v.expect_context(ns.clone(), fp, Duration::ZERO).unwrap();
+        let _expired = v.expect_context(ns.clone(), fp, Duration::ZERO);
         assert!(same_kind(&verdict(&v, &genuine.context_data), &before));
     }
 
@@ -1684,10 +1673,10 @@ mod tests {
         assert_eq!(adopted.data.raw(), genuine.context_data.raw());
         assert_eq!(keyring.version_of(&n("/home/bob")), Some(1));
         // The expectation ended with the adoption.
-        assert!(
-            v.expect_context(n("/home/bob"), fp, Duration::from_secs(1))
-                .is_ok()
-        );
+        assert!(!matches!(
+            verdict(&v, &genuine.context_data),
+            ndn_security::ValidationResult::Valid(_)
+        ));
     }
 
     /// Invariant: a context whose anchor fingerprint differs from the

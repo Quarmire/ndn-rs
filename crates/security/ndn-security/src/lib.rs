@@ -135,7 +135,7 @@ pub use trust_schema::{
 };
 pub use unverified::{Unverified, VerifyError};
 pub use validator::{
-    AdmittedContext, Authentication, ContextExpectation, ExpectContextError, ExpectationOutcome,
+    AdmittedContext, Authentication, ContextExpectation, ExpectationOutcome,
     InterestValidationOutcome, ValidationResult, Validator, chain_clear,
 };
 pub use verifier::{

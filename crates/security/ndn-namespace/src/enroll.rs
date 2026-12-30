@@ -71,10 +71,6 @@ pub fn invite_refusal(e: &InviteEnrollError) -> TrustRefusal {
         E::DifferentRoot { .. } => code::DIFFERENT_ROOT,
         E::ContextUnreachable { .. } => code::CONTEXT_UNREACHABLE,
         E::ContextFromDifferentRoot { .. } => code::CONTEXT_REFUSED,
-        E::Adopt {
-            source: ndn_cert::AdoptError::InProgress(_),
-            ..
-        } => code::TRUST_CHANGE_IN_PROGRESS,
         E::Adopt { .. } => code::CONTEXT_REFUSED,
         E::CaUnreachable { .. } => code::CA_UNREACHABLE,
         E::TokenRefused(_) | E::TokenExpired { .. } => code::INVITE_REFUSED,

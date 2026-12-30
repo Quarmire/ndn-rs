@@ -980,6 +980,79 @@ mod tests {
         shutdown.shutdown().await;
     }
 
+    /// While this node reads what trust context somebody else has of a person, a refresh of that
+    /// person runs all the same, and so does another refresh begun at the same moment: news of a
+    /// removal waits for neither.
+    #[tokio::test]
+    async fn a_refresh_waits_for_no_reading_and_no_other_refresh() {
+        use ndn_engine::{EngineBuilder, EngineConfig};
+        use ndn_security::{Keyring, SecurityManager};
+
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [root_dev, upstream, device] = [0, 1, 2].map(|i: usize| dirs[i].path());
+        let ns: Name = "/home/bob".parse().unwrap();
+        let store = ndn_security::keeper::KeyStore::File;
+        let pib = FilePib::create(root_dev, None, store).unwrap();
+        let file = ndn_cert::NewRootStore::File;
+        let init = ndn_cert::init_namespace_in_pib(&pib, &ns, "desk", false, &file)
+            .await
+            .unwrap();
+        let root = RootStore::open_for(&pib, &ns).unwrap().unwrap();
+        let root = root.signer(None).await.unwrap();
+        let v1 = &init.init.context_data;
+        let v2 = SignedTrustContext::decode_content(v1.content().unwrap(), 2)
+            .unwrap()
+            .with_revocation("/home/bob/member/phone/KEY/k1".parse().unwrap())
+            .sign_into_data_async(root.as_ref())
+            .await
+            .unwrap();
+        let newest = ndn_cert::open_signed_context(&v2).unwrap().0;
+        ndn_cert::persist_context(upstream, &newest, &v2).unwrap();
+
+        let (face, publisher) = crate::publish::prepare(
+            &crate::PibContextStore::new(upstream),
+            ndn_transport::FaceId(0xFFFF_0005),
+        );
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .security(Arc::new(SecurityManager::new()))
+            .face(face)
+            .build()
+            .await
+            .unwrap();
+        let _serving = publisher.spawn(
+            &engine,
+            tokio_util::sync::CancellationToken::new(),
+            &tokio_util::task::TaskTracker::new(),
+        );
+        let validator = engine.validator().expect("it judges what it forwards");
+        for reading in [true, false] {
+            let keyring = Arc::new(Keyring::new());
+            keyring
+                .adopt(Arc::new(ndn_cert::open_signed_context(v1).unwrap().0))
+                .unwrap();
+            let node = Participant::new(ParticipantParts {
+                engine: engine.clone(),
+                keyring,
+                store: Arc::new(crate::PibContextStore::new(device)),
+                publisher: None,
+                own_certs: None,
+                sync: None,
+                cas: Vec::new(),
+                words: Default::default(),
+            });
+            let _read =
+                reading.then(|| validator.expect_any_context(ns.clone(), Duration::from_secs(30)));
+            let one = || refresh_contexts(&node, Some(ns.clone()));
+            let (a, b) = tokio::join!(one(), one());
+            for told in [a, b] {
+                let told = &told.unwrap()[0];
+                assert_ne!(told.state, RefreshState::Failed, "{:?}", told.detail);
+            }
+            assert_eq!(node.keyring().version_of(&ns), Some(2), "{reading}");
+        }
+        shutdown.shutdown().await;
+    }
+
     /// A node that reaches nobody serving its namespace (the recovering
     /// device after the root device is gone) reports `unreachable`, not a
     /// refusal, keeping the held version: `ndn-fwd recover --from-held` may

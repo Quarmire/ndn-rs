@@ -3,7 +3,7 @@ mod durable;
 mod expected;
 
 pub use durable::{Authentication, chain_clear};
-pub use expected::{AdmittedContext, ContextExpectation, ExpectContextError, ExpectationOutcome};
+pub use expected::{AdmittedContext, ContextExpectation, ExpectationOutcome};
 
 use portable_atomic::AtomicU64;
 use std::sync::Arc;

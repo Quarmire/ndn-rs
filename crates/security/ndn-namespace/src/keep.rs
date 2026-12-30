@@ -108,7 +108,6 @@ pub fn adopt_refusal(e: &AdoptError) -> TrustRefusal {
         AdoptError::Fetch { .. }
         | AdoptError::GenesisUnreachable { .. }
         | AdoptError::Unconfirmed { .. } => code::CONTEXT_UNREACHABLE,
-        AdoptError::InProgress(_) => code::TRUST_CHANGE_IN_PROGRESS,
         _ => code::CONTEXT_REFUSED,
     };
     TrustRefusal::new(kind, e.to_string()).with("error", e)

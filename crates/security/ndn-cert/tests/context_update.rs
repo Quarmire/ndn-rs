@@ -593,9 +593,62 @@ async fn a_link_has_its_time_while_it_brings_what_follows() {
     }
 }
 
+/// While a refresh fetches the newest version, another one adopts a version: an older one, and the
+/// refresh goes on from there to the newest; the same or a newer one, and it is told what is held.
+#[tokio::test]
+async fn a_version_adopted_meanwhile_ends_no_refresh() {
+    struct Overtaken<'a> {
+        serves: Upstream,
+        keyring: &'a Keyring,
+        by: Option<Data>,
+    }
+    impl CaExchange for Overtaken<'_> {
+        async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+            let asked = Interest::decode(interest.clone()).unwrap();
+            if *asked.name != rdr_metadata_name(&n("/home/bob"))
+                && let Some(by) = self.by.take()
+            {
+                let context = ndn_cert::open_signed_context(&by).unwrap().0;
+                let held = self.keyring.contexts().remove(0);
+                (self.keyring.adopt_update_from(&held, Arc::new(context))).unwrap();
+            }
+            self.serves.express(interest).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pib, root) = root_device(dir.path());
+    let ns = n("/home/bob");
+    let mut versions = vec![Data::decode(root.init.context_data.raw().clone()).unwrap()];
+    for i in 0..3 {
+        let key = n(&format!("/home/bob/member/d{i}/KEY/1"));
+        let last = versions.last().unwrap();
+        versions.push(bump(&pib, last, &[key]).await.unwrap().unwrap().data);
+    }
+    let v3 = &versions[2];
+    for (by, holds) in [(1, 3), (2, 3), (3, 4)] {
+        let (relay, validator) = node_holding(&root);
+        let mut link = Overtaken {
+            serves: Upstream::serving(v3),
+            keyring: &relay,
+            by: Some(Data::decode(versions[by].raw().clone()).unwrap()),
+        };
+        let found = refresh_context(&relay, Some(&validator), &mut link, &ns).await;
+        match (by, found.unwrap()) {
+            (1, ContextRefresh::Updated(update)) => assert_eq!(update.previous, 2),
+            (2, ContextRefresh::Current { version }) => assert_eq!(version, 3),
+            (3, ContextRefresh::UpstreamOlder { held, offered }) => {
+                assert_eq!((held, offered), (4, 3))
+            }
+            (_, other) => panic!("v{} came first: {other:?}", by + 1),
+        }
+        assert_eq!(relay.version_of(&ns), Some(holds));
+    }
+}
+
 /// Where nobody answers at all, one version is asked for beside the metadata, since who leaves the
 /// one unanswered may have the other, and then it is over: not later than three asks for the
-/// metadata took, and its namespace is locked for the last of it only.
+/// metadata took.
 #[tokio::test(start_paused = true)]
 async fn a_look_nobody_answers_ends_soon() {
     let dir = tempfile::tempdir().unwrap();

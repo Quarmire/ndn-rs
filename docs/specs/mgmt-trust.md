@@ -290,7 +290,6 @@ YubiKey PIV support (`operation` = `yubikey`).
 | `context-not-held` | 404 | no | adopt | `namespace` | no trust context of the namespace is held |
 | `link-invalid` | 400 | no | fix-request | `error` | the anchor link is unreadable or incomplete |
 | `context-unreachable` | 504 | yes | retry-later | `error`, `namespace`? | the trust context could not be fetched |
-| `trust-change-in-progress` | 409 | yes | wait | `error` | another adoption or update of the namespace runs |
 | `context-refused` | 403 | no | fix-request | `error`, `namespace`? | the context failed its checks (fingerprint, signature, version) |
 | `genesis-fork` | 409 | no | ask-owner | `namespace`, `error` | two lines of a self-certifying namespace exist (two versions 1 signed by the key its name hashes: a link's own and the one its network serves): the one offered isn't adopted |
 | `lineage-too-long` | 413 | no | adopt | `error` | an introduction's lineage is longer than this device reads offline (versions or octets): nothing adopted; adopt the namespace by its link on a node that reaches its devices |

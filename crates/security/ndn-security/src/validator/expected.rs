@@ -31,6 +31,10 @@
 //! version's anchors instead of one from an invite: the update must be signed
 //! by a root this node already trusts (continuity), never merely by an anchor
 //! it lists itself.
+//!
+//! Whatever expects a context of one namespace stands beside the others: news
+//! of a removal waits neither for somebody who only reads another line of the
+//! person nor for another update.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +76,14 @@ enum Purpose {
     Reading,
 }
 
+/// How many expectations of one namespace stand at once. Each belongs to work
+/// of this node's own that waits for one packet: an adoption, a refresh or a
+/// reading holds one while it fetches a version, for half a minute at most, so
+/// their number is that of those that run. Beyond it something here begins them
+/// without end, and the oldest goes, a reading first: its fetch is then
+/// refused as anybody's.
+const SIDE_BY_SIDE: usize = 32;
+
 /// Source of [`Expectation::id`].
 static NEXT_EXPECTATION_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -96,16 +108,6 @@ pub struct AdmittedContext {
     pub anchor: Certificate,
     /// The admitted Data wire, to match it against what the adopter received.
     pub wire: Bytes,
-}
-
-/// Why [`Validator::expect_context`] registered nothing.
-#[derive(Debug, thiserror::Error)]
-pub enum ExpectContextError {
-    #[error(
-        "an adoption or update of {0}'s trust context is already in progress on this node; \
-         wait for it to finish (it ends by itself within its timeout) and retry"
-    )]
-    AlreadyExpected(String),
 }
 
 /// Guard for an active expectation. Dropping it withdraws the expectation;
@@ -146,14 +148,15 @@ impl Validator {
     /// Data named `<namespace>/32=trust-context/v=<N>` is admitted only if it
     /// meets that expectation and refused otherwise (see the module docs).
     ///
-    /// One expectation per namespace: a second one while the first is live is
-    /// refused rather than replacing it.
+    /// Several of one namespace stand side by side: a Data that one of them
+    /// admits comes to whoever asked for its name, so each caller checks what
+    /// it fetched by its own rule, as where nothing is validated.
     pub fn expect_context(
         &self,
         namespace: Name,
         expected_fingerprint: [u8; 32],
         ttl: Duration,
-    ) -> Result<ContextExpectation<'_>, ExpectContextError> {
+    ) -> ContextExpectation<'_> {
         self.register_expectation(
             namespace,
             vec![expected_fingerprint],
@@ -173,12 +176,12 @@ impl Validator {
     /// Needed where this validator does not hold `held` itself (an app's
     /// embedded engine keeps contexts in its own keyring), and so that a
     /// refused update is reported with its reason rather than as a timeout.
-    /// One expectation per namespace, as [`expect_context`](Self::expect_context).
+    /// It stands beside others, as [`expect_context`](Self::expect_context).
     pub fn expect_context_update(
         &self,
         held: &SignedTrustContext,
         ttl: Duration,
-    ) -> Result<ContextExpectation<'_>, ExpectContextError> {
+    ) -> ContextExpectation<'_> {
         let fingerprints = held
             .anchors()
             .iter()
@@ -197,12 +200,8 @@ impl Validator {
     /// Expect any trust context of `namespace` that is signed by an anchor it lists itself,
     /// for whoever asked to judge: what a device has whose root key isn't the one known
     /// here. That it is admitted says nothing of whose it is, as with every trust context.
-    /// One expectation per namespace, as [`expect_context`](Self::expect_context).
-    pub fn expect_any_context(
-        &self,
-        namespace: Name,
-        ttl: Duration,
-    ) -> Result<ContextExpectation<'_>, ExpectContextError> {
+    /// It stands beside others, as [`expect_context`](Self::expect_context).
+    pub fn expect_any_context(&self, namespace: Name, ttl: Duration) -> ContextExpectation<'_> {
         self.register_expectation(namespace, Vec::new(), Purpose::Reading, ttl)
     }
 
@@ -212,15 +211,19 @@ impl Validator {
         expected_fingerprints: Vec<[u8; 32]>,
         purpose: Purpose,
         ttl: Duration,
-    ) -> Result<ContextExpectation<'_>, ExpectContextError> {
+    ) -> ContextExpectation<'_> {
         let mut list = self
             .expectations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         list.retain(|e| e.deadline > now);
-        if list.iter().any(|e| e.namespace == namespace) {
-            return Err(ExpectContextError::AlreadyExpected(namespace.to_string()));
+        let ours = || list.iter().filter(|e| e.namespace == namespace);
+        if ours().count() >= SIDE_BY_SIDE {
+            let reading = ours().filter(|e| matches!(e.purpose, Purpose::Reading));
+            let oldest = reading.map(|e| e.id).min();
+            let oldest = oldest.or_else(|| ours().map(|e| e.id).min());
+            list.retain(|e| Some(e.id) != oldest);
         }
         let id = NEXT_EXPECTATION_ID.fetch_add(1, Ordering::Relaxed);
         list.push(Expectation {
@@ -232,11 +235,11 @@ impl Validator {
             outcome: ExpectationOutcome::default(),
         });
         self.expecting.store(true, Ordering::Release);
-        Ok(ContextExpectation {
+        ContextExpectation {
             validator: self,
             namespace,
             id,
-        })
+        }
     }
 
     fn withdraw_expectation(&self, id: u64) -> ExpectationOutcome {
@@ -253,26 +256,27 @@ impl Validator {
         outcome
     }
 
-    /// Record `f`'s change to the live expectation for `namespace`; `None`
-    /// when it was withdrawn meanwhile.
-    fn record(&self, namespace: &Name, f: impl FnOnce(&mut ExpectationOutcome)) -> Option<()> {
+    /// Record `f`'s change to the expectation `id`; `None` when it was
+    /// withdrawn meanwhile.
+    fn record(&self, id: u64, f: impl FnOnce(&mut ExpectationOutcome)) -> Option<()> {
         let mut list = self
             .expectations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = list.iter_mut().find(|e| e.namespace == *namespace)?;
+        let entry = list.iter_mut().find(|e| e.id == id)?;
         f(&mut entry.outcome);
         Some(())
     }
 
     /// The expectation-based verdict for `data`, or `None` when no active
-    /// expectation covers its name (validate as usual).
+    /// expectation covers its name (validate as usual). What one of them
+    /// admits is let through, and each is told what it says itself.
     pub(super) async fn admit_expected_context(&self, data: &Data) -> Option<ValidationResult> {
         if !self.expecting.load(Ordering::Acquire) {
             return None;
         }
         let namespace = context_namespace_of(&data.name)?;
-        let (expected, purpose) = {
+        let live: Vec<(u64, Vec<[u8; 32]>, Purpose)> = {
             let mut list = self
                 .expectations
                 .lock()
@@ -280,17 +284,30 @@ impl Validator {
             let now = Instant::now();
             list.retain(|e| e.deadline > now);
             self.expecting.store(!list.is_empty(), Ordering::Release);
-            let e = list.iter().find(|e| e.namespace == namespace)?;
-            (e.expected_fingerprints.clone(), e.purpose)
+            list.iter()
+                .filter(|e| e.namespace == namespace)
+                .map(|e| (e.id, e.expected_fingerprints.clone(), e.purpose))
+                .collect()
+        };
+        if live.is_empty() {
+            return None;
+        }
+        let refuse = |id: u64, reason: &str| {
+            self.record(id, |o| o.refused = Some(reason.to_owned()));
         };
         let refused = |reason: String| {
-            self.record(&namespace, |o| o.refused = Some(reason.clone()));
             Some(ValidationResult::Invalid(
                 TrustError::ExpectedContextRefused {
                     namespace: namespace.to_string(),
                     reason,
                 },
             ))
+        };
+        let refused_by_all = |reason: String| {
+            for (id, ..) in &live {
+                refuse(*id, &reason);
+            }
+            refused(reason)
         };
         let (context, anchor) = match SignedTrustContext::open_received(data).await {
             Ok(opened) => opened,
@@ -300,38 +317,48 @@ impl Validator {
             // which its fetcher asks again for), its reason still recorded
             // for an adopter that never receives an honest copy.
             Err(e @ OpenContextError::BadSignature(_)) => {
-                self.record(&namespace, |o| o.refused = Some(e.to_string()));
+                refused_by_all(e.to_string());
                 return Some(ValidationResult::Invalid(TrustError::InvalidSignature));
             }
-            Err(e) => return refused(e.to_string()),
+            Err(e) => return refused_by_all(e.to_string()),
         };
-        if !matches!(purpose, Purpose::Reading) && !expected.contains(&anchor_fingerprint(&anchor))
-        {
-            return refused(match purpose {
-                Purpose::Reading => unreachable!("any is read"),
-                Purpose::Adoption => format!(
-                    "it is signed by {}, whose fingerprint is not the expected fingerprint \
-                     from the invite/QR",
-                    anchor.name
-                ),
-                Purpose::Update { held_version } => format!(
-                    "it is signed by {}, which is not an anchor of the held version \
-                     v{held_version} (an update must be signed by the root this node already \
-                     trusts)",
-                    anchor.name
-                ),
-            });
-        }
         let Ok(inner) = Data::decode(data.raw().clone()) else {
-            return refused("Data does not re-decode".into());
+            return refused_by_all("Data does not re-decode".into());
         };
         let admitted = AdmittedContext {
             context: Arc::new(context),
             anchor: anchor.clone(),
             wire: data.raw().clone(),
         };
-        // Withdrawn meanwhile (the adopter gave up): admit nothing.
-        self.record(&namespace, |o| o.admitted = Some(admitted))?;
+        let fingerprint = anchor_fingerprint(&anchor);
+        let (mut why, mut let_in) = (None, false);
+        for (id, expected, purpose) in &live {
+            let known = expected.contains(&fingerprint);
+            let reason = match purpose {
+                Purpose::Adoption if !known => format!(
+                    "it is signed by {}, whose fingerprint is not the expected fingerprint \
+                     from the invite/QR",
+                    anchor.name
+                ),
+                Purpose::Update { held_version } if !known => format!(
+                    "it is signed by {}, which is not an anchor of the held version \
+                     v{held_version} (an update must be signed by the root this node already \
+                     trusts)",
+                    anchor.name
+                ),
+                // One withdrawn meanwhile (the adopter gave up) admits nothing.
+                _ => {
+                    let admitted = admitted.clone();
+                    let_in |= self.record(*id, |o| o.admitted = Some(admitted)).is_some();
+                    continue;
+                }
+            };
+            refuse(*id, &reason);
+            why.get_or_insert(reason);
+        }
+        if !let_in {
+            return refused(why?);
+        }
         Some(ValidationResult::Valid(Box::new(SafeData {
             inner,
             trust_path: TrustPath::ExpectedContext {
@@ -355,22 +382,89 @@ mod tests {
     fn a_guard_never_withdraws_a_newer_expectation() {
         let v = Validator::new(TrustSchema::new());
         let ns: Name = "/home/bob".parse().unwrap();
-        let old = v
-            .expect_context(ns.clone(), [1; 32], Duration::ZERO)
-            .unwrap();
-        let new = v
-            .expect_context(ns.clone(), [2; 32], Duration::from_secs(30))
-            .expect("the old one expired");
+        let old = v.expect_context(ns.clone(), [1; 32], Duration::ZERO);
+        let new = v.expect_context(ns, [2; 32], Duration::from_secs(30));
+        let live = || v.expectations.lock().unwrap().len();
         old.finish();
-        assert!(matches!(
-            v.expect_context(ns.clone(), [3; 32], Duration::from_secs(30)),
-            Err(ExpectContextError::AlreadyExpected(_))
-        ));
+        assert_eq!(live(), 1, "the newer one stays");
         drop(new);
-        assert!(
-            v.expect_context(ns, [3; 32], Duration::from_secs(30))
-                .is_ok()
-        );
+        assert_eq!(live(), 0);
+    }
+
+    /// So many stand at once and no more: a reading goes first, then the oldest, and its guard
+    /// says that nothing came. Another person's are not counted.
+    #[test]
+    fn expectations_of_one_namespace_are_bounded() {
+        let (v, ttl) = (Validator::new(TrustSchema::new()), Duration::from_secs(30));
+        let n = |s: &str| s.parse::<Name>().unwrap();
+        let other = v.expect_context(n("/home/ann"), [1; 32], ttl);
+        let mut bobs = vec![v.expect_context(n("/home/bob"), [1; 32], ttl)];
+        let reading = v.expect_any_context(n("/home/bob"), ttl);
+        for _ in 0..SIDE_BY_SIDE {
+            bobs.push(v.expect_context(n("/home/bob"), [1; 32], ttl));
+        }
+        let live = |id| v.expectations.lock().unwrap().iter().any(|e| e.id == id);
+        assert_eq!(v.expectations.lock().unwrap().len(), SIDE_BY_SIDE + 1);
+        assert!(live(other.id) && !live(reading.id) && !live(bobs[0].id));
+        assert!(bobs[1..].iter().all(|e| live(e.id)));
+        assert!(reading.finish().admitted.is_none());
+    }
+
+    /// The root `/home/bob/KEY/root` of `seed`, and version 1 of its context.
+    async fn context_of(seed: u8) -> (Certificate, SignedTrustContext, Data) {
+        let n = |s: &str| s.parse::<Name>().unwrap();
+        let root = crate::signer::Ed25519Signer::from_seed(&[seed; 32], n("/home/bob/KEY/root"));
+        let name = n("/home/bob/KEY/root/self/v=1");
+        let public = root.public_key_bytes();
+        let anchor = crate::manager::encode_cert_data(&name, &public, &root, 0, u64::MAX);
+        let anchor = Certificate::decode(&Data::decode(anchor.await.unwrap()).unwrap()).unwrap();
+        let ctx = SignedTrustContext::hierarchical(n("/home/bob")).with_version(1);
+        assert!(ctx.add_anchor(anchor.clone()));
+        let data = ctx.sign_into_data(&root).unwrap();
+        (anchor, ctx, data)
+    }
+
+    /// Whoever expects a context of one namespace stands beside the others: each hears of its own
+    /// what came, a reading what anybody signed, an update only what the held root signed. When
+    /// the reading ends, what it alone let in is refused again.
+    #[tokio::test]
+    async fn expectations_of_one_namespace_stand_side_by_side() {
+        let (_, held, hers) = context_of(6).await;
+        let (stranger, _, theirs) = context_of(7).await;
+        let ns = held.namespace().clone();
+        let ttl = Duration::from_secs(30);
+        let v = Validator::new(TrustSchema::new());
+        let valid = async |data: &Data| {
+            matches!(
+                v.validate_chain_cached(data).await.0,
+                ValidationResult::Valid(_)
+            )
+        };
+
+        let reading = v.expect_any_context(ns.clone(), ttl);
+        let update = v.expect_context_update(&held, ttl);
+        let again = v.expect_context_update(&held, ttl);
+        let adoption = v.expect_context(ns, anchor_fingerprint(&stranger), ttl);
+        assert!(valid(&hers).await && valid(&theirs).await);
+        let wire = |of: ExpectationOutcome| of.admitted.map(|a| a.wire);
+        let read = reading.finish();
+        assert!(read.refused.is_none());
+        assert_eq!(wire(read).as_ref(), Some(theirs.raw()));
+        for update in [update, again] {
+            let of = update.finish();
+            assert!(
+                of.refused
+                    .as_ref()
+                    .unwrap()
+                    .contains("not an anchor of the held version")
+            );
+            assert_eq!(wire(of).as_ref(), Some(hers.raw()));
+        }
+        assert!(valid(&theirs).await && !valid(&hers).await);
+        let of = adoption.finish();
+        assert!(of.refused.is_some());
+        assert_eq!(wire(of).as_ref(), Some(theirs.raw()));
+        assert!(!valid(&theirs).await);
     }
 
     /// A copy of the expected context whose signature does not verify (a
@@ -403,13 +497,11 @@ mod tests {
         let forged = Data::decode(Bytes::from(altered)).unwrap();
 
         let v = Validator::new(TrustSchema::new());
-        let expectation = v
-            .expect_context(
-                n("/home/bob"),
-                anchor_fingerprint(&anchor),
-                Duration::from_secs(30),
-            )
-            .unwrap();
+        let expectation = v.expect_context(
+            n("/home/bob"),
+            anchor_fingerprint(&anchor),
+            Duration::from_secs(30),
+        );
         let (verdict, _) = v.validate_chain_cached(&forged).await;
         assert!(
             matches!(
