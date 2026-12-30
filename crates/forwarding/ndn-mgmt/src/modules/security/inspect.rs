@@ -234,7 +234,7 @@ async fn judge(
                 valid_detail(signer, namespace),
                 names.iter().map(Name::to_string).collect(),
             ),
-            TrustPath::ExpectedContext { anchor } => (
+            TrustPath::ExpectedContext { anchor } | TrustPath::ReadContext { anchor } => (
                 DataVerdict::Valid,
                 valid_detail(signer, namespace),
                 vec![anchor.to_string()],

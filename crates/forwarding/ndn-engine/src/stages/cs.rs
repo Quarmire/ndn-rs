@@ -9,7 +9,7 @@ use ndn_packet::CachePolicyType;
 use ndn_security::Validator;
 use ndn_store::{CsAdmissionPolicy, CsMeta, ErasedContentStore, deadline_after_ms};
 
-use crate::stages::decode::{LpCachePolicy, PrivateAnswerTag};
+use crate::stages::decode::{LpCachePolicy, PrivateAnswerTag, ReadOnlyTag};
 
 pub struct CsLookupStage {
     pub cs: Arc<dyn ErasedContentStore>,
@@ -116,6 +116,10 @@ impl CsInsertStage {
             // without NoCache, whatever the admission policy.
             if ctx.tags.get::<PrivateAnswerTag>().is_some() {
                 trace!(target: t::FWD_CS, name=%data.name, "cs-insert: private answer, skipping");
+                return Action::Satisfy(ctx);
+            }
+            if ctx.tags.get::<ReadOnlyTag>().is_some() {
+                trace!(target: t::FWD_CS, name=%data.name, "cs-insert: a trust context nobody but a reading expected, skipping");
                 return Action::Satisfy(ctx);
             }
             if ctx
@@ -538,6 +542,47 @@ mod tests {
             matches!(action, Action::Refuse(_, ndn_packet::Refusal::BadSignature)),
             "ValidationStage must refuse Data with bogus signature"
         );
+    }
+
+    /// What only a reading let in, whoever signed it, goes to who asked and no further: the
+    /// content store hands it to nobody. What an adoption expects is kept.
+    #[tokio::test]
+    async fn what_only_a_reading_let_in_is_not_cached() {
+        let ns: Name = "/home/bob".parse().unwrap();
+        let root = Ed25519Signer::from_seed(&[7; 32], "/home/bob/KEY/root".parse().unwrap());
+        let name: Name = "/home/bob/KEY/root/self/v=1".parse().unwrap();
+        let public = root.public_key_bytes();
+        let anchor =
+            ndn_security::manager::encode_cert_data(&name, &public, &root, 0, u64::MAX).await;
+        let anchor = Certificate::decode(&Data::decode(anchor.unwrap()).unwrap()).unwrap();
+        let expected = ndn_security::anchor_fingerprint(&anchor);
+        let context = ndn_security::SignedTrustContext::hierarchical(ns.clone()).with_version(1);
+        assert!(context.add_anchor(anchor));
+        let wire = context.sign_into_data(&root).unwrap().raw().clone();
+
+        let validator = Arc::new(Validator::new(TrustSchema::new()));
+        let validation = ValidationStage::new(
+            Some(Arc::clone(&validator)),
+            PendingQueueConfig::default(),
+            ndn_runtime::default_runtime(),
+        );
+        let ttl = std::time::Duration::from_secs(30);
+        let _reading = validator.expect_any_context(ns.clone(), ttl);
+        for kept in [false, true] {
+            let _adoption = kept.then(|| validator.expect_context(ns.clone(), expected, ttl));
+            let data = Data::decode(wire.clone()).unwrap();
+            let mut ctx = PacketContext::new(wire.clone(), FaceId(0), 0);
+            let name = Arc::clone(&data.name);
+            ctx.name = Some(Arc::clone(&name));
+            ctx.packet = DecodedPacket::Data(Box::new(data));
+            let Action::Satisfy(ctx) = validation.process(ctx).await else {
+                panic!("the reading lets it in");
+            };
+            let (stage, cs) = make_insert_stage();
+            assert!(matches!(stage.process(ctx).await, Action::Satisfy(_)));
+            let asked = Interest::new((*name).clone());
+            assert_eq!(cs.get_erased(&asked, NOW).await.is_some(), kept);
+        }
     }
 
     /// Default-deny: with no Validator wired, `ValidationStage` must leave

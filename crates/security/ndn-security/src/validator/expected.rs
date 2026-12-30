@@ -80,8 +80,8 @@ enum Purpose {
 /// of this node's own that waits for one packet: an adoption, a refresh or a
 /// reading holds one while it fetches a version, for half a minute at most, so
 /// their number is that of those that run. Beyond it something here begins them
-/// without end, and the oldest goes, a reading first: its fetch is then
-/// refused as anybody's.
+/// without end, and the oldest goes, a reading first, be it the new one: its
+/// fetch is then refused as anybody's.
 const SIDE_BY_SIDE: usize = 32;
 
 /// Source of [`Expectation::id`].
@@ -218,14 +218,21 @@ impl Validator {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         list.retain(|e| e.deadline > now);
+        let id = NEXT_EXPECTATION_ID.fetch_add(1, Ordering::Relaxed);
         let ours = || list.iter().filter(|e| e.namespace == namespace);
         if ours().count() >= SIDE_BY_SIDE {
             let reading = ours().filter(|e| matches!(e.purpose, Purpose::Reading));
             let oldest = reading.map(|e| e.id).min();
+            if oldest.is_none() && matches!(purpose, Purpose::Reading) {
+                return ContextExpectation {
+                    validator: self,
+                    namespace,
+                    id,
+                };
+            }
             let oldest = oldest.or_else(|| ours().map(|e| e.id).min());
             list.retain(|e| Some(e.id) != oldest);
         }
-        let id = NEXT_EXPECTATION_ID.fetch_add(1, Ordering::Relaxed);
         list.push(Expectation {
             id,
             namespace: namespace.clone(),
@@ -331,7 +338,7 @@ impl Validator {
             wire: data.raw().clone(),
         };
         let fingerprint = anchor_fingerprint(&anchor);
-        let (mut why, mut let_in) = (None, false);
+        let (mut why, mut let_in, mut only_read) = (None, false, true);
         for (id, expected, purpose) in &live {
             let known = expected.contains(&fingerprint);
             let reason = match purpose {
@@ -349,7 +356,10 @@ impl Validator {
                 // One withdrawn meanwhile (the adopter gave up) admits nothing.
                 _ => {
                     let admitted = admitted.clone();
-                    let_in |= self.record(*id, |o| o.admitted = Some(admitted)).is_some();
+                    if self.record(*id, |o| o.admitted = Some(admitted)).is_some() {
+                        let_in = true;
+                        only_read &= matches!(purpose, Purpose::Reading);
+                    }
                     continue;
                 }
             };
@@ -361,8 +371,9 @@ impl Validator {
         }
         Some(ValidationResult::Valid(Box::new(SafeData {
             inner,
-            trust_path: TrustPath::ExpectedContext {
-                anchor: anchor.name.as_ref().clone(),
+            trust_path: match (only_read, anchor.name.as_ref().clone()) {
+                (true, anchor) => TrustPath::ReadContext { anchor },
+                (false, anchor) => TrustPath::ExpectedContext { anchor },
             },
             verified_at: now_ns(),
             signer_key: None,
@@ -408,6 +419,9 @@ mod tests {
         assert!(live(other.id) && !live(reading.id) && !live(bobs[0].id));
         assert!(bobs[1..].iter().all(|e| live(e.id)));
         assert!(reading.finish().admitted.is_none());
+        // With no reading among them, a new one is the first to go.
+        let late = v.expect_any_context(n("/home/bob"), ttl);
+        assert!(!live(late.id) && bobs[1..].iter().all(|e| live(e.id)));
     }
 
     /// The root `/home/bob/KEY/root` of `seed`, and version 1 of its context.

@@ -26,7 +26,9 @@ pub struct ValidationStats {
 use crate::observability::targets as t;
 
 use crate::pipeline::{Action, DecodedPacket, DropReason, PacketContext};
+use crate::stages::decode::ReadOnlyTag;
 use ndn_packet::{Name, Refusal};
+use ndn_security::safe_data::TrustPath;
 use ndn_security::{TrustError, ValidationResult, Validator};
 use ndn_transport::FaceId;
 
@@ -439,10 +441,13 @@ impl ValidationStage {
             .await;
         span.record("elapsed_us", started.elapsed().as_micros() as u64);
         match (result, missing) {
-            (ValidationResult::Valid(_safe), _) => {
+            (ValidationResult::Valid(safe), _) => {
                 span.record("outcome", "valid");
                 self.stats.valid.fetch_add(1, Ordering::Relaxed);
                 trace!(target: t::SECURITY, name=%name, "validation: valid");
+                if matches!(safe.trust_path(), TrustPath::ReadContext { .. }) {
+                    ctx.tags.insert(ReadOnlyTag);
+                }
                 ctx.verified = true;
                 ctx.revocation_epoch = Some(epoch);
                 Action::Satisfy(ctx)
@@ -538,7 +543,10 @@ impl ValidationStage {
                     let (result, missing, refused) =
                         validator.validate_durable_cached_told(data).await;
                     match (result, missing) {
-                        (ValidationResult::Valid(_), _) => {
+                        (ValidationResult::Valid(safe), _) => {
+                            if matches!(safe.trust_path(), TrustPath::ReadContext { .. }) {
+                                ctx.tags.insert(ReadOnlyTag);
+                            }
                             self.stats.valid.fetch_add(1, Ordering::Relaxed);
                             trace!(target: t::SECURITY, name=%data.name, "validation: re-validated after cert fetch");
                             ctx.verified = true;

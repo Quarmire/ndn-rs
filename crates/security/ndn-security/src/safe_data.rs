@@ -16,6 +16,11 @@ pub enum TrustPath {
     /// fingerprint from an out-of-band link (see
     /// [`Validator::expect_context`](crate::Validator::expect_context)).
     ExpectedContext { anchor: ndn_packet::Name },
+    /// A trust context Data that only somebody reading let in, whoever signed
+    /// it ([`Validator::expect_any_context`](crate::Validator::expect_any_context)):
+    /// it verifies under one of its own anchors, `anchor`, which nobody
+    /// expected. It goes to who asked for it and is not cached.
+    ReadContext { anchor: ndn_packet::Name },
     /// Its key is revoked, and the trust context lists it among what that key
     /// signed before it was lost ([`crate::stood`]): the list and the packet's
     /// own signature vouch for it, no certificate.
@@ -70,11 +75,15 @@ impl SafeData {
 
     /// Whether validation established who produced the Data — every trust
     /// path but [`TrustPath::DigestSha256`], which proves integrity only:
-    /// anyone can compute a digest. A consumer acting on the producer's
+    /// anyone can compute a digest, and [`TrustPath::ReadContext`], which
+    /// anyone can sign. A consumer acting on the producer's
     /// identity or authority (a grant, a certificate, a reply it trusts)
     /// MUST require this.
     pub fn is_authenticated(&self) -> bool {
-        !matches!(self.trust_path, TrustPath::DigestSha256)
+        !matches!(
+            self.trust_path,
+            TrustPath::DigestSha256 | TrustPath::ReadContext { .. }
+        )
     }
 
     pub fn verified_at(&self) -> u64 {

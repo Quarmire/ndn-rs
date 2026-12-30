@@ -3013,7 +3013,10 @@ each is told only what became of its own expectation, and each checks what it fe
 by its own rule (§4.4, §5.2). So news of a removal waits neither for somebody who reads
 another line of the person nor for another refresh. A refresh that finds a newer
 version held meanwhile goes on from that one. At most 32 stand at once for a
-namespace; the oldest goes beyond that, a reading first.
+namespace; the oldest goes beyond that, a reading first. What only a reading let in is
+not cached, since whoever signed it was expected by nobody. And one answer goes to all who
+asked for a name, so a refresh that gets a version let in for a reading alone asks for it
+once more.
 
 **Asking again under loss (normative for ndn-rs).** Each fetch of steps 1
 and 4 — in an adoption by name, a scoped adoption and a refresh — is one

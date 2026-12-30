@@ -1994,6 +1994,11 @@ impl From<UpdateFetchError> for Unfetched {
 /// is reported with why — at once: the forwarder answers the refused Data's
 /// Interest with a refusal Nack ([`CertError::Refused`]) rather than letting
 /// it time out.
+///
+/// A version it refuses may come all the same, let in for somebody who reads
+/// another line under the same name: one answer goes to all who asked for it.
+/// Then it is asked for once more, else a stranger's answer to that reading
+/// would end the refresh.
 async fn fetch_update<E>(
     exchange: &mut E,
     forwarder: Option<&Validator>,
@@ -2003,9 +2008,21 @@ async fn fetch_update<E>(
 where
     E: CaExchange + ?Sized,
 {
-    let expectation = forwarder.map(|v| v.expect_context_update(from, CONTEXT_EXPECTATION_TTL));
-    let fetched = fetch_versioned_context(exchange, versioned).await;
-    let outcome = expectation.map(|e| e.finish()).unwrap_or_default();
+    let mut again = true;
+    let (fetched, outcome) = loop {
+        let expectation = forwarder.map(|v| v.expect_context_update(from, CONTEXT_EXPECTATION_TTL));
+        let fetched = fetch_versioned_context(exchange, versioned).await;
+        let outcome = expectation.map(|e| e.finish()).unwrap_or_default();
+        let anothers = match (&fetched, &outcome.admitted) {
+            (Ok(data), Some(admitted)) => admitted.wire != *data.raw(),
+            (Ok(_), None) => true,
+            (Err(_), _) => false,
+        };
+        if !(again && anothers && outcome.refused.is_some()) {
+            break (fetched, outcome);
+        }
+        again = false;
+    };
     fetched.map_err(|source| match (outcome.refused, source) {
         (Some(reason), _) => UpdateFetchError::Dropped(reason),
         // A final refusal is about what the version is; one for now
@@ -2720,7 +2737,7 @@ where
                 next: u64::MAX,
                 reason: "it took too long".into(),
             })?;
-            // There, and dropped here while an adoption of it has the say: not "not there".
+            // There, and refused on this node, as a copy forged on the way is: not "not there".
             if let Err(FetchContextError::Transport {
                 source: CertError::Refused { .. },
                 ..

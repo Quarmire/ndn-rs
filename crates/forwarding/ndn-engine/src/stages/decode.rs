@@ -53,6 +53,11 @@ pub struct PrefixAnnouncement(pub Bytes);
 #[derive(Clone, Copy, Debug)]
 pub struct SideRouteTag(pub ndn_packet::SideRoute);
 
+/// A trust context that only somebody reading on this node let in, whoever
+/// signed it: it goes to who asked, and the CS never admits it.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadOnlyTag;
+
 /// A private answer: a Data that arrived on a face the forwarder issues
 /// answer tokens to, carrying a kind-0x01 `PitToken` and the `PrivateAnswer`
 /// marker (0x0371). The PIT match delivers it to the one Interest the token

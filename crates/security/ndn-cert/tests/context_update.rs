@@ -593,6 +593,49 @@ async fn a_link_has_its_time_while_it_brings_what_follows() {
     }
 }
 
+/// While somebody reads a stranger's line of the same person, the stranger's version comes to the
+/// refresh that asks for hers under the same name: asked once more, hers is taken.
+#[tokio::test]
+async fn a_strangers_version_let_in_for_a_reading_ends_no_refresh() {
+    struct Shared<'a>(Upstream, &'a Validator, Vec<Data>);
+    impl CaExchange for Shared<'_> {
+        async fn express(&mut self, interest: Bytes) -> Result<Data, CertError> {
+            let asked = Interest::decode(interest.clone()).unwrap();
+            let strange = self.2.iter().position(|d| d.name == asked.name);
+            let data = match strange {
+                Some(i) => self.2.remove(i),
+                None => self.0.express(interest).await?,
+            };
+            if *data.name != rdr_metadata_name(&n("/home/bob")) {
+                self.1.validate_durable_cached_told(&data).await;
+            }
+            Ok(data)
+        }
+    }
+
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let mut second = Vec::new();
+    let mut hers = None;
+    for dir in &dirs {
+        let (pib, root) = root_device(dir.path());
+        let first = Data::decode(root.init.context_data.raw().clone()).unwrap();
+        let key = n("/home/bob/member/d/KEY/1");
+        second.push(bump(&pib, &first, &[key]).await.unwrap().unwrap().data);
+        hers.get_or_insert(root);
+    }
+    let ns = n("/home/bob");
+    let copy = |d: &Data| Data::decode(d.raw().clone()).unwrap();
+    for (strangers, taken) in [(1, true), (2, false)] {
+        let (relay, validator) = node_holding(hers.as_ref().unwrap());
+        let _reading = validator.expect_any_context(ns.clone(), std::time::Duration::from_secs(30));
+        let strange = (0..strangers).map(|_| copy(&second[1])).collect();
+        let mut link = Shared(Upstream::serving(&second[0]), &validator, strange);
+        let found = refresh_context(&relay, Some(&validator), &mut link, &ns).await;
+        assert_eq!(found.is_ok(), taken, "{found:?}");
+        assert_eq!(relay.version_of(&ns), Some(if taken { 2 } else { 1 }));
+    }
+}
+
 /// While a refresh fetches the newest version, another one adopts a version: an older one, and the
 /// refresh goes on from there to the newest; the same or a newer one, and it is told what is held.
 #[tokio::test]
