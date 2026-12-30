@@ -1571,9 +1571,16 @@ impl UpdateRefusal {
         match self {
             Self::RootsWithoutKit { .. } | Self::KitRemoved { .. } => true,
             Self::CatchUp {
-                stop: CatchUpStop::Refused { refusal, .. } | CatchUpStop::Missing { refusal, .. },
+                stop: CatchUpStop::Refused { refusal, .. },
                 ..
             } => refusal.by_roots(),
+            Self::CatchUp {
+                stop:
+                    CatchUpStop::Missing {
+                        by_roots, refusal, ..
+                    },
+                ..
+            } => *by_roots || refusal.by_roots(),
             _ => false,
         }
     }
@@ -1676,6 +1683,10 @@ pub enum CatchUpStop {
         first: u64,
         last: u64,
         reason: String,
+        /// The rule for roots refused one of them: a recovery that the version
+        /// reached can't take. The one after it is signed by a root nobody here
+        /// knows, so its own refusal doesn't say that.
+        by_roots: bool,
         version: u64,
         refusal: Box<UpdateRefusal>,
     },
@@ -2219,6 +2230,9 @@ where
     walk_versions(Follow::Signatures, held, positions, source).await
 }
 
+/// Positions passed over: the first, the last, and why.
+type Passed = (u64, u64, String);
+
 /// [`follow_versions`], going by `follow`.
 pub(crate) async fn walk_versions<S>(
     follow: Follow,
@@ -2246,13 +2260,15 @@ where
     let mut near: HashMap<u64, Result<Data, Unfetched>> = HashMap::new();
     let mut looked = false;
     // Before it went on where a gap ends: the versions reached, the misses, the
-    // position passed over last and why.
-    let mut jumped: Option<(usize, u64, (u64, u64, String))> = None;
+    // position passed over last and why, and `by_roots`.
+    let mut jumped: Option<(usize, u64, Passed, bool)> = None;
     let mut first_refused: Option<RefusedVersion> = None;
-    // Positions passed over since the last version reached: first, last, why.
-    let mut passed: Option<(u64, u64, String)> = None;
+    // Positions passed over since the last version reached.
+    let mut passed: Option<Passed> = None;
     // The first refusal among them.
     let mut refused: Option<String> = None;
+    // Whether the rule for roots refused one of them.
+    let mut by_roots = false;
     // Positions fetched and passed over (nothing fetched, refused, or not newer).
     let mut misses: u64 = 0;
     let mut position = first;
@@ -2285,7 +2301,7 @@ where
                         data,
                         signer,
                     });
-                    (passed, refused) = (None, None);
+                    (passed, refused, by_roots) = (None, None, false);
                     if position == last {
                         break;
                     }
@@ -2321,7 +2337,8 @@ where
         };
         let refusal = match unusable {
             Ok(refusal) if position == last => {
-                if let Some((reached, missed, before)) = jumped.take() {
+                if let Some((reached, missed, before, roots)) = jumped.take() {
+                    by_roots = roots;
                     steps.truncate(reached);
                     misses = missed;
                     position = before.1 + 1;
@@ -2348,6 +2365,7 @@ where
                 // A refusal is told rather than what else wasn't had.
                 let told = match passed_over {
                     Ok(refusal) => {
+                        by_roots |= refusal.by_roots();
                         let told = format!("v{position} was refused: {refusal}");
                         refused.get_or_insert(told).clone()
                     }
@@ -2355,7 +2373,8 @@ where
                 };
                 let first = passed.map_or(position, |(first, _, _)| first);
                 if next > position + 1 {
-                    jumped = Some((steps.len(), misses, (first, position, told.clone())));
+                    let before = (first, position, told.clone());
+                    jumped = Some((steps.len(), misses, before, by_roots));
                 }
                 passed = Some((first, next - 1, told));
                 position = next;
@@ -2367,6 +2386,7 @@ where
                 first,
                 last,
                 reason,
+                by_roots,
                 version: position,
                 refusal: Box::new(refusal),
             },

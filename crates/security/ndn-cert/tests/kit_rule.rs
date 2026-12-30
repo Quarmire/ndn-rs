@@ -499,6 +499,48 @@ async fn a_kit_from_a_gap_counts_only_by_the_version_that_brought_it() {
     }
 }
 
+/// A recovery by a kit that doesn't count here is told as another line, though
+/// the version after it is signed by a root nobody here knows. One that isn't
+/// theirs at all is not.
+#[tokio::test]
+async fn a_recovery_that_is_not_taken_is_told() {
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<bool>>);
+    impl ndn_security::LineWatch for Told {
+        fn known_to_others<'a>(
+            &'a self,
+            _: &'a Arc<SignedTrustContext>,
+        ) -> futures::future::BoxFuture<'a, Vec<Arc<SignedTrustContext>>> {
+            Box::pin(async { Vec::new() })
+        }
+        fn did_not_follow(&self, _: &Arc<SignedTrustContext>, _: Option<&Data>, another: bool) {
+            self.0.lock().unwrap().push(another);
+        }
+    }
+    let line = [V(1, &[ROOT], &[], ROOT), V(5, &[ROOT], &[KIT], ROOT)];
+    let device = Device::follows("a kit over a gap", &line).await;
+    let recovery = V(69, &[NEW_ROOT], &[KIT], KIT);
+    let strangers = V(69, &[THIEF], &[THIEFS_KIT], THIEFS_KIT);
+    for (first, by, another) in [(recovery, NEW_ROOT, true), (strangers, THIEF, false)] {
+        let V(_, roots, kits, _) = first;
+        let newest = V(70, roots, kits, by).sign().await;
+        let mut served = Served::of(&[first]).await;
+        served.0.insert(70, copy(&newest));
+        let stop = follow_versions(&device.held, 6..=70, &mut served).await;
+        let refusal = UpdateRefusal::CatchUp {
+            held: 5,
+            offered: 70,
+            stop: stop.err().unwrap(),
+        };
+        let told = Arc::new(Told::default());
+        let watch: Arc<dyn ndn_security::LineWatch> = Arc::clone(&told) as _;
+        let keyring = Keyring::new();
+        keyring.set_line_watch(Arc::downgrade(&watch));
+        ndn_cert::tell_refused(&keyring, &device.held, Some(&newest), &refusal);
+        assert_eq!(*told.0.lock().unwrap(), [another]);
+    }
+}
+
 /// Over a gap too, the roots change by a kit alone.
 #[tokio::test]
 async fn a_walk_past_a_root_s_own_change_is_refused() {
