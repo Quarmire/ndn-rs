@@ -47,6 +47,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -68,7 +69,8 @@ use crate::rt::Instant;
 /// What a serve receives: the Interest, its bare wire, and what the connection said of it
 /// ([`Connection::recv_with_meta`]: the face it arrived over, its answer token).
 type Served = (Interest, Bytes, LpInfo);
-type Serves = Arc<SyncMutex<Vec<(Name, mpsc::UnboundedSender<Served>)>>>;
+/// Each served prefix with its number, which no other has.
+type Serves = Arc<SyncMutex<Vec<(Name, u64, mpsc::UnboundedSender<Served>)>>>;
 type Pending = Arc<SyncMutex<PendingTable>>;
 
 /// The reply that answers an Interest registered on a [`Replies`] stream.
@@ -288,6 +290,10 @@ impl Drop for Replies {
 pub struct DemuxConnection {
     inner: Arc<dyn Connection>,
     serves: Serves,
+    /// The number of the next prefix served.
+    next: AtomicU64,
+    /// Held while the forwarder is told that a prefix is served, or isn't any more.
+    names: Arc<Mutex<()>>,
     /// Interests awaiting replies, by [`Replies`] stream.
     pending: Pending,
     /// Packets matching no serve and no pending Interest, for [`Self::recv`].
@@ -317,9 +323,9 @@ fn route(serves: &Serves, name: &Name) -> Option<mpsc::UnboundedSender<Served>> 
     let guard = serves.lock();
     guard
         .iter()
-        .filter(|(p, tx)| !tx.is_closed() && name.has_prefix(p))
-        .max_by_key(|(p, _)| p.len())
-        .map(|(_, tx)| tx.clone())
+        .filter(|(p, _, tx)| !tx.is_closed() && name.has_prefix(p))
+        .max_by_key(|(p, _, _)| p.len())
+        .map(|(_, _, tx)| tx.clone())
 }
 
 impl DemuxConnection {
@@ -371,19 +377,36 @@ impl DemuxConnection {
         Arc::new(Self {
             inner,
             serves,
+            next: AtomicU64::new(0),
+            names: Arc::default(),
             pending,
             fallback: Mutex::new(fb_rx),
         })
     }
 
-    fn register(&self, prefix: Name) -> mpsc::UnboundedReceiver<Served> {
+    fn register(&self, prefix: Name) -> (u64, mpsc::UnboundedReceiver<Served>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.serves.lock().push((prefix, tx));
-        rx
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.serves.lock().push((prefix, id, tx));
+        (id, rx)
     }
 
-    fn unregister(serves: &Serves, prefix: &Name) {
-        serves.lock().retain(|(p, _)| p != prefix);
+    /// Register `prefix` with the forwarder and serve it as [`serve_scoped`](Self::serve_scoped)
+    /// does, until the guard is dropped: the forwarder is told that too.
+    pub async fn serve_registered<F, Fut>(
+        self: &Arc<Self>,
+        prefix: Name,
+        handler: F,
+    ) -> Result<ServeGuard, AppError>
+    where
+        F: Fn(Interest, Responder) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let _one = self.names.lock().await;
+        self.inner.register_prefix(&prefix).await?;
+        let mut guard = self.serve_scoped(prefix, handler);
+        guard.registered = Some((Arc::clone(&self.inner), Arc::clone(&self.names)));
+        Ok(guard)
     }
 
     /// Serve `prefix` until the connection closes (the long-lived producer
@@ -396,7 +419,7 @@ impl DemuxConnection {
         F: Fn(Interest, Responder) -> Fut + Send + Sync,
         Fut: Future<Output = ()> + Send,
     {
-        let mut rx = self.register(prefix.clone());
+        let (_, mut rx) = self.register(prefix.clone());
         self.inner.register_prefix(&prefix).await?;
         while let Some((interest, wire, lp)) = rx.recv().await {
             let responder =
@@ -416,7 +439,7 @@ impl DemuxConnection {
         F: Fn(Interest, Responder) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let mut rx = self.register(prefix.clone());
+        let (id, mut rx) = self.register(prefix.clone());
         let me = Arc::clone(self);
         crate::rt::spawn(async move {
             while let Some((interest, wire, lp)) = rx.recv().await {
@@ -434,7 +457,9 @@ impl DemuxConnection {
         });
         ServeGuard {
             prefix,
+            id,
             serves: Arc::clone(&self.serves),
+            registered: None,
         }
     }
 }
@@ -451,6 +476,10 @@ impl Connection for DemuxConnection {
 
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
         self.inner.register_prefix(prefix).await
+    }
+
+    async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.inner.unregister_prefix(prefix).await
     }
 
     fn routes(&self) -> Option<crate::RouteEvents> {
@@ -518,17 +547,41 @@ impl Connection for DemuxConnection {
     }
 }
 
-/// Unregisters a [`DemuxConnection::serve_scoped`] prefix on drop, which closes
-/// the serve channel and ends its loop.
+/// Ends the serving of a prefix on drop: it closes the serve channel, which ends
+/// its loop, and has the forwarder told, if the prefix was registered there
+/// ([`DemuxConnection::serve_registered`]).
 #[must_use = "the scoped serve stops when the guard is dropped"]
 pub struct ServeGuard {
     prefix: Name,
+    id: u64,
     serves: Serves,
+    registered: Option<Registered>,
 }
+
+/// The connection a prefix is registered over, and [`DemuxConnection::names`].
+type Registered = (Arc<dyn Connection>, Arc<Mutex<()>>);
 
 impl Drop for ServeGuard {
     fn drop(&mut self) {
-        DemuxConnection::unregister(&self.serves, &self.prefix);
+        self.serves.lock().retain(|(_, id, _)| *id != self.id);
+        let Some((inner, names)) = self.registered.take() else {
+            return;
+        };
+        // Without an executor the program is ending, and its connection with it.
+        if !crate::rt::can_spawn() {
+            return;
+        }
+        let (serves, prefix) = (Arc::clone(&self.serves), self.prefix.clone());
+        crate::rt::spawn(async move {
+            let _one = names.lock().await;
+            // Served by somebody else over this connection, perhaps since.
+            if serves.lock().iter().any(|(p, _, _)| *p == prefix) {
+                return;
+            }
+            if let Err(e) = inner.unregister_prefix(&prefix).await {
+                tracing::debug!(%prefix, error = %e, "the forwarder isn't told that this is served no more");
+            }
+        });
     }
 }
 
@@ -536,8 +589,9 @@ impl Drop for ServeGuard {
 mod tests {
     use super::*;
 
-    /// A connection over which nothing comes.
-    struct Silent;
+    /// A connection over which nothing comes, and the prefixes registered over it.
+    #[derive(Default)]
+    struct Silent(SyncMutex<Vec<Name>>);
 
     #[async_trait]
     impl Connection for Silent {
@@ -547,15 +601,51 @@ mod tests {
         async fn recv(&self) -> Option<Bytes> {
             std::future::pending().await
         }
-        async fn register_prefix(&self, _: &Name) -> Result<(), AppError> {
+        async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+            self.0.lock().push(prefix.clone());
             Ok(())
         }
+        async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+            self.0.lock().retain(|p| p != prefix);
+            Ok(())
+        }
+    }
+
+    /// The forwarder is told that a prefix is served no more, but not while another serves it.
+    #[tokio::test]
+    async fn a_dropped_guard_withdraws_its_prefix() {
+        let silent = Arc::new(Silent::default());
+        let demux = DemuxConnection::new(silent.clone());
+        let name: Name = "/a".parse().unwrap();
+        let serve = async || {
+            let guard = demux.serve_registered(name.clone(), |_, _| async {});
+            guard.await.unwrap()
+        };
+        let known = || silent.0.lock().contains(&name);
+        let settled = async || {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let first = serve().await;
+        let second = serve().await;
+        drop(first);
+        settled().await;
+        assert!(known());
+        drop(second);
+        settled().await;
+        assert!(!known());
+        // Served again at once: what was dropped before takes nothing back.
+        drop(serve().await);
+        let _again = serve().await;
+        settled().await;
+        assert!(known());
     }
 
     /// Once nobody uses it the connection is let go, though nothing ever came over it.
     #[tokio::test]
     async fn the_connection_closes_with_its_last_user() {
-        let silent = Arc::new(Silent);
+        let silent = Arc::new(Silent::default());
         let kept = Arc::downgrade(&silent);
         let demux = DemuxConnection::new(silent);
         let replies = demux.replies();

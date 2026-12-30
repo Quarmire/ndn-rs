@@ -916,7 +916,8 @@ impl Parts {
     /// Answer under `prefix` from the store.
     fn serve_store(self: &Arc<Self>, prefix: Name) {
         let me = Arc::clone(self);
-        self.run(async move {
+        // It ends by itself, and tells the forwarder.
+        self.tasks.spawn(async move {
             let store = me.objects.store().clone();
             if let Err(e) = me.net.serve(store, &prefix, me.stop.clone()).await {
                 me.serving.lock().remove(&prefix);

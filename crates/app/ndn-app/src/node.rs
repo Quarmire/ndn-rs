@@ -206,7 +206,8 @@ impl Node {
 
     /// Serve `prefix`: register it with the forwarder and run `handler` for each
     /// matching Interest, concurrently with any fetches on this `Node`. Serving
-    /// stops when the returned [`ServeGuard`] is dropped.
+    /// stops when the returned [`ServeGuard`] is dropped, and the forwarder sends
+    /// nothing for it here any more.
     ///
     /// The handler gets the [`Interest`] and a [`Responder`] reply builder — the
     /// "dynamic notes" pattern.
@@ -219,9 +220,7 @@ impl Node {
         F: Fn(Interest, Responder) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let prefix = prefix.into();
-        self.demux.register_prefix(&prefix).await?;
-        Ok(self.demux.serve_scoped(prefix, handler))
+        self.demux.serve_registered(prefix.into(), handler).await
     }
 
     /// Serve a **latest-wins** value under `name`: every matching Interest is
@@ -257,9 +256,7 @@ impl Node {
         name: impl Into<Name>,
         latest: watch::Receiver<Bytes>,
     ) -> Result<ServeGuard, AppError> {
-        let name = name.into();
-        self.demux.register_prefix(&name).await?;
-        Ok(self.demux.serve_scoped(name, move |interest, responder| {
+        let handler = move |interest: Interest, responder: Responder| {
             // Snapshot the freshest value at the moment this Interest arrives.
             let value = latest.borrow().clone();
             async move {
@@ -271,7 +268,8 @@ impl Node {
                     .sign_digest_sha256();
                 let _ = responder.respond_bytes(wire).await;
             }
-        }))
+        };
+        self.demux.serve_registered(name.into(), handler).await
     }
 
     // ---- sync (SVS/PSync) --------------------------------------------------

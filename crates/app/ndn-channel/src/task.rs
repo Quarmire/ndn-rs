@@ -742,6 +742,14 @@ impl Hub {
         }
         self.route_tick(Instant::now());
         self.rx.close_all();
+        let hub = Arc::clone(self);
+        // The connection may be kept, and nobody reads it any more. A registration may be under
+        // way still, which holds the names.
+        rt::spawn(async move {
+            for name in hub.registered.lock().await.drain() {
+                let _ = hub.conn.unregister_prefix(&name).await;
+            }
+        });
         self.tasks.stop();
         self.tasks.ended().await;
     }

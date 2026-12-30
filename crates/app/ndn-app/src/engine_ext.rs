@@ -211,6 +211,9 @@ impl EngineConnection {
     }
 }
 
+/// The origin of a route an application registers.
+const ORIGIN_APP: u64 = 0;
+
 #[async_trait]
 impl Connection for EngineConnection {
     async fn send(&self, wire: Bytes) -> Result<(), AppError> {
@@ -234,7 +237,6 @@ impl Connection for EngineConnection {
     /// the forwarder. The route is no route that came up on another face
     /// ([`Connection::routes`] leaves this face out).
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
-        const ORIGIN_APP: u64 = 0;
         const CHILD_INHERIT: u64 = 1;
         self.engine.rib().add(
             prefix,
@@ -246,6 +248,12 @@ impl Connection for EngineConnection {
                 expires_at: None,
             },
         );
+        self.engine.rib().apply_to_fib(prefix, &self.engine.fib());
+        Ok(())
+    }
+
+    async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.engine.rib().remove(prefix, self.face_id, ORIGIN_APP);
         self.engine.rib().apply_to_fib(prefix, &self.engine.fib());
         Ok(())
     }

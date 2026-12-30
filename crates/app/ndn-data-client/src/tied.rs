@@ -35,6 +35,10 @@ impl Connection for Tied {
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
         self.conn.register_prefix(prefix).await
     }
+
+    async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.conn.unregister_prefix(prefix).await
+    }
     fn replies(&self) -> Option<Replies> {
         self.conn.replies()
     }

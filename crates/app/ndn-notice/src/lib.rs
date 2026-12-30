@@ -804,10 +804,26 @@ impl Notices {
         let _turn = i.busy.lock().await;
         i.svs.shutdown();
         i.svs.ended().cancelled().await;
+        let owners = std::mem::take(&mut *i.registered.lock());
+        let sync = Arc::clone(&i.sync);
+        // The connection may be kept, and nobody reads it any more. A forwarder that is slow to
+        // answer holds up nothing here.
+        rt::spawn(async move {
+            for owner in owners {
+                let _ = sync.unregister_prefix(&sync_of(&owner)).await;
+            }
+        });
         i.objects.store().barrier().await?;
         i.lease.lock().take();
         Ok(())
     }
+}
+
+/// Under it lie the Sync groups of `owner`'s collections.
+fn sync_of(owner: &Name) -> Name {
+    owner
+        .clone()
+        .append_component(NameComponent::keyword(Bytes::from_static(b"sync")))
 }
 
 impl Inner {
@@ -892,9 +908,7 @@ impl Inner {
         if self.registered.lock().contains(owner) {
             return Ok(());
         }
-        let prefix = owner
-            .clone()
-            .append_component(NameComponent::keyword(Bytes::from_static(b"sync")));
+        let prefix = sync_of(owner);
         self.sync.register_prefix(&prefix).await.map_err(|e| {
             refusal::local(format_args!(
                 "the forwarder did not take {prefix} ({e}); check this program's rights to it"

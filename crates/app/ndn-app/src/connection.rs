@@ -181,6 +181,15 @@ pub trait Connection: Send + Sync {
     /// directly).
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError>;
 
+    /// Take back [`register_prefix`](Self::register_prefix): the forwarder sends nothing for
+    /// `prefix` here any more. A connection that is kept while nobody serves the prefix would
+    /// swallow every Interest for it, though another one serves it. The default does nothing, for
+    /// a connection whose `register_prefix` does nothing.
+    async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        let _ = prefix;
+        Ok(())
+    }
+
     /// A stream that receives exactly the replies to the Interests registered
     /// on it ([`Replies::expect`]), matched by NDN rules, when this connection
     /// demultiplexes its inbound packets ([`DemuxConnection`]). Every
@@ -466,6 +475,13 @@ impl Connection for IpcConnection {
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError> {
         self.client
             .register_prefix(prefix)
+            .await
+            .map_err(AppError::Connection)
+    }
+
+    async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.client
+            .unregister_prefix(prefix)
             .await
             .map_err(AppError::Connection)
     }

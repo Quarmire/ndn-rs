@@ -12,7 +12,7 @@ mod values;
 mod world;
 mod write;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -104,6 +104,28 @@ async fn so2_own_versions_stand_at_once() {
     assert_eq!((&all[0].id, &all[0].waiting), (&p, &None));
     let by = w.ns("alice");
     assert_eq!(again.stands(&p, "/a").await, [(by, "one".to_owned())]);
+}
+
+/// Whoever closed the service may keep it, and its connections with it: the forwarder sends
+/// it nothing of what the next one of this device answers.
+#[tokio::test(start_paused = true)]
+async fn a_closed_service_that_is_kept_gets_no_interests() {
+    let w = World::new().await;
+    let kept = w.kept("alice", "admin/laptop", &["alice"]).await;
+    let served = || {
+        let all = w.engine.fib().dump();
+        let faces = all.into_iter().map(|(name, e)| (name, e.nexthops.len()));
+        faces
+            .filter(|(_, faces)| *faces > 0)
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = served();
+    let first = kept.open().await.unwrap();
+    first.create("notes", &[]).await.unwrap();
+    until(60, async || served().len() > before.len() + 4).await;
+    first.service.close().await.unwrap();
+    until(1, async || served() == before).await;
+    drop(first);
 }
 
 /// so3: killed at each write of opening, creating and putting, it opens again. (That what was

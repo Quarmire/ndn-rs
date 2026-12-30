@@ -70,6 +70,17 @@ pub fn spawn<F: Future<Output = ()> + Send + 'static>(fut: F) {
     }
 }
 
+/// Whether [`spawn`] has an executor here: a value may be dropped where none runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn can_spawn() -> bool {
+    ambient::current().is_some() || tokio::runtime::Handle::try_current().is_ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn can_spawn() -> bool {
+    true
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn spawn<F: Future<Output = ()> + 'static>(fut: F) {
     wasm_bindgen_futures::spawn_local(fut);
