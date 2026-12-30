@@ -182,6 +182,49 @@ async fn ak2_a_relabelled_wrapped_refuses_15() {
     );
 }
 
+/// The key's certificate is by the person's CA, whose own certificate isn't here, as after a start:
+/// it is asked for, and the key isn't refused. Once it is in the store the key resolves; one that
+/// somebody made up is no help, and is asked for still.
+#[tokio::test]
+async fn ak3_an_issuer_that_isn_t_here_is_asked_for() {
+    let mut w = World::new().await;
+    let laptop = w.device("alice", "laptop").await;
+    let bob = w.ns("bob");
+    let ca = Key::new(bob.clone().append("CA").append("KEY").append("ca"));
+    let by_ca = |by: Key, name: ndn_packet::Name, content: Vec<u8>| async move {
+        let by = by.signer();
+        let cert = ndn_security::encode_cert_data(&name, &content, &by, 0, u64::MAX);
+        cert.await.unwrap()
+    };
+    let new = w.new_enc("bob").await;
+    w.persons.get_mut("bob").unwrap().certs.pop();
+    w.publish("bob", |p| {
+        p.listed = 1;
+        p.ca = Some(p.ns.clone().append("CA"));
+    });
+    laptop.adopt(&w.p("bob").ctx);
+    let of_key = new.key.clone().append("NDNCERT").append_version(1);
+    let spki = ndn_security::wrap_x25519(&new.public()).to_vec();
+    laptop.insert(&[by_ca(ca.clone(), of_key, spki).await]);
+    let asked = async || match laptop.access.keys.current(&bob).await {
+        crate::keys::KeyAnswer::Unproven(want) => want,
+        other => panic!("{other:?}"),
+    };
+    let want = asked().await;
+    assert!(want.len() == 1 && want[0].has_prefix(&ca.name), "{want:?}");
+    let of_ca = ca.name.clone().append("NA").append_version(1);
+    let mallory = w.p("mallory").root.clone();
+    laptop.insert(&[by_ca(mallory, of_ca.clone(), ca.raw().to_vec()).await]);
+    assert_eq!(asked().await, want);
+    let root = w.p("bob").root.clone();
+    let of_ca = ca.name.clone().append("NA").append_version(2);
+    laptop.insert(&[by_ca(root, of_ca, ca.raw().to_vec()).await]);
+    match laptop.access.keys.current(&bob).await {
+        crate::keys::KeyAnswer::Key(k) => assert_eq!(k.public, new.public()),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A planted higher-version certificate of a reader's listed key that fails `resolve`
 /// (expired) does not hide the real one: certificates are tried newest first.
 #[tokio::test]

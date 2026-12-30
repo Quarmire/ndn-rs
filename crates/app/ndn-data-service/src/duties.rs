@@ -122,6 +122,8 @@ struct Duties {
     shut: BTreeMap<PolicyId, Opening>,
     /// Since when a list is to be made anew.
     since: BTreeMap<PolicyId, Instant>,
+    /// When it was last asked for what those in a list still lack, and when next.
+    asked: BTreeMap<PolicyId, (Instant, Pace)>,
     /// The next try at a list, until nothing is left to do.
     tried: BTreeMap<PolicyId, Pace>,
     /// The next time a person's revocation counts in a collection.
@@ -556,7 +558,7 @@ impl Duties {
         if !want.torn && want.by.is_empty() {
             self.since.remove(p);
             self.tried.remove(p);
-            return Ok(None);
+            return self.serve(me, p).await;
         }
         let now = Instant::now();
         let mut at = *self.since.entry(p.clone()).or_insert(now);
@@ -615,6 +617,52 @@ impl Duties {
             }
         }
         Ok(Some(next.next))
+    }
+
+    /// Ask for what those lack whom the list of `p` names and gives nothing yet, and give it to
+    /// them: they can neither read nor write until then. At once when their key is here, else
+    /// less and less often. When next; `None` if nobody lacks anything.
+    async fn serve(&mut self, me: &Arc<Parts>, p: &PolicyId) -> Result<Option<Instant>, Refused> {
+        let unserved = me.access.unserved(p).await?;
+        if unserved.is_empty() {
+            self.asked.remove(p);
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let (last, pace) = match self.asked.get(p) {
+            Some((last, pace)) => (Some(*last), *pace),
+            None => (None, Pace::first(RETRY)),
+        };
+        let mut at = pace.next;
+        for person in &unserved {
+            if matches!(me.keys.current(person).await, KeyAnswer::Key(_)) {
+                at = at.min(last.map_or(now, |last| last + RETRY));
+            }
+        }
+        if now < at {
+            return Ok(Some(at));
+        }
+        let pace = pace.later(RETRY_MAX);
+        self.asked.insert(p.clone(), (now, pace));
+        let (parts, p) = (Arc::clone(me), p.clone());
+        me.run(async move {
+            for person in &unserved {
+                if let Err(e) = parts.refresh(person).await {
+                    tracing::debug!(%person, why = %e.why, "not refreshed");
+                    parts.fetch_key(person).await;
+                }
+            }
+            parts.wrap(&p).await;
+            // Who had none when the list was made needs another list.
+            if parts
+                .served_late(&p)
+                .await
+                .is_ok_and(|late| !late.is_empty())
+            {
+                parts.rounds.send_modify(|n| *n += 1);
+            }
+        });
+        Ok(Some(pace.next))
     }
 }
 

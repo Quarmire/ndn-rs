@@ -60,7 +60,7 @@ pub(crate) struct Key {
 }
 
 impl Key {
-    fn new(name: Name) -> Key {
+    pub(crate) fn new(name: Name) -> Key {
         let seed: [u8; 32] = Sha256::digest(name.encode_to_tlv()).into();
         Key { name, seed }
     }
@@ -127,6 +127,8 @@ pub(crate) struct Person {
     pub version: u64,
     pub revoked: Vec<Name>,
     pub cuts: Vec<RevocationCut>,
+    /// The CA the context names, if any: `/<p>/CA`.
+    pub ca: Option<Name>,
     /// Code-3 certificates issued, every version.
     pub certs: Vec<Bytes>,
     pub ctx: Arc<SignedTrustContext>,
@@ -156,17 +158,21 @@ impl Person {
         for c in &self.cuts {
             ctx = ctx.with_revocation_cut(c.clone());
         }
+        if let Some(ca) = &self.ca {
+            ctx = ctx.with_ca_endpoint(ca.clone());
+        }
         assert!(ctx.add_anchor(self.root.anchor()));
         ctx.set_schema(schema());
         ctx
     }
 }
 
-/// The root key signs anything under its person; admin and member device keys write
-/// anything under their person.
+/// The root key and the CA's sign anything under their person; admin and member device keys
+/// write anything under their person.
 pub(crate) fn schema() -> TrustSchema {
     let mut s = TrustSchema::new();
     s.add_rule(SchemaRule::parse("/<p>/<**r> => /<p>/KEY/<k>").unwrap());
+    s.add_rule(SchemaRule::parse("/<p>/<**r> => /<p>/CA/KEY/<k>").unwrap());
     for role in ["admin", "member"] {
         s.add_rule(SchemaRule::parse(&format!("/<p>/<**r> => /<p>/{role}/<d>/KEY/<k>")).unwrap());
     }
@@ -253,6 +259,7 @@ impl World {
                 version: 1,
                 revoked: Vec::new(),
                 cuts: Vec::new(),
+                ca: None,
                 certs: Vec::new(),
                 ctx: Arc::new(SignedTrustContext::hierarchical(Name::root())),
             };

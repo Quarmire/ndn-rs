@@ -8,7 +8,7 @@ use ndn_object::Objects;
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::trust_context::TRUST_CONTEXT_KEYWORD;
-use ndn_security::{PersonEncKey, SignedTrustContext, Validator};
+use ndn_security::{Certificate, PersonEncKey, SignedTrustContext, Validator};
 use ndn_signer::BoxFuture;
 
 use crate::wire::From;
@@ -49,9 +49,12 @@ pub(crate) fn context_want(ns: &Name) -> Vec<Name> {
     ]
 }
 
+/// The most issuers above the certificate of a person's key.
+const ISSUERS_MAX: usize = 7;
+
 /// [`PersonKeys`] over the newest context the validator holds for a person and the code-3
-/// certificates held in the `Objects`' store; it never fetches (a missing context or
-/// certificate is `Unproven`). A non-canonical or low-order key is `FixRequest` 14.
+/// certificates held in the `Objects`' store, theirs and their issuers'; it never fetches (a
+/// missing context or certificate is `Unproven`). A non-canonical or low-order key is `FixRequest` 14.
 pub struct ValidatorPersonKeys {
     validator: Arc<Validator>,
     objects: Arc<Objects>,
@@ -93,6 +96,42 @@ impl ValidatorPersonKeys {
             .filter_map(|n| Data::decode(store.fetch(&n).ok()??).ok())
             .collect()
     }
+
+    /// Whose certificate `cert` waits for, of its issuers under `person`: one the validator
+    /// doesn't know, and of which the store has none that is genuine. What it has is given to the
+    /// validator. `hops`: how many issuers may stand above it.
+    fn lacks<'a>(
+        &'a self,
+        person: &'a Name,
+        cert: &'a Data,
+        hops: usize,
+    ) -> BoxFuture<'a, Option<Name>> {
+        Box::pin(async move {
+            let (_, missing) = self.validator.validate_chain_cached(cert).await;
+            let missing = missing.filter(|m| hops > 0 && m.has_prefix(person))?;
+            let (store, known) = (self.objects.store(), self.validator.cert_cache());
+            let mut above = None;
+            for name in store.held(&missing) {
+                let held = store.fetch(&name).ok().flatten();
+                let Some(held) = held.and_then(|wire| Data::decode(wire).ok()) else {
+                    continue;
+                };
+                let Ok(issuer) = Certificate::decode(&held) else {
+                    continue;
+                };
+                if let Some(lacks) = self.lacks(person, &held, hops - 1).await {
+                    above.get_or_insert(lacks);
+                    continue;
+                }
+                known.insert_unverified(issuer.clone());
+                if self.validator.is_genuine(&issuer) {
+                    return None;
+                }
+                known.drop_unverified(&issuer);
+            }
+            Some(above.unwrap_or_else(|| (*missing).clone()))
+        })
+    }
 }
 
 impl PersonKeys for ValidatorPersonKeys {
@@ -108,7 +147,12 @@ impl PersonKeys for ValidatorPersonKeys {
             // Newest first, the first `resolve` accepts: a planted newer copy that fails
             // does not hide the real certificate.
             let mut first_err = None;
+            let mut want = Vec::new();
             for cert in self.certs(&listing.key) {
+                if let Some(issuer) = self.lacks(person, &cert, ISSUERS_MAX).await {
+                    want.push(issuer);
+                    continue;
+                }
                 match ndn_security::resolve(&ctx, &cert, &self.validator, (self.clock)()).await {
                     // `reader_tag_for` refuses a non-canonical or low-order key (FixRequest
                     // 14), the one point test every tag and wrap passes through.
@@ -124,6 +168,7 @@ impl PersonKeys for ValidatorPersonKeys {
                 }
             }
             match first_err {
+                _ if !want.is_empty() => KeyAnswer::Unproven(want),
                 Some(e) => KeyAnswer::Refused(e),
                 None => KeyAnswer::Unproven(vec![listing.key]),
             }

@@ -1399,6 +1399,41 @@ impl Access {
             .collect())
     }
 
+    /// Whom the one list of `p` names and gives nothing yet, as far as it can be told here: their
+    /// key isn't known, or [`wrap_pending`](Self::wrap_pending) has a packet to make for them.
+    /// Not who has another key than the version records: only another list serves them. Nobody
+    /// while the heads name several lists or none, and nobody a head lets go.
+    pub async fn unserved(&self, p: &PolicyId) -> Result<Vec<Name>, Refused> {
+        let acls = Access::acls(&self.heads(p).await?);
+        let [Some(acl)] = acls.as_slice() else {
+            return Ok(Vec::new());
+        };
+        let a = ListName::parse(acl)?;
+        let no_packet =
+            |_: &_| refusal::grant_missing(format_args!("no packet of this person under {acl}"));
+        let rl = match self.open_list(&a, no_packet).await? {
+            Got::Yes((_, _, rl)) => rl,
+            Got::Want(w) => return Err(refusal::not_held(&w)),
+        };
+        let removed = self.policy.removed(p).await?;
+        let mut out = Vec::new();
+        for e in rl.readers {
+            let served = match self.keys.current(&e.person).await {
+                _ if e.key.is_empty() => false,
+                KeyAnswer::Key(k) if k.key == e.key => {
+                    let tag = reader_tag_for(rl.t.expose(), &k.public)?;
+                    !self.objects.store().held(&a.key_prefix(&tag)).is_empty()
+                }
+                KeyAnswer::Key(_) => true,
+                KeyAnswer::Unproven(_) | KeyAnswer::Refused(_) => false,
+            };
+            if !served && !removed.contains(&e.person) {
+                out.push(e.person);
+            }
+        }
+        Ok(out)
+    }
+
     /// [`Self::readers`] over the lists `heads` name. A list that names nobody and was made from
     /// none lets nobody go: beside others it says nothing.
     async fn readers_of(&self, heads: &[(VersionName, PolicyBody)]) -> Result<Readers, Refused> {

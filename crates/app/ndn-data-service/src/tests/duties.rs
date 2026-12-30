@@ -592,6 +592,24 @@ async fn sd9_a_reader_without_a_key_gets_one_later() {
     assert_eq!(laptop.lists(&p).await, now, "and that is all");
 }
 
+/// sd9: who is in and whose key isn't to be had when the list is made gets theirs to that very
+/// list soon after it is, and not only when everybody is looked at again after ten minutes.
+#[tokio::test(start_paused = true)]
+async fn sd9_who_is_in_without_a_key_is_served_soon_after_it_is_there() {
+    let w = World::new().await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let p = laptop.create_shared("notes", &[]).await.unwrap();
+    let me = laptop.service.parts();
+    laptop.list(&p, &[w.ns("carol")]).await.unwrap();
+    let list = laptop.lists(&p).await;
+    let unserved = async || me.access.unserved(&p).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(unserved().await, [w.ns("carol")]);
+    let _carol = w.publishes("carol").await;
+    until(100, async || unserved().await.is_empty()).await;
+    assert_eq!(laptop.lists(&p).await, list, "nobody's key is taken for it");
+}
+
 /// sd4: a list that a reader's revocation made stale is made anew with the same readers, at once
 /// by the device that signed it, and by another one only after ten minutes. A key that is only
 /// replaced changes nothing.

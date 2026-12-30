@@ -128,7 +128,9 @@ that is gone would be keys for somebody not let in.
 - **L3 pending**: a reader whose key does not resolve (`Unproven` → `RetryLater` 67, an
   `enc-*` refusal, a bad point `FixRequest` 14, a wrap failure) gets no packet and is listed
   in `Changed.pending`, and in `A_READERS` with the listed code-3 Name when known, else an
-  empty Name. `wrap_pending(p)` wraps the current list's CK, under the same version, only to
+  empty Name. A certificate of an issuer of the key's that isn't here makes the key `Unproven`,
+  naming that issuer, and not refused; one the store has counts if it is genuine. `unserved(p)`
+  names who waits so. `wrap_pending(p)` wraps the current list's CK, under the same version, only to
   the key Name the version records for a reader while it is still their current key
   (else `AskOwner` 68: call `change_list`), and only if the caller fetched that reader's
   context MustBeFresh and gave `Access::refreshed(reader, &began, version)` the version it

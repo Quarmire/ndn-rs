@@ -225,7 +225,11 @@ The service is the host of `Joins` (join.md §4):
 
 - **H7 The round,** at the start and every 600 s: what couldn't be followed is tried again; the
   own context and that of everybody a list names is refreshed (H2); every own list gives its
-  readers the packets they lack. Somebody listed whose context changes is refreshed at once. The
+  readers the packets they lack. **Who is in and gets nothing yet** (`Access::unserved`), since
+  their key, or the certificate of who issued it, isn't here, is asked for apart: at once, again
+  after 5 s, then less and less often, every 10 minutes at least, and at once when their key is
+  known. Then they get a packet to the list there is, and no other reader loses theirs. Somebody
+  listed whose context changes is refreshed at once. The
   context of somebody in a collection that was never here is fetched as soon as the rules or the
   list that name them are, eight people at once, from the network, else from the devices in that
   collection: who took a key back is known by it.
