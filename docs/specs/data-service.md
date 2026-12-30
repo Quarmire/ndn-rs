@@ -503,7 +503,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 |---|---|---|
 | 16 | create | 16 random octets, for whom (0 private, 1 shared, 2 public): the collection |
 | 17 | join | the code: the collection, the role (0 read, 1 write), for whom |
-| 18 | collections | those it may use |
+| 18 | collections | those it may use, as far as they are known here now. One that is missing isn't gone, and the answer doesn't say that it may be short: only 200 from `open` (`Gone`) says that it is |
 | 19 | open | for whom; `FixRequest` 200 for one not kept here, once that is certain, before it `RetryLater` 192 |
 | 24 | put | path, 16 random octets of this write, whether it was asked before, the value: its version, or nothing when nothing was there to remove |
 | 25 | read | path: what stands there and its value, or nothing |

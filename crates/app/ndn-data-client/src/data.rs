@@ -402,7 +402,10 @@ impl Data {
         Ok(self.collection(id, sharing))
     }
 
-    /// The collections this program may use, by name.
+    /// The collections this program may use, by name, as far as they are known on this device now.
+    /// One that is missing isn't gone: only `FixRequest` 200 from
+    /// [`open_collection`](Self::open_collection), or [`Cause::Gone`](crate::Cause::Gone), says
+    /// that. Until then keep what you have of it.
     pub async fn collections(&self) -> Result<Vec<Name>, Refused> {
         let ask = Ask::Collections;
         let all = self.shared.call(&ask, wire::decode_collections).await?;
