@@ -3,7 +3,8 @@
     "Which of a person's trust contexts counts for a reader without the person's agent: ndn-rs docs/specs/trust-context.md 5.2.",
     "contexts: Data packets, hex. The name of the person proves the first root: SHA-256 of its public key.",
     "cases: what lies there, what the reader remembers (null: it comes for the first time), what counts then, and what is to be remembered afterwards.",
-    "outcome: counts (that context), cant-be-told (nothing counts, first time), nothing-counts-memory-kept (nothing counts, and the memory stays as it was)."
+    "outcome: counts (that context), cant-be-told (nothing counts, first time), nothing-counts-memory-kept (nothing counts, and the memory stays as it was).",
+    "expected_without_p256: the outcome for a reader that can't check a P-256 signature, where it is another; it then remembers what it did before."
   ],
   "person": "/user/161=4u%0F%98%BDY%FC%FC%94m%A4Z%AA%BE%93%3B%E1T%A4%B5%09N%1CJ%BFB%86e%05%F3%C9~",
   "contexts": [
