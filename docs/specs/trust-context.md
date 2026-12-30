@@ -1208,8 +1208,11 @@ Only the root device serves the first two; no other node keeps them.
   alone: a later version's root device, even of the same name, plants none. A key
   whose certificate is kept with other bits is never taken; a device with no such
   note takes only keys whose certificate is kept. A held key is replaced only when
-  no certificate kept has its bits and one has those of the new one. The current
-  key comes by a grant alone.
+  no certificate kept has its bits and one has those of the new one. Only the first
+  packet after a pairing replaces whatever is held, so pairing again mends a device
+  on which somebody with the root's key planted a key of theirs under the name of an
+  earlier one; no later packet does, or a stolen copy of the root device's keys could
+  spoil good ones. The current key comes by a grant alone.
 - *Handing up.* A root device recovered on a computer that had nothing lacks the
   earlier keys itself (a kit with escrow brings them). A device paired with it
   again by a code hands its own up (`Participant::hand_up_older`), only to the

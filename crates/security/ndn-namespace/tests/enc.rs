@@ -4071,6 +4071,7 @@ async fn earlier_keys_come_from_the_root_device_the_code_led_to_alone() {
             key,
             digest: [7; 32],
         }),
+        settled: false,
         last: None,
     };
     store
@@ -4114,6 +4115,26 @@ async fn earlier_keys_come_from_the_root_device_the_code_led_to_alone() {
     pib.store_secret(&old, false_one.expose()).unwrap();
     looks(&laptop).await;
     assert_ne!(&pib.secret(&old).unwrap().unwrap()[..], false_one.expose());
+
+    // One that somebody with the root key certified under that name stays, whatever the root
+    // device gives later, until the person pairs the device again: then the first packet mends it.
+    let planted = ndn_packet::encode::DataBuilder::new(
+        old.clone().append("NDNCERT").append_version(u64::MAX),
+        &ndn_security::wrap_x25519(&false_one.public()),
+    );
+    store.persist_enc_packet(&ns(), &planted.build()).unwrap();
+    let is_false = || &pib.secret(&old).unwrap().unwrap()[..] == false_one.expose();
+    for _ in 0..2 {
+        pib.store_secret(&old, false_one.expose()).unwrap();
+        looks(&laptop).await;
+        assert!(is_false(), "a certified key is not replaced");
+        laptop
+            .p
+            .paired_by_code(&ns(), &device_key(&laptop))
+            .unwrap();
+        looks(&laptop).await;
+        assert!(!is_false(), "the pairing mends it");
+    }
 
     let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
     phone.enroll(root.invite("member")).await;

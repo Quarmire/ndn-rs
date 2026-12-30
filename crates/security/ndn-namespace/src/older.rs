@@ -411,6 +411,10 @@ pub struct PairedRoot {
 pub struct Paired {
     /// The root device that this one takes earlier keys from, and may hand its own to.
     pub root: Option<PairedRoot>,
+    /// Earlier keys were taken from it since that pairing. The first time they replace whatever is
+    /// held: another may have certified a key of their own under the name of one of these. Never
+    /// after that: a copy of the root device's keys, stolen later, spoils nothing here.
+    pub settled: bool,
     /// That of the last pairing that ended, and the device key it certified. It counts for nothing
     /// until the person has said that both devices showed the same digits.
     pub last: Option<(Name, PairedRoot)>,
@@ -421,7 +425,8 @@ impl Paired {
         let of = |r: &PairedRoot| format!("{} {}", crate::hex(&r.digest), r.key);
         let root = self.root.iter().map(|r| format!("root {}\n", of(r)));
         let last = (self.last.iter()).map(|(device, r)| format!("last {}\n{device}\n", of(r)));
-        root.chain(last).collect()
+        let settled = self.settled.then(|| "settled\n".to_owned());
+        root.chain(settled).chain(last).collect()
     }
 
     pub(crate) fn decode(text: &str) -> Option<Paired> {
@@ -435,6 +440,10 @@ impl Paired {
         let mut paired = Paired::default();
         let mut lines = text.lines();
         while let Some(line) = lines.next() {
+            if line == "settled" {
+                paired.settled = true;
+                continue;
+            }
             match line.split_once(' ')? {
                 ("root", rest) => paired.root = Some(of(rest)?),
                 ("last", rest) => paired.last = Some((lines.next()?.parse().ok()?, of(rest)?)),
@@ -505,7 +514,10 @@ impl Participant {
     pub fn paired_by_code(&self, ns: &Name, device: &Name) -> Result<(), String> {
         let mut paired = self.store().paired(ns)?;
         match &paired.last {
-            Some((of, root)) if of == device => paired.root = Some(root.clone()),
+            Some((of, root)) if of == device => {
+                paired.root = Some(root.clone());
+                paired.settled = false;
+            }
             _ => {
                 return Err(format!(
                     "which root device certified {device} is not known here yet: keep both \
@@ -613,10 +625,12 @@ pub(crate) async fn take(
     own: Option<ndn_transport::FaceId>,
 ) -> Result<usize, Refused> {
     let ns = ctx.namespace();
-    let paired = store.paired(ns).map(|p| p.root).unwrap_or_else(|e| {
+    let note = store.paired(ns).unwrap_or_else(|e| {
         tracing::warn!(target: "security", error = %e, "which root device this one was paired with cannot be read");
-        None
+        Paired::default()
     });
+    let paired = &note.root;
+    let mends = paired.is_some() && !note.settled;
     let held = keys.held()?;
     // A device paired later may know no version that names an earlier key: it asks each time.
     if paired.is_none() && holds_all(store, ctx, &held) {
@@ -638,7 +652,7 @@ pub(crate) async fn take(
             continue;
         }
         let from = match validator.validate_chain(&packet).await {
-            ValidationResult::Valid(safe) => match &paired {
+            ValidationResult::Valid(safe) => match paired {
                 Some(root) => signer_of(&safe).as_ref() == Some(root),
                 None => (safe.signer())
                     .is_some_and(|l| ctx.has_key_role(&key_name_of(l), KeyRole::ROOT_DEVICE)),
@@ -651,10 +665,20 @@ pub(crate) async fn take(
         }
         // The current key comes by a grant, whose secret is checked against its certificate.
         let may = |key: &Name, public: &[u8; 32], held: Option<&[u8; 32]>| {
-            current.as_ref() != Some(key) && fits(store, ns, key, public, held, paired.is_some())
+            current.as_ref() != Some(key)
+                && (mends || fits(store, ns, key, public, held, paired.is_some()))
         };
         let given = keys.apply_older(&packet, ns, via, may)?;
         taken += given.iter().filter(|(_, new)| *new).count();
+        if mends {
+            let mut now = store.paired(ns).unwrap_or_default();
+            if now.root == note.root {
+                now.settled = true;
+                if let Err(e) = store.keep_paired(ns, &now) {
+                    tracing::warn!(target: "security", error = %e, "that earlier encryption keys were taken since the pairing was not written down");
+                }
+            }
+        }
     }
     if taken > 0 {
         tracing::info!(target: "security", namespace = %ns, keys = taken, "this device holds earlier encryption keys of the person");
@@ -735,6 +759,7 @@ mod tests {
         paired.last = Some((n("/home/bob/member/phone/KEY/1"), root.clone()));
         assert_eq!(Paired::decode(&paired.encode()).as_ref(), Some(&paired));
         paired.root = Some(root);
+        paired.settled = true;
         assert_eq!(Paired::decode(&paired.encode()).as_ref(), Some(&paired));
         assert_eq!(Paired::decode("root 07 /x\n"), None);
     }
