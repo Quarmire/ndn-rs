@@ -257,7 +257,11 @@ impl StrategyStage {
         let Some(nonce) = i.nonce() else { return };
         let answering = self.answering_only(faces.iter().copied().collect());
         self.pit.with_entry_mut(&token, |entry| {
-            entry.pinned = true;
+            let of_this =
+                |r: &&mut ndn_store::InRecord| r.face_id == ctx.face_id.0 && r.nonce == nonce;
+            for record in entry.in_records.iter_mut().filter(of_this) {
+                record.pinned = true;
+            }
             for face in faces {
                 if answering.contains(face) {
                     entry.add_ask(face.0, ctx.face_id.0, nonce, ctx.arrival);

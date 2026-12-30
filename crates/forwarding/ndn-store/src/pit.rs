@@ -197,6 +197,9 @@ pub struct InRecord {
     /// Its hint and hop limit, as this forwarder sends them on: for the
     /// Interest sent again to another upstream.
     pub forwarding: ndn_packet::interest::ForwardingFields,
+    /// It is for a face named by the asker or by a reverse route, not by the
+    /// FIB: when that one refuses, or is gone, no other is asked in its place.
+    pub pinned: bool,
 }
 
 /// NFD `RetxSuppressionExponential` defaults
@@ -269,10 +272,6 @@ pub struct PitEntry {
     /// *lost* upstream leg from one that simply hasn't forwarded yet. It is
     /// the face lost last.
     pub upstream_lost: Option<u64>,
-    /// Its Interest was sent to a face named by the asker or by a reverse
-    /// route, not by the FIB: it is for that face, and once that is gone no
-    /// other is asked in its place.
-    pub pinned: bool,
 }
 
 /// What [`Pit::remove_face`] did.
@@ -285,7 +284,8 @@ pub struct FaceRemoved {
     /// Told again if the face is removed again and they were not sent since
     /// (it ended before another was there to be asked).
     /// Not among them are persistent subscriptions, which their subscriber
-    /// re-expresses, and [pinned](PitEntry::pinned) ones.
+    /// re-expresses, and those that only [pinned](PitEntry::is_pinned)
+    /// Interests wait on.
     pub stranded: Vec<PitToken>,
 }
 
@@ -311,7 +311,6 @@ impl PitEntry {
             persistent: None,
             forward_cancelled: false,
             upstream_lost: None,
-            pinned: false,
         }
     }
 
@@ -412,8 +411,15 @@ impl PitEntry {
             trace_ids,
             parameters,
             forwarding: Default::default(),
+            pinned: false,
         });
         self.in_records.last_mut().expect("just pushed")
+    }
+
+    /// Whether everybody who still waits on it asked for one face
+    /// ([`InRecord::pinned`]): no other is asked for them.
+    pub fn is_pinned(&self) -> bool {
+        !self.in_records.is_empty() && self.in_records.iter().all(|r| r.pinned)
     }
 
     pub fn is_persistent(&self) -> bool {
@@ -540,7 +546,7 @@ impl PitEntry {
         self.upstream_lost == Some(face_id)
             && self.out_records.is_empty()
             && !self.in_records.is_empty()
-            && !self.pinned
+            && !self.is_pinned()
             && !self.is_persistent()
     }
 }
@@ -1502,6 +1508,33 @@ mod tests {
         .expect("entry2 should exist");
 
         assert!(pit.contains(&token3));
+    }
+
+    /// Whoever waits on it after the pinned askers are gone isn't bound by them.
+    #[test]
+    fn an_entry_is_pinned_while_only_pinned_interests_wait_on_it() {
+        let name: Arc<Name> = Arc::new("/p".parse().unwrap());
+        // The pinned asker is on face 1, the other on face 2, the upstream is face 9.
+        let shared = || {
+            let mut e = PitEntry::new(name.clone(), 0, 4000);
+            for face in [1, 2] {
+                e.add_in_record(face, face as u32, u64::MAX, None, Selector::default());
+            }
+            e.in_records[0].pinned = true;
+            e.add_out_record(9, 1, 0);
+            e
+        };
+        let mut both = shared();
+        assert!(!both.is_pinned());
+        assert!(both.prune_face(9), "the other asker's is sent again");
+        let mut pinned_only = shared();
+        pinned_only.prune_face(2);
+        assert!(pinned_only.is_pinned());
+        assert!(!pinned_only.prune_face(9), "it was for that face");
+        let mut other_only = shared();
+        other_only.prune_face(1);
+        assert!(!other_only.is_pinned());
+        assert!(other_only.prune_face(9));
     }
 
     /// Releasing a Nacked downstream must not take another face's in-record

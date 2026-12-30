@@ -340,6 +340,71 @@ async fn failover_sends_the_pits_interest_not_the_nacks() {
     rig.shutdown.shutdown().await;
 }
 
+/// Another asker joined the Interest that was pinned to a face, and waits alone once the one who
+/// pinned it is gone. That face's Nack is no last word for them: their route is asked. While only
+/// pinned askers wait, however many, nobody else is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_shared_a_pinned_interest_is_not_bound_by_it() {
+    for other_is_pinned in [false, true] {
+        let (first_face, first) = InProcFace::new(FaceId(CONSUMER), 64);
+        // A program would be asked for each of the two on its own.
+        let (up_face, upstream) = InProcFace::new_kind(FaceId(UPSTREAM), 64, FaceKind::Tcp);
+        let (spare_face, spare) = InProcFace::new(FaceId(SPARE), 64);
+        let (other_face, other) = InProcFace::new(FaceId(STRANGER), 64);
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .face(first_face)
+            .face(up_face)
+            .face(spare_face)
+            .face(other_face)
+            .build()
+            .await
+            .expect("engine build");
+        engine.fib().add_nexthop(&n("/t"), FaceId(SPARE), 0);
+        for face in [CONSUMER, STRANGER] {
+            engine.set_local_fields(FaceId(face), true);
+        }
+        // Within the 10 ms in which the second joins the first; after them it has its own way.
+        let mut forwarded = None;
+        for i in 0..50 {
+            let ask =
+                || InterestBuilder::new(n(&format!("/t/{i}"))).lifetime(Duration::from_secs(4));
+            let (pinned, plain) = (ask().pin_face(UPSTREAM).build(), ask().build());
+            let second = match other_is_pinned {
+                true => ask().pin_face(UPSTREAM).build(),
+                false => plain,
+            };
+            first.send(pinned).await.expect("send Interest");
+            other.send(second).await.expect("send Interest");
+            let got = recv_timeout(&upstream, 1000).await.expect("asked");
+            let joined = recv_timeout(&spare, 50).await.is_none();
+            let once = recv_timeout(&upstream, 50).await.is_none();
+            if joined && once {
+                forwarded = Some(interest_of(&got));
+                break;
+            }
+        }
+        let forwarded = forwarded.expect("the second joined the first");
+        if !other_is_pinned {
+            engine.remove_face(FaceId(CONSUMER));
+        }
+        upstream
+            .send(encode_lp_nack(NackReason::NoRoute, forwarded.raw()))
+            .await
+            .expect("send Nack");
+        let asked = recv_timeout(&spare, 500).await;
+        assert_eq!(asked.is_none(), other_is_pinned, "whose route is asked");
+        if other_is_pinned {
+            for end in [&first, &other] {
+                let got = recv_timeout(end, 1000).await.expect("told");
+                assert_eq!(nack_reason(&got), Some(NackReason::NoRoute));
+            }
+        } else {
+            assert_eq!(*interest_of(&asked.unwrap()).name, *forwarded.name);
+        }
+        shutdown.shutdown().await;
+    }
+}
+
 /// An Interest pinned to a face (`NextHopFaceId`) bypasses the strategy, but
 /// that face holds an out-record too: its Nack is accepted. It is that face's
 /// word that was asked for, so no route is tried in its place.

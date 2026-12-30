@@ -228,6 +228,10 @@ impl PitCheckStage {
             })
             .unwrap_or((false, false));
 
+        let pinned = (ctx.tags)
+            .get::<crate::stages::decode::NextHopFaceId>()
+            .is_some();
+
         enum CheckResult {
             Loop,
             Aggregated,
@@ -318,6 +322,7 @@ impl PitCheckStage {
                     parameters.clone(),
                 );
                 record.forwarding = forwarding.clone();
+                record.pinned = pinned;
                 // Extend entry deadline to cover the longest live in-record.
                 if let Some(ref ps) = persistent
                     && ps.reap_at > entry.expires_at
@@ -439,6 +444,7 @@ impl PitCheckStage {
                     parameters.clone(),
                 );
                 record.forwarding = forwarding.clone();
+                record.pinned = pinned;
                 (entry, CheckResult::Inserted)
             },
         );

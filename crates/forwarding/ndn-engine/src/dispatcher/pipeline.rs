@@ -548,11 +548,8 @@ impl PacketDispatcher {
 
         // An Interest for one face, by its asker's word or a reverse route, asks no other when that
         // one refuses: what another says is no answer to it. While somebody else waits on the
-        // entry too, theirs goes on.
-        let for_one = self
-            .strategy
-            .pit
-            .with_entry(&token, |e| e.pinned && e.in_records.len() < 2);
+        // entry, theirs goes on.
+        let for_one = self.strategy.pit.with_entry(&token, |e| e.is_pinned());
         let strategy_fib = strategy_fib.filter(|_| for_one != Some(true));
 
         // See StrategyStage::process — skip the per-packet AnyMap when no
@@ -643,7 +640,8 @@ impl PacketDispatcher {
                 // The failover Interest is the forwarder's own, rebuilt from
                 // its PIT entry as a downstream's Interest is for a Nack: the
                 // in-record of the Interest that went upstream (its nonce is
-                // the verified one), else the latest. Not a byte of what the
+                // the verified one), else the latest, and none that was for
+                // the refusing face alone. Not a byte of what the
                 // Nack enclosed is sent on. The nonce stays: NFD resends the
                 // entry's Interest to the next upstream unchanged.
                 //
@@ -657,14 +655,11 @@ impl PacketDispatcher {
                     .strategy
                     .pit
                     .with_entry(&token, |e| {
-                        let primary = e
-                            .in_records
-                            .iter()
+                        let waiting = || e.in_records.iter().filter(|r| !r.pinned);
+                        let primary = waiting()
                             .position(|r| r.nonce == nonce)
-                            .or(e.in_records.len().checked_sub(1))?;
-                        let records = e
-                            .in_records
-                            .iter()
+                            .or(waiting().count().checked_sub(1))?;
+                        let records = waiting()
                             .map(|r| FailoverAsk {
                                 face: FaceId(r.face_id),
                                 selector: r.selector.clone(),

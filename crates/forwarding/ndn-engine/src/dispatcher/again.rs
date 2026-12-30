@@ -47,7 +47,9 @@ impl PacketDispatcher {
         let now = self.strategy.runtime.unix_nanos();
         // The newest first: it lives longest. The next one if the strategy sends nothing for it,
         // whose own face may be the only one left to ask.
-        for r in waiting.iter().rev().filter(|r| r.expires_at > now) {
+        // Not one that was for the lost face alone.
+        let asks = |r: &&InRecord| r.expires_at > now && !r.pinned;
+        for r in waiting.iter().rev().filter(asks) {
             let from = FaceId(r.face_id);
             let sent = pit.with_entry(&token, |e| {
                 let to = e.out_records.iter().map(|o| FaceId(o.face_id));
