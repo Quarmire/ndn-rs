@@ -251,7 +251,8 @@ pub struct KitsRequest {
     pub namespace: Option<Name>,
     pub kits: Vec<NewKit>,
     /// A kit there is already, which signs the version in the root's place, so
-    /// that the new ones count as it does. `None`: the root signs.
+    /// that the new ones count as it does; the root then signs the same content as the version
+    /// after it. `None`: the root signs.
     pub signed_by: Option<KitSpec>,
 }
 
@@ -275,9 +276,13 @@ pub struct KitsCreated {
     /// needs a new code or link after it.
     pub count: bool,
     pub held_version: u64,
+    /// The newest version signed.
     pub version: u64,
-    /// The key that signed: the root's, or the kit's.
+    /// The key that signed the version listing them: the root's, or the kit's.
     pub signer: Name,
+    /// Whether the newest version is the root's. A code, an invite and a link name the root as
+    /// who signs it, so while it is a kit's none of them works, until the root signs one.
+    pub root_signed: bool,
     pub ended: Ending,
     pub handed: Result<(HandedOver, usize), RootError>,
     pub enc: Option<super::enc::EncRotated>,
@@ -506,14 +511,14 @@ pub async fn create_several(
         .await
         .map_err(not_added)?;
     let signed = async {
+        let change = VersionChange::AddKit {
+            namespace: namespace.clone(),
+        };
+        let root = unlock_root(&store, secrets, change, &ending).await?;
+        let by_a_kit = old_kit.is_some();
         let signer = match old_kit {
             Some(kit) => kit.signer,
-            None => {
-                let change = VersionChange::AddKit {
-                    namespace: namespace.clone(),
-                };
-                unlock_root(&store, secrets, change, &ending).await?
-            }
+            None => Arc::clone(&root),
         };
         let anchors: Vec<_> = fresh.iter().map(|kit| &kit.anchor).collect();
         let bump = add_recovery_anchors(
@@ -524,13 +529,16 @@ pub async fn create_several(
             &to_end,
             rotation.as_ref().map(|r| &r.rotation),
         )
-        .await;
+        .await?;
         let by = signer.key_name().clone();
-        drop(signer);
-        Ok::<_, RootError>((bump?, by))
+        let of_the_root = match by_a_kit {
+            true => Some(ndn_cert::reissue_version(root.as_ref(), &bump.data).await?),
+            false => None,
+        };
+        Ok::<_, RootError>((bump, by, of_the_root))
     }
     .await;
-    let (bump, signer) = signed.map_err(not_added)?;
+    let (bump, signer, of_the_root) = signed.map_err(not_added)?;
     for (new, passphrase) in fresh.iter().zip(&passphrases) {
         let (KitLocation::File(out), Some(seed), Some(passphrase)) =
             (&new.kit, &new.seed, passphrase)
@@ -561,7 +569,7 @@ pub async fn create_several(
         written.map_err(not_added)?;
     }
     drop(passphrases);
-    let version = bump.context.version();
+    let mut version = bump.context.version();
     let enc = match rotation {
         Some(rotation) => Some(super::enc::commit(&pib, rotation).await),
         None => None,
@@ -588,6 +596,18 @@ pub async fn create_several(
             Err(not_taken(unknown, version, ctx.version(), &params))
         }
     };
+    let mut root_signed = of_the_root.is_none();
+    if let (Ok(_), Some(next)) = (&handed, &of_the_root) {
+        match hand_over(device, &pib_dir, next).await {
+            Ok(_) => {
+                version = next.context.version();
+                root_signed = true;
+            }
+            Err(e) => {
+                tracing::warn!(target: "security", %namespace, version = next.context.version(), error = ?e, "the kits are listed, but the version the root signed after it isn't known to be taken: no code, invite or link works until the root signs one");
+            }
+        }
+    }
     let mut escrow = escrowed.map(|e| e.listing.key);
     let kits = fresh.into_iter().map(|new| MadeKit {
         format: new.format,
@@ -604,10 +624,54 @@ pub async fn create_several(
         held_version: ctx.version(),
         version,
         signer,
+        root_signed,
         ended: ending,
         handed,
         enc,
     })
+}
+
+/// Have the root sign the newest version of `namespace` (else of the only one whose root the PIB
+/// at `pib_dir` holds) once more, where a recovery kit signed it: the version it signed; `None`
+/// when the newest is the root's, and then no secret is asked for. [`create_several`] and a
+/// recovery end with such a version, so this has work only where one was stopped between its two
+/// versions, or the second wasn't taken. Until then no code, invite or link works: they name the
+/// root as who signs the newest version. For a host to call at its start, or before it makes one.
+pub async fn root_signs_newest(
+    pib_dir: &std::path::Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    namespace: Option<&Name>,
+    device: &dyn RunningDevice,
+    secrets: &dyn SecretSource,
+) -> Result<Option<u64>, RootError> {
+    let pib = open_pib(pib_dir, keeper)?;
+    let ndn_cert::RootDevice {
+        store,
+        context,
+        data,
+    } = ndn_cert::root_device(&pib, namespace, KIT_WORK)?;
+    let (_, by) = ndn_cert::open_signed_context(&data).map_err(|e| {
+        RootError::new(
+            code::HELD_CONTEXT_INVALID,
+            "the stored version does not verify",
+        )
+        .with("namespace", context.namespace())
+        .with("version", context.version())
+        .caused_by(e)
+    })?;
+    if !context.has_key_role(&by.key_name(), KeyRole::RECOVERY_ANCHOR) {
+        return Ok(None);
+    }
+    let change = VersionChange::AddKit {
+        namespace: context.namespace().clone(),
+    };
+    let root = unlock_root(&store, secrets, change, &Ending::none()).await?;
+    let next = ndn_cert::reissue_version(root.as_ref(), &data).await?;
+    drop(root);
+    let version = next.context.version();
+    let handed = hand_over(device, pib_dir, &next).await;
+    settle(handed, version, context.version(), &[])?;
+    Ok(Some(version))
 }
 
 /// Make the key of the kit `new`: in memory, or on its token.

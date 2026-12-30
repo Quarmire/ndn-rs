@@ -1117,13 +1117,41 @@ async fn kits_made_together_or_by_an_old_one_count() {
 
     *secrets.words.lock() = Some(both.kits[0].words.as_ref().unwrap().to_words().to_string());
     let third = make(vec![new(None)], Some(KitSpec::Words)).await.unwrap();
-    assert!(third.count && third.signer == keys[0]);
+    assert!(third.count && third.signer == keys[0] && third.root_signed);
+    assert_eq!((third.held_version, third.version), (3, 5));
+    // A code names the root as the newest version's signer.
+    let (ctx, held) = ndn_cert::read_stored_context(&pib, &n("/c"))
+        .unwrap()
+        .unwrap();
+    let by = ndn_security::SignedTrustContext::open_signed(&held)
+        .await
+        .unwrap()
+        .1;
+    assert_eq!(ctx.version(), 5);
+    assert!(!ctx.has_key_role(&by.key_name(), ndn_security::KeyRole::RECOVERY_ANCHOR));
     let ending = end_keys::Ending::none();
     kit::revoke(&pib, None, &keys[0], None, ending, &device, &secrets)
         .await
         .unwrap();
     let left = [keys[1].clone(), third.kits[0].key.clone()];
     assert_eq!(counting(), (left.into_iter().collect(), false));
+
+    // Stopped between the two versions: the root signs what a kit signed last, once.
+    let kit_of = |kit: &kit::MadeKit| kit.words.as_ref().unwrap().signer(&n("/c"));
+    let catch_up = async || {
+        let ns = n("/c");
+        kit::root_signs_newest(&pib, None, Some(&ns), &device, &secrets).await
+    };
+    assert_eq!(catch_up().await.unwrap(), None);
+    let (ctx, held) = ndn_cert::read_stored_context(&pib, &n("/c"))
+        .unwrap()
+        .unwrap();
+    let by_a_kit = ndn_cert::reissue_version(&kit_of(&third.kits[0]), &held)
+        .await
+        .unwrap();
+    ndn_cert::persist_context(&pib, &by_a_kit.context, &by_a_kit.data).unwrap();
+    assert_eq!(catch_up().await.unwrap(), Some(ctx.version() + 2));
+    assert_eq!(catch_up().await.unwrap(), None);
 
     // A kit that isn't one of the namespace signs nothing, and none is made.
     *secrets.words.lock() = Some(both.kits[0].words.as_ref().unwrap().to_words().to_string());

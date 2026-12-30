@@ -410,6 +410,14 @@ the continuity rule against `N` before it is handed over.
    version may still be adopted. The kit is kept so that no anchor exists
    without its kit.
 
+**With a kit there is already as the signer.** A new kit counts for others only
+if one that counts signs the version listing it, or if none was ever listed.
+Then the old kit signs `N+1`, and the root MUST sign `N+2`, the same content, as
+after a recovery (§6.5): a pairing code, an invite and an anchor link name the
+root's fingerprint as the newest version's signer, and none works while that is
+a kit's. A device stopped between the two signs the second when it starts again
+or before it makes a code (`root::kit::root_signs_newest`); so after a recovery.
+
 Several kits may coexist. Every later version MUST carry over every
 `KeyRole` entry it does not deliberately change.
 
