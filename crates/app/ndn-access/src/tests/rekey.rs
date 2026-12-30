@@ -159,6 +159,16 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
     phone.adopt(&ctx);
     // A device that only ever has E′ opens what was sealed before, and E what is new never.
     let photos_p = PolicyIdOf(&photos.policy);
+    let has_new = async || own_packet(&phone, &by_new, kc.version.name()).await;
+    phone.access.wrap_pending(&photos_p).await.unwrap();
+    assert!(has_new().await.is_none(), "nobody said where E′ comes from");
+    phone.access.gives_older_to(Some(old.key.clone()));
+    phone.access.wrap_pending(&photos_p).await.unwrap();
+    assert!(
+        has_new().await.is_none(),
+        "another key than the current one"
+    );
+    phone.access.gives_older_to(Some(e2.key.clone()));
     phone.access.wrap_pending(&photos_p).await.unwrap();
     let (_, wire) = own_packet(&phone, &by_new, kc.version.name())
         .await

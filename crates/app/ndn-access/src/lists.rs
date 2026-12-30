@@ -12,6 +12,7 @@ use ndn_security::{
 };
 use ndn_signer::OpenedKey;
 
+use crate::Older;
 use crate::keys::{KeyAnswer, Reader};
 use crate::wire::{
     Acl, From, ListName, ReaderEntry, ReaderList, encode_wrapped, lid_of, list_prefix,
@@ -1073,8 +1074,16 @@ impl Access {
         Ok(left)
     }
 
+    /// The key of this person's that every earlier list version may be given to, while it is their
+    /// current one: one that the host knows to have come of what the person did on this device.
+    /// Whoever can sign the person's trust context can list a key of their own there.
+    pub fn gives_older_to(&self, key: Option<Name>) {
+        *self.older_to.lock() = key;
+    }
+
     /// Wrap the CK of every earlier list version made for a key of this person's that is revoked
-    /// now to their current key, where that has none (≤ the budget): a device that got the
+    /// now to their current key, where that has none (≤ the budget), if the host lets that key
+    /// have them ([`gives_older_to`](Self::gives_older_to)): a device that got the
     /// current key alone has no other way to what lies under them. One made for a key that isn't
     /// revoked may be of a revocation under way, which leaves the current key out. What is put,
     /// for [`show`](Self::show), and the count left.
@@ -1094,22 +1103,35 @@ impl Access {
         else {
             return Ok((Vec::new(), 0));
         };
+        if self.older_to.lock().as_ref() != Some(&own.key) {
+            return Ok((Vec::new(), 0));
+        }
         let mut wrapped = Vec::new();
         let mut left = 0;
         for old in self.history_of(p, list, From::History).await? {
             let at = (old.clone(), own.key.clone());
             let has = |tag: &[u8; 16]| !self.objects.store().held(&old.key_prefix(tag)).is_empty();
-            let known = self.own_tags.lock().get(&at).copied();
-            if known.is_some_and(|tag| has(&tag)) {
-                continue;
+            let packets = || self.objects.store().held(&old.keys_prefix()).len();
+            let known = self.older.lock().get(&at).copied();
+            match known {
+                Some(Older::Kept) => continue,
+                Some(Older::Tag(tag)) if has(&tag) => continue,
+                Some(Older::Shut(with)) if with == packets() => continue,
+                _ => {}
             }
+            let with = packets();
             // What only another device can open, that one gives.
             let Ok(Got::Yes((ck, _, rl))) = self.open_list(&old, |_| no_packet(&old)).await else {
+                self.older.lock().insert(at, Older::Shut(with));
                 continue;
             };
+            if !revoked(&context, &rl.own_key) {
+                self.older.lock().insert(at, Older::Kept);
+                continue;
+            }
             let tag = reader_tag_for(rl.t.expose(), &own.public)?;
-            self.own_tags.lock().insert(at, tag);
-            if has(&tag) || !revoked(&context, &rl.own_key) {
+            self.older.lock().insert(at, Older::Tag(tag));
+            if has(&tag) {
                 continue;
             }
             if *budget == 0 {

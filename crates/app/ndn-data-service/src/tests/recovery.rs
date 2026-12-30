@@ -87,8 +87,9 @@ async fn writers(d: &Dev, p: &PolicyId) -> Vec<Name> {
 
 /// sr8: her phone comes on later. The collection stands again everywhere, with what each of them
 /// wrote, Bob goes on in it, and the new computer follows it and writes in it. What the phone
-/// writes counts again once it has a certificate of the new root. The new computer reads it all
-/// though only the phone has the key that opened it.
+/// writes counts again once it has a certificate of the new root. If the kit didn't have the key
+/// that opens what was shared before, the new computer isn't given that: somebody else may have
+/// the kit.
 #[tokio::test(start_paused = true)]
 async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
     for (sharing, opens) in [
@@ -109,12 +110,13 @@ async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
         kept.agent().gets_key(person);
         kept.agent().gets_certificate(person).await;
         for d in [&f.phone, &f.bob, &new] {
+            let opened = opens || d.device() != new.device();
             for (path, value, by) in [
                 ("/laptop", "laptop's", &alice),
                 ("/phone", "phone's", &alice),
                 ("/bob", "bob's", &bob),
             ] {
-                let want = Some((value.to_owned(), by.clone(), 1));
+                let want = opened.then(|| (value.to_owned(), by.clone(), 1));
                 until(1_800, async || at(d, &p, path).await == want).await;
             }
             let all = [alice.clone(), bob.clone()];
@@ -123,12 +125,17 @@ async fn sr8_a_recovery_with_another_device_keeps_what_was_shared() {
         }
         // What she made on her phone alone is on the new computer too.
         let taxes = id_of(&alice, [5; 16], Sharing::Private);
-        let stands = Some(("hers".to_owned(), alice.clone(), 1));
+        let stands = opens.then(|| ("hers".to_owned(), alice.clone(), 1));
         until(1_800, async || at(&new, &taxes, "/a").await == stands).await;
         let everybody = [&f.phone, &f.bob, &new];
         f.writes(&f.bob, "/bob", "bob goes on", &everybody).await;
         f.writes(&new, "/new", "the new one's", &everybody).await;
         f.writes(&f.phone, "/phone", "hers again", &everybody).await;
+        if !opens {
+            tokio::time::sleep(Duration::from_secs(1_200)).await;
+            assert_eq!(at(&new, &p, "/laptop").await, None);
+            assert_eq!(at(&new, &taxes, "/a").await, None);
+        }
     }
 }
 
@@ -344,14 +351,12 @@ impl Moved {
         }
     }
 
-    /// All of it stands on the phone, on bob's when it is on again, and on a new device of hers;
-    /// and both write on. What `/thief` says is nowhere.
+    /// All of it stands on the phone, on bob's when it is on again, and on a new device of hers,
+    /// which gets her new encryption key alone; and both write on. What `/thief` says is nowhere.
     async fn goes_on(&self, phone: &Dev, bob: &Dev) {
         self.stands(phone, 1_800).await;
         self.stands(bob, 1_800).await;
         let pad = self.f.w.device("alice", "admin/pad", EVERYBODY).await;
-        let (name, seed) = &self.before;
-        pad.kept.agent().gets_secret(name, seed);
         for p in &self.all {
             let (want, by) = (heads(phone, p).await, phone.device());
             pad.service.follow(p, &want, &by).await.unwrap();

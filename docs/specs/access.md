@@ -142,9 +142,11 @@ that is gone would be keys for somebody not let in.
   earlier version this device cannot open is named in `pending` with `UseOtherDevice` 1.
   `O`'s own current key gets a packet, before all readers, under every earlier held version of the
   list that was made for a key of `O`'s revoked since, that this device can open and that has none
-  for it, at a change of the list and at each `wrap_pending`. Else a device of `O`'s that never had
-  the revoked key, one paired after a removal or set up anew in a recovery, could read nothing from
-  before. A version this device cannot open is left to one that can, and named nowhere; one made
+  for it, at a change of the list and at each `wrap_pending`, while the current key is the one the
+  host named with `gives_older_to`: one that came of what the person did on this device
+  (data-service.md §7c), as whoever can sign `O`'s trust context can list a key of theirs. Else a
+  device of `O`'s that never had the revoked key, one paired after a removal, could read nothing
+  from before. A version this device cannot open is left to one that can, and named nowhere; one made
   for a key that isn't revoked is passed by, for a run (§5) may be under way that leaves the
   current key out.
 - **L5 `readers(p)`**: the intersection of the reader lists of every `P_ACL` the heads name
@@ -387,8 +389,8 @@ refusals ([next-step.md](next-step.md) §6).
   stale and writers wait until the owner re-versions (L7's refresh bounds the window). R4d
   is closed: packets and list versions travel by [notices](notice.md) and as held copies. R4f
   `P_ACL` may name an unpublished list version. R4g new devices never receive retired keys, so what lies under
-  a list version is unreadable there until another device of `O`'s that opens it gave the current
-  key a packet (L4). R4h hold proofs assume `k` honest lowest-ranked holders; a
+  a list version is unreadable there until the device that retired the key gave the current one a
+  packet (L4); after a recovery on an empty computer, for good, unless the kit opens it. R4h hold proofs assume `k` honest lowest-ranked holders; a
   member may grind a device name; proofs are lost on restart. R4i `O`'s other devices open
   re-keyed lists only after `N+1` and their grant. R4j anything sealed through `agree` is outside
   M3. R4k under D3.10 a `Pv` known only as a Name gives J1 the heads' `P_ACL`. R4l a thief may

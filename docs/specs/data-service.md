@@ -33,6 +33,7 @@ and every record, so that there is one order of syncs. The parts keep theirs und
 | `own` | §7c: the own person's trust context as it was held last |
 | `revoking` | §7c: the keys an operation of the agent's is about to revoke, when each was lost, and the new encryption key's certificate |
 | `treated/<key>` | §7c: what the loss of this key tore is mended |
+| `own-key` | §7c: the encryption key of the person's that older lists may be given to, and the device key whose revocation it came with |
 | `recovery` | §7f: the key this device had when a recovery began here, and by collection, 8 octets each, which things stood then |
 | `put/<id>`, `put/<id>/<app>` | §6b: what a write was about to sign, of the person's own programs, or of an app in a sandbox: the object, its parents, the value's SHA-256, when |
 | `used/<app>` | §7d: how many octets an app in a sandbox has stored, 8 octets |
@@ -346,6 +347,17 @@ the alert `Unrecorded` says so, until something went.
   which counts nowhere; in B the alert `Lost` counts it too). A refusal: nothing is to be signed.
 - After a removal, made here or elsewhere, whoever is in a list without a key gets theirs at
   once, 10 s at most, and in the next round if theirs isn't found.
+- **Older lists.** A device paired later has the new encryption key alone, and the lists from before
+  were sealed to the revoked one. The device that made the removal, or on which the person
+  recovered, gives the new key those too (access.md L4). It goes by a note of its own, `own-key`,
+  not by what the trust context lists: whoever can sign that, with an old backup of the main
+  computer or a stolen kit, can list a key of theirs, and leave this computer named as the one
+  that makes it. The note is written when a revocation begun here (`Revoking` with a new key, then
+  the context held here revokes the lost keys and lists exactly that key) is over, by the sync that
+  removes `revoking`; and once for a recovery begun here (§7f), when it is in force. Any other key
+  listed later, or one listed when no such thing was begun here, is given nothing older. *So
+  after a recovery on an empty computer with a kit that doesn't open what was shared before, that
+  stays closed there.*
 - `Revoked(false)`: the lists made for the new key are made anew for the one that is listed, the
   marks go. `Revoked(true)`: everything waits for the new trust context, which is then taken at
   once. If it isn't here after 10 minutes that is undone too, and it is one made elsewhere (B)

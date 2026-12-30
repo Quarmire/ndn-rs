@@ -515,6 +515,9 @@ impl Parts {
             self.alerts.shared_coming();
             return Ok(());
         }
+        if self.recovered_for(&note.key) {
+            store::sync(&self.ds).await?;
+        }
         self.policy.refresh().await?;
         let mut missing = BTreeMap::new();
         for (prefix, stood) in &note.stood {

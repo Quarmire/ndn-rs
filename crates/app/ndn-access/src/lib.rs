@@ -50,6 +50,17 @@ pub(crate) enum Got<T> {
     Want(Vec<Name>),
 }
 
+/// An earlier list version, and the current key of this person's.
+#[derive(Clone, Copy)]
+pub(crate) enum Older {
+    /// The key's packet has this tag.
+    Tag([u8; 16]),
+    /// It wasn't made for a key that is revoked.
+    Kept,
+    /// It doesn't open here with the so many packets held.
+    Shut(usize),
+}
+
 /// Access lists, sealing and hold proofs for one device (`docs/specs/access.md`).
 pub struct Access {
     pub(crate) policy: Arc<Policy>,
@@ -63,9 +74,11 @@ pub struct Access {
     unfinished: Mutex<HashMap<Name, Claim>>,
     /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
     pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
-    /// The tag of a key of this person's under a list version, so that a list is opened once to
+    /// The key of this person's that the host gives older lists to (`Access::gives_older_to`).
+    pub(crate) older_to: Mutex<Option<Name>>,
+    /// What an earlier list version is to a key of this person's, so that it is opened once to
     /// know it.
-    pub(crate) own_tags: Mutex<HashMap<(ListName, Name), [u8; 16]>>,
+    pub(crate) older: Mutex<HashMap<(ListName, Name), Older>>,
     pub(crate) held: held::State,
     /// Held for the whole of every call that signs a list, a key packet or a policy change:
     /// what one of them read about the readers and the removals is still so when it signs.
@@ -104,7 +117,8 @@ impl Access {
             instance,
             unfinished: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
-            own_tags: Mutex::new(HashMap::new()),
+            older_to: Mutex::new(None),
+            older: Mutex::new(HashMap::new()),
             held: held::State::default(),
             turn: tokio::sync::Mutex::new(()),
         }

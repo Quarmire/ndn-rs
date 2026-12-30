@@ -103,6 +103,16 @@ impl Four {
         }
     }
 
+    /// Another device of alice's, which has her encryption key of now and none before it, and
+    /// follows the collection.
+    async fn another(&self, name: &str) -> Dev {
+        let name = format!("admin/{name}");
+        let d = self.w.device("alice", &name, EVERYBODY).await;
+        let (want, by) = (heads(&self.laptop, &self.p).await, self.laptop.device());
+        d.service.follow(&self.p, &want, &by).await.unwrap();
+        d
+    }
+
     /// The next version of alice's trust context revokes `of`, lost at `lost_at`.
     pub(super) fn revokes(&mut self, of: &[&LostKey], kept: &[KeptOfKey]) {
         let person = self.w.people.get_mut("alice").unwrap();
@@ -549,8 +559,53 @@ async fn removal(given_up: bool) {
     .await;
     until(600, async || at(&f.laptop, &p, "/new").await.is_some()).await;
     until(600, async || at(&f.tablet, &p, "/new").await.is_some()).await;
-    let me = f.laptop.service.parts();
-    assert!(me.ds.get(&crate::store::record("revoking")).is_none());
+    {
+        let me = f.laptop.service.parts();
+        assert!(me.ds.get(&crate::store::record("revoking")).is_none());
+    }
+    // One that is paired now never had the key that opened what is older.
+    let new = f.another("new").await;
+    for (path, value) in [("/turns", "bob 3"), ("/last", "phone's")] {
+        until(1_800, async || {
+            at(&new, &p, path).await.is_some_and(|v| v.0 == value)
+        })
+        .await;
+    }
+}
+
+/// Somebody has an old backup of the main computer. The next version of her trust context is
+/// theirs: it revokes her encryption key, names one of theirs, and her own computer as before as
+/// the one that makes it. Nobody of hers gives that key what was shared before it.
+#[tokio::test(start_paused = true)]
+async fn a_key_named_elsewhere_opens_nothing_older() {
+    let mut f = four(Sharing::Shared).await;
+    let p = f.p.clone();
+    f.writes(&f.laptop, "/a", "before", &f.all()).await;
+    hours_pass(1);
+    {
+        let person = f.w.people.get_mut("alice").unwrap();
+        let old = person.enc_key();
+        person.change_key(2).await;
+        person.revoked.push(old);
+        person.publish();
+    }
+    let version = f.w.people["alice"].contexts.len();
+    f._online.push(Box::new(f.w.publishes("alice").await));
+    let alice = &f.w.people["alice"];
+    for d in [&f.laptop, &f.phone, &f.tablet] {
+        d.kept.agent().gets_key(alice);
+    }
+    f.told(&f.all());
+    for d in f.all() {
+        until(900, async || holds(d, &f.w, version)).await;
+    }
+    let thief = f.another("thief").await;
+    // The list is made for their key: they read what comes from now on.
+    f.writes(&f.laptop, "/b", "after", &[&f.phone, &thief])
+        .await;
+    tokio::time::sleep(Duration::from_secs(2_400)).await;
+    assert_eq!(at(&thief, &p, "/a").await, None);
+    assert!(at(&f.phone, &p, "/a").await.is_some());
 }
 
 /// sr20: a device that never signed anything in a collection is removed like any other, whether

@@ -20,6 +20,7 @@ pub mod kit;
 mod live;
 mod make;
 mod out;
+mod own_key;
 mod peer;
 mod places;
 mod recovering;

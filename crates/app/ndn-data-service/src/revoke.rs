@@ -708,16 +708,21 @@ impl Parts {
     async fn ends(&self, run: &Run) -> Result<(), Refused> {
         let keys = run.keys();
         let revoked = self.is_revoked(run);
+        let cert = run.new_enc.clone().and_then(|w| Data::decode(w).ok());
+        let new_enc = cert.as_ref().and_then(enc_key);
         if revoked {
             self.persons.treated(&keys).await?;
         } else {
-            let cert = run.new_enc.clone().and_then(|w| Data::decode(w).ok());
-            if let Some(key) = cert.as_ref().and_then(enc_key) {
+            if let Some(key) = &new_enc {
                 for p in self.own_policies() {
-                    self.list_back(&p, &key).await?;
+                    self.list_back(&p, key).await?;
                 }
             }
             self.persons.expects(&keys, false);
+        }
+        // By the sync that ends the run, or a start between the two would know of neither.
+        if revoked && let (Some(after), Some(new)) = (keys.first(), &new_enc) {
+            self.removed_for(after, &new.key);
         }
         self.ds.remove(&record("revoking"));
         store::sync(&self.ds).await?;

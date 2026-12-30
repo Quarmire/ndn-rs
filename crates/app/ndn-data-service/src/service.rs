@@ -814,6 +814,7 @@ impl Parts {
     ) -> Result<(), Refused> {
         self.serve().await?;
         self.serve_lists().await;
+        self.takes_own_key();
         self.end_what_was_left().await;
         self.renew_anchor().await;
         let me = Arc::downgrade(self);
