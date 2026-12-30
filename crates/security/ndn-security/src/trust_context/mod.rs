@@ -1403,6 +1403,9 @@ pub struct SignedTrustContext {
     /// Device roles whose keys' Data needs a cut once their certificate
     /// lapsed ([`tlv::DATA_REQUIRES_CUT`]), sorted, without duplicates.
     data_requires_cut: Vec<String>,
+    /// The index packet's full name of the list of what stood before
+    /// ([`tlv::STOOD_BEFORE`]).
+    stood_before: Option<Name>,
     /// The [`edit_stamp`] of this context's last local edit (a schema set,
     /// an anchor added); 0 while never edited. Local, never on the wire:
     /// the keyring's [`generation`](crate::Keyring::generation) reads it.
@@ -1439,6 +1442,7 @@ impl SignedTrustContext {
             link_policy: None,
             relays: Vec::new(),
             data_requires_cut: Vec::new(),
+            stood_before: None,
             edited: Default::default(),
             kits: Default::default(),
         }
@@ -1546,6 +1550,23 @@ impl SignedTrustContext {
         self.data_requires_cut.retain(|r| r != role);
         self
     }
+    /// Name the list of what revoked keys signed before they were lost by
+    /// its index packet's full name ([`crate::stood`]), or none. A name that
+    /// isn't a list packet's of this namespace is an error.
+    pub fn with_stood_before(
+        mut self,
+        list: Option<Name>,
+    ) -> Result<Self, SignedTrustContextError> {
+        if let Some(name) = &list
+            && !crate::stood::is_part_of(&self.namespace, name)
+        {
+            return Err(SignedTrustContextError::BadField(
+                "StoodBefore (the full name of a packet under <ns>/32=trust-context/32=stood)",
+            ));
+        }
+        self.stood_before = list;
+        Ok(self)
+    }
     /// Attach a schema blob to re-emit verbatim on `encode_content`
     /// (e.g. a published LVS binary), and adopt it as the runtime schema.
     pub fn with_schema_blob(self, blob: SchemaBlob) -> Result<Self, SignedTrustContextError> {
@@ -1636,6 +1657,11 @@ impl SignedTrustContext {
     }
     pub fn revocations(&self) -> &[Name] {
         &self.revocations
+    }
+    /// The full name of the index of the list of what stood before
+    /// ([`crate::stood`]), if the context has one.
+    pub fn stood_before(&self) -> Option<&Name> {
+        self.stood_before.as_ref()
     }
     /// Every revocation cut, by key name in canonical order.
     pub fn revocation_cuts(&self) -> &[RevocationCut] {
@@ -2042,6 +2068,9 @@ impl SignedTrustContext {
             for role in &self.data_requires_cut {
                 w.write_tlv(tlv::DATA_REQUIRES_CUT, role.as_bytes());
             }
+            if let Some(list) = &self.stood_before {
+                w.write_tlv(tlv::STOOD_BEFORE, &list.encode_to_tlv());
+            }
             // SourceBundleHash — non-critical provenance hint (F9).
             if let Some(digest) = &self.source_bundle_hash {
                 w.write_tlv(tlv::SOURCE_BUNDLE_HASH, digest);
@@ -2160,6 +2189,7 @@ impl SignedTrustContext {
         let mut link_policy: Option<LinkPolicy> = None;
         let mut relays: Vec<AdvertisedRelay> = Vec::new();
         let mut data_requires_cut: Vec<String> = Vec::new();
+        let mut stood_before: Option<Name> = None;
 
         let mut seen: Vec<u64> = Vec::new();
         let mut once = |t: u64, field: &'static str| {
@@ -2280,6 +2310,12 @@ impl SignedTrustContext {
                         data_requires_cut.insert(i, role.to_string());
                     }
                 }
+                // A malformed one is a list lost, not a rejected context:
+                // what it would admit stays refused.
+                tlv::STOOD_BEFORE => {
+                    once(ft, "StoodBefore")?;
+                    stood_before = Name::decode_from_tlv(Bytes::copy_from_slice(fval)).ok();
+                }
                 // A malformed cut rejects the context: skipping it would
                 // refuse what the root kept accepted, and guessing at it
                 // could accept what the root cut off.
@@ -2319,6 +2355,7 @@ impl SignedTrustContext {
         }
 
         let namespace = namespace.ok_or(SignedTrustContextError::MissingField("namespace"))?;
+        stood_before = stood_before.filter(|list| crate::stood::is_part_of(&namespace, list));
         // A relay outside the namespace is admitted only by its expected
         // fingerprint: an entry without one cannot be used, so it is dropped.
         relays.retain(|r| r.key.is_some() || r.device.has_prefix(&namespace));
@@ -2352,6 +2389,7 @@ impl SignedTrustContext {
             link_policy,
             relays,
             data_requires_cut,
+            stood_before,
             edited: Default::default(),
             kits: Default::default(),
         })
@@ -3824,7 +3862,7 @@ mod tests {
         assert_eq!(tlv::CUT_TIP, 0x0404);
 
         // The old node: the tip sub-TLV is an unassigned even number.
-        let old = RevocationCut::decode(&wire(0x040E)).unwrap();
+        let old = RevocationCut::decode(&wire(0x040C)).unwrap();
         assert!(old.tips().is_empty() && old.ranges().is_empty() && old.exact().is_empty());
         assert_eq!(old.manifest(), None);
         assert_eq!(old.key_digest(), Some(&digest(0x40)));
@@ -3849,7 +3887,7 @@ mod tests {
             SignedTrustContext::decode_content(&with_fields(&base, &[wire(tip_type)]), 1).unwrap()
         };
         let below = notes.clone().append_sequence_num(3);
-        assert!(read(0x040E).refuses_data(&n(PHONE_KEY), &below, &digest(1)));
+        assert!(read(0x040C).refuses_data(&n(PHONE_KEY), &below, &digest(1)));
         assert!(!read(tlv::CUT_TIP).refuses_data(&n(PHONE_KEY), &below, &digest(1)));
     }
 

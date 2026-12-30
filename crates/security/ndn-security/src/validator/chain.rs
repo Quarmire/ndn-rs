@@ -7,6 +7,7 @@ use ndn_packet::{Data, Interest, KeyLocator, Name, SignatureType};
 use crate::cert_cache::Certificate;
 use crate::cert_name::{is_cert_name, is_cert_of, is_reserved_non_cert, key_name_of};
 use crate::safe_data::TrustPath;
+use crate::stood::{self, Stood};
 use crate::trust_context::Certifies;
 use crate::verifier::{DIGEST_NO_SIGNER, not_public_key, verify_by_sig_type};
 use crate::{SafeData, SignedTrustContext, TrustError, VerifyOutcome};
@@ -211,6 +212,12 @@ impl Validator {
     /// certificate is (each level of the manifest tree in turn); when it
     /// cannot be had the result is `Pending`.
     ///
+    /// What a revoked key signed before it was lost counts, too, by the
+    /// context's list of it ([`crate::stood`]), with no certificate: asked
+    /// first where the list is held, else once the walk didn't accept the
+    /// packet, its missing packets fetched the same way. The result then says
+    /// so ([`TrustPath::StoodBefore`]).
+    ///
     /// For Data only: signed Interests, commands and trust-context adoption
     /// stay live ([`Self::validate_interest_chain`], [`Self::validate_chain`]).
     pub async fn validate_durable(&self, data: &Data) -> ValidationResult {
@@ -272,6 +279,56 @@ impl Validator {
 
     /// [`Self::validate_chain_inner`], with what the walk rested on.
     pub(super) async fn validate_reported(
+        &self,
+        data: &Data,
+        fetch: bool,
+        rule: Rule,
+        report: &mut Report,
+    ) -> (ValidationResult, Option<Arc<Name>>) {
+        let lists = self.cert_cache.stood();
+        let mut unlisted = rule != Rule::Durable;
+        // With no list here there is nothing to ask first.
+        if !unlisted && lists.any() {
+            match stood::ask(&self.keyring.context_for(&data.name), lists, data) {
+                Stood::By(key) => return (stood_before(data, key), None),
+                Stood::No => unlisted = true,
+                Stood::Missing(_) => {}
+            }
+        }
+        let walked = self.validate_walked(data, fetch, rule, report).await;
+        if unlisted || matches!(walked.0, ValidationResult::Valid(_)) {
+            return walked;
+        }
+        let ctx = self.keyring.context_for(&data.name);
+        let fetcher = self.cert_fetcher.get();
+        // Each fetch brings one packet more of the index or down the tree.
+        for _ in 0..stood::MAX_INDEX_PACKETS + stood::MAX_DEPTH {
+            let missing = match stood::ask(&ctx, lists, data) {
+                Stood::By(key) => return (stood_before(data, key), None),
+                Stood::No => return walked,
+                Stood::Missing(name) => Arc::new(name),
+            };
+            let fetched = match fetcher.filter(|_| fetch) {
+                Some(fetcher) => fetcher.fetch_missing(&missing, None).await.is_ok(),
+                None => false,
+            };
+            if !fetched {
+                // One who keeps the list back doesn't keep the packet from
+                // the certificate it may count by.
+                let lost = fetcher.is_some_and(|f| f.failed_recently(&missing));
+                if lost && matches!(walked.0, ValidationResult::Pending) {
+                    return walked;
+                }
+                // What the walk refused a copy of isn't what is missing now.
+                report.refused = false;
+                return (ValidationResult::Pending, Some(missing));
+            }
+        }
+        walked
+    }
+
+    /// [`Self::validate_reported`] by the walk alone, whatever is listed.
+    async fn validate_walked(
         &self,
         data: &Data,
         fetch: bool,
@@ -1518,7 +1575,8 @@ impl Validator {
     /// ([`CertCache::cut_manifests`](crate::CertCache::cut_manifests)).
     pub fn can_resolve_durable(&self, name: &Name) -> bool {
         if crate::cert_fetcher::is_full_name(name) {
-            return self.cert_cache.cut_manifests().contains(name);
+            return self.cert_cache.cut_manifests().contains(name)
+                || self.cert_cache.stood().contains(name);
         }
         !self.cert_cache.all(name).is_empty() || self.refused_cert(name, true).is_some()
     }
@@ -1857,6 +1915,22 @@ enum Revocation {
     /// key is reported outside its cut (a forgery at a name the cut lists
     /// gets the verdict its signature earns).
     ByCut,
+}
+
+/// `data`, which `key` signed before it was lost and its context lists.
+fn stood_before(data: &Data, key: stood::StoodKey) -> ValidationResult {
+    let Ok(inner) = Data::decode(data.raw().clone()) else {
+        return ValidationResult::Invalid(TrustError::InvalidSignature);
+    };
+    ValidationResult::Valid(Box::new(SafeData {
+        inner,
+        trust_path: TrustPath::StoodBefore {
+            key: key.key.clone(),
+        },
+        verified_at: now_ns(),
+        signer_key: Some(crate::public_key_digest(&key.public_key)),
+        signer: Some(key.key),
+    }))
 }
 
 /// The [`Revocation`] of a chain hop through `name` under `ctx`.

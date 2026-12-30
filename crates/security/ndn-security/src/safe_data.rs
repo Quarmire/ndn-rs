@@ -16,6 +16,13 @@ pub enum TrustPath {
     /// fingerprint from an out-of-band link (see
     /// [`Validator::expect_context`](crate::Validator::expect_context)).
     ExpectedContext { anchor: ndn_packet::Name },
+    /// Its key is revoked, and the trust context lists it among what that key
+    /// signed before it was lost ([`crate::stood`]): the list and the packet's
+    /// own signature vouch for it, no certificate.
+    StoodBefore {
+        /// The revoked key.
+        key: ndn_packet::Name,
+    },
 }
 
 /// A Data packet whose signature has been verified.

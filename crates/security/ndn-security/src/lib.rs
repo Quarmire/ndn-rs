@@ -58,6 +58,9 @@ pub mod spki;
 #[cfg(feature = "ndnsec-compat")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndnsec-compat")))]
 pub mod sqlite_pib;
+pub mod stood;
+#[cfg(test)]
+mod stood_tests;
 pub mod suspect;
 pub mod suspect_codec;
 #[cfg(test)]

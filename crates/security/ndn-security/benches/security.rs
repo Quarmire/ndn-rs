@@ -3,8 +3,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use ndn_packet::{Name, NameComponent, SignatureType};
 use ndn_security::{
     Blake3DigestVerifier, Blake3KeyedSigner, Blake3KeyedVerifier, Blake3Signer, Certificate,
-    Ed25519Signer, Ed25519Verifier, HmacSha256Signer, Signer, TrustSchema, ValidationResult,
-    Validator, Verifier,
+    Ed25519Signer, Ed25519Verifier, HmacSha256Signer, Keyring, SignedTrustContext, Signer,
+    TrustSchema, ValidationResult, Validator, Verifier,
 };
 use ndn_tlv::TlvWriter;
 use std::sync::Arc;
@@ -389,6 +389,44 @@ fn bench_validation(c: &mut Criterion) {
             b.iter(|| {
                 let result = rt.block_on(validator.validate(&data));
                 debug_assert!(matches!(result, ValidationResult::Valid(_)));
+                result
+            });
+        });
+    }
+
+    // ── durable: a living key's Data by its person's context ──────────────
+    {
+        let ns: Name = "/home/bob".parse().unwrap();
+        let key: Name = "/home/bob/member/desk/KEY/k".parse().unwrap();
+        let signer = Ed25519Signer::from_seed(&[7u8; 32], key.clone());
+        let ctx = SignedTrustContext::hierarchical(ns.clone())
+            .with_version(1)
+            .with_revocation("/home/bob/member/phone/KEY/k".parse().unwrap());
+        assert!(ctx.add_anchor(Certificate {
+            name: Arc::new(key.clone()),
+            public_key: Bytes::copy_from_slice(&signer.public_key_bytes()),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: SignatureType::SignatureEd25519,
+        }));
+        let keyring = Keyring::new();
+        keyring.adopt(Arc::new(ctx)).unwrap();
+        let certs = Arc::new(ndn_security::CertCache::new());
+        let validator = Validator::with_keyring(Arc::new(keyring), certs, None, 5);
+        let name: Name = "/home/bob/member/desk/notes/1".parse().unwrap();
+        let wire = ndn_packet::encode::DataBuilder::new(name, b"x").sign_sync(
+            SignatureType::SignatureEd25519,
+            Some(&key),
+            |region| signer.sign_sync(region).unwrap(),
+        );
+        let data = ndn_packet::Data::decode(wire).unwrap();
+        group.bench_function("durable", |b| {
+            b.iter(|| {
+                let result = rt.block_on(validator.validate_durable(&data));
+                assert!(matches!(result, ValidationResult::Valid(_)));
                 result
             });
         });

@@ -310,9 +310,12 @@ impl CertFetcher {
     /// Fetch what a validation named missing
     /// ([`Validator::validate_durable_cached`](crate::Validator::validate_durable_cached)):
     /// a certificate (a key or certificate name, as [`Self::fetch_from`]),
-    /// or a cut-manifest packet (a full name, [`is_full_name`]), taken into
-    /// the cache's [`cut_manifests`](CertCache::cut_manifests) only when its
-    /// bytes hash to the digest the name ends in. Deduplication, the failure
+    /// or a cut-manifest packet or one of a list of what stood before (a full
+    /// name, [`is_full_name`]), taken into the cache's
+    /// [`cut_manifests`](CertCache::cut_manifests) or [`stood`](CertCache::stood)
+    /// only when its bytes hash to the digest the name ends in. Of a list,
+    /// only what a verdict waits for is fetched, and only so much a minute
+    /// ([`stood::FETCHES_A_MINUTE`](crate::stood::FETCHES_A_MINUTE)). Deduplication, the failure
     /// back-off and [`Self::known_absent`] work alike for both.
     pub async fn fetch_missing(
         &self,
@@ -322,12 +325,14 @@ impl CertFetcher {
         if !is_full_name(name) {
             return self.fetch_from(name, face).await.map(|_| ());
         }
-        let manifests = self.cert_cache.cut_manifests();
+        let held = || {
+            self.cert_cache.cut_manifests().contains(name) || self.cert_cache.stood().contains(name)
+        };
         self.dedup(
             &self.packets_in_flight,
             name,
             face,
-            || manifests.contains(name).then_some(()),
+            || held().then_some(()),
             |face| self.do_fetch_packet(name, face),
         )
         .await
@@ -511,9 +516,20 @@ impl CertFetcher {
         Ok(cert)
     }
 
-    /// Fetch the cut-manifest packet `full_name` names: only a packet whose
-    /// name and implicit digest are exactly `full_name` is taken.
+    /// Fetch the cut-manifest or list packet `full_name` names: only a packet
+    /// whose name and implicit digest are exactly `full_name` is taken.
     async fn do_fetch_packet(&self, full_name: &Arc<Name>, face: Option<u64>) -> Result<(), Miss> {
+        let stood = crate::stood::part_digest(full_name).is_some();
+        if stood && !self.cert_cache.stood().may_fetch(full_name) {
+            return Err(TrustError::CertNotFound {
+                name: format!(
+                    "{full_name}: not asked for now: no more than {} parts of the list of what \
+                     one key signed are fetched in a minute; try again then",
+                    crate::stood::FETCHES_A_MINUTE
+                ),
+            }
+            .into());
+        }
         let data = self.answer(full_name, face).await?;
         let got = data
             .name
@@ -530,9 +546,13 @@ impl CertFetcher {
             }
             .into());
         }
-        // A packet that is no manifest node is held all the same: it is
-        // what the root named, and it lists nothing.
-        let _ = self.cert_cache.cut_manifests().insert(&data);
+        // A packet that is no such node is held all the same: it is what
+        // the root named, and it lists nothing.
+        if stood {
+            let _ = self.cert_cache.stood().insert(&data);
+        } else {
+            let _ = self.cert_cache.cut_manifests().insert(&data);
+        }
         Ok(())
     }
 }

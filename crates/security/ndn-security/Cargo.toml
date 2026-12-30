@@ -103,7 +103,7 @@ memory-keeper = []
 test-kit = []
 
 [dev-dependencies]
-tokio      = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+tokio      = { workspace = true, features = ["rt", "macros", "sync", "time", "test-util"] }
 ndn-packet = { workspace = true, features = ["std"] }
 bytes      = { workspace = true, features = ["std"] }
 tempfile   = "3.20"

@@ -5,7 +5,8 @@
 //! headroom (of which [`CUT_TIP`] 0x0404, [`CUT_TIP_DIGEST`] 0x0406 and
 //! [`CUT_LOST_AT`] 0x040A are sub-TLVs of a [`REVOCATION_CUT`], and
 //! [`ENC_GRANT`] 0x0408, [`ENC_WRAP`] 0x0409 and [`ENC_DELIVERY`] 0x040C
-//! carry the person encryption key's grants and delivery keys), continued
+//! carry the person encryption key's grants and delivery keys, and
+//! [`STOOD_BEFORE`] 0x040E names the list of what stood before), continued
 //! in `0x0420–0x042F` once every even number of the
 //! first block was taken ([`ADVERTISED_RELAY`] and its sub-TLVs). Not LP
 //! (`0x500`), not management (`0xD0`), not NDNCERT (`0x81–0xAF`). Flagged
@@ -25,7 +26,7 @@
 //! - Additive → **even**: [`CA_ENDPOINT`], [`ENROLLMENT_HINT`],
 //!   [`REVOCATION`], [`KEY_ROLE`], [`LINK_POLICY`], [`ADVERTISED_RELAY`],
 //!   [`REVOCATION_CUT`] (with [`CUT_KEY_DIGEST`], [`CUT_MANIFEST`], [`CUT_LOST_AT`] and [`CUT_TIP`]),
-//!   [`DATA_REQUIRES_CUT`]. An old node skips an unknown one and still
+//!   [`DATA_REQUIRES_CUT`], [`STOOD_BEFORE`]. An old node skips an unknown one and still
 //!   validates with the anchors + schema it does understand (an old node
 //!   that skips a [`REVOCATION_CUT`] keeps the all-or-nothing Revocation:
 //!   it refuses more, never less; one that reads cuts but skips their key
@@ -223,6 +224,23 @@ pub const ENC_DELIVERY: u64 = 0x040C;
 /// Non-critical (even): an old node skips it and accepts such Data as it
 /// did before. An empty or non-UTF-8 one rejects the context.
 pub const DATA_REQUIRES_CUT: u64 = 0x0434;
+
+/// The list of what revoked keys signed before they were lost
+/// ([`stood`](crate::stood)), at most one: the full `Name` (`0x07`, ending in
+/// a 32-octet ImplicitSha256DigestComponent) of its index packet, under
+/// `<ns>/32=trust-context/32=stood`. Written right after the
+/// [`DATA_REQUIRES_CUT`] entries. Non-critical (even): an old node skips it
+/// and refuses what the list would admit. One that names anything else
+/// admits nothing.
+pub const STOOD_BEFORE: u64 = 0x040E;
+
+/// In a list's index ([`stood`](crate::stood)): one key.
+pub const STOOD_KEY: u64 = 0x0879;
+/// The Content of a leaf of a key's tree: digests.
+pub const STOOD_LEAF: u64 = 0x087A;
+/// The Content of an interior packet of a key's tree: its children. Last in
+/// an index packet, with 36 octets: the index's next packet.
+pub const STOOD_CHILDREN: u64 = 0x087B;
 
 /// The Content of a cut-manifest packet ([`cut_manifest`](crate::cut_manifest)):
 /// either [`MANIFEST_RANGE`]s (a leaf) or [`MANIFEST_CHILD`]ren (an

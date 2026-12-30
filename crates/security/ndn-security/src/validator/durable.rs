@@ -438,11 +438,18 @@ fn issuer_chain(
 /// (cut with its key digest and manifest, DataRequiresCut, renewed only by
 /// a certificate vouched for). A packet that
 /// is a certificate `ctx` revokes is not clear, unless its key is revoked
-/// with a cut (in-cut Data needs it to verify). Not known clear: a chain
+/// with a cut (in-cut Data needs it to verify). Known clear, too, is what
+/// the context's list of what stood before has ([`crate::stood`]). Not known clear: a chain
 /// `certs` cannot follow that far (a certificate not cached, none of them
 /// verifying, a manifest packet not held, more than 8 hops).
 pub fn chain_clear(ctx: &SignedTrustContext, certs: &CertCache, data: &Data) -> bool {
     if ctx.revocations().is_empty() && ctx.data_requires_cut().is_empty() {
+        return true;
+    }
+    if matches!(
+        crate::stood::ask(ctx, certs.stood(), data),
+        crate::stood::Stood::By(_)
+    ) {
         return true;
     }
     if ctx.is_revoked(&data.name) {

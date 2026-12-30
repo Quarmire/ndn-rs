@@ -776,6 +776,71 @@ mod tests {
         );
     }
 
+    /// What the context lists as signed before the key was lost stays served
+    /// and validates anew, with no certificate held; the rest is refused.
+    /// Once a version drops the list it goes from the cache too (sb1, sb19).
+    #[tokio::test]
+    async fn what_stood_before_stays_served_until_a_version_drops_the_list() {
+        use ndn_security::stood;
+        const LISTED: &str = "/home/bob/member/d/notes/1";
+        const OTHER: &str = "/home/bob/member/d/notes/2";
+        let root = Key::new("/home/bob/KEY/0", 10);
+        let ca = Key::new("/home/bob/CA/KEY/9", 11);
+        let d = Key::new("/home/bob/member/d/KEY/4", 12);
+        let public_key = Bytes::copy_from_slice(&d.signer.public_key_bytes());
+        let listed = Data::decode(d.data(LISTED).raw_bytes).unwrap();
+        let listing = stood::Listing {
+            key: d.name.clone(),
+            sig_type: SignatureType::SignatureEd25519,
+            public_key: public_key.clone(),
+            lost_at: 1,
+            digests: vec![listed.implicit_digest()],
+        };
+        let list = stood::build(&n("/home/bob"), 2, vec![listing], vec![]).unwrap();
+        let version = |v: u64, list: Option<&stood::BuiltList>| {
+            let mut cut = ndn_security::RevocationCut::new(d.name.clone());
+            cut.set_key_digest(ndn_security::public_key_digest(&public_key));
+            let ctx = SignedTrustContext::hierarchical(n("/home/bob"))
+                .with_ca_endpoint(n("/home/bob/CA"))
+                .with_version(v)
+                .with_revocation(d.name.clone())
+                .with_revocation_cut(cut)
+                .with_stood_before(list.map(|l| l.root.clone()))
+                .unwrap();
+            assert!(ctx.add_anchor(root.anchor()));
+            Arc::new(ctx)
+        };
+        for purge in [true, false] {
+            let keyring = Arc::new(Keyring::new());
+            keyring.adopt(context(&[&root], 1, &[])).unwrap();
+            let certs = Arc::new(CertCache::new());
+            certs.insert(ca.certified_by(&root));
+            certs.insert(d.certified_by(&ca));
+            let node = Node::with_certs(
+                Arc::clone(&keyring),
+                Arc::new(LruCs::new(1 << 20)),
+                purge,
+                Arc::clone(&certs),
+            );
+            node.receive(d.data(LISTED)).await;
+            node.receive(d.data(OTHER)).await;
+            for wire in &list.packets {
+                let part = Data::decode(wire.clone()).unwrap();
+                certs.stood().insert(&part).unwrap();
+            }
+            keyring.adopt_update(version(2, Some(&list))).unwrap();
+            assert!(node.serves(LISTED).await, "purge: {purge}");
+            assert!(!node.serves(OTHER).await, "purge: {purge}");
+            node.validated(d.data(LISTED)).await;
+            assert!(matches!(
+                node.validation.process(d.data(OTHER)).await,
+                Action::Refuse(_, ndn_packet::Refusal::Revoked)
+            ));
+            keyring.adopt_update(version(3, None)).unwrap();
+            assert!(!node.serves(LISTED).await, "purge: {purge}");
+        }
+    }
+
     /// A later version whose cut of the key accepts less (a shrunk run)
     /// is a revoking update: the Data the old cut kept and the new one does
     /// not is no longer served from the CS.

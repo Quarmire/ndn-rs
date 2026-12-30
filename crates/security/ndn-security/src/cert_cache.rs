@@ -242,6 +242,8 @@ pub struct CertCache {
     /// Cut-manifest packets, by full name: resolved and fetched like
     /// certificates by a durable walk ([`crate::cut_manifest`]).
     manifests: crate::cut_manifest::CutManifests,
+    /// The packets of the lists of what stood before ([`crate::stood`]).
+    stood: Arc<crate::stood::StoodLists>,
     /// Bumped each time a certificate is vouched for under a name none was
     /// vouched for under before ([`vouched_changes`](Self::vouched_changes)).
     vouched: tokio::sync::watch::Sender<u64>,
@@ -263,6 +265,7 @@ impl CertCache {
             by_key: DashMap::new(),
             by_digest: DashMap::new(),
             manifests: crate::cut_manifest::CutManifests::default(),
+            stood: Arc::default(),
             vouched: tokio::sync::watch::channel(0).0,
             generations: DashMap::new(),
             dropped: std::sync::atomic::AtomicU64::new(0),
@@ -274,6 +277,21 @@ impl CertCache {
     /// missing, or inserted by whoever holds them).
     pub fn cut_manifests(&self) -> &crate::cut_manifest::CutManifests {
         &self.manifests
+    }
+
+    /// The packets held of the lists of what stood before ([`crate::stood`]).
+    pub fn stood(&self) -> &crate::stood::StoodLists {
+        &self.stood
+    }
+
+    /// An empty cache that shares `other`'s list packets
+    /// ([`stood`](Self::stood)), which count under their digests alone, and
+    /// how many of them may still be fetched.
+    pub fn sharing_stood(other: &CertCache) -> Self {
+        Self {
+            stood: Arc::clone(&other.stood),
+            ..Self::new()
+        }
     }
 
     /// A receiver told each time a certificate is vouched for under a name

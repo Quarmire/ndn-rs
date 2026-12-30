@@ -335,7 +335,10 @@ impl std::fmt::Debug for Keyring {
 ///   lowered or changed at its number, its key digest or manifest changed,
 ///   added or removed);
 /// - `/<ns>/<role>` for each DataRequiresCut role `new` lists that `old`
-///   did not (that role's lapsed keys now need a cut).
+///   did not (that role's lapsed keys now need a cut);
+/// - `/<ns>/32=trust-context/32=stood` when `old` had a list of what stood
+///   before and `new` has another or none: whether the other lists less
+///   can't be told from the context.
 ///
 /// Producers only ever add to a cut, but adopters do not rely on that: a
 /// version that accepts less is revoking whatever its producer meant.
@@ -361,6 +364,12 @@ fn newly_refused(old: Option<&SignedTrustContext>, new: &SignedTrustContext) -> 
         if old.is_none_or(|old| !old.data_requires_cut().contains(role)) {
             names.push(new.namespace().clone().append(role));
         }
+    }
+    if let Some(old) = old
+        && old.stood_before().is_some()
+        && old.stood_before() != new.stood_before()
+    {
+        names.push(crate::stood::stood_prefix(new.namespace()));
     }
     names
 }

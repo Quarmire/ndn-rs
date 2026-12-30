@@ -239,6 +239,18 @@ async fn judge(
                 valid_detail(signer, namespace),
                 vec![anchor.to_string()],
             ),
+            TrustPath::StoodBefore { key } => {
+                let text = format!(
+                    "signed by {key}, which is revoked: the trust context lists this Data among \
+                     what that key signed before it was lost"
+                );
+                let mut detail =
+                    Detail::new(detail_code::DATA_VALID, text).with("signer", key.to_string());
+                if let Some(ns) = namespace {
+                    detail = detail.with("namespace", ns);
+                }
+                (DataVerdict::Valid, detail, vec![key.to_string()])
+            }
             TrustPath::LocalFace { .. } => (
                 DataVerdict::Valid,
                 valid_detail(signer, namespace),
@@ -260,6 +272,15 @@ async fn judge(
             let (_, missing) = validator.validate_durable_cached(data).await;
             let timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
             let detail = match missing {
+                Some(part) if ndn_security::stood::is_stood_part(&part) => Detail::new(
+                    detail_code::DATA_CHAIN_INCOMPLETE,
+                    format!(
+                        "the Data's signer is revoked, and the list of what it signed before it \
+                         was lost isn't here yet: its packet {part} could not be had within \
+                         {timeout_ms} ms; try again"
+                    ),
+                )
+                .with("manifest", part),
                 Some(manifest) if ndn_security::is_full_name(&manifest) => Detail::new(
                     detail_code::DATA_CHAIN_INCOMPLETE,
                     format!(

@@ -120,6 +120,7 @@ evolvability rule: a type is *critical* iff `type <= 31` or `type` is odd.
 | `0x0404` | CutTip | no | in RevocationCut | 0..n (one per prefix) | a complete Name TLV (a log prefix), a SequenceNumNameComponent (the tip's seq) and a CutTipDigest (§3.3.12) |
 | `0x0406` | CutTipDigest | no | in CutTip | 1 | 32 octets: SHA-256 of the signed region of the tip's entry (§3.3.12) |
 | `0x0434` | DataRequiresCut | no | in TrustContext | 0..n | UTF-8 role name (§3.3.13) |
+| `0x040E` | StoodBefore | no | in TrustContext | 0..1 | a complete Name TLV ending in an ImplicitSha256DigestComponent: the index packet of the list of what stood before (§3.3.15) |
 | `0x0436` | CutManifestNode | (outer) | a cut manifest's Data Content | 1 | ManifestRange entries (a leaf) or ManifestChild entries (an interior node) (§3.3.12) |
 | `0x0438` | ManifestRange | no | in CutManifestNode | 0..n | a complete Name TLV (a CutRange prefix) + 1..n ManifestEntry |
 | `0x043A` | ManifestEntry | no | in ManifestRange | 1..n | a SequenceNumNameComponent and an ImplicitSha256DigestComponent |
@@ -136,14 +137,15 @@ manifest, which is a Data of its own, not part of the TrustContext
 sub-TLVs of a RevocationCut that were added after it was full; `0x040A`
 (CutLostAt) is a sub-TLV of RevocationCut too (§3.3.12). `0x0408`
 (ENC_GRANT), `0x0409` (ENC_WRAP) and `0x040C` (ENC_DELIVERY) are the
-person encryption key's (§3.3.14); they are not TrustContext fields. The
+person encryption key's (§3.3.14); they are not TrustContext fields.
+`0x040E` (StoodBefore) is one, added after the block was full. The
 rest of `0x0403–0x040F` is free. The block is provisional and
 has not been submitted to the NDN TLV registry.
 
 The value encodings differ in one place that implementers must notice. The
 namespace Name is written *directly* as a `0x07` child of TrustContext. The
 values of CaEndpoint, Revocation, KeyRole, AdvertisedRelay, RevocationCut,
-CutRange, CutExact, CutManifest and CutTip *contain* a full `0x07` Name TLV, header
+CutRange, CutExact, CutManifest, CutTip and StoodBefore *contain* a full `0x07` Name TLV, header
 included.
 
 ### 3.2 Structure and producer order
@@ -159,6 +161,7 @@ TrustContext   = 0x0410 TLV-LENGTH
                    *Revocation
                    *RevocationCut
                    *DataRequiresCut
+                   [StoodBefore]
                    [SourceBundleHash]
                    *KeyRole
                    [LinkPolicy]
@@ -184,6 +187,7 @@ CutTip         = 0x0404 TLV-LENGTH Name SequenceNumNameComponent CutTipDigest
                                                               ; Name = a log prefix; the seq = the tip entry's
 CutTipDigest   = 0x0406 32 32OCTET                            ; SHA-256 of the tip entry's signed region
 DataRequiresCut = 0x0434 TLV-LENGTH 1*OCTET                   ; UTF-8 role name
+StoodBefore    = 0x040E TLV-LENGTH Name                       ; ends in an ImplicitSha256DigestComponent
 SequenceNumNameComponent = 0x3A TLV-LENGTH NonNegativeInteger
 SourceBundleHash = 0x041A 32 32OCTET
 KeyRole        = 0x041E TLV-LENGTH RoleCode Name
@@ -1189,6 +1193,85 @@ key) and `agree-key-not-held` (UseOtherDevice 1, a guest or node device).
 KEK and tag labels are crate-private; `tools/check-agree-label.sh` keeps all three labels in
 `person_enc.rs`/`confidentiality.rs`, their tests and docs.
 
+#### 3.3.15 StoodBefore (`0x040E`)
+
+An app has its Data signed by its device's key and names it as it likes, so
+no cut can name it, and once the key is revoked all of it would be refused.
+StoodBefore names a **list** of the Data that revoked keys signed before they
+were lost, which goes on counting. It is a self-certifying set of packets
+outside the context, so the context stays small however long the list is.
+
+**The field.** At most one, right after the DataRequiresCut entries: the full
+name of the list's index packet,
+`/<ns>/32=trust-context/32=stood/v=<version>/seg=<i>/<digest>`. Twice
+rejects the context; any other name, or a malformed one, is as if the field
+weren't there. Whoever makes a new version carries it, except a recovery from
+a compromised root (§5.3): whoever held that root may have added to it.
+
+**The packets.** Data `/<ns>/32=trust-context/32=stood/v=<version>/seg=<i>`,
+`DigestSha256`, at most 8,000 octets, `v=` being the version whose list made
+the packet. Whoever holds one may serve it; it counts only under the digest
+that names it. Their Content:
+
+```
+index     = 1*StoodKey [StoodMore]             ; the first packet is seg=0
+StoodMore = 0x087B 36 4OCTET 32OCTET           ; segment and digest of the index's next packet
+StoodKey  = 0x0879 TLV-LENGTH Name SignatureType Content
+                   8OCTET 4OCTET               ; when the key was lost (ms); digests in its tree
+                   8OCTET 4OCTET 32OCTET       ; version, segment and digest of the tree's root packet
+interior  = 0x087B TLV-LENGTH 1*(32OCTET 4OCTET 32OCTET)
+                                               ; a child's first digest, its segment, its digest
+leaf      = 0x087A TLV-LENGTH 1*32OCTET        ; implicit digests of Data
+```
+
+- Numbers are big-endian. `Name` (`0x07`) is the key's name, under `<ns>`;
+  `SignatureType` (`0x1B`) is 1, 3 or 5; `Content` (`0x15`) is the public key as
+  the key's certificate carries it.
+- StoodKeys ascend by name, then public key, over the whole index; digests
+  ascend within a packet, each once.
+- At most 1,024 keys, 16 index packets, 1,048,576 digests by the counts of the
+  whole index, and 4 packets from a tree's root to a leaf. A tree or index packet that breaks a rule lists nothing; an index
+  that breaks one, or a bound, lists nothing at all.
+- A tree is filled up with random digests, which admit nothing, to full
+  leaves, and those to 1, 2, 4 … 64, then to a multiple of 64: its size, and
+  the number of digests given, tell only roughly how much there is.
+
+**What it admits.** Only Data by the durable rule (§6.3), and only when the
+ordinary walk doesn't accept it (a reader that holds the index may look here
+first). Then all of these hold, checked in this order:
+
+1. the context governing the name (§6.1) revokes the key the KeyLocator
+   names, with a cut that has a CutKeyDigest;
+2. the name is one an app may use: under `<ns>`, no keyword component but
+   `32=app` and `32=web`, no `KEY` component, not under `<ns>/CA` or a
+   CaEndpoint; the ContentType is not KEY; and the schema lets a key of that
+   name sign it (§6.4). The reader checks this itself, since a list is bare
+   digests;
+3. the index has that key's name with a public key of the CutKeyDigest;
+4. the packet's signature holds under **that public key**;
+5. the packet's implicit digest is in the key's tree.
+
+Then the Data is valid, signed by that key: no certificate, issuer, clock or
+suspect mark is asked. ndn-rs says so in the result (`TrustPath::StoodBefore`).
+A list therefore makes no certificate, no trust context, nothing of a
+collection and nothing live, and a living key's Data never waits for one. A
+context has one cut for a key's name, so of two public keys under one name
+only the one its cut names can count.
+
+**A packet not held** leaves the verdict pending on its full name, as a
+manifest packet does; the Data is not called revoked. It is fetched as one,
+but no more than 120 packets of one key's tree in a minute: who has the lost
+key can sign as much junk as they like. Junk with a bad signature costs no
+fetch but the index's.
+
+**Keeping it.** The person's own devices, those that sign in the namespace,
+SHOULD keep the whole list and serve it as they do the cut manifests, but
+never more than 8,192 packets of one. Others keep what they needed.
+
+**Older nodes** skip the field and refuse what the list admits. A version
+that such a node makes has no list; then nothing listed counts until a later
+version names it again.
+
 ### 3.4 Decoder rules
 
 A decoder:
@@ -1196,7 +1279,7 @@ A decoder:
 1. MUST reject Content whose first TLV is not `0x0410`, or any truncated
    TLV.
 2. MUST reject a TrustContext in which Name, AnchorSet, SchemaAuthoritative,
-   EnrollmentHint, SourceBundleHash or LinkPolicy appears more than once,
+   EnrollmentHint, SourceBundleHash, LinkPolicy or StoodBefore appears more than once,
    whether or not the copies are well formed. CaEndpoint, Revocation,
    RevocationCut, DataRequiresCut, KeyRole, AdvertisedRelay and
    TrustSchemaBlob are repeatable and accumulate (at most one RevocationCut
@@ -1874,7 +1957,9 @@ not contain the old one — the cut is removed, a run of the old cut is not
 covered by the new one, a CutExact entry is dropped, a CutTip is dropped,
 lowered or changed at its own number, or the CutKeyDigest
 or CutManifest is added, removed or changed (a new manifest may list other
-bytes); and when it lists a role in DataRequiresCut (§3.3.13) that the
+bytes); when the replaced version had a StoodBefore and the new one has
+another or none (whether it lists less can't be told from the context; a first
+one is not revoking); and when it lists a role in DataRequiresCut (§3.3.13) that the
 replaced version did not. The producer rules forbid shrinking a cut
 (§3.3.12), but an adopter does not enforce them, and a version made by a
 tool that predates cuts drops them all, so the adopter compares. ndn-rs
@@ -2281,6 +2366,10 @@ with these differences:
    by chain ancestry of the tip, and a forwarder's Content Store re-check
    (`chain_clear`), which shares this rule, cannot. A cut that has tips and
    no manifest never leaves a verdict pending for a manifest.
+
+5. **What stood before.** Data that this walk doesn't accept, of a key
+   revoked with a cut that has a CutKeyDigest, is accepted when the context's
+   list has it (§3.3.15).
 
 A revoked key with no cut, and one whose cut does not accept the packet,
 are refused alike (ndn-rs: `TrustError::Revoked`). A key revoked with no
