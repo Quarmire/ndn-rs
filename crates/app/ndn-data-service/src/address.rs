@@ -344,7 +344,10 @@ impl Parts {
             match self.feed.local().value(p, &v, true).await {
                 Ok(value) => {
                     let said = Said::decode(value).filter(|s| s.hint.key == signer.key_digest);
-                    out.extend(said.map(|said| (signer.device, said)));
+                    out.extend(said.map(|mut said| {
+                        said.hint.candidates.truncate(ADDRESSES);
+                        (signer.device, said)
+                    }));
                 }
                 Err(e) => {
                     tracing::debug!(version = %v.name(), why = %e.why, "an address isn't read yet");
@@ -420,6 +423,25 @@ impl Parts {
             self.addresses(p).await?;
             return Ok(());
         }
+    }
+
+    /// Say `hint` as it is, as a device with a changed program can.
+    #[cfg(test)]
+    pub(crate) async fn says_address(&self, p: &PolicyId, hint: LinkHint) -> Result<(), Refused> {
+        let stand = self.addresses(p).await?;
+        let (head, _) = self.may_write(p).await?;
+        let claim = self.claim(p).await?;
+        let at_ms = (self.clock)();
+        let what = Writes {
+            kind: KIND_ADDRESS,
+            parents: stand.into_iter().map(|(v, _)| v).collect(),
+            sealed: true,
+            path: &Name::root(),
+            value: &Said { hint, at_ms }.encode(),
+        };
+        let draft = self.draft(p, &head, &claim, what).await;
+        let draft = draft.unwrap_or_else(|_| panic!("it isn't signed"));
+        self.sign_all(p, vec![draft]).await.map(drop)
     }
 
     /// Whether anybody but this person is in `p` now.

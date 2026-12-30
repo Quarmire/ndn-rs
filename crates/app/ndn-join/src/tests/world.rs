@@ -313,6 +313,8 @@ impl Connection for SyncFace {
 #[derive(Default)]
 pub(crate) struct Told {
     pub(crate) adopted: Vec<Name>,
+    /// The persons whose code was typed here while they were known.
+    pub(crate) typed: Vec<Name>,
     pub(crate) grants: Vec<Grant>,
     pub(crate) revoked: Vec<([u8; 32], Name)>,
     pub(crate) departures: Vec<Departure>,
@@ -488,6 +490,9 @@ impl Host for TestHost {
             }
             // Known at that version or a newer one, under that anchor: nothing to take in.
             let link = a.link();
+            if a.typed() {
+                self.told.lock().typed.push(link.namespace.clone());
+            }
             let known = self.keyring.held(&link.namespace).is_some_and(|h| {
                 Some(h.version()) >= link.min_version
                     && (h.anchors().iter())

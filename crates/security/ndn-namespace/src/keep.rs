@@ -448,7 +448,11 @@ pub(crate) fn clear_marks_of(p: &Participant, namespace: &Name) {
     clear_marks(p, namespace, |_| true);
 }
 
-fn clear_marks(p: &Participant, namespace: &Name, goes: impl Fn(&ndn_cert::OfflineMark) -> bool) {
+pub(crate) fn clear_marks(
+    p: &Participant,
+    namespace: &Name,
+    goes: impl Fn(&ndn_cert::OfflineMark) -> bool,
+) {
     let marks = match p.store().offline_marks() {
         Ok(marks) => marks,
         Err(e) => {

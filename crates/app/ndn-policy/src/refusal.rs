@@ -87,14 +87,15 @@ pub(crate) fn bad_bound(why: impl std::fmt::Display) -> Refused {
     )
 }
 
-/// `FixRequest` 43: a `pol`, `acl`, `key` or `cap` version not signed by the owner.
+/// `FixRequest` 43: a `pol`, `acl`, `key` or `cap` version, or a device's address, not signed by
+/// the owner.
 pub(crate) fn not_owner(name: &Name) -> Refused {
     refused(
         NextStep::FixRequest,
         43,
         format!(
-            "{name} is a pol, acl, key or cap version not signed by a device of the policy's \
-             owner; only the owner signs those: refuse it"
+            "{name} is a pol, acl, key or cap version, or a device's address, not signed by a \
+             device of the policy's owner; only the owner signs those: refuse it"
         ),
     )
 }

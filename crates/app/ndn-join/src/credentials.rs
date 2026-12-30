@@ -253,6 +253,7 @@ impl Opened {
                 context_data: Some(data(self.packets.first()?)?),
             },
             lineage: self.lineage.iter().map(data).collect::<Option<_>>()?,
+            typed: false,
         })
     }
 }

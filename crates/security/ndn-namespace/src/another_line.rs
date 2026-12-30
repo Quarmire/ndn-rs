@@ -16,7 +16,8 @@ use ndn_transport::FaceId;
 
 use crate::Participant;
 use crate::keep::{
-    Dropped, adopt_introduced_alone, adopt_refusal, clear_marks_of, drop_namespace, keep_update,
+    Dropped, adopt_introduced_alone, adopt_refusal, clear_marks, clear_marks_of, drop_namespace,
+    keep_update,
 };
 
 /// What a link has as the last trust context of a namespace held here.
@@ -203,6 +204,23 @@ fn judge(
         newest: line.newest.data,
         lineage: line.lineage,
     })))
+}
+
+/// The person typed a code of a device of the namespace of `link`, which what is held here
+/// certifies. If it shows exactly what is held, that is the line they mean: that somebody
+/// served another ([`ndn_cert::OfflineMark::contested`]) is told no more.
+pub async fn settle(p: &Participant, link: &AnchorLink) {
+    let _one_change = p.context_change.lock().await;
+    let namespace = &link.namespace;
+    let shown = (link.context_data.as_ref()).and_then(|d| ndn_cert::open_signed_context(d).ok());
+    let same = |held: Arc<SignedTrustContext>| {
+        shown.is_some_and(|(ctx, _)| {
+            ctx.version() == held.version() && ctx.encode_content() == held.encode_content()
+        })
+    };
+    if p.held_context(namespace).is_some_and(same) {
+        clear_marks(p, namespace, |mark| mark.contested);
+    }
 }
 
 /// The versions that lead to the newest of `line`. More than an introduction may carry: only those that must be there

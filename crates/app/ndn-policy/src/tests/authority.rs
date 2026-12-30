@@ -382,6 +382,15 @@ async fn pa6_owner_kinds_never_pass_a_cut_or_exact() {
     let (_, maw) = mallory.put(&s.pv, &mo, KIND_ACL, vec![], 1, b"a").await;
     let e = d.admit(&maw).await.unwrap_err();
     assert!(is(&e, FixRequest, 43), "{e:?}");
+    // Nor does a writer say where a device of O's is: nothing would show what it holds.
+    let bo = oid(&n("/bob"), "at");
+    let (at, atw) = s
+        .bob
+        .put(&s.pv, &bo, ndn_object::KIND_ADDRESS, vec![], 1, b"x")
+        .await;
+    let e = d.admit(&atw).await.unwrap_err();
+    assert!(is(&e, FixRequest, 43), "{e:?}");
+    assert!(d.objects.store().fetch(at.name()).unwrap().is_none());
     // O's K1 acl version below a K1 data tip reached by the revocation cut's tip.
     let k1 = Pen::new(&s.pp.k1);
     let oo = oid(&n("/o"), "doc");

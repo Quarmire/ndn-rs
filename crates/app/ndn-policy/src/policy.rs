@@ -1199,8 +1199,11 @@ impl Policy {
         // W's namespace, can never be one, whatever it verifies under, so it is refused here: no
         // authority work, and no pending slot under W's quota (step 2 would park it as a
         // lagging-context copy).
+        // Nor does anybody but the owner say where a device of theirs is: nothing would show or
+        // count what it holds.
         let owned = env.kind < KIND_DATA_MIN;
-        if owned {
+        let owners = !is_value(env.kind);
+        if owners {
             let theirs = match &env.policy {
                 Some(pv) if env.kind != KIND_POL => VersionName::parse(pv.clone())?.writer() == w,
                 _ => true,
@@ -1309,7 +1312,7 @@ impl Policy {
             .until
             .or_else(|| self.inner.trust.recheck_at(&env.signer));
         // D3.6: such a version not signed by its owner's device costs no authority work.
-        if owned && signer.person != w {
+        if owners && signer.person != w {
             let e = refusal::not_owner(&name);
             Self::evidence_push(&mut self.st(), name, e.clone());
             return Err(e);

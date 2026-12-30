@@ -97,7 +97,7 @@ policy versions.
    `<W>/32=trust-context/v=1` and `<W>/32=trust-context/32=metadata`
    first, adopted by name from the genesis; otherwise nothing of `W` is wanted.
 3. **Own namespace.** `Signer.person` = `W`, else `FixRequest` 38. A `pol`, `acl`, `key` or `cap`
-   version whose writer or signer is not `O`, the owner of the policy it names, is refused 43 at
+   version, or a device's address (kind 18), whose writer or signer is not `O`, the owner of the policy it names, is refused 43 at
    admission (step 5's rule, before storage): it could only fill the store and move the
    authority (§7a).
 4. **Policy reference** (non-`pol`): `O_POLICY` names `Pv`; `p` = (`Pv`'s `W`, `pid`). During
@@ -112,8 +112,8 @@ policy versions.
    `P_ACL` (D4.2), so their `lid` needs no scope.
 5. **Who may sign this kind.** Data: `W` = `O` or `W` ∈ `P_WRITER` of a member of the
    reference set; under D3.10 also a person no head lists but a head removes, only for a
-   version a cut of that entry passes; else `AskOwner` 37. `acl`, `key`, `cap`, `pol`: `W` =
-   `O`, else `FixRequest` 43. Siblings' lists never add a writer.
+   version a cut of that entry passes; else `AskOwner` 37. `acl`, `key`, `cap`, `pol`, kind 18:
+   `W` = `O`, else `FixRequest` 43. Siblings' lists never add a writer.
 6. **Stream position** (`s` = (K's digest, `pid`, lane), `w` = `WSEQ`):
    - `WPREV`, when held, resolves among copies that verify under K; it must be a version of `s`
      at a lower `WSEQ`, else `FixRequest` 39 and `PolicyAlert::BadChain`.
@@ -631,7 +631,7 @@ cache and what versions wait for are in memory.
 | (retired: a policy is (`O`, `pid`)) | `FixRequest` 40 |
 | `P_READMIT` naming no `P_REMOVE` entry of its version | `FixRequest` 41 |
 | `removal_cut` bound unusable | `FixRequest` 42 |
-| a `pol`, `acl`, `key` or `cap` version not signed by the owner | `FixRequest` 43 |
+| a `pol`, `acl`, `key` or `cap` version, or a device's address, not signed by the owner | `FixRequest` 43 |
 | (retired: `ratify` reports tainted versions instead) | `FixRequest` 44 |
 | (retired: the retroactive readmit is deferred to pin 9) | `FixRequest` 45 |
 | signer digest in `O_WSEQ` ≠ the verifying key, or not Ed25519 | `FixRequest` 46 |

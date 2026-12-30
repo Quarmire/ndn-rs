@@ -1475,7 +1475,9 @@ a number taken, the first included, two lines exist. Whoever holds an old
 root can make one, so this is no reason to drop the person. What was taken
 stays in force, nothing of the other line counts, and the mark stays as
 *contested*. The host tells `other-line`, again after each start. Only the
-person's yes to a code (§5.2), or forgetting, ends it. Fork records from
+person's yes to a code (§5.2), or forgetting, ends it, or a code typed here
+whose device shows exactly the version held and holds a certificate by it
+(`another_line::settle`): that is the line the person means. Fork records from
 before refuse no typed code.
 
 It was otherwise before: the namespace was dropped, and refused from a code
@@ -1485,8 +1487,8 @@ another line to whoever just met them, another first version too. So the
 thief pushed the person out at every new contact, and their next code was
 refused. What came by the code came from the person met. The price: whoever
 was given a thief's code first keeps the thief's line until they heed what
-the host tells. A Hub or relay that nobody looks at tells it on the person's
-other devices.
+the host tells. A Hub or relay that nobody looks at MUST have it shown on the
+person's other devices.
 
 Residuals (by design, not fixed in code): an upstream cache or the
 presenter itself answering the confirmation with the copy it presented is

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use bytes::Bytes;
-use ndn_object::{KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, VersionName, is_for_few};
+use ndn_object::{KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, VersionName, is_for_few, is_value};
 use ndn_packet::{Name, NameComponent};
 use ndn_refusal::Refused;
 use ndn_security::RecordBound;
@@ -556,7 +556,7 @@ impl Policy {
             }
         }
         // 5. Who may sign this kind.
-        if v.kind < KIND_DATA_MIN {
+        if !is_value(v.kind) {
             if w != p.owner {
                 return refused(refusal::not_owner(name));
             }

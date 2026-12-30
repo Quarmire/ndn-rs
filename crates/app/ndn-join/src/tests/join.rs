@@ -231,6 +231,9 @@ async fn wy13_who_recovered_is_known_again_by_a_code() {
         assert!(dev.told(|t| t.questions.is_empty()));
         assert_eq!(dev.kept.keyring.version_of(&w.ns("alice")), Some(4));
     }
+    // The person said by typing it who she is; nobody did where she typed his.
+    assert_eq!(phone.told(|t| t.typed.clone()), [w.ns("alice")]);
+    assert!(his.told(|t| t.typed.is_empty()));
 }
 
 /// One that the old root alone made leads to a question, once a code of theirs is typed here,

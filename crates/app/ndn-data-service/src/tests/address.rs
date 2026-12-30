@@ -72,6 +72,23 @@ async fn wy9_the_owners_address_is_told_and_is_nobodys_thing() {
         let found = core.local().objects(&p, None).await.unwrap().unwrap();
         assert!(found.objects.is_empty() && found.later.is_empty());
     }
+    // Of what it says no more than four count.
+    let me = alice.service.parts();
+    let many = |k: u8| HintCandidate {
+        kind: HintKind::Host,
+        addr: ([198, 51, 100, k], 6363).into(),
+    };
+    let hint = LinkHint {
+        key: me.objects.key_digest(),
+        candidates: (1..=8).map(many).collect(),
+    };
+    me.says_address(&p, hint).await.unwrap();
+    until(60, async || {
+        known(&bob)[0].1.candidates[0].addr == many(1).addr
+    })
+    .await;
+    assert_eq!(known(&bob)[0].1.candidates.len(), 4);
+
     // Nor is it lost when that device is.
     let key = alice.service.parts().objects.key_digest();
     let torn = alice.service.parts().policy.torn(&p, &[key].into()).await;

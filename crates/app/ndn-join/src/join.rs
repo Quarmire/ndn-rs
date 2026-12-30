@@ -418,27 +418,28 @@ impl Inner {
         if let Some(e) = overlap() {
             return Err(e);
         }
-        let adoption = (a.who.adoption())
+        let mut adoption = (a.who.adoption())
             .ok_or_else(|| refusal::not_the_inviter("its history isn't whole"))?;
         if let Some(why) = unreached(keyring, &adoption).await {
             return Err(refusal::inviter_conflicts(format_args!(
                 "{person} comes with a history that doesn't prove it ({why})"
             )));
         }
-        (self.adopt(&adoption).await).map_err(|_| refusal::not_taken_in(&person))??;
-        // Another may have been taken in by a call given up on before.
-        if let Some(e) = overlap() {
-            return Err(e);
-        }
-        // By what is held now: a key revoked since, shown with an older context, fails here.
-        let known = match keyring.held(&person) {
+        let certified = async || match keyring.held(&person) {
             Some(held) => {
                 a.who.anchored_in(&held)
                     && a.who.signer_held(keyring, &a.data).await.as_ref() == Some(&a.by)
             }
             None => false,
         };
-        if !known {
+        adoption.typed = certified().await;
+        (self.adopt(&adoption).await).map_err(|_| refusal::not_taken_in(&person))??;
+        // Another may have been taken in by a call given up on before.
+        if let Some(e) = overlap() {
+            return Err(e);
+        }
+        // By what is held now: a key revoked since, shown with an older context, fails here.
+        if !certified().await {
             return Err(refusal::not_the_inviter(format_args!(
                 "{} is not a key of {person}'s as this device knows them",
                 a.by.key

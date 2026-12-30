@@ -2090,6 +2090,13 @@ mod tests {
                 let marks = p.store().offline_marks().unwrap();
                 assert!(marks.len() == 1 && marks[0].contested, "{marks:?}");
             }
+            // A code of theirs that shows what is held ends it; one that shows another doesn't.
+            let mark = p.store().offline_marks().unwrap().remove(0);
+            for (shows, stays) in [(&lines.fork_v2, true), (&lines.v2, false)] {
+                crate::another_line::settle(&p, &link_of(&lines, shows)).await;
+                assert_eq!(!p.store().offline_marks().unwrap().is_empty(), stays);
+            }
+            p.store().mark_offline(&mark).unwrap();
             crate::keep::forget(&p, &lines.ns, &[]).await.unwrap();
             assert!(p.store().offline_marks().unwrap().is_empty());
             let link = link_of(&lines, &lines.v2);

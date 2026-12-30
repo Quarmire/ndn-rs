@@ -93,6 +93,7 @@ pub struct Anchor {
 pub struct Adoption {
     pub(crate) link: ndn_cert::AnchorLink,
     pub(crate) lineage: Vec<Data>,
+    pub(crate) typed: bool,
 }
 
 impl Adoption {
@@ -118,7 +119,15 @@ impl Adoption {
                 context_data: Some(copy(newest)?),
             },
             lineage: ndn_cert::shortest_lineage(versions),
+            typed: false,
         })
+    }
+
+    /// Whether this device's person typed the code of a device of theirs, which what is held
+    /// here certifies. If it shows exactly that, the host ends the mark that another line of
+    /// theirs was found (`ndn_namespace::another_line::settle`).
+    pub fn typed(&self) -> bool {
+        self.typed
     }
 
     /// The person, and their signed trust context.
