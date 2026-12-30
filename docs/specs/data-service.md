@@ -290,7 +290,9 @@ rule 7), if each knows the other person and has an address to dial.
   ([object.md](object.md)), sealed as a value is, signed by that device, with no path. Its value is
   `0x81` the device's `LinkHint`, at most 4 addresses, `0x83` when it was written (ms, u64), and
   `0x84` octets that say nothing, 1,100 in all. It counts only from such a device and with that
-  device's key in it, so nobody gives an address in another device's name.
+  device's key in it, so nobody gives an address in another device's name; more than four
+  addresses are cut. One that isn't the owner's is refused at the door ([policy.md](policy.md) §4
+  step 3), or a writer could store there what nothing shows or counts.
 - **AD2 When.** Written when none of the device's present addresses is in the one that stands, or
   the list in force is another than it was sealed under; the present ones first, then those used
   last. **At most once an hour** in each collection; what changed meanwhile is written then.
@@ -555,7 +557,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 | 18 | collections | those it may use, as far as they are known here now. One that is missing isn't gone, and the answer doesn't say that it may be short: only 200 from `open` (`Gone`) says that it is |
 | 19 | open | for whom; `FixRequest` 200 for one not kept here, once that is certain, before it `RetryLater` 192 |
 | 24 | put | path, 16 random octets of this write, whether it was asked before, the value: its version, or nothing when nothing was there to remove |
-| 25 | read | path: what stands there and its value, or nothing |
+| 25 | read | path: what stands there and its value, or nothing; `RetryLater` 67 while something that can't be opened here may be there |
 | 27 | members | owner, writers, readers, whether settled, the version of the rules, and when something of another person's came last, if ever |
 | 28 | let go | person, that version, what was agreed to: nothing, or what would be lost and how much |
 | 29 | invite | role, for how long (ms), whom it brings back: the code, its id, until when |
@@ -612,6 +614,17 @@ is asked for again at once, then after 2 s, up to 60 s, for ever.
   gone only when nothing stands there: it may not be known for the moment.
 - A value refused with anything but `RetryLater` is told once, `Notice::Unreadable`, with path,
   version and why; it is asked for every 60 s and given if it comes.
+- **What can't be opened here has no path either**, for that is sealed too: on a new device before
+  the person's key comes, or after a recovery with a kit that lacks it. While there is any,
+  `read` of a path where nothing else is known to stand is `RetryLater` 67, not nothing, and so is
+  a removal there. A stream tells it once with the empty path, `RetryLater` 67 and one such version
+  (`Notice::Unreadable`), whatever paths it is for, and gives the empty path without a value once
+  there is none any more. Only who may read the collection hears of it, and what was removed
+  doesn't count. It is tried again when something moves, when somebody asks (each 2 s at most), and
+  for a stream after 2 s and up to 60 s.
+- A save at such a path isn't refused: nobody could ever make something new where the key is lost.
+  It can't name as its parent what can't be seen, so **both stand**: who can open both gets them as
+  two `heads`, and their next save joins them. A program saves no default of its own there.
 - It ends with `Notice::KeptEnded` and its `cause`: `NotAllowed` for `FixLocal` 199 and any
   `AskOwner`, `Gone` for `FixRequest` 200, `Closed` once the program closed its `Data`
   (`FixRequest` 207).
@@ -728,6 +741,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | Reason | When, and what to do |
 |---|---|
 | `RetryLater` 192 | the service is ending or doesn't answer, its agent doesn't, the forwarder takes no name, the person's identity is being recovered here (§7f), what a revoked key of theirs signed isn't signed anew yet, or it isn't known yet which collections there are: the person's list is here and can't be read, or a revocation waits for what it tears (§7c), as right after a recovery; ask again |
+| `RetryLater` 67 | what is needed to seal for the readers hasn't come yet; or something in the collection can't be opened here yet and may lie at the path asked for (§7d): it isn't to be taken for empty |
 | `RetryLater` 195 | the service ended before a code could be shown; close it in the list, make a new one |
 | `RetryLater` 196 | whether a write was saved isn't known any more; read what stands, then decide |
 | `RetryLater` 194 | too much is on its way to this program, or it has too many sessions or streams; read or close some, then ask again |
@@ -796,6 +810,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw6`, `sw7` | P4, P2, P7 |
 | `sw12` | P4: an owner saves at once under a stale list, on two devices, without a network |
 | `sw8` | M1, M2: killed at every write; one too many |
+| `sw15` | §7d: a device without its person's key says that something is there, as an answer and in a stream, and not that a path is empty; it reads it once the key comes, with nothing else moving; a save over it stands beside it, and the other device sees both |
 | `sw14` | §7e, §7f: asked all along from the start after a recovery: a collection the list names, one made just before the recovery that it doesn't, one there never was; and after a restart |
 | `sw13` | M3: only the first rules are there: of a private one, a shared one, the list of collections |
 | `sw9` | H10: twice, killed after it, let in again, let in on another device, something lost |
