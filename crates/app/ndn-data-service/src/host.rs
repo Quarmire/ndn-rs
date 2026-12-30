@@ -35,6 +35,10 @@ pub(crate) struct Hosted {
     anchor: Mutex<Option<Anchor>>,
     /// Where this device can be reached, as the agent said last.
     pub(crate) address: Mutex<Option<LinkHint>>,
+    /// Which devices of other people can't be reached, as the agent said last.
+    pub(crate) unreached: Mutex<BTreeSet<Name>>,
+    /// Ticks when one of these two changed.
+    pub(crate) whereabouts: watch::Sender<u64>,
     /// Everyone the joins know of.
     pub(crate) persons: Mutex<BTreeSet<Name>>,
     /// Whom to carry may have changed.

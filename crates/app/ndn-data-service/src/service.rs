@@ -830,6 +830,7 @@ impl Parts {
         self.follow_finished(all.into_iter().collect()).await;
         self.run(Self::tell_links(me.clone(), surface, changes));
         self.run(Self::fetch_values(me.clone(), self.feed.changes()));
+        self.run(Self::tell_addresses(me.clone(), self.feed.ticks()));
         self.run(Self::take_revocations(me.clone()));
         self.run(Arc::clone(&self.feed).run());
         self.run(Self::watch_changes(me.clone(), self.feed.ticks()));
@@ -1352,6 +1353,12 @@ impl Parts {
                 }
                 Some(Event::Address(at)) => {
                     *me.hosted.address.lock() = at;
+                    me.hosted.whereabouts.send_modify(|n| *n += 1);
+                    Ok(())
+                }
+                Some(Event::Unreached(devices)) => {
+                    *me.hosted.unreached.lock() = devices.into_iter().collect();
+                    me.hosted.whereabouts.send_modify(|n| *n += 1);
                     Ok(())
                 }
                 Some(Event::Departed {

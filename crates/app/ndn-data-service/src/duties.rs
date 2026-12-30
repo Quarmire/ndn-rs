@@ -169,6 +169,9 @@ impl Parts {
         }
         listed.retain(|x| with.contains(x));
         whom.extend(listed);
+        // Who wrote nothing yet and is unknown here: the links let nobody in for them.
+        let keyring = self.validator.keyring();
+        whom.extend(with.into_iter().filter(|x| keyring.held(x).is_none()));
         let own = self.own();
         for p in &own {
             whom.extend(self.access.keyless(p).await.unwrap_or_default());

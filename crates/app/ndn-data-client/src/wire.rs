@@ -778,20 +778,20 @@ impl Push {
             }
             Push::Needs(p) => (NEEDS, body(|w| write_collection(w, p))),
             Push::Alert(alert) => {
-                let one = std::slice::from_ref;
-                let (kind, names, count): (u8, &[Name], _) = match &alert.what {
-                    What::Restored => (0, &[], None),
-                    What::Copied { device } => (1, one(device), None),
-                    What::Odd => (2, &[], None),
-                    What::Lost { key } => (3, one(key), None),
-                    What::DiskLow => (4, &[], None),
-                    What::Unrecorded => (5, &[], None),
-                    What::SharedComing => (6, &[], None),
-                    What::SharedKept { collections } => (7, &[], Some(*collections)),
+                let (kind, names, count): (u8, Vec<&Name>, _) = match &alert.what {
+                    What::Restored => (0, vec![], None),
+                    What::Copied { device } => (1, vec![device], None),
+                    What::Odd => (2, vec![], None),
+                    What::Lost { key } => (3, vec![key], None),
+                    What::DiskLow => (4, vec![], None),
+                    What::Unrecorded => (5, vec![], None),
+                    What::SharedComing => (6, vec![], None),
+                    What::SharedKept { collections } => (7, vec![], Some(*collections)),
                     What::SharedMissing {
                         collections,
                         things,
-                    } => (8, collections, Some(*things)),
+                    } => (8, collections.iter().collect(), Some(*things)),
+                    What::NoWay { collection, owner } => (9, vec![collection, owner], None),
                 };
                 let b = body(|w| {
                     write_small(w, KIND, kind);
@@ -845,6 +845,10 @@ impl Push {
                                 things,
                             }
                         }
+                        [9] => What::NoWay {
+                            collection: f.name(DEVICE)?,
+                            owner: f.name(DEVICE)?,
+                        },
                         [n] => return Err(shape(format_args!("an alert of the kind {n}"))),
                     };
                     let why = text(WHY, &f.one(WHY)?)?;

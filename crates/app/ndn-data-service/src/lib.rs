@@ -2,6 +2,7 @@
 //! (`docs/specs/data-service.md`): one [`Service`] for each person and device, over one store,
 //! signing in the name of the device through the person's [`Agent`].
 
+mod address;
 mod agent;
 mod alerts;
 mod answers;
@@ -28,6 +29,7 @@ mod revoke;
 mod run;
 mod service;
 mod session;
+mod sharers;
 mod store;
 mod suspects;
 #[cfg(test)]

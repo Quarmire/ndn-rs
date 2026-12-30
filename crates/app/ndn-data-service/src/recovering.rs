@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_object::VersionName;
+use ndn_object::{KIND_ADDRESS, VersionName};
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::fields::{FieldError, Fields, write_name};
 use ndn_packet::{Data, Name};
@@ -433,10 +433,14 @@ impl Parts {
         self.feed.turn();
     }
 
-    /// The objects of `p` of which something stands, a removal too.
+    /// The objects of `p` of which something stands, a removal too. A device's address isn't one:
+    /// it ends with the device's key, and the new one tells its own.
     async fn standing(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
         let held = self.policy.held_data(p).await?;
-        let oids: BTreeSet<Name> = held.iter().map(|v| v.pid()).collect();
+        let mut oids: BTreeSet<Name> = held.iter().map(|v| v.pid()).collect();
+        for (v, _) in self.policy.of_kind(p, KIND_ADDRESS) {
+            oids.remove(&v.pid());
+        }
         let mut out = BTreeSet::new();
         for oid in oids {
             if !self.policy.heads(p, &oid).await?.all.is_empty() {

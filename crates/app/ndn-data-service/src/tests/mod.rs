@@ -1,5 +1,6 @@
 //! The cases of `docs/specs/data-service.md`.
 
+mod address;
 mod apps;
 mod data;
 mod duties;

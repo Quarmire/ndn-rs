@@ -520,6 +520,19 @@ impl Persons {
         self.moved.send_modify(|n| *n += 1);
     }
 
+    /// The versions of `person`'s context kept here, the oldest first.
+    pub(crate) fn versions(&self, person: &Name) -> Vec<Data> {
+        let part = NameComponent::generic(person.encode_to_tlv());
+        let kept = self
+            .store
+            .scan_under(&record("context").append_component(part), 0);
+        let wires = kept.into_iter().map(|(_, wire)| wire);
+        let first = self.firsts.lock().get(person).cloned();
+        let all: Vec<Bytes> = first.into_iter().chain(wires).collect();
+        let of = by_person(&all).remove(person).unwrap_or_default();
+        of.into_values().map(|(_, data)| data).collect()
+    }
+
     /// Hold `person`'s context no more, unless the agent or this service keeps it.
     pub(crate) async fn forget(&self, person: &Name) {
         let mut moved = self.moved();

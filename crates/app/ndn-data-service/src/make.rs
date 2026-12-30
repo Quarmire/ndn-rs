@@ -256,6 +256,7 @@ impl Parts {
             parties.readers.into_iter().collect(),
             self.split(p).await?.is_none(),
             version.name().clone(),
+            self.heard(p),
         ))
     }
 

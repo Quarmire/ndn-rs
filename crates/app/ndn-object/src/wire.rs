@@ -57,6 +57,14 @@ pub const KIND_CAP: u64 = 4;
 pub const KIND_DATA_MIN: u64 = 16;
 /// A data kind: the version's value is that of its first parent, said again by who signed this.
 pub const KIND_SAID_AGAIN: u64 = 17;
+/// `O_KIND` where a device of the owner's says it can be reached (data-service.md §7g): sealed as
+/// a value is, and nobody's thing. It lies at no path, and nothing lists or counts it.
+pub const KIND_ADDRESS: u64 = 18;
+
+/// Whether a version of this kind is something a person or a program wrote.
+pub fn is_value(kind: u64) -> bool {
+    kind >= KIND_DATA_MIN && kind != KIND_ADDRESS
+}
 
 pub(crate) const OBJ: &[u8] = b"obj";
 pub(crate) const POL: &[u8] = b"pol";

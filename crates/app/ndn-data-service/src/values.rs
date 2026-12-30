@@ -10,7 +10,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use ndn_notice::Changed;
-use ndn_object::{KIND_SAID_AGAIN, VersionName, envelope};
+use ndn_object::{KIND_SAID_AGAIN, VersionName, envelope, is_value};
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
 use tokio::time::Instant;
@@ -164,7 +164,8 @@ impl Parts {
             for (i, v) in held.iter().enumerate() {
                 if v.writer() != self.me.person
                     && let Ok(Some(wire)) = self.objects.store().fetch(v.name())
-                    && let Ok(Some((size, _))) = envelope(&wire).map(|e| e.blob)
+                    && let Ok(Some((size, _))) =
+                        envelope(&wire).map(|e| e.blob.filter(|_| is_value(e.kind)))
                     && let Ok(None) = self.objects.lacks(v)
                 {
                     *of.entry((p.clone(), v.writer())).or_default() += size;

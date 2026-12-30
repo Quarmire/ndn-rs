@@ -367,6 +367,8 @@ pub(crate) struct TestAgent {
     pub(crate) entries: Mutex<Vec<Entry>>,
     /// The ways to inviters it opened and ended, in order: whether one was opened.
     pub(crate) ways: Mutex<Vec<bool>>,
+    /// The devices it may dial, as told last, and how often that was.
+    pub(crate) known: Mutex<(Vec<(Name, LinkHint)>, usize)>,
     /// It has the person's keys and can't use them now.
     pub(crate) locked: AtomicBool,
     pib: Arc<FilePib>,
@@ -607,6 +609,11 @@ impl Agent for TestAgent {
         self.ways.lock().push(true);
         Box::pin(async { Ok(()) })
     }
+    fn known<'a>(&'a self, devices: &'a [(Name, LinkHint)]) -> BoxFuture<'a, Result<(), Refused>> {
+        let mut known = self.known.lock();
+        *known = (devices.to_vec(), known.1 + 1);
+        Box::pin(async { Ok(()) })
+    }
     fn release<'a>(&'a self, _: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
         self.ways.lock().push(false);
         Box::pin(async { Ok(()) })
@@ -824,6 +831,7 @@ impl World {
             no_links: AtomicU64::new(0),
             entries: Mutex::default(),
             ways: Mutex::default(),
+            known: Mutex::default(),
             locked: AtomicBool::new(false),
             pib: Arc::clone(&pib),
             opens: Gate::default(),

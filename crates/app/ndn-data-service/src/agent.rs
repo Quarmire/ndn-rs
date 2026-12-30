@@ -48,6 +48,9 @@ pub enum Event {
     Chain,
     /// Where other devices reach this one now: told first of all, and whenever it changes.
     Address(Option<LinkHint>),
+    /// Which of the devices [`Agent::known`] named don't answer at any address of theirs, each
+    /// tried five times or more: all of them, whenever that changes.
+    Unreached(Vec<Name>),
     /// The device `from` says that `version` of the collection of `folder` lets this person go.
     /// Answered with yes once it is in force here.
     Departed {
@@ -316,6 +319,10 @@ pub trait Agent: Send + Sync {
         at: Option<SocketAddr>,
         within: Duration,
     ) -> BoxFuture<'a, Result<(), Refused>>;
+
+    /// Other people's devices this one may dial, each at the addresses it says it has: the whole
+    /// set, in place of the last one. A place to try and nothing more: it admits nobody.
+    fn known<'a>(&'a self, devices: &'a [(Name, LinkHint)]) -> BoxFuture<'a, Result<(), Refused>>;
 
     /// End what [`reach`](Self::reach) began.
     fn release<'a>(&'a self, inviter: &'a Name) -> BoxFuture<'a, Result<(), Refused>>;

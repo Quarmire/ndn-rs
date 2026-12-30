@@ -88,7 +88,7 @@ pub struct Anchor {
 }
 
 /// A person the host is asked to take in. Only this crate makes one, from an ask or an answer
-/// it verified.
+/// it verified, or from versions that a name proves ([`Adoption::of_versions`]).
 #[derive(Debug)]
 pub struct Adoption {
     pub(crate) link: ndn_cert::AnchorLink,
@@ -96,6 +96,31 @@ pub struct Adoption {
 }
 
 impl Adoption {
+    /// The self-certifying person whose trust context `versions` are, from the first to the
+    /// newest held. `None` if their name doesn't prove the first; whoever takes them in looks at
+    /// the rest.
+    pub fn of_versions(versions: &[Data]) -> Option<Adoption> {
+        let copy = |d: &Data| Data::decode(d.raw().clone()).ok();
+        let newest = versions.last()?;
+        let (ctx, signer) = ndn_cert::open_signed_context(newest).ok()?;
+        let person = ctx.namespace().clone();
+        let proven = ndn_security::self_certifying::self_certifying_digest(&person);
+        matches!(proven, Ok(Some(_))).then_some(())?;
+        let (first, _) = ndn_cert::open_signed_context(versions.first()?).ok()?;
+        if first.version() != 1 || *first.namespace() != person {
+            return None;
+        }
+        Some(Adoption {
+            link: ndn_cert::AnchorLink {
+                namespace: person,
+                expected_fingerprint: ndn_cert::anchor_fingerprint(&signer),
+                min_version: Some(ctx.version()),
+                context_data: Some(copy(newest)?),
+            },
+            lineage: ndn_cert::shortest_lineage(versions),
+        })
+    }
+
     /// The person, and their signed trust context.
     pub fn link(&self) -> &ndn_cert::AnchorLink {
         &self.link

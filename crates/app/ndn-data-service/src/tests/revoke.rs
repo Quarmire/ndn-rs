@@ -345,8 +345,13 @@ async fn sr7_killed_while_it_mends_it_mends_the_rest() {
     kept.agent().contexts.send_replace(now);
     let dev = kept.open().await.unwrap();
     until(60, async || holds(&dev, &f.w, version)).await;
-    assert_eq!(at(&dev, &p, "/0").await, None);
-    assert_eq!(alerts(&dev), [What::Lost { key: gone.key }]);
+    // The others still have what the laptop wrote anew in the rounds before, and may give it back:
+    // to it that looks as if it had been put back from a backup.
+    let there = dev.service.read(&p, &"/0".parse().unwrap()).await.unwrap();
+    assert!(there.is_none_or(|k| k.device == f.laptop.device()));
+    let mut told = alerts(&dev);
+    told.retain(|what| *what != What::Restored);
+    assert_eq!(told, [What::Lost { key: gone.key }]);
 }
 
 /// sr14: a revocation made without this service's help, where only the tablet is there, which

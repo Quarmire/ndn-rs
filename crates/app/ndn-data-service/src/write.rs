@@ -10,7 +10,8 @@ use ndn_access::Sealed;
 use ndn_channel::{Core as _, Kept, Object, Standing};
 use ndn_data_client::PATH_MAX;
 use ndn_object::{
-    Draft, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope, is_for_few,
+    Draft, KIND_ADDRESS, KIND_DATA_MIN, Oid, PARENTS_MAX, VALUE_MAX, Value, VersionName, envelope,
+    is_for_few,
 };
 use ndn_packet::fields::{FieldError, Fields, write_name, write_names, write_number};
 use ndn_packet::{Name, NameComponent};
@@ -550,12 +551,15 @@ impl Parts {
                     }
                     Err(e) => return Err(self.not_under(p, e).await),
                 };
-                let sealed_path = self.access.seal_path(&value, root, path).await?;
+                let sealed_path = match kind {
+                    KIND_ADDRESS => None,
+                    _ => Some(self.access.seal_path(&value, root, path).await?),
+                };
                 let oid = Oid {
                     root,
                     readable: Vec::new(),
                 };
-                (oid, value, Some(sealed_path))
+                (oid, value, sealed_path)
             }
         };
         Ok(Draft {

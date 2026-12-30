@@ -127,6 +127,23 @@ impl Alerts {
         self.over(&What::DiskLow);
     }
 
+    /// Nothing of `collection` has a way to or from its owner now, or `over`: it has again.
+    pub(crate) fn no_way(&self, collection: &Name, owner: &Name, over: bool) {
+        let what = What::NoWay {
+            collection: collection.clone(),
+            owner: owner.clone(),
+        };
+        if over {
+            return self.over(&what);
+        }
+        let why = format!(
+            "none of your devices has a way to {owner}'s devices now. What you save in \
+             {collection} stays here until there is one. If this doesn't end, ask {owner} for a \
+             new code and type it on this device"
+        );
+        self.told(Alert::new(what, why));
+    }
+
     fn over(&self, what: &What) {
         let mut st = self.st.lock();
         st.known.remove(what);

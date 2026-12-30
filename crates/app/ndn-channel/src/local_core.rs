@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use ndn_access::{Access, Opened, Placed};
 use ndn_notice::Notices;
-use ndn_object::{Envelope, KIND_DATA_MIN, Objects, Value, VersionName, envelope, is_for_few};
+use ndn_object::{Envelope, Objects, Value, VersionName, envelope, is_for_few, is_value};
 use ndn_packet::{Data, Name};
 use ndn_policy::{Changed, Policy, PolicyId, Signer};
 use ndn_refusal::{NextStep, Refused};
@@ -336,7 +336,7 @@ impl LocalCore {
                 found.later.push(oid);
                 continue;
             };
-            if envelope.kind < KIND_DATA_MIN {
+            if !is_value(envelope.kind) {
                 continue;
             }
             if envelope.acl.is_some() {

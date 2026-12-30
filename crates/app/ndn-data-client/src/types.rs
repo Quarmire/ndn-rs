@@ -30,6 +30,9 @@ pub struct Members {
     pub settled: bool,
     /// The version of the rules that says so: letting somebody go names it.
     pub version: Name,
+    /// When anything made on another person's device came here last (ms since the Unix epoch), if
+    /// anything did. To be shown; it decides nothing.
+    pub heard: Option<u64>,
 }
 
 impl Members {
@@ -40,6 +43,7 @@ impl Members {
         readers: Vec<Name>,
         settled: bool,
         version: Name,
+        heard: Option<u64>,
     ) -> Members {
         Members {
             owner,
@@ -47,6 +51,7 @@ impl Members {
             readers,
             settled,
             version,
+            heard,
         }
     }
 }
@@ -130,6 +135,9 @@ pub enum What {
         collections: Vec<Name>,
         things: usize,
     },
+    /// None of the person's devices has a way to those of this collection's owner any more, as far
+    /// as this one knows, and nothing came for seven days. It is told no more once something does.
+    NoWay { collection: Name, owner: Name },
 }
 
 /// Something a person should hear of.

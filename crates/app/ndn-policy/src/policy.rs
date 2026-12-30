@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ndn_object::{
     Draft, KIND_ACL, KIND_DATA_MIN, KIND_KEY, KIND_POL, ObjectRoot, Objects, Oid, Value,
-    VersionName, envelope, pieces_base,
+    VersionName, envelope, is_value, pieces_base,
 };
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_refusal::Refused;
@@ -1389,7 +1389,7 @@ impl Policy {
         let (mut out, mut above): (HashSet<&Name>, Vec<&Ver>) = Default::default();
         let versions = st.members.get(p).into_iter().flatten();
         for v in versions.filter_map(|n| st.vers.get(n)) {
-            if v.kind < KIND_DATA_MIN || lost.contains(&v.signer.key_digest) {
+            if !is_value(v.kind) || lost.contains(&v.signer.key_digest) {
                 continue;
             }
             match v.policy.as_ref().is_some_and(&mut unnamed) {
@@ -3147,6 +3147,27 @@ impl Policy {
             .collect();
         out.sort();
         Ok(out)
+    }
+
+    /// Every held version of `p` of the kind `kind` that is not a tombstone, and its signer.
+    pub fn of_kind(&self, p: &PolicyId, kind: u64) -> Vec<(VersionName, Signer)> {
+        let st = self.st();
+        let held = st.members.get(p).into_iter().flatten();
+        held.filter_map(|n| st.vers.get(n))
+            .filter(|v| v.kind == kind && !matches!(v.body, Body::Tomb))
+            .map(|v| (v.v.clone(), v.signer.clone()))
+            .collect()
+    }
+
+    /// The version of `p`, of any kind, that came last of those another person than `me` signed.
+    pub fn last_of_others(&self, p: &PolicyId, me: &Name) -> Option<VersionName> {
+        let st = self.st();
+        let held = [st.pols.get(p), st.members.get(p)];
+        let held = held.into_iter().flatten().flatten();
+        held.filter_map(|n| st.vers.get(n))
+            .filter(|v| v.signer.person != *me)
+            .max_by_key(|v| v.at)
+            .map(|v| v.v.clone())
     }
 
     /// Every held version of `p` that is not a tombstone, of any kind (`oid`: of that object

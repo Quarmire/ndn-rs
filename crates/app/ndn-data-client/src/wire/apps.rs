@@ -202,6 +202,9 @@ pub fn encode_members(m: &Members) -> Bytes {
         write_names(w, READER, &m.readers);
         write_flag(w, FLAG, m.settled);
         write_name(w, VERSION_NAME, &m.version);
+        if let Some(at) = m.heard {
+            write_number(w, NUMBER, at);
+        }
     })
 }
 
@@ -213,6 +216,10 @@ pub fn decode_members(b: &Bytes) -> Result<Members, FieldError> {
             readers: f.names(READER)?,
             settled: f.flag(FLAG)?,
             version: f.name(VERSION_NAME)?,
+            heard: match f.is_over() {
+                true => None,
+                false => Some(f.number(NUMBER)?),
+            },
         })
     })
 }

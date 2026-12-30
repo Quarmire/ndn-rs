@@ -25,7 +25,7 @@ Odd numbers are critical; the even numbers 0x0866–0x0874 are reserved for addi
 |---|---|---|
 | name comp. 162 | `VersionDigest` | exactly 32 octets: SHA-256( Name TLV of the version Name without its last component ‖ the Data's whole Content TLV-VALUE ) |
 | 0x0865 | `OBJECT` | the Data's Content is exactly one `OBJECT` |
-| 0x0867 | `O_KIND` | NonNegativeInteger. 1 `pol`, 2 `acl`, 3 `key`, 4 `cap`; ≥ 16 a data kind (keyword `obj`): 17 says the value of its first `O_PARENT` again ([policy.md](policy.md) §7b), every other one is a value of its signer's; 0 and 5–15 reserved |
+| 0x0867 | `O_KIND` | NonNegativeInteger. 1 `pol`, 2 `acl`, 3 `key`, 4 `cap`; ≥ 16 a data kind (keyword `obj`): 17 says the value of its first `O_PARENT` again ([policy.md](policy.md) §7b), 18 says where its signer's device is and is nobody's thing ([data-service.md](data-service.md) §7g), every other one is a value of its signer's; 0 and 5–15 reserved |
 | 0x0869 | `O_PARENT` | 0–8 times; a Name's TLV-VALUE that parses as a version Name with the same keyword and the same oid (root ‖ readable), and for a `pol` version the same `W` |
 | 0x086B | `O_POLICY` | a `pol` version carries none; every other kind exactly one, a Name's TLV-VALUE parsing as a version Name with keyword `pol` |
 | 0x086D | `O_WSEQ` | exactly 42 octets: signer key digest (32; SHA-256 of the raw Ed25519 key) ‖ lane u16 BE ‖ seq u64 BE, 1 ≤ seq ≤ 2^63 |

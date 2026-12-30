@@ -105,6 +105,7 @@ in words, each thing once in a run:
 | `Copied` | two of one number of another device of the person's | somebody signs as that device, or it was put back; remove it |
 | `Odd` | the same of anybody else's, a broken chain, a policy resting on a removed device | tell its owner |
 | `DiskLow` | the disk has less free than it should (§7a), or was as good as full (under 64 MiB) when the service began | make room; told no more once there is |
+| `NoWay` | nothing came of a collection of somebody else's for 7 days, and none of the owner's devices answers (§7g) | what is saved stays here; if it doesn't end, ask the owner for a new code; told no more once something comes |
 | `Unrecorded` | no more of what the person's devices write can be noted (§7c) | end what writes so much; told no more once there is room |
 | `SharedComing` | §7f: after a recovery here, before all is signed anew | what was shared is coming; told no more once it is done |
 | `SharedKept` | all of it stands again | in how many collections; once |
@@ -277,6 +278,42 @@ notices fetch only those of policies and lists.
   of the room, and in which collection, so that they can be let go: there is no budget for one
   writer. What somebody reads isn't held to it, nor what is written here, except by a program in a
   sandbox (§7d).
+
+## 7g. Where the owner's devices are
+
+The devices of two people who share link whoever's code was used ([ndn-link.md](ndn-link.md) §8.10
+rule 7), if each knows the other person and has an address to dial.
+
+- **AD1 The address object.** Each admin's or member's device **of the owner** keeps one object in
+  every collection of theirs that has a list and somebody else in it: kind 18
+  ([object.md](object.md)), sealed as a value is, signed by that device, with no path. Its value is
+  `0x81` the device's `LinkHint`, at most 4 addresses, `0x83` when it was written (ms, u64), and
+  `0x84` octets that say nothing, 1,100 in all. It counts only from such a device and with that
+  device's key in it, so nobody gives an address in another device's name.
+- **AD2 When.** Written when none of the device's present addresses is in the one that stands, or
+  the list in force is another than it was sealed under; the present ones first, then those used
+  last. **At most once an hour** in each collection; what changed meanwhile is written then.
+- **AD3 No history.** It is written over. Each device forgets the octets of a version as soon as a
+  newer one stands. That this device wrote, and when, stays. A member can keep copies.
+- **AD4 Nobody's thing.** It is in no list, stream or reading, and in no count of what is kept or
+  would be lost. A removed device's ends with its key: nobody writes it anew.
+- **AD5 Members dial, owners accept.** Nobody is told a member's address. The agent is told the
+  whole set at each change (`Agent::known`), at most 16 devices, first those of owners from whom
+  nothing came longest. Somebody let go, or who left, dials nobody for that collection.
+- **AD6 Whom the agent must know.** A collection that is here by the person's list alone (§7e) is
+  told to the joins (`Joins::index_says`), and the agent takes in its owner; at an owner's device
+  it takes in each member another own device let in. Only once rules are held here that name both;
+  only persons whose name proves their key; at most 64. Any other person stays unknown to the
+  links, and that device gets no link of its own to them. It ends with the collection, also when
+  the device that listed it is removed.
+- **AD7 `Members::heard`** is when anything another person's device made came here last. It decides
+  nothing. The alert `NoWay` is given on a member's device when nothing came for 7 days and each of
+  the owner's known devices was tried five times in vain (`Event::Unreached`), or none is known. It
+  ends when something comes. An owner's device dials nobody and can't tell.
+
+**Residual.** Everybody in a private shared collection can learn the network addresses of its
+owner's devices, and when they moved, for as long as they are in; who was let go keeps what they
+saw last. A stolen device of the owner's can lie about its own address only.
 
 ## 7c. Removing one of the person's devices
 
@@ -507,7 +544,7 @@ the person allowed it (`Serving::allowed`, then `Event::Allowed`, each the whole
 | 19 | open | for whom; `FixRequest` 200 for one not kept here, once that is certain, before it `RetryLater` 192 |
 | 24 | put | path, 16 random octets of this write, whether it was asked before, the value: its version, or nothing when nothing was there to remove |
 | 25 | read | path: what stands there and its value, or nothing |
-| 27 | members | owner, writers, readers, whether settled, the version of the rules |
+| 27 | members | owner, writers, readers, whether settled, the version of the rules, and when something of another person's came last, if ever |
 | 28 | let go | person, that version, what was agreed to: nothing, or what would be lost and how much |
 | 29 | invite | role, for how long (ms), whom it brings back: the code, its id, until when |
 | 30, 31 | codes; close code | this collection's; an id among them, else `FixRequest` 206 |
@@ -757,6 +794,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sr6`, `sr7`, `sr10` | B: turns with somebody else, a removal, once each; killed at every write, no time; a thief who writes on |
 | `sr24` | §7f: all of it stands on the phone, at others' and on a new device, public and shared; the tablet paired again; a thief with the old computer, a copy of the phone, or a device certified by it, also at the last moment; killed on the way; given up; something missing; a device removed before |
 | `sr25` | §7c: a removed device refuses to save |
+| `wy7`, `wy9`, `wy10` | §7g: no way, and it ends; the address told and nobody's thing, seldom written, of an older one nothing left; a device that joined nothing itself |
 | `va1`–`va6` | H11: offline, too long, a full disk and who filled it, a restart, sealed, turns |
 | `rc1`–`rc3` | §7b: the answers are the core's own, values of that collection only; who is taken in; what nobody gets before greeting |
 | `cl3b` | K2: a revocation in a new trust context |

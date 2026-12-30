@@ -312,6 +312,10 @@ fn every_request_of_an_app_reads_as_it_was_written() {
             collections: vec![n("/bob/a"), n("/bob/b")],
             things: 7,
         }),
+        alert(What::NoWay {
+            collection: n("/bob/32=pol/x"),
+            owner: n("/bob"),
+        }),
     ] {
         let record = push.encode();
         holds(&push, &record.slice(9..), |b| Push::decode(record[4], b));
@@ -390,6 +394,7 @@ fn every_answer_to_an_app_reads_as_it_was_written() {
         readers: vec![n("/carol")],
         settled: true,
         version: version(1).name().clone(),
+        heard: Some(1_700_000_000_000),
     };
     let whole = wire::encode_members(&members);
     holds(&members, &whole, wire::decode_members);
@@ -920,6 +925,7 @@ async fn letting_go_looks_who_is_in_first() {
                 readers: Vec::new(),
                 settled: true,
                 version: version.clone(),
+                heard: None,
             };
             answers(&mut c, request, wire::encode_members(&members)).await;
             let (request, ask) = asked(&mut c).await;

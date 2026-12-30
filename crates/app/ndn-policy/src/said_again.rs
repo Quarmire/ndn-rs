@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN, PARENTS_MAX, VersionName};
+use ndn_object::{KIND_DATA_MIN, KIND_SAID_AGAIN, PARENTS_MAX, VersionName, is_value};
 use ndn_packet::Name;
 use ndn_refusal::Refused;
 
@@ -316,7 +316,8 @@ impl Policy {
             let members = st.members.get(p).into_iter().flatten();
             let versions = members.filter_map(|n| st.vers.get(n));
             versions
-                .filter(|v| v.kind >= KIND_DATA_MIN && lost.contains(&v.signer.key_digest))
+                // A lost device's address ends with its key.
+                .filter(|v| is_value(v.kind) && lost.contains(&v.signer.key_digest))
                 .map(|v| v.v.pid())
                 .collect()
         };
