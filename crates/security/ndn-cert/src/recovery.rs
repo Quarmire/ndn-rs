@@ -1656,6 +1656,9 @@ pub async fn recovery_version(
         for cut in &cuts {
             next = next.with_revocation_cut(cut.clone());
         }
+        // Whoever held the old root may have added to the list of what stood
+        // before: it isn't carried unseen (trust-context.md §3.3.15).
+        next = next.with_stood_before(None)?;
     }
     let next = with_enc_rotation(&ctx, next, enc, Some(plan.old_root)).map_err(refused_bump)?;
     // The cuts carried from `N` are checked again: `N` may have been signed

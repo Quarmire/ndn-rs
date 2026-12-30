@@ -243,6 +243,8 @@ pub(crate) fn enrolled(
     let Some(ctx) = p.held_context(namespace) else {
         return;
     };
+    // From now on the namespace is its own.
+    crate::keep::keep_stood_list(p, &ctx);
     p.publish_membership(MembershipEvent {
         namespace: namespace.to_string(),
         relation: relation_now(p, &ctx),

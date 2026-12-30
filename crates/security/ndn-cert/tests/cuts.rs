@@ -33,7 +33,7 @@ use ndn_cert::{
 use ndn_packet::{Data, Name, NameComponent, tlv_type};
 use ndn_security::{
     Certificate, Ed25519Signer, FilePib, KeyRole, LinkPolicy, RevocationCut, SecurityManager,
-    SignedTrustContext, Signer, cut_manifest, public_key_digest,
+    SignedTrustContext, Signer, cut_manifest, public_key_digest, stood,
 };
 
 fn n(s: &str) -> Name {
@@ -130,6 +130,33 @@ impl RootDevice {
             .await
             .unwrap()
     }
+}
+
+/// The list of what the phone signed before it was lost.
+fn list() -> Name {
+    let listing = stood::Listing {
+        key: phone(),
+        sig_type: ndn_packet::SignatureType::SignatureEd25519,
+        public_key: public_key(PHONE_SEED),
+        lost_at: LOST_AT,
+        digests: vec![[7; 32]],
+    };
+    let prefix = stood::stood_prefix(&n("/home/bob"));
+    let built = stood::build(&n("/home/bob"), 2, vec![listing], vec![]).unwrap();
+    assert!(built.root.has_prefix(&prefix));
+    built.root
+}
+
+/// `held` made anew, naming `list`.
+async fn with_list(root_dev: &RootDevice, held: &Data, list: &Name) -> Data {
+    let ctx = open(held);
+    SignedTrustContext::decode_content(held.content().unwrap(), ctx.version() + 1)
+        .unwrap()
+        .with_stood_before(Some(list.clone()))
+        .unwrap()
+        .sign_into_data_async(root_dev.root().await.as_ref())
+        .await
+        .unwrap()
 }
 
 /// The public key of the Ed25519 key of seed `seed`.
@@ -338,7 +365,12 @@ async fn every_root_version_carries_every_cut() {
     let root = root_dev.root().await;
     let cut = cut_of(&phone(), 4, PHONE_SEED);
     let v2 = revoke_with(&root_dev, &root_dev.held(), &phone(), &cut).await;
-    let carries = |data: &Data| assert_eq!(open(data).revocation_cut(&phone()), Some(&cut));
+    let list = list();
+    let v2 = with_list(&root_dev, &v2, &list).await;
+    let carries = |data: &Data| {
+        assert_eq!(open(data).revocation_cut(&phone()), Some(&cut));
+        assert_eq!(open(data).stood_before(), Some(&list));
+    };
 
     let tablet_cut = cut_of(&tablet(), 2, TABLET_SEED);
     let v3 = revoke_with(&root_dev, &v2, &tablet(), &tablet_cut).await;
@@ -576,6 +608,8 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
     .unwrap()
     .data;
     let v3 = root_dev.plant_orphan(&v3, &cut_of(&tablet(), 9, 99)).await;
+    let list = list();
+    let v3 = with_list(&root_dev, &v3, &list).await;
 
     let new_root_mgr = SecurityManager::new();
     let new_root_key = n("/home/bob/KEY/root2");
@@ -610,6 +644,9 @@ async fn a_recovery_carries_every_cut_and_takes_cuts_only_for_keys_it_revokes() 
             .unwrap();
         for version in [&next.context, &after.context] {
             assert_eq!(version.revocation_cut(&phone()), Some(&cut), "{old_root}");
+            // Who had the old root may have added to the list.
+            let carried = (old_root == OldRoot::Destroyed).then_some(&list);
+            assert_eq!(version.stood_before(), carried, "{old_root}");
             // As given, and saying when the key was lost.
             let mut signed = cuts.first().cloned();
             if let Some(cut) = &mut signed {

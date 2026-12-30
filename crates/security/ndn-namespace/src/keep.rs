@@ -310,12 +310,20 @@ fn store_and_publish(
     // The manifests of its cuts: served from the store, the missing ones
     // fetched by full name.
     crate::cut_manifests::keep(p.engine(), &p.store, p.publisher(), ctx);
+    keep_stood_list(p, ctx);
     // Any other node fetches and keeps the version's encryption packets: on
     // a task, or awaited by the adoption that kept it.
     if follow == Follow::Spawned {
         crate::enc_device::kept(p, ctx.namespace());
     }
     Ok(stored)
+}
+
+/// Keep the list of what stood before that `ctx` names, where this device
+/// signs in its namespace ([`crate::stood_list`]).
+pub(crate) fn keep_stood_list(p: &Participant, ctx: &SignedTrustContext) {
+    let (ns, list) = (ctx.namespace(), ctx.stood_before());
+    crate::stood_list::keep(p.engine(), &p.store, p.publisher(), ns, list);
 }
 
 /// How keeping a version follows its encryption packets on a node other

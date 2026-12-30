@@ -98,6 +98,7 @@ pub mod publish;
 pub mod refresh;
 pub mod renewal;
 pub mod root;
+mod stood_list;
 pub mod suspect_store;
 pub mod sync;
 pub mod sync_group;
@@ -232,6 +233,11 @@ impl Participant {
             Arc::clone(&store),
             events.clone(),
         ));
+        for ctx in keyring.contexts() {
+            let publisher = publisher.as_ref();
+            let (ns, list) = (ctx.namespace(), ctx.stood_before());
+            stood_list::keep(&engine, &store, publisher, ns, list);
+        }
         let watch: std::sync::Weak<lines::Lines> = Arc::downgrade(&lines);
         keyring.set_line_watch(watch);
         Self {
