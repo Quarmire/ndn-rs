@@ -722,7 +722,7 @@ impl Parts {
         }
         // By the sync that ends the run, or a start between the two would know of neither.
         if revoked && let (Some(after), Some(new)) = (keys.first(), &new_enc) {
-            self.removed_for(after, &new.key);
+            self.removed_for(after, new);
         }
         self.ds.remove(&record("revoking"));
         store::sync(&self.ds).await?;

@@ -143,8 +143,9 @@ that is gone would be keys for somebody not let in.
   `O`'s own current key gets a packet, before all readers, under every earlier held version of the
   list that was made for a key of `O`'s revoked since, that this device can open and that has none
   for it, at a change of the list and at each `wrap_pending`, while the current key is the one the
-  host named with `gives_older_to`: one that came of what the person did on this device
-  (data-service.md §7c), as whoever can sign `O`'s trust context can list a key of theirs. Else a
+  host gave with `gives_older_to`: one that came of what the person did on this device
+  (data-service.md §7c), as whoever can sign `O`'s trust context can list a key of theirs. It is
+  told by its public key: they can certify another under the same name. Else a
   device of `O`'s that never had the revoked key, one paired after a removal, could read nothing
   from before. A version this device cannot open is left to one that can, and named nowhere; one made
   for a key that isn't revoked is passed by, for a run (§5) may be under way that leaves the

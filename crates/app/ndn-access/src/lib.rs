@@ -75,7 +75,7 @@ pub struct Access {
     /// When a caller last refreshed each person's context (`Access::refreshed`, ms; L3).
     pub(crate) refreshed: Mutex<HashMap<Name, u64>>,
     /// The key of this person's that the host gives older lists to (`Access::gives_older_to`).
-    pub(crate) older_to: Mutex<Option<Name>>,
+    pub(crate) older_to: Mutex<Option<[u8; 32]>>,
     /// What an earlier list version is to a key of this person's, so that it is opened once to
     /// know it.
     pub(crate) older: Mutex<HashMap<(ListName, Name), Older>>,

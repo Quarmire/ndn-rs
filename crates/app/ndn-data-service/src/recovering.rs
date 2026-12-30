@@ -515,7 +515,7 @@ impl Parts {
             self.alerts.shared_coming();
             return Ok(());
         }
-        if self.recovered_for(&note.key) {
+        if self.recovered_for(&note.key).await {
             store::sync(&self.ds).await?;
         }
         self.policy.refresh().await?;

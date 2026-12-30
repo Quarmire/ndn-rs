@@ -162,13 +162,13 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
     let has_new = async || own_packet(&phone, &by_new, kc.version.name()).await;
     phone.access.wrap_pending(&photos_p).await.unwrap();
     assert!(has_new().await.is_none(), "nobody said where E′ comes from");
-    phone.access.gives_older_to(Some(old.key.clone()));
+    phone.access.gives_older_to(Some(old.public()));
     phone.access.wrap_pending(&photos_p).await.unwrap();
     assert!(
         has_new().await.is_none(),
         "another key than the current one"
     );
-    phone.access.gives_older_to(Some(e2.key.clone()));
+    phone.access.gives_older_to(Some(e2.public()));
     phone.access.wrap_pending(&photos_p).await.unwrap();
     let (_, wire) = own_packet(&phone, &by_new, kc.version.name())
         .await
@@ -206,6 +206,41 @@ async fn ar1_reversion_reissue_and_the_revoked_tablet_s_change() {
     assert!(re.resigned.contains(&resigned));
     unwrapped(&*bob.opener, &wire).await;
     let _ = bob_old;
+}
+
+/// Somebody with the root key certifies a key of theirs under the name of the one that came with a
+/// removal: the older lists are given to the key, not to its name.
+#[tokio::test]
+async fn ar1_another_key_under_the_same_name_gets_nothing_older() {
+    let mut w = World::new().await;
+    let phone = w.device("alice", "phone").await;
+    let (p, _) = phone.create("photos", &[]).await;
+    let first = phone.access.create_list(&p, readers(&[w.ns("bob")])).await;
+    let first = first.unwrap().version;
+    let old = w.p("alice").enc_now().clone();
+    let (e2, e2k) = rotate(&mut w, &phone).await;
+    phone.access.reversion(&e2k, &[old.public()]).await.unwrap();
+    let ctx = w.publish("alice", |a| {
+        a.revoked.push(old.key.clone());
+        a.listed = 1;
+    });
+    phone.adopt(&ctx);
+    phone.access.gives_older_to(Some(e2.public()));
+    let theirs = Enc {
+        key: e2.key.clone(),
+        secret: [7; 32],
+    };
+    let spki = ndn_security::wrap_x25519(&theirs.public());
+    let cert = w.certify("alice", 1, &spki, u64::MAX).await;
+    phone.insert(&[cert]);
+    match phone.access.keys.current(&w.ns("alice")).await {
+        crate::KeyAnswer::Key(current) => assert_eq!(current.public, theirs.public()),
+        other => panic!("{other:?}"),
+    }
+    phone.access.wrap_pending(&p).await.unwrap();
+    let (_d, by_theirs) = phone.opener_with(&[&theirs]);
+    let got = own_packet(&phone, &by_theirs, first.name()).await;
+    assert!(got.is_none());
 }
 
 /// RK5 never drops a source silently: a top's list version not held here (a laptop's

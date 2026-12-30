@@ -1074,10 +1074,11 @@ impl Access {
         Ok(left)
     }
 
-    /// The key of this person's that every earlier list version may be given to, while it is their
-    /// current one: one that the host knows to have come of what the person did on this device.
-    /// Whoever can sign the person's trust context can list a key of their own there.
-    pub fn gives_older_to(&self, key: Option<Name>) {
+    /// The X25519 public key of this person's that every earlier list version may be given to, while
+    /// it is their current one: one that the host knows to have come of what the person did on this
+    /// device. Whoever can sign the person's trust context can list a key of their own there, and
+    /// certify one under the same name.
+    pub fn gives_older_to(&self, key: Option<[u8; 32]>) {
         *self.older_to.lock() = key;
     }
 
@@ -1103,7 +1104,7 @@ impl Access {
         else {
             return Ok((Vec::new(), 0));
         };
-        if self.older_to.lock().as_ref() != Some(&own.key) {
+        if *self.older_to.lock() != Some(own.public) {
             return Ok((Vec::new(), 0));
         }
         let mut wrapped = Vec::new();
