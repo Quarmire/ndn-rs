@@ -291,7 +291,7 @@ rule 7), if each knows the other person and has an address to dial.
   `0x81` the device's `LinkHint`, at most 4 addresses, `0x83` when it was written (ms, u64), and
   `0x84` octets that say nothing, 1,100 in all. It counts only from such a device and with that
   device's key in it, so nobody gives an address in another device's name; more than four
-  addresses are cut. One that isn't the owner's is refused at the door ([policy.md](policy.md) §4
+  addresses are cut. One that isn't the owner's is refused at the door ([policy.md](policy.md) §2
   step 3), or a writer could store there what nothing shows or counts.
 - **AD2 When.** Written when none of the device's present addresses is in the one that stands, or
   the list in force is another than it was sealed under; the present ones first, then those used
