@@ -3252,8 +3252,9 @@ devices behind it get updates by refresh.
 that is linked, over relays that run context sync. When a Sync Interest is lost, with
 the next one: the root device begins its periods anew with each version, so 17 s for
 each one lost. A relay that was restarted knows the way to a member again with that
-member's next Sync Interest: at once over a link that came up anew, else (UDP faces
-that nobody tells of the restart) after up to 8 idle periods, 2 min 2 s. A member that
+member's next Sync Interest. Over ndn-link, whose devices notice the restart and link
+again, that is within about 15 s, or up to 30 s more if the relay was away for longer;
+over UDP faces, which nobody tells of it, up to 8 idle periods, 2 min 2 s. A member that
 no push reaches has it by the refresh (§8). A removed device counts there until then.
 
 ### 9.7 What an announcement proves
