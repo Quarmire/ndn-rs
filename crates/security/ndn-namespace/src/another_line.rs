@@ -211,6 +211,23 @@ fn judge(
     })))
 }
 
+/// The versions that lead to the newest of `line`. More than an introduction may carry: only those that must be there
+/// ([`ndn_cert::shortest_lineage`]).
+fn within_bounds(line: &AnotherLine) -> Result<Vec<Bytes>, TrustRefusal> {
+    use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
+    let octets: usize = line.lineage.iter().map(Bytes::len).sum();
+    if line.lineage.len() <= LINEAGE_VERSIONS_MAX && octets <= LINEAGE_OCTETS_MAX {
+        return Ok(line.lineage.clone());
+    }
+    let all = line.lineage.iter().chain([line.newest.raw()]);
+    let all = all
+        .map(|w| Data::decode(w.clone()))
+        .collect::<Result<Vec<_>, _>>();
+    let all = all.map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
+    let short = ndn_cert::shortest_lineage(&all);
+    Ok(short.iter().map(|d| d.raw().clone()).collect())
+}
+
 /// The person said that `line` is theirs who is known here: take exactly this line in the
 /// place of what is held and of every version kept. Its history starts there. Refused,
 /// changing nothing, if this device came to hold another version since it was looked at,
@@ -221,6 +238,7 @@ pub async fn take(p: &Participant, line: AnotherLine) -> Result<AdoptedContextIn
     let _first = p.turns.first().await;
     let _one_change = p.context_change.lock().await;
     let namespace = &line.namespace;
+    let lineage = within_bounds(&line)?;
     debug_assert_eq!(
         context_namespace_of(&line.newest.name).as_ref(),
         Some(namespace)
@@ -252,7 +270,7 @@ pub async fn take(p: &Participant, line: AnotherLine) -> Result<AdoptedContextIn
             .with("namespace", namespace));
         }
         // Before anything goes.
-        let given = line.lineage.iter().map(|w| Data::decode(w.clone()));
+        let given = lineage.iter().map(|w| Data::decode(w.clone()));
         let mut given = given
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| adopt_refusal(&AdoptError::BadData(e.to_string())))?;
@@ -284,7 +302,7 @@ pub async fn take(p: &Participant, line: AnotherLine) -> Result<AdoptedContextIn
             p.keyring().hold(ctx);
         }
     }
-    let taken = adopt_introduced_alone(p, &link, &line.lineage).await;
+    let taken = adopt_introduced_alone(p, &link, &lineage).await;
     // The person said which line it is: that isn't asked of the network once more, where
     // somebody may serve the other one.
     clear_marks_of(p, namespace);

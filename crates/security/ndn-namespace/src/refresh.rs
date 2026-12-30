@@ -1487,6 +1487,10 @@ mod tests {
             let behind = link(vec![&v1]);
             let recovered = link(vec![&v1, &other2, &other3]);
             let poses = link(vec![&stranger]);
+            // One for the news alone takes no question for the newest.
+            let news = engine.faces().alloc_id();
+            let versions = vec![copy(&v1), copy(&other2), copy(&other3)];
+            one_more_way(&engine, &ns, (news, 10), Says::Nothing, versions);
             let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let store = crate::PibContextStore::new(device.path());
             let p = Participant::new(ParticipantParts {
@@ -1537,6 +1541,9 @@ mod tests {
             let says = (line.version, line.known, line.offered);
             assert_eq!(says, (3, fingerprint(1).await, fingerprint(5).await));
             assert_eq!(p.keyring().version_of(&ns), Some(2), "nothing changed");
+
+            let told = look(&p, &ns, news).await.unwrap();
+            assert!(matches!(told, Look::Another(l) if l.version == 3 && l.tied));
 
             // The disk is full just then: what was held is held again, and asks again.
             full.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -1590,6 +1597,48 @@ mod tests {
             );
             shutdown.shutdown().await;
         }
+    }
+
+    /// A line longer than an introduction carries is taken all the same, by the versions it needs.
+    #[tokio::test]
+    async fn a_long_line_is_taken_after_a_yes() {
+        use crate::another_line::{Look, shown, take};
+        use ndn_security::{Ed25519Signer, Signer};
+        let lines = lines().await;
+        let (upstream, device) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (p, shutdown) = introduced(&lines, &[], upstream.path(), device.path()).await;
+        let signer = |seed: u8, id: &str| -> Arc<dyn Signer> {
+            let name = lines.ns.clone().append("KEY").append(id);
+            Arc::new(Ed25519Signer::from_seed(&[seed; 32], name))
+        };
+        let (root, new) = (signer(77, "genesis"), signer(78, "new"));
+        let version = async |v: u64, roots: &[&Arc<dyn Signer>], by: &Arc<dyn Signer>| {
+            let mut ctx = SignedTrustContext::hierarchical(lines.ns.clone()).with_version(v);
+            for k in 0..120u8 {
+                let ca = lines.ns.clone().append([k; 40]).append("CA");
+                ctx = ctx.with_ca_endpoint(ca);
+            }
+            for key in roots {
+                let anchor = ndn_cert::recovery_anchor(Arc::clone(key)).await.unwrap();
+                assert!(ctx.add_anchor(anchor));
+            }
+            ctx.sign_into_data_async(by.as_ref()).await.unwrap()
+        };
+        let mut before = vec![lines.v1.raw().clone()];
+        for v in 2..6 {
+            before.push(version(v, &[&root, &new], &root).await.raw().clone());
+        }
+        let most = ndn_security::self_certifying::LINEAGE_OCTETS_MAX;
+        assert!(before.iter().map(bytes::Bytes::len).sum::<usize>() > most);
+        let newest = version(6, &[&new], &new).await;
+        let told = shown(&p, copy(&newest), &before).await.unwrap();
+        let Look::Another(line) = told else {
+            panic!("{told:?}");
+        };
+        take(&p, *line).await.unwrap();
+        let held = p.keyring().held(&lines.ns).unwrap();
+        assert!(held.version() == 6 && held.starts_history());
+        shutdown.shutdown().await;
     }
 
     /// Several new ways at once are asked by what they cost.

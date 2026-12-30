@@ -2630,6 +2630,38 @@ where
     }
 }
 
+impl<E> AnyByName<'_, E>
+where
+    E: CaExchange + Send + ?Sized,
+{
+    /// The newest version there, looked for by exact name from the last of `kept` on, which
+    /// may be missing itself; else the last one before it.
+    async fn newest_by_name(&mut self, kept: &[(SignedTrustContext, Data)]) -> Option<Data> {
+        let (held, _) = kept.last()?;
+        let (mut newest, mut misses) = (None, 0);
+        let mut at = held.version();
+        while misses < MAX_CATCH_UP_MISSES {
+            match self.fetch(at, held).await {
+                Ok(data) => (newest, misses) = (Some(data), 0),
+                Err(Unfetched::Missing(_)) => misses += 1,
+                // A later one may be there: which is the last isn't known.
+                Err(_) => return None,
+            }
+            at += 1;
+        }
+        let mut before = held.version();
+        while newest.is_none() && before > 1 {
+            before -= 1;
+            match self.fetch(before, held).await {
+                Ok(data) => newest = Some(data),
+                Err(Unfetched::Missing(_)) => {}
+                Err(_) => break,
+            }
+        }
+        newest
+    }
+}
+
 impl<E> VersionSource for AnyByName<'_, E>
 where
     E: CaExchange + Send + ?Sized,
@@ -2643,6 +2675,17 @@ where
                 next: u64::MAX,
                 reason: "it took too long".into(),
             })?;
+            // There, and dropped here while an adoption of it has the say: not "not there".
+            if let Err(FetchContextError::Transport {
+                source: CertError::Refused { .. },
+                ..
+            }) = &got
+            {
+                return Err(Unfetched::MissingUntil {
+                    next: u64::MAX,
+                    reason: "it was dropped here; ask again".into(),
+                });
+            }
             self.had.insert(at, got.ok());
         }
         let had = self.had[&at].as_ref();
@@ -2662,7 +2705,7 @@ pub async fn read_line<E>(
 where
     E: CaExchange + Send + ?Sized,
 {
-    let pointer = fetch_context_pointer(&mut *exchange, namespace).await?;
+    let pointer = fetch_context_pointer(&mut *exchange, namespace).await;
     let mut source = AnyByName {
         exchange,
         forwarder,
@@ -2670,7 +2713,11 @@ where
         had: std::collections::HashMap::new(),
         until: tokio::time::Instant::now() + LINE_READ,
     };
-    let data = source.get(&pointer).await?;
+    let data = match pointer {
+        Ok(pointer) => source.get(&pointer).await?,
+        // A link for a namespace's news alone takes nobody's word for which is the newest.
+        Err(e) => source.newest_by_name(kept).await.ok_or(e)?,
+    };
     let again = Data::decode(data.raw().clone()).expect("decoded before");
     if let Some(version) = version_of(&data) {
         source.had.insert(version, Some(again));
