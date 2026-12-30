@@ -191,6 +191,8 @@ pub fn prepare(store: &dyn ContextStore, face_id: FaceId) -> (InProcFace, Contex
             Ok(versions) => {
                 for version in versions {
                     match version.read {
+                        // Left behind: it doesn't follow the newest one.
+                        Ok((later, _)) if later.version() > ctx.version() => {}
                         Ok((ctx, data)) => published.add(&ctx, &data),
                         Err(e) => not_published(&version.location, &e),
                     }
@@ -900,6 +902,26 @@ mod tests {
             Some(alice.context_data.raw())
         );
         assert_eq!(newest_named(&both), v3.0.rdr_name());
+    }
+
+    /// A version kept after the newest that doesn't follow it is neither served nor
+    /// named: this node trusts and signs from the one before.
+    #[test]
+    fn a_version_left_behind_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let bob = stored(dir.path(), "/home/bob");
+        let other = ndn_security::SecurityManager::new();
+        let other_root = ndn_cert::init_namespace(&other, &n("/home/bob")).unwrap();
+        let content = other_root.context.encode_content();
+        let forged = SignedTrustContext::decode_content(&content, 2).unwrap();
+        let signer = other.get_signer_sync(&other_root.anchor_key).unwrap();
+        let data = forged.sign_into_data(signer.as_ref()).unwrap();
+        let path = ndn_cert::context_version_path(dir.path(), &n("/home/bob"), 2);
+        std::fs::write(path, data.raw()).unwrap();
+
+        let contexts = published(dir.path());
+        assert_eq!(answer(&contexts, &forged.rdr_name()), None);
+        assert_eq!(contexts[0].newest_name(), bob.context.rdr_name());
     }
 
     /// The held route left alone at `/home/bob` (its upstream route there

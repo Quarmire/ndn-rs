@@ -1252,11 +1252,15 @@ pub fn read_stored_context(
     namespace: &Name,
 ) -> Result<Option<(SignedTrustContext, Data)>, ContextStoreError> {
     finish_replacing(pib_root, namespace)?;
-    let path = context_file_path(pib_root, namespace);
-    if !path.exists() {
-        return Ok(None);
+    match read_newest(pib_root, &context_file_path(pib_root, namespace)) {
+        // Or it was forgotten while this waited for its turn.
+        Err(ContextStoreError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        read => read.map(Some),
     }
-    read_newest(pib_root, &path).map(Some)
 }
 
 /// The newest version stored at `path`, gone on to those kept after it.
