@@ -185,6 +185,47 @@ async fn an_idle_forwarder_does_not_wake() {
     rig.shutdown.shutdown().await;
 }
 
+/// A deadline that comes when what it was for is gone or was put off wakes once, and is not kept.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_with_nothing_left_to_do_wakes_once() {
+    let rig = Rig::new().await;
+    let secs = Duration::from_secs;
+    let peer = LpLinkService::with_reliability(ReliabilityConfig::ethernet());
+    let peer = peer.reliability_feature();
+
+    // The Interest is answered and its frame acked before their time.
+    rig.ask("/far/a", secs(2)).await;
+    let asked = next(&rig.link, TICK).await.expect("asked");
+    peer.note_receive(&asked);
+    let answer = encode_data_unsigned(&name("/far/a"), b"x");
+    let frame = peer.frame(&answer, None).remove(0);
+    rig.link.send(frame).await.unwrap();
+    next(&rig.app, TICK).await.expect("answered");
+    assert_eq!(rig.service.reliability_feature().unacked_count(), 0);
+    // The group is whole before its timeout.
+    let whole = encode_data_unsigned(&name("/unasked"), &[7; 1500]);
+    for part in fragment_packet(&whole, 1000, 1) {
+        rig.link.send(part).await.unwrap();
+    }
+    // The route is renewed; the reflexive one is taken back.
+    let rib = rig.engine.rib();
+    rib.add(&name("/r"), route(Some(rig.time.now() + secs(3))));
+    rib.add(&name("/r"), route(Some(rig.time.now() + secs(3600))));
+    let reflexive = rig.engine.reflexive();
+    let now = rig.time.unix_nanos();
+    assert!(reflexive.install(&name("/rfx/a"), APP, secs(4), now));
+    reflexive.flush();
+    let wakes = rig.time.wakes(sleep(secs(20))).await;
+    assert!(wakes.len() <= 8, "woken after {wakes:?}");
+
+    // A beacon whose source has none is asked for again an interval on.
+    let a_lal = rig.service.a_lal_feature();
+    a_lal.set_beacon(Some(Arc::new(|| None)), 1000);
+    let wakes = rig.time.wakes(sleep(secs(20))).await;
+    assert!(wakes.len() <= 25, "woken after {wakes:?}");
+    rig.shutdown.shutdown().await;
+}
+
 fn route(expires_at: Option<Instant>) -> RibRoute {
     RibRoute {
         face_id: LINK,

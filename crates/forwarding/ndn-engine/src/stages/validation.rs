@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ndn_runtime::Runtime;
+use smallvec::{SmallVec, smallvec};
 use tokio::sync::Mutex;
 // `web_time::Instant` proxies to `performance.now()` on wasm; the tokio
 // timer wheel panics on `wasm32-unknown-unknown`.
@@ -29,9 +30,20 @@ use ndn_packet::{Name, Refusal};
 use ndn_security::{TrustError, ValidationResult, Validator};
 use ndn_transport::FaceId;
 
+/// What was asked for one Data, in order, each at most [`ASKED_AT_MOST`] times. A chain is no
+/// longer than the validator's depth, and another chain needs a name of this one asked again, so
+/// this ends without a clock.
+type Asked = SmallVec<[Arc<Name>; 2]>;
+
+/// A certificate whose copy a walk refused is fetched once more, as a fetching walk does
+/// (trust-context.md §6.5 rule 5): it may have been altered on the way.
+const ASKED_AT_MOST: usize = 2;
+
 struct PendingEntry {
     ctx: PacketContext,
     needed_cert: Arc<Name>,
+    /// `needed_cert` too, last.
+    asked: Asked,
     deadline: Instant,
     byte_size: usize,
     /// Whether a fetch of `needed_cert` was asked when it was parked (none
@@ -41,8 +53,9 @@ struct PendingEntry {
 
 enum DrainResult {
     /// The awaited cert landed; re-validate. Carries the entry's original
-    /// deadline so a re-queue (next missing hop) cannot extend it.
-    Ready(Box<PacketContext>, Instant),
+    /// deadline, and what was asked, so a re-queue (next missing hop) extends
+    /// neither.
+    Ready(Box<PacketContext>, Instant, Asked),
     /// The awaited cert is known absent where it was fetched: a final
     /// verdict on the Data.
     Absent(Box<PacketContext>, Arc<Name>),
@@ -96,6 +109,7 @@ impl PendingQueue {
     fn push(
         &mut self,
         ctx: PacketContext,
+        asked: Asked,
         needed_cert: Arc<Name>,
         deadline: Instant,
         fetched: bool,
@@ -115,6 +129,7 @@ impl PendingQueue {
         self.entries.push_back(PendingEntry {
             ctx,
             needed_cert,
+            asked,
             deadline,
             fetched,
             byte_size,
@@ -148,7 +163,8 @@ impl PendingQueue {
             if validator.can_resolve_durable(&entry.needed_cert) {
                 let entry = self.entries.remove(i).unwrap();
                 self.total_bytes -= entry.byte_size;
-                results.push(DrainResult::Ready(Box::new(entry.ctx), entry.deadline));
+                let ctx = Box::new(entry.ctx);
+                results.push(DrainResult::Ready(ctx, entry.deadline, entry.asked));
                 continue;
             }
 
@@ -204,8 +220,9 @@ impl PendingQueue {
 /// knows the cert absent everywhere it asked
 /// ([`CertFetcher::known_absent`](ndn_security::CertFetcher::known_absent)),
 /// and drops it when its original deadline passes. The fetcher dedups
-/// concurrent requests and backs off after a failure, and every re-queue
-/// keeps the original deadline, so a missing cert cannot loop or amplify.
+/// concurrent requests and backs off after a failure, every re-queue keeps the
+/// original deadline, and no name is fetched more than twice for one Data, so
+/// neither a missing cert nor one refused each time it comes can loop or amplify.
 /// A name no certificate is fetched by
 /// ([`check_fetchable`](ndn_security::check_fetchable): one under
 /// `/localhost` or `/localhop`, or that is no key's, certificate's or full
@@ -216,7 +233,8 @@ impl PendingQueue {
 /// verify (altered on the way, e.g. fetched through a transit namespace) is
 /// evicted by the walk and named missing, never left to refuse the genuine
 /// Data its key signed: that Data is parked and the certificate fetched
-/// again, as above (trust-context.md §6.5). Data this stage refuses is never
+/// again, as above (trust-context.md §6.5), and refused `unverifiable` if that
+/// copy is refused too. Data this stage refuses is never
 /// cached: [`CsInsertStage`](crate::stages::CsInsertStage) admits only Data
 /// it verified.
 pub struct ValidationStage {
@@ -415,7 +433,8 @@ impl ValidationStage {
                 let now = self.runtime.now();
                 let mut pending = self.pending.lock().await;
                 let deadline = pending.deadline_from(now);
-                pending.push(ctx, cert_name, deadline, fetched);
+                let asked = smallvec![Arc::clone(&cert_name)];
+                pending.push(ctx, asked, cert_name, deadline, fetched);
                 self.queued.notify_one();
                 Action::Drop(DropReason::ValidationPending)
             }
@@ -474,7 +493,7 @@ impl ValidationStage {
                     warn!(target: t::SECURITY, cert=%cert, "validation: REFUSED for now — unverifiable: every source asked for the signing certificate had none (or served one refused); the consumer may retry after the fetch back-off");
                     actions.push(Action::Refuse(*ctx, Refusal::Unverifiable));
                 }
-                DrainResult::Ready(ctx, deadline) => {
+                DrainResult::Ready(ctx, deadline, mut asked) => {
                     let mut ctx = *ctx;
                     let data = match &ctx.packet {
                         DecodedPacket::Data(d) => d,
@@ -496,11 +515,21 @@ impl ValidationStage {
                         // again, under the entry's ORIGINAL deadline (the walk is
                         // bounded by the validator's max chain depth, and the
                         // deadline bounds the whole resolution).
+                        (ValidationResult::Pending, Some(next))
+                            if asked.iter().filter(|name| **name == next).count()
+                                >= ASKED_AT_MOST =>
+                        {
+                            self.stats.invalid.fetch_add(1, Ordering::Relaxed);
+                            warn!(target: t::SECURITY, name=%data.name, cert=%next, "validation: REFUSED for now — unverifiable: its signature, or the certificate's own, did not verify by either copy of the certificate fetched");
+                            actions.push(Action::Refuse(ctx, Refusal::Unverifiable));
+                        }
                         (ValidationResult::Pending, Some(next)) if now < deadline => {
                             debug!(target: t::SECURITY, name=%data.name, cert=%next, "validation: next cert in chain missing, re-queuing");
                             match self.request_cert(validator, &next, ctx.face_id) {
                                 Ok(fetched) => {
-                                    self.pending.lock().await.push(ctx, next, deadline, fetched);
+                                    asked.push(Arc::clone(&next));
+                                    let mut pending = self.pending.lock().await;
+                                    pending.push(ctx, asked, next, deadline, fetched);
                                 }
                                 Err(why) => actions.push(self.refuse_unfetchable(ctx, &why)),
                             }

@@ -2354,7 +2354,9 @@ device's data layer alike):
    (`validate_chain_cached`, `validate_durable_cached`) answers `Pending`,
    naming the certificate, which the caller fetches before validating
    again (a forwarder's validation stage parks the Data and fetches it, as
-   for a certificate never cached). A fetching walk that dropped
+   for a certificate never cached). That caller MUST end it too: the stage
+   fetches no name more than twice for one Data, and then refuses it
+   `unverifiable` (not final: a third copy may be honest). A fetching walk that dropped
    certificates an earlier walk fetched (rule 4) also walks once more.
 6. A refused certificate packet is remembered for its key (the validator's
    refused-certificate memory, which lets a final verdict on a certificate —

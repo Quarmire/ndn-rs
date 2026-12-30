@@ -10,6 +10,7 @@
 //! it local.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -234,16 +235,13 @@ async fn disabled_passes_signed_data_from_a_non_local_face() {
     rig.shutdown.shutdown().await;
 }
 
-/// `AcceptSigned` accepts Data validly signed by a key nobody certified, once
-/// the key's self-signed certificate is fetched; a forged one is refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn accept_signed_accepts_validly_signed_data_from_an_unknown_key() {
-    let rig = rig(SecurityProfile::AcceptSigned, false).await;
-    let signer = Arc::new(stranger());
+/// Every fetch of `rig`'s validator answers at once with `signer`'s self-signed
+/// certificate. Returns how many there were.
+async fn serve_certificate(rig: &Rig, signer: &Ed25519Signer) -> Arc<AtomicUsize> {
     let cert_wire = encode_cert_data(
         &n("/t/KEY/k/self/v=1"),
         &signer.public_key_bytes(),
-        signer.as_ref(),
+        signer,
         0,
         u64::MAX,
     )
@@ -253,7 +251,10 @@ async fn accept_signed_accepts_validly_signed_data_from_an_unknown_key() {
         .engine
         .validator()
         .expect("AcceptSigned has a validator");
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&fetches);
     let fetch: FetchFn = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
         let cert_wire = cert_wire.clone();
         Box::pin(async move { Ok(Data::decode(cert_wire).unwrap()) })
     });
@@ -266,6 +267,35 @@ async fn accept_signed_accepts_validly_signed_data_from_an_unknown_key() {
             )))
             .is_ok()
     );
+    fetches
+}
+
+/// Forged Data under `AcceptSigned`: its signer's certificate is refused with
+/// it, each time it comes. That ends after a second copy, not with the wait's
+/// deadline: a certificate that comes at once would be fetched all the while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_signed_refuses_forged_data_after_a_second_copy_of_the_certificate() {
+    let rig = rig(SecurityProfile::AcceptSigned, false).await;
+    let signer = stranger();
+    let fetches = serve_certificate(&rig, &signer).await;
+    let mut forged = signed_data("/t/doc", &signer).to_vec();
+    *forged.last_mut().unwrap() ^= 0xFF;
+    rig.upstream.send(forged.into()).await.unwrap();
+    let got = recv_timeout(&rig.local, 2000).await;
+    let asked = fetches.load(Ordering::SeqCst);
+    assert!((2..=4).contains(&asked), "{asked} fetches");
+    let refusal = got.as_ref().and_then(refusal_of);
+    assert_eq!(refusal, Some(Refusal::Unverifiable), "got {got:?}");
+    rig.shutdown.shutdown().await;
+}
+
+/// `AcceptSigned` accepts Data validly signed by a key nobody certified, once
+/// the key's self-signed certificate is fetched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_signed_accepts_validly_signed_data_from_an_unknown_key() {
+    let rig = rig(SecurityProfile::AcceptSigned, false).await;
+    let signer = stranger();
+    serve_certificate(&rig, &signer).await;
     rig.upstream
         .send(signed_data("/t/doc", &signer))
         .await
