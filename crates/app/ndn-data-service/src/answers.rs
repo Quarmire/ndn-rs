@@ -300,7 +300,7 @@ impl Parts {
             return Err(refusal::not_a_collection());
         }
         if !self.kept().contains(p) {
-            return Err(self.unknown());
+            return Err(self.unknown(p).await);
         }
         self.sharing(p).await
     }

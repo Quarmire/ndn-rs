@@ -397,17 +397,37 @@ impl Parts {
         }
     }
 
-    /// Why nothing is done with a collection that isn't kept here. That there is none is said only
-    /// once the person's list was read, if there is one, and no revocation waits for what it
-    /// tears: whoever asked forgets it then.
-    pub(crate) fn unknown(&self) -> Refused {
+    /// Why nothing is done with `p`, which isn't kept here. That there is none is said only once
+    /// the person's list was read, if there is one, and no revocation waits for what it tears:
+    /// whoever asked forgets it then. Nor is it said of one the list names, or of one of the
+    /// person's own that a device of theirs made and hasn't entered there, as far as is known.
+    pub(crate) async fn unknown(&self, p: &PolicyId) -> Refused {
         let read = self.reasons.listed.lock().is_some();
         let index = self.index();
         let none = index.is_none_or(|p| !self.policy.policies().contains(&p));
-        match (read || none) && self.persons.held_back().is_none() {
+        let known = (read || none) && self.persons.held_back().is_none();
+        match known && !self.reasons.listed().contains(p) && !self.is_made(p).await {
             true => refusal::not_a_collection(),
             false => refusal::not_all_read(),
         }
+    }
+
+    /// Whether the first of the rules of `p`, this person's, is here and counts, or can't be told
+    /// yet, as just after a start. That a device changed them later says nothing: a stolen one may
+    /// have made it.
+    async fn is_made(&self, p: &PolicyId) -> bool {
+        if p.owner != self.me.person {
+            return false;
+        }
+        for (v, _) in self.policy.versions(p, Some(&p.pid)) {
+            let wire = self.objects.store().fetch(v.name()).ok().flatten();
+            let first =
+                (wire.and_then(|w| envelope(&w).ok())).is_some_and(|e| e.parents.is_empty());
+            if first && !matches!(self.policy.judge(&v).await, Verdict::Refused(_)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether anything but its being here is a reason to keep `p`: the person's list names it, or
@@ -474,7 +494,7 @@ impl Parts {
             });
         }
         if !self.kept().contains(p) && !self.joined_here().contains(p) {
-            return Err(self.unknown());
+            return Err(self.unknown(p).await);
         }
         // How often it was joined again: a word below that would count nowhere.
         self.read_index().await?;

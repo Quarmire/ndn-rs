@@ -1,6 +1,7 @@
 //! A person's collections appear on all their devices.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use super::revoke::{alerts, asks, at, put, says};
 use super::values::{here, long, whole};
 use super::world::{Dev, World, clock, hours_pass, until};
 use crate::apps::Caller;
+use crate::make::id_of;
 use crate::{Event, LetGo, LostKey, Sharing, Told, What};
 
 const EVERYBODY: &[&str] = &["alice", "bob"];
@@ -113,6 +115,46 @@ async fn sx1_a_collection_appears_on_every_device() {
     phone.killed().await;
     let laptop = kept.open().await.unwrap();
     assert_eq!(has(&laptop), all);
+}
+
+/// sx1: what the phone made is in use on the laptop before the list names it, and the laptop is
+/// started again with nobody else on. It isn't said to be none, for a program would forget it.
+#[tokio::test(start_paused = true)]
+async fn sx1_what_the_list_does_not_name_yet_is_not_denied() {
+    let w = World::new().await;
+    let phone = w.device("alice", "member/phone", EVERYBODY).await;
+    let laptop = w.device("alice", "admin/laptop", EVERYBODY).await;
+    let first = phone.service.create([1; 16], Sharing::Shared).await;
+    let first = first.unwrap();
+    until(120, async || lists(&laptop, &first).await).await;
+    let parts = Arc::clone(phone.service.parts());
+    let list = parts.places.of(&index_of(&phone));
+    // It enters nothing more.
+    let turn = list.turn.lock().await;
+    let late = phone.service.create([2; 16], Sharing::Shared).await;
+    let late = late.unwrap();
+    put(&phone, &late, "/a", "x").await.unwrap();
+    let rules = phone.service.parts().policy.policy_heads(&late).await;
+    let rules: Vec<Name> = rules.unwrap().iter().map(|v| v.name().clone()).collect();
+    let from = phone.device();
+    (laptop.service.follow(&late, &rules, &from).await).unwrap();
+    until(120, async || at(&laptop, &late, "/a").await.is_some()).await;
+    assert!(!lists(&laptop, &late).await);
+
+    let laptop = laptop.killed().await;
+    drop(turn);
+    drop((list, parts));
+    let phone = phone.killed().await;
+    let laptop = laptop.open().await.unwrap();
+    let opens = async |p| laptop.service.parts().opens(p).await;
+    let later = |e: &Refused| assert_eq!(e.reason.next(), NextStep::RetryLater, "{e}");
+    until(60, async || opens(&first).await.inspect_err(later).is_ok()).await;
+    later(&opens(&late).await.unwrap_err());
+    let nobody = id_of(&w.ns("alice"), [77; 16], Sharing::Shared);
+    let e = opens(&nobody).await.unwrap_err();
+    assert!(super::is(&e, NextStep::FixRequest, 200), "{e}");
+    let _phone = phone.open().await.unwrap();
+    until(900, async || opens(&late).await.is_ok()).await;
 }
 
 /// sx2: two and three lists that were made apart are one in the end, and every device has it all.
@@ -527,6 +569,9 @@ async fn sx8_what_a_stolen_device_made_is_left() {
     let laptop = laptop.killed().await.open().await.unwrap();
     tokio::time::sleep(Duration::from_secs(700)).await;
     assert_eq!(has(&laptop), honest);
+    // Its rules lie here still, and count no more: whoever asks may forget it.
+    let e = laptop.service.parts().opens(&theirs).await.unwrap_err();
+    assert!(super::is(&e, NextStep::FixRequest, 200), "{e}");
 }
 
 /// sx9: a device paired after a removal, with the person's new key alone, sees also what a device
