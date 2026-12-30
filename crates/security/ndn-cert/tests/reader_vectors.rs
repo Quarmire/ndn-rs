@@ -978,6 +978,7 @@ async fn whether_a_packet_is_listed() {
     let (index, leaf) = (full_name(&first.packets[0]), path[1].name.clone());
     assert_eq!(index, shown.index[0].name);
     let enough = vec![index.clone(), path[0].name.clone(), leaf.clone()];
+    let no_leaf = vec![index.clone(), path[0].name.clone()];
     let without =
         |gone: &Name| -> Vec<Name> { names(&first).into_iter().filter(|n| n != gone).collect() };
 
@@ -1090,6 +1091,16 @@ async fn whether_a_packet_is_listed() {
             "bob-v2",
             "forged",
             names(&first),
+            "revoked",
+            None,
+        ),
+        (
+            "forged-and-leaf-missing",
+            "The same without the tree's leaves: the signature is looked at first, so nothing is \
+             waited for. Else anybody could make a reader wait, and fetch.",
+            "bob-v2",
+            "forged",
+            no_leaf,
             "revoked",
             None,
         ),

@@ -289,6 +289,17 @@
       "outcome": "revoked"
     },
     {
+      "name": "forged-and-leaf-missing",
+      "why": "The same without the tree's leaves: the signature is looked at first, so nothing is waited for. Else anybody could make a reader wait, and fetch.",
+      "context": "bob-v2",
+      "packet": "forged",
+      "there": [
+        "/home/bob/keyword=trust-context/keyword=stood/v=2/seg=0/sha256digest=3a26bcdf577578bd5483752eec3d72bdf8a64aab44a8a642fad3a4438d8f2c43",
+        "/home/bob/keyword=trust-context/keyword=stood/v=2/seg=3/sha256digest=2eca08c92b925da3405d2f6dceb7d72b01efc5f531ba791cfe0ff6d97fcad900"
+      ],
+      "outcome": "revoked"
+    },
+    {
       "name": "no-apps-name",
       "why": "Listed, but its name isn't one apps give (32=log).",
       "context": "bob-v2",
