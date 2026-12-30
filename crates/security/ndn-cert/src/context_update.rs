@@ -2445,14 +2445,16 @@ where
             let (mut found, first_refused) = seek_upward(&held, &mut versions).await?;
             let Some(newest) = found.pop() else {
                 if let Some((version, refusal)) = first_refused {
-                    return Err(refused(UpdateRefusal::CatchUp {
+                    let refusal = UpdateRefusal::CatchUp {
                         held: held.version(),
                         offered: version,
                         stop: CatchUpStop::Refused {
                             version,
                             refusal: Box::new(refusal),
                         },
-                    }));
+                    };
+                    tell_refused(keyring, &held, None, &refusal);
+                    return Err(refused(refusal));
                 }
                 return Err(RefreshError::NoAnswer {
                     namespace: namespace.to_string(),

@@ -1367,6 +1367,8 @@ mod tests {
                 1,
                 true,
             ),
+            // The same over a link for the news alone, which says nothing of the newest.
+            (vec![(Says::Nothing, vec![&v1, &alone])], 1, true),
             (
                 vec![
                     (Says::Newest, vec![&v1, &stolen]),
