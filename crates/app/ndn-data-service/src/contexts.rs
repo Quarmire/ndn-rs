@@ -67,7 +67,7 @@ fn by_person(wires: &[Bytes]) -> BTreeMap<Name, BTreeMap<u64, (Arc<SignedTrustCo
 
 /// Take the newest of `versions`, which this device or its agent checked, unless a newer one is
 /// held. Which recovery kits count there is told by how each came, in the order of the versions,
-/// `start` the one the history starts with if it isn't the first.
+/// `start` the one whose kits all count if it isn't the first.
 async fn take(
     keyring: &Keyring,
     versions: &BTreeMap<u64, (Arc<SignedTrustContext>, Data)>,
