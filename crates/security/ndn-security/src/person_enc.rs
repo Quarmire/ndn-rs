@@ -1019,6 +1019,10 @@ impl EncKeys {
     /// HKDF-SHA256(ikm = shared secret, `salt`, info = [`AGREE_LABEL`] ‖
     /// `info`); answers the public key used and the 32 octets. The shared
     /// secret is never answered.
+    ///
+    /// A named key uses the secret held under that name. Where the caller
+    /// knows which bits were sealed to, it names the key by its id, which
+    /// finds every secret held for it.
     pub fn agree(
         &self,
         which: AgreeKey<'_>,
