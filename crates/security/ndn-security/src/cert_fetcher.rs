@@ -381,8 +381,7 @@ impl CertFetcher {
                 drop(entry);
                 return match rx.recv().await {
                     Ok(Some(found)) => Ok(found),
-                    // Closed before we subscribed in time: the leader may still
-                    // have succeeded (it caches before publishing).
+                    // It failed, or its task ended without a word.
                     _ => cached().ok_or_else(|| TrustError::CertNotFound {
                         name: name.to_string(),
                     }),
@@ -418,8 +417,10 @@ impl CertFetcher {
         }
 
         let found = result.as_ref().ok().cloned();
-        let _ = tx.send(found);
+        // Taken off the list first: who joined it did so under the list's lock,
+        // so everybody who did hears of this, and who comes later asks anew.
         drop(guard);
+        let _ = tx.send(found);
 
         result.map_err(|miss| miss.error)
     }

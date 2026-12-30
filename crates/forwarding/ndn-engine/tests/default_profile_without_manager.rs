@@ -289,6 +289,50 @@ async fn accept_signed_refuses_forged_data_after_a_second_copy_of_the_certificat
     rig.shutdown.shutdown().await;
 }
 
+/// Forged Data and genuine wait for the same certificate, and the forged one's
+/// check throws it away first, each time: the genuine one is delivered still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forged_data_has_no_genuine_one_refused_with_it() {
+    let rig = rig(SecurityProfile::AcceptSigned, false).await;
+    let signer = stranger();
+    let fetches = serve_certificate(&rig, &signer).await;
+    let forge = |name: &str| {
+        let mut wire = signed_data(name, &signer).to_vec();
+        *wire.last_mut().unwrap() ^= 0xFF;
+        Bytes::from(wire)
+    };
+    for i in 0..100 {
+        let forged = format!("/t/forged/{i}");
+        let genuine = format!("/t/genuine/{i}");
+        for name in [&forged, &genuine] {
+            let ask = InterestBuilder::new(n(name)).lifetime(Duration::from_secs(8));
+            rig.local.send(ask.build()).await.unwrap();
+            recv_timeout(&rig.upstream, 2000).await.expect("asked");
+        }
+        rig.upstream.send(forge(&forged)).await.unwrap();
+        rig.upstream
+            .send(signed_data(&genuine, &signer))
+            .await
+            .unwrap();
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let got = recv_timeout(&rig.local, 2000).await.expect("told");
+            told.push(match data_of(&got) {
+                Some(data) => {
+                    assert_eq!(*data.name, n(&genuine));
+                    "genuine"
+                }
+                None => refusal_of(&got).expect("a refusal").as_str(),
+            });
+        }
+        told.sort();
+        assert_eq!(told, ["genuine", Refusal::Unverifiable.as_str()], "{i}");
+    }
+    let asked = fetches.load(Ordering::SeqCst);
+    assert!(asked <= 600, "{asked} fetches");
+    rig.shutdown.shutdown().await;
+}
+
 /// `AcceptSigned` accepts Data validly signed by a key nobody certified, once
 /// the key's self-signed certificate is fetched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

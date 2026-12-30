@@ -2355,8 +2355,10 @@ device's data layer alike):
    naming the certificate, which the caller fetches before validating
    again (a forwarder's validation stage parks the Data and fetches it, as
    for a certificate never cached). That caller MUST end it too: the stage
-   fetches no name more than twice for one Data, and then refuses it
-   `unverifiable` (not final: a third copy may be honest). A fetching walk that dropped
+   refuses the Data `unverifiable` (not final: a third copy may be honest) once
+   its own walk refused two copies of one certificate, or after 32 fetches for it.
+   A copy that another packet's walk threw away does not count against it: a
+   forged packet naming a key MUST NOT have the genuine ones refused. A fetching walk that dropped
    certificates an earlier walk fetched (rule 4) also walks once more.
 6. A refused certificate packet is remembered for its key (the validator's
    refused-certificate memory, which lets a final verdict on a certificate —

@@ -82,6 +82,8 @@ pub(super) struct Report {
     pub(super) taken: Vec<Certificate>,
     /// Told to it: the public-key digest the caller verified the packet's own signature under.
     pub(super) known: Option<[u8; 32]>,
+    /// The certificate it names missing it refused itself, a copy it held.
+    refused: bool,
 }
 
 /// Where a walk took the certificate of a hop's key from, which decides
@@ -233,6 +235,23 @@ impl Validator {
         (result, missing)
     }
 
+    /// [`Self::validate_durable_cached`], with whether this very walk refused
+    /// the copy of the certificate it names missing
+    /// (`docs/specs/trust-context.md` §6.5). One that isn't held for another
+    /// reason, say because a forged packet's walk threw it away, says nothing
+    /// against `data`: only the copies its own walk refused do.
+    pub async fn validate_durable_cached_told(
+        &self,
+        data: &Data,
+    ) -> (ValidationResult, Option<Arc<Name>>, bool) {
+        let mut report = Report::default();
+        let (result, missing) = self
+            .validate_reported(data, false, Rule::Durable, &mut report)
+            .await;
+        self.bump_for_result(&result);
+        (result, missing, report.refused)
+    }
+
     pub(super) fn bump_for_result(&self, result: &ValidationResult) {
         match result {
             ValidationResult::Valid(_) => self.bump_verified(),
@@ -355,7 +374,9 @@ impl Validator {
             }
             // A refused copy of a certificate on the chain, dropped: it is
             // missing, as one never cached is.
-            WalkOutcome::Pending(missing) | WalkOutcome::RefusedCopy(missing) => {
+            WalkOutcome::Pending(missing) => (ValidationResult::Pending, Some(missing)),
+            WalkOutcome::RefusedCopy(missing) => {
+                report.refused = true;
                 (ValidationResult::Pending, Some(missing))
             }
             WalkOutcome::Invalid(e) => {
