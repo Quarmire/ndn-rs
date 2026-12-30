@@ -2216,3 +2216,161 @@ async fn ok7_ended_before_the_version_nothing_new_counts() {
     assert!(!n2.is_revoked(&laptop));
     device.stop().await;
 }
+
+/// ok7-13, ok7-14, ok7-15: a Hub counts as known by the record or by a version stored before the
+/// loss that advertises it. Ticked, it goes on with its key; not ticked, and on an empty computer,
+/// its key is revoked by name.
+#[tokio::test]
+async fn ok7_a_hub_that_is_not_ticked_is_revoked_by_name() {
+    for empty in [false, true] {
+        let mut line = Line::new(3).await;
+        let mut of = Vec::new();
+        for (at, seed) in [("node/hub/a", 40), ("node/old/a", 41), ("node/seen/a", 42)] {
+            of.push(certified(&line, at, seed).await);
+        }
+        let relay =
+            |(key, cert): &(Name, ndn_security::Certificate)| ndn_security::AdvertisedRelay {
+                device: crate::renewal::key_identity(key),
+                key: Some(ndn_security::public_key_digest(&cert.public_key)),
+                endpoints: vec!["192.0.2.7:6363".into()],
+                preference: 0,
+            };
+        let next = open(line.versions.last().unwrap());
+        let next = next.with_ca_endpoint(line.ns.clone().append("CA"));
+        let next = next.with_relays(vec![relay(&of[0]), relay(&of[1])]);
+        let next = next.with_version(4);
+        let next = next.sign_into_data_async(line.genesis.as_ref()).await;
+        line.versions.push(next.unwrap());
+        line.record_root_device().await;
+        let (hub, b) = dirs();
+        line.keep_in(if empty { hub.path() } else { b.path() }, 5);
+        if !empty {
+            let store = ndn_security::KeyStore::File;
+            ndn_security::FilePib::create(b.path(), None, store).unwrap();
+            verified(b.path(), &of[2].0, &of[2].1.public_key, 500);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let lost = super::enc::now_ms();
+        let mut device = Device::new(b.path(), empty.then(|| hub.path())).await;
+        // The certificate of one that only a version names isn't known: it stays unnamed.
+        device.certs = vec![of[0].1.clone(), of[2].1.clone()];
+        let mut asked = match empty {
+            true => request(b.path(), KitSpec::Words, Some(line.ns.clone()), via_hub()),
+            false => on_held(b.path(), &line, lost),
+        };
+        if !empty {
+            let Reach::Running(session) = device.reach().await.unwrap() else {
+                panic!("the device runs");
+            };
+            let adoption = Adoption::Lineage {
+                namespace: &line.ns,
+                lineage: &ndn_cert::kit_lineage(&line.versions),
+            };
+            session.adopt(&adoption).await.unwrap();
+            let offered = super::in_hand::offered(&device, b.path(), &line.ns, lost).await;
+            let offered = offered.unwrap();
+            assert!(
+                offered
+                    .iter()
+                    .all(|o| o.role == ndn_cert::roles::Role::Node)
+            );
+            let keys: Vec<_> = offered.into_iter().map(|o| o.key).collect();
+            assert_eq!(keys, [of[0].0.clone(), of[2].0.clone()]);
+            // Not by a version stored since.
+            let before = super::in_hand::offered(&device, b.path(), &line.ns, 1_000).await;
+            assert_eq!(before.unwrap().len(), 1);
+            asked.in_hand = vec![of[0].0.clone()];
+        }
+        let done = recover(asked, &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+        let n2 = &done.recovered.root_version.context;
+        let revoked = |i: usize| n2.revocations().contains(&of[i].0);
+        assert_eq!([0, 1, 2].map(revoked), [empty, false, !empty]);
+        assert_eq!(done.recovered.again.len(), usize::from(!empty));
+        let gone = if empty { &of[0] } else { &of[2] };
+        let cut = n2.revocation_cut(&gone.0).expect("with a cut");
+        let digest = ndn_security::public_key_digest(&gone.1.public_key);
+        assert_eq!(cut.key_digest(), Some(&digest));
+        assert!(cut.lost_at().is_some());
+        device.stop().await;
+    }
+}
+
+/// LinkSec on H7: whoever has the lost computer makes Hubs of his own, certifies the real one's
+/// key under another name, and advertises its name with a key of his. The version still fits in a
+/// packet, and names the Hub known before, by the key recorded.
+#[tokio::test]
+async fn ok7_a_thiefs_hubs_crowd_out_no_real_one() {
+    let mut line = Line::new(3).await;
+    let real = certified(&line, "node/hub/a", 40).await;
+    let named = certified(&line, "node/named/a", 41).await;
+    let alias = certified(&line, "node/alias/a", 41).await;
+    let his = certified(&line, "node/hub/a", 77).await;
+    // The real key once more under its own device's name.
+    let evil = certified(&line, "node/named/evil", 41).await;
+    let relay = |(key, cert): &(Name, ndn_security::Certificate)| ndn_security::AdvertisedRelay {
+        device: crate::renewal::key_identity(key),
+        key: Some(ndn_security::public_key_digest(&cert.public_key)),
+        endpoints: vec!["192.0.2.7:6363".into()],
+        preference: 0,
+    };
+    let mut made = Vec::new();
+    for i in 0..60 {
+        made.push(certified(&line, &format!("node/his{i}/a"), 100 + i).await);
+    }
+    let honest = vec![relay(&named)];
+    let mut theirs = vec![relay(&his), relay(&named)];
+    theirs.extend(made.iter().take(20).map(relay));
+    for (version, relays) in [(4, honest), (5, theirs)] {
+        let next = open(line.versions.last().unwrap()).with_relays(relays);
+        let next = next.with_version(version);
+        let next = next.sign_into_data_async(line.genesis.as_ref()).await;
+        line.versions.push(next.unwrap());
+    }
+    line.record_root_device().await;
+    let b = TempDir::new().unwrap();
+    line.keep_in(b.path(), 6);
+    // Kept here before the loss.
+    for (path, read) in ndn_cert::read_stored_versions(b.path(), &line.ns).unwrap() {
+        if read.unwrap().0.version() == 4 {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let then = std::time::UNIX_EPOCH + std::time::Duration::from_millis(500);
+            file.set_modified(then).unwrap();
+        }
+    }
+    let mut device = Device::new(b.path(), None).await;
+    let Reach::Running(session) = device.reach().await.unwrap() else {
+        panic!("the device runs");
+    };
+    let adoption = Adoption::Lineage {
+        namespace: &line.ns,
+        lineage: &ndn_cert::kit_lineage(&line.versions),
+    };
+    session.adopt(&adoption).await.unwrap();
+    verified(b.path(), &real.0, &real.1.public_key, 500);
+    device.certs = vec![
+        alias.1.clone(),
+        evil.1.clone(),
+        named.1.clone(),
+        his.1.clone(),
+        real.1.clone(),
+    ];
+    for (key, cert) in &made {
+        verified(b.path(), key, &cert.public_key, 2_000);
+        device.certs.push(cert.clone());
+    }
+    let done = recover(on_held(b.path(), &line, 1_000), &device, &secrets(&line)).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let n2 = &done.recovered.root_version;
+    assert!(n2.data.raw().len() <= 8_800, "{}", n2.data.raw().len());
+    let hubs = n2.context.revocations().iter();
+    let hubs = hubs.filter(|r| r.to_string().contains("/node/")).count();
+    assert_eq!(hubs, 16);
+    for (key, cert) in [&real, &named, &evil] {
+        let cut = n2.context.revocation_cut(key).expect("named");
+        let digest = ndn_security::public_key_digest(&cert.public_key);
+        assert_eq!(cut.key_digest(), Some(&digest));
+    }
+    assert!(!n2.context.is_revoked(&alias.0));
+    device.stop().await;
+}

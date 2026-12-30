@@ -824,6 +824,20 @@ tick those they have in their hand (`RecoverRequest.in_hand`, from
   device. A version that can't be read stops the recovery with
   `held-context-invalid`: it may be the one that did.
 
+**A Hub** (role `node`) is offered by the same rule, and counts as known, too,
+by a version of the trust context stored here before the loss that advertises
+it with its key. It is in nobody's hand, and the lost computer often has the
+login to it, so a host MUST ask for it apart: whether it is still theirs and
+whether nobody with the lost computer could log in to it. One that isn't
+ticked, and on an empty computer each one that the version recovered from
+advertises, `N+1` revokes **by name**, with a cut that names its public key and
+the time of the loss. A version names a Hub by its device and the digest of its
+key, so this needs a certificate that tells the key's name; without one it is
+cut off with its CA alone. At most 16 are named, since whoever has the lost
+computer can make as many as he likes and a version is one packet: first those
+verified here before the loss, then those of versions stored before it, then
+the others. A Hub never asks by itself.
+
 A certificate's own date and a link that is up prove nothing: whoever has the
 old CA makes both. A guest is never offered. The new CA certifies exactly the
 key recorded, before the kit signs `N+1`, which then doesn't revoke it,

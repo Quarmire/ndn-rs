@@ -74,14 +74,17 @@ impl CaExchange for Wire {
     }
 }
 
-type Known = fn(Option<(&Name, &[u8; 32])>, u64) -> bool;
+type Known = fn(Option<&Name>, u64) -> bool;
 
 /// What the computer recovered on knows, and that its person marked `gone` as lost.
 struct Seen(Known);
 
 impl SeenHere for Seen {
-    fn before(&self, key: Option<(&Name, &[u8; 32])>, lost_at: u64) -> bool {
-        self.0(key, lost_at)
+    fn before(&self, key: &Name, _: &[u8; 32], lost_at: u64) -> bool {
+        self.0(Some(key), lost_at)
+    }
+    fn any_before(&self, namespace: &Name, lost_at: u64) -> bool {
+        *namespace == ns() && self.0(None, lost_at)
     }
     fn marked(&self, key: &Name, _: &[u8; 32]) -> bool {
         key.to_string().contains("/marked/")
@@ -90,11 +93,11 @@ impl SeenHere for Seen {
 
 impl Scene {
     async fn new(known: Known) -> Self {
-        Self::since(known, 0).await
+        Self::since(known, 0, Some(1_000)).await
     }
 
     /// The recovery was `ago` seconds ago.
-    async fn since(known: Known, ago: u64) -> Self {
+    async fn since(known: Known, ago: u64, lost_at: Option<u64>) -> Self {
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let [old_pib, pib] =
             [0, 1].map(|i| FilePib::create(dirs[i].path(), None, KeyStore::File).unwrap());
@@ -136,7 +139,7 @@ impl Scene {
             ndn_cert::persist_context(pib.root(), &v.context, &v.data).unwrap();
         }
         let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
-        asked_again::open_after_recovery(pib.root(), &ns(), 2, 1_000, now - ago).unwrap();
+        asked_again::open_after_recovery(pib.root(), &ns(), 2, lost_at, now - ago).unwrap();
 
         let store = Arc::new(FileCaStore::open(ndn_cert::ca_dir(pib.root(), &ns())).unwrap());
         let ttl = Duration::from_secs(7 * 86_400);
@@ -237,7 +240,7 @@ fn key(at: &str, seed: u8) -> Arc<dyn Signer> {
     Arc::new(Ed25519Signer::from_seed(&[seed; 32], key))
 }
 
-fn nobody(_: Option<(&Name, &[u8; 32])>, _: u64) -> bool {
+fn nobody(_: Option<&Name>, _: u64) -> bool {
     false
 }
 
@@ -349,6 +352,8 @@ async fn ok7_who_may_not_ask() {
         "member/Laptop/KEY/k",
         "admin/laptop/KEY/k",
         "CA/KEY/k",
+        // A Hub, which the lost computer may have the login to.
+        "node/hub/KEY/k",
         // Marked here as lost.
         "member/marked/KEY/k",
     ] {
@@ -446,8 +451,8 @@ impl CaExchange for Heard {
 /// the person opens it again.
 #[tokio::test]
 async fn ok7_a_flood_ends_the_asking_and_drops_nobody() {
-    fn phone_is_known(of: Option<(&Name, &[u8; 32])>, lost_at: u64) -> bool {
-        lost_at == 1_000 && of.is_none_or(|(key, _)| *key == n(&format!("/home/bob/{PHONE}")))
+    fn phone_is_known(of: Option<&Name>, lost_at: u64) -> bool {
+        lost_at == 1_000 && of.is_none_or(|key| *key == n(&format!("/home/bob/{PHONE}")))
     }
     let scene = Scene::new(phone_is_known).await;
     for i in 0..6 {
@@ -479,6 +484,10 @@ async fn ok7_a_flood_ends_the_asking_and_drops_nobody() {
     scene.again.close().unwrap();
     assert!(scene.again.waiting().is_empty());
     assert!(scene.again.accept(&tablet.code, "her").is_err());
-    let scene = Scene::since(nobody, OPEN_SECS).await;
+    let scene = Scene::since(nobody, OPEN_SECS, None).await;
     assert!(scene.device(PHONE, 1).await.is_err(), "a day has passed");
+    // Nobody said when it was lost: nobody is known from before that.
+    let scene = Scene::since(|_, _| true, 0, None).await;
+    scene.device(PHONE, 1).await.unwrap();
+    assert!(!scene.again.waiting()[0].known);
 }

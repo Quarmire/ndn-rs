@@ -8,6 +8,10 @@
 //! (`<pib>/suspect/`, trust-context.md §6.7), and that nothing else is known of that device's
 //! name: one public key, one key, never revoked in any version kept here nor marked as lost here,
 //! and it is not the lost computer's.
+//!
+//! **A Hub** (role `node`) counts as known too by a version stored here before the loss that
+//! advertises it with its key. It is in nobody's hand, and the lost computer often has the login to
+//! it, so its key may be copied: one that isn't ticked is revoked by name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,11 +20,15 @@ use bytes::Bytes;
 use ndn_cert::report::code;
 use ndn_cert::roles::{Role, parse_device_key};
 use ndn_packet::Name;
-use ndn_security::{KeyRole, public_key_digest};
+use ndn_security::{AdvertisedRelay, Certificate, KeyRole, SignedTrustContext, public_key_digest};
 
+use super::collections::OtherDevice;
 use super::device::RunningDevice;
 use super::{RootError, open_pib};
 use crate::PibSuspectStore;
+
+/// How many Hubs one recovery revokes by name.
+const HUBS_NAMED_MAX: usize = 16;
 
 /// A device a recovery may certify again.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +36,9 @@ pub struct InHand {
     /// Its key, as it is named now and stays.
     pub key: Name,
     pub public_key: Bytes,
+    /// `Role::Node`: a Hub, which nobody has in their hand. Ask whether it is still the person's
+    /// and whether nobody with the lost computer could log in to it.
+    pub role: Role,
     /// When this device first verified something of it (ms since the Unix epoch).
     pub first_seen_ms: u64,
     /// When it last verified something new of it.
@@ -39,6 +50,97 @@ struct Seen {
     digests: BTreeSet<[u8; 32]>,
     first_ms: u64,
     last_ms: u64,
+}
+
+/// The Hubs that `ctx` advertises, by the keys of `certs`: a version names a Hub by its device and
+/// its key's digest, and only a certificate tells the key's name.
+fn advertised<'a>(
+    ctx: &'a SignedTrustContext,
+    certs: &'a [Certificate],
+) -> impl Iterator<Item = (Name, [u8; 32])> + 'a {
+    let ns = ctx.namespace();
+    let of = |relay: &'a AdvertisedRelay| Some((&relay.device, relay.key?));
+    ctx.relays()
+        .iter()
+        .filter_map(of)
+        .flat_map(move |(at, digest)| {
+            // Anybody with the CA may have certified this key under other names too.
+            let its = move |key: &Name| {
+                let node = parse_device_key(ns, key).is_some_and(|d| d.role == Role::Node);
+                node && key.has_prefix(at)
+            };
+            (certs.iter())
+                .filter(move |c| public_key_digest(&c.public_key) == digest)
+                .map(Certificate::key_name)
+                .filter(its)
+                .map(move |key| (key, digest))
+        })
+}
+
+/// Every certificate known here of a device of `namespace`.
+async fn certificates(
+    device: &dyn RunningDevice,
+    pib_dir: &Path,
+    namespace: &Name,
+) -> Result<Vec<Certificate>, RootError> {
+    let mut certs = super::enc::recorded_certs(pib_dir, namespace);
+    certs.extend(device.device_certificates(namespace).await?);
+    Ok(certs)
+}
+
+/// The Hubs of the namespace of `held`, the version recovered from, whose keys a recovery revokes
+/// by name unless they are ticked, [`HUBS_NAMED_MAX`] at most: those this device verified before
+/// the loss, then those that a version stored here before it advertises, then those of the later
+/// ones and of `held`, as far as a certificate tells the key, and of all these those `to_name`
+/// takes. Nothing that can't be
+/// read holds a recovery up: their certificates end with their CA anyway.
+pub(super) async fn hubs(
+    device: &dyn RunningDevice,
+    pib_dir: &Path,
+    held: &SignedTrustContext,
+    lost_at: u64,
+    to_name: impl Fn(&Name) -> bool,
+) -> Vec<OtherDevice> {
+    let ns = held.namespace();
+    let certs = certificates(device, pib_dir, ns).await.unwrap_or_else(|e| {
+        tracing::warn!(target: "security", namespace = %ns, error = %e.refusal.reason, "the certificates of Hubs can't be read: one that only a version names isn't revoked by name");
+        Vec::new()
+    });
+    let node = |key: &Name| parse_device_key(ns, key).is_some_and(|d| d.role == Role::Node);
+    let mut records = PibSuspectStore::new(pib_dir).records();
+    records.retain(|(key, rec)| node(key) && rec.at_ms < lost_at);
+    records.sort_by_key(|(_, rec)| rec.at_ms);
+    let stored = ndn_cert::read_stored_versions(pib_dir, ns).unwrap_or_default();
+    let stored = stored.into_iter().filter_map(|(path, read)| {
+        let before = super::stood::written_ms(&path).is_some_and(|at| at < lost_at);
+        Some((!before, read.ok()?.0))
+    });
+    let mut stored: Vec<_> = stored.collect();
+    stored.sort_by_key(|(since, _)| *since);
+    let versions = stored.iter().map(|(_, ctx)| ctx).chain([held]);
+    let recorded = records.into_iter().map(|(key, rec)| (key, rec.key_digest));
+    // What was known before the loss first: whoever has the lost computer can make as many as he
+    // likes, and a version is one packet.
+    let mut hubs: Vec<OtherDevice> = Vec::new();
+    let mut left = BTreeSet::new();
+    for (key, digest) in recorded.chain(versions.flat_map(|ctx| advertised(ctx, &certs))) {
+        if !to_name(&key) || hubs.iter().any(|h| h.key == key) {
+            continue;
+        }
+        if hubs.len() == HUBS_NAMED_MAX {
+            left.insert(key);
+            continue;
+        }
+        hubs.push(OtherDevice {
+            key,
+            digest,
+            lost_at: Some(lost_at),
+        });
+    }
+    if !left.is_empty() {
+        tracing::warn!(target: "security", namespace = %ns, left = left.len(), "more Hubs are known than a version names: these end with their CA alone");
+    }
+    hubs
 }
 
 /// The devices of `namespace` that a recovery on this device (the PIB at `pib_dir`, used by
@@ -68,7 +170,7 @@ pub async fn offered(
             .with("path", path.display())
             .with("error", e)
         })?;
-        contexts.push(ctx);
+        contexts.push((ctx, super::stood::written_ms(&path)));
     }
     if contexts.is_empty() {
         return Ok(Vec::new());
@@ -91,10 +193,25 @@ pub async fn offered(
         of.first_ms = of.first_ms.min(rec.at_ms);
         of.last_ms = of.last_ms.max(rec.at_ms);
     }
+    let certs = certificates(device, pib_dir, namespace).await?;
+    for (ctx, stored) in &contexts {
+        let Some(at) = *stored else {
+            continue;
+        };
+        for (key, digest) in advertised(ctx, &certs) {
+            let of = seen.entry(key).or_insert(Seen {
+                digests: BTreeSet::new(),
+                first_ms: at,
+                last_ms: at,
+            });
+            of.digests.insert(digest);
+            of.first_ms = of.first_ms.min(at);
+        }
+    }
     let mut out_of_it: BTreeSet<String> = BTreeSet::new();
     let own = ndn_cert::own_device_keys(&open_pib(pib_dir, None)?, namespace)?;
     out_of_it.extend(own.iter().filter_map(label));
-    for ctx in &contexts {
+    for (ctx, _) in &contexts {
         let lost = ctx.keys_with_role(KeyRole::ROOT_DEVICE);
         out_of_it.extend(lost.filter_map(label));
         // A key or a certificate of it, or all of the device.
@@ -114,8 +231,6 @@ pub async fn offered(
         let of = seen.iter().filter(|(_, s)| same(s)).map(|(key, _)| key);
         out_of_it.extend(of.filter_map(label));
     }
-    let mut certs = super::enc::recorded_certs(pib_dir, namespace);
-    certs.extend(device.device_certificates(namespace).await?);
     let mut keys_of: BTreeMap<String, BTreeSet<(Name, [u8; 32])>> = BTreeMap::new();
     let certified = certs.iter().map(|c| {
         let key = c.key_name();
@@ -130,10 +245,12 @@ pub async fn offered(
 
     let mut offered = Vec::new();
     for (key, seen) in seen {
-        let role = parse_device_key(namespace, &key).map(|d| d.role);
+        let Some(role) = parse_device_key(namespace, &key).map(|d| d.role) else {
+            continue;
+        };
         let of = label(&key).expect("a device's");
         let one = keys_of[&of].len() == 1 && !out_of_it.contains(&of);
-        let its = matches!(role, Some(Role::Admin | Role::Member | Role::Node));
+        let its = matches!(role, Role::Admin | Role::Member | Role::Node);
         if !one || !its || seen.first_ms >= lost_at {
             continue;
         }
@@ -145,6 +262,7 @@ pub async fn offered(
         offered.push(InHand {
             key,
             public_key: cert.public_key.clone(),
+            role,
             first_seen_ms: seen.first_ms,
             last_seen_ms: seen.last_ms,
         });

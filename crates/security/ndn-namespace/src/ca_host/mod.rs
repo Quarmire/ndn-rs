@@ -971,11 +971,14 @@ type Challenges = (
 
 /// By this device's own record.
 impl ndn_cert::asked_again::SeenHere for crate::suspect_store::PibSuspectStore {
-    fn before(&self, key: Option<(&Name, &[u8; 32])>, lost_at: u64) -> bool {
-        self.records().iter().any(|(of, rec)| {
-            rec.at_ms < lost_at
-                && key.is_none_or(|(key, digest)| of == key && rec.key_digest == *digest)
-        })
+    fn before(&self, key: &Name, public_key: &[u8; 32], lost_at: u64) -> bool {
+        let mut records = self.records().into_iter();
+        records.any(|(of, r)| of == *key && r.key_digest == *public_key && r.at_ms < lost_at)
+    }
+
+    fn any_before(&self, namespace: &Name, lost_at: u64) -> bool {
+        let mut records = self.records().into_iter();
+        records.any(|(of, r)| of.has_prefix(namespace) && r.at_ms < lost_at)
     }
 
     fn marked(&self, key: &Name, public_key: &[u8; 32]) -> bool {

@@ -597,7 +597,9 @@ sessions until one has them either.
 
 - the number has the hash that NEW brought;
 - the key is a device's of the namespace, not a guest's, not the CA's and not a
-  root's, and its device name isn't this device's own;
+  root's, and its device name isn't this device's own. Nor a Hub's (role
+  `node`): the lost computer often had the login to it, so its key may be
+  copied, and a code gives it a new one;
 - no version kept here revokes it or the certificate shown, the recovery's and
   later ones included, and it isn't marked as lost here (trust-context.md §6.7);
 - the certificate is for exactly this key under this name, and validates by the

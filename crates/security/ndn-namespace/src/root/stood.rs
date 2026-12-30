@@ -241,7 +241,7 @@ fn roots(ctx: &SignedTrustContext) -> HashSet<Name> {
 }
 
 /// When `path` was last written (ms since the Unix epoch).
-fn written_ms(path: &Path) -> Option<u64> {
+pub(super) fn written_ms(path: &Path) -> Option<u64> {
     let at = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
     let at = at.duration_since(std::time::UNIX_EPOCH).ok()?;
     u64::try_from(at.as_millis()).ok()

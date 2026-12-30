@@ -9,7 +9,8 @@
 //! - **The old certificate** must hold by the exact version the recovery started from, for the
 //!   very key that asks and under its name. Its dates don't count: the device may have been
 //!   away, and a date the old CA gave proves nothing. No version kept here revokes the key, the
-//!   recovery's own and later ones included.
+//!   recovery's own and later ones included. A Hub (role `node`) doesn't ask: the lost computer
+//!   often had the login to it, so a code gives it a new key.
 //! - **Whoever has the old CA can still ask,** with as many keys and names as they like. So
 //!   nothing is shown unasked, and what is listed has no digits.
 //! - **The digits can't be made to match.** They come from a number of each side. NEW and its
@@ -86,8 +87,8 @@ pub fn asked_again_code(
 struct Window {
     /// The version the recovery started from.
     from_version: u64,
-    /// When the old root device was lost (ms since the Unix epoch).
-    lost_at: u64,
+    /// When the person said the old root device was lost (ms since the Unix epoch), if they did.
+    lost_at: Option<u64>,
     /// 0: closed.
     open_until: u64,
     asked: u32,
@@ -101,8 +102,10 @@ impl Window {
 
 /// What the device recovered on knows of keys by itself. A public key is named by its SHA-256.
 pub trait SeenHere: Send + Sync {
-    /// Whether it verified this key before `lost_at`; for none, whether any device's.
-    fn before(&self, key: Option<(&Name, &[u8; 32])>, lost_at: u64) -> bool;
+    /// Whether it verified this key before `lost_at`.
+    fn before(&self, key: &Name, public_key: &[u8; 32], lost_at: u64) -> bool;
+    /// Whether it verified any device's of `namespace` before `lost_at`.
+    fn any_before(&self, namespace: &Name, lost_at: u64) -> bool;
     /// Whether this key is marked here as a lost device's.
     fn marked(&self, key: &Name, public_key: &[u8; 32]) -> bool;
 }
@@ -131,7 +134,8 @@ pub struct AskingAgain {
     pub key: String,
     pub role: String,
     pub device: String,
-    /// Whether this device verified that key itself before the loss.
+    /// Whether this device verified that key itself before the loss; never where the person didn't
+    /// say when that was.
     pub known: bool,
     pub asked_secs: u64,
 }
@@ -148,12 +152,13 @@ fn store(pib_root: &Path, namespace: &Name, window: &Window) -> Result<(), CertE
 }
 
 /// Open the window after a recovery of `namespace` onto the PIB at `pib_root`, which started
-/// from `from_version`: the CA that runs there from now on lets devices ask.
+/// from `from_version`: the CA that runs there from now on lets devices ask. `lost_at`: when the
+/// person said the old root device was lost.
 pub fn open_after_recovery(
     pib_root: &Path,
     namespace: &Name,
     from_version: u64,
-    lost_at: u64,
+    lost_at: Option<u64>,
     now: u64,
 ) -> Result<(), CertError> {
     let window = Window {
@@ -311,6 +316,9 @@ impl AskedAgain {
         let Some(device) = parse_device_key(ns, key).filter(|d| d.role != Role::Guest) else {
             return Err(format!("{key} is no key of a device of {ns}"));
         };
+        if device.role == Role::Node {
+            return Err("a Hub is let in by a code alone, with a new key".into());
+        }
         let mut held_by = None;
         let mut newest = None;
         let versions = crate::context_store::read_stored_versions(&self.pib_root, ns)
@@ -367,13 +375,13 @@ impl AskedAgain {
         if self.seen.marked(key, &digest) {
             return Err(format!("{key} is marked as a lost device's"));
         }
-        Ok(self.seen.before(Some((key, &digest)), lost_at))
+        Ok(lost_at.is_some_and(|at| self.seen.before(key, &digest, at)))
     }
 
     /// How many of those that ask at once may be of keys unknown here.
     pub(crate) fn unknown_at_once(&self) -> usize {
-        let lost_at = self.lock().as_ref().map_or(0, |w| w.lost_at);
-        match self.seen.before(None, lost_at) {
+        let lost_at = self.lock().as_ref().and_then(|w| w.lost_at);
+        match lost_at.is_some_and(|at| self.seen.any_before(&self.namespace, at)) {
             true => MAX_UNKNOWN_AT_ONCE,
             false => MAX_AT_ONCE,
         }
@@ -545,7 +553,10 @@ mod tests {
     struct Nobody;
 
     impl SeenHere for Nobody {
-        fn before(&self, _: Option<(&Name, &[u8; 32])>, _: u64) -> bool {
+        fn before(&self, _: &Name, _: &[u8; 32], _: u64) -> bool {
+            false
+        }
+        fn any_before(&self, _: &Name, _: u64) -> bool {
             false
         }
         fn marked(&self, _: &Name, _: &[u8; 32]) -> bool {
@@ -563,7 +574,7 @@ mod tests {
         let day = std::time::Duration::from_secs(OPEN_SECS);
         let requests = ApprovalStore::new(ns.clone(), Some(ns.clone()), day);
         let now = requests.now();
-        open_after_recovery(dir.path(), &ns, 1, 0, now).unwrap();
+        open_after_recovery(dir.path(), &ns, 1, None, now).unwrap();
         let again = AskedAgain::load(dir.path(), &ns, requests.clone(), Arc::new(Nobody)).unwrap();
         let late = || {
             let mark = AskedAgainMark {

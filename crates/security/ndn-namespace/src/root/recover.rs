@@ -196,7 +196,8 @@ pub struct RecoverRequest {
     /// (`loss-time-missing`), and so is any when the newest version came from the
     /// endpoints given or the kit alone. The new CA certifies them in the same
     /// run ([`RecoveredNamespace::again`]), and they aren't revoked, whatever they
-    /// signed: such a device needs no pairing.
+    /// signed: such a device needs no pairing. A Hub that is known and not here is revoked by
+    /// name.
     pub in_hand: Vec<Name>,
     /// Where the newest version comes from.
     pub from: RecoverFrom,
@@ -612,13 +613,9 @@ pub async fn recover(
     };
     // From now on a device that wasn't ticked asks here by itself.
     let now = super::enc::now_ms() / 1000;
-    if let Err(e) = ndn_cert::asked_again::open_after_recovery(
-        &pib_dir,
-        &namespace,
-        start.version,
-        lost_at,
-        now,
-    ) {
+    if let Err(e) =
+        ndn_cert::asked_again::open_after_recovery(&pib_dir, &namespace, start.version, lost, now)
+    {
         tracing::warn!(target: "security", %namespace, error = %e, "devices can't ask to be let in again after this recovery: each needs a code");
     }
     if adopted_here && let Err(e) = ndn_cert::remove_recovery_adoption(&pib_dir, &namespace) {
@@ -1193,13 +1190,21 @@ async fn prepare<'a>(
         guard.not_on = Some((serial, "the recovery kit used here".to_string()));
     }
     let own_keys = ndn_cert::own_device_keys(pib, namespace)?;
-    let known = device.other_devices(namespace, lost_at).await?;
     let given = |key: &Name| cuts.iter().any(|c| c.key() == key);
-    let known: Vec<_> = (known.into_iter())
-        .filter(|o| !held.is_revoked(&o.key) && !own_keys.contains(&o.key) && !given(&o.key))
-        .filter(|o| !held.has_key_role(&o.key, KeyRole::ROOT_DEVICE))
-        .filter(|o| !ticked.iter().any(|t| t.key == o.key))
-        .collect();
+    let to_name = |key: &Name| {
+        !(held.is_revoked(key)
+            || own_keys.contains(key)
+            || given(key)
+            || held.has_key_role(key, KeyRole::ROOT_DEVICE)
+            || ticked.iter().any(|t| t.key == *key))
+    };
+    let mut known = device.other_devices(namespace, lost_at).await?;
+    for hub in in_hand::hubs(device, pib_dir, &held, lost_at, to_name).await {
+        if !known.iter().any(|o| o.key == hub.key) {
+            known.push(hub);
+        }
+    }
+    known.retain(|o| to_name(&o.key));
     let mut cuts = cuts.to_vec();
     let mut until_answered = own_keys.clone();
     for other in &known {
