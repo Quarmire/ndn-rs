@@ -912,6 +912,7 @@ After a recovery the devices of a person hold two versions of their trust contex
 
 - **Who.** The leaf of the peer's hello is a device certificate of a namespace `ns` held here (step 6 of §7.1), valid now. It then fails because an issuer is revoked (step 9), or because it doesn't validate or its chain isn't complete (step 10). Whoever dialed counts for nothing. Where the link has a peer entry, the peer MUST be what the entry expects: its key and its device, if the entry has them.
 - **Without a certificate.** A device that holds the new version shows none until it is paired again, since the one it has is of a revoked authority. It gets such a link only from a side that has a peer entry with **its key** and a device name under `ns`. A side that dialed the peer has one where the trust context advertises the relay, or its memory of links holds the peer.
+- **Another person's device that says no name.** It dialed this side with an empty hello, and its key has an entry here, in the memory or by a grant: it looks for a device that has a new key since a recovery (§13.3C). It gets the link for the trust context of **this device's** person.
 - **The joiner of an open code.** A first contact's hello (§13.3A) shows no certificate either, and the inviter may know the joiner's key: the two were linked before, and the joiner left. While an offer is open, a link the peer dialed therefore carries what an introduction link carries (§8.6) besides. If no slot for news is free then, it is an introduction link (§8.6), in a slot of those.
 - **A peer revoked itself**, by the certificate shown or by its key, gets such a link only if its hello also shows an issuer that `ns`'s held context revokes. A recovery can revoke the devices' keys together with the old authority, and those devices need the news of it. One removed for itself, whose authority stands, is refused as before (§7.1). Whether that issuer made the certificate isn't checked: what crosses is public, and a stranger with a key nobody revoked gets it too.
 - **Never** over the dial of a code (§13.3), or a direct path (§14).
@@ -1184,6 +1185,22 @@ The owner's devices say inside a shared collection where they are, so that each 
 3. The handshake pins `key`. The link is then judged as one that **device** had dialled: by what its person shares, with those bounds and that end, and never by the key alone.
 4. The link memory (§17C) keeps it as one that dialled in (`Accepted`), if there is room for one more record: nobody loses their place for it. What is known already of a device stays.
 5. A device that is linked isn't dialled.
+
+### 13.3C A person's device with a new key
+
+After a recovery on a device a person had, it answers where it did with a new key, and may have another role and so another name. Its new certificate is of an authority nobody else knows yet. The memory of another person's device (§17C) would dial the old key there for ever.
+
+1. When a dial of the memory fails because another key answers (§3.4), and the device dialled is an admin's or member's of **another person who shares a collection with this device's** (§8.10 rule 7), that address is dialled once more, for the key that answered. Not where the entry is of a code: the code vouches for its key alone.
+2. The hello of that dial is **empty**: no certificate and no membership. The handshake still shows this device's link key, so whoever knows that key can tell which device dialled; a stranger learns no name.
+3. The party's hello is judged as any (§7.1). There are three outcomes:
+   - It proves an admin's or member's device **of that person**, whatever its name: the dial ends with **0x03**. The memory keeps the device's key, its name and that address, and dials by it with a full hello. That link is judged as any other. The new record takes the place of the old one only if the old key counts no more by the context held now: it, or an issuer of the certificate it showed, is revoked. Else the old one stays as it was, and the new one is added if there is room for one more. So two devices of a person that swapped addresses are both kept, and a lost device at another's address pushes nobody out.
+   - Its certificate is of a device of that person and doesn't hold here: a link for that person's trust context alone (§8.11). It is held for `NEWS_AWAITED` = 30 s at most. Then the memory begins anew with the old record, and what is held then decides; the wait before grows as after any failed dial, and begins small again only if a newer version of the context came. Anybody can make up such a certificate.
+   - Anything else: the dial ends with **0x03**, and the record stays as it was.
+4. **Every** address that answered with another key is asked before any such link is waited for, so a stranger at one holds up nobody at another.
+5. Nothing is remembered of a party whose certificate doesn't hold.
+6. What comes over the link for the trust context counts by the rule for newer versions ([trust-context.md](trust-context.md)), as from everybody.
+
+Tests: wy12, ndn-ext `crates/faces/ndn-link/tests/collections/recovered.rs`.
 
 ### 13.4 Grants: threat notes
 
@@ -1971,6 +1988,7 @@ impl Links {
 | `NEWS_INTERESTS` | burst 288, 4 per s | §8.11 |
 | `NEWS_LINKS_MAX`, `NEWS_LINKS_PER_SOURCE` | 8, 1 | §8.11 |
 | `NEWS_LINK_STAYS` | 15 s | §8.11 |
+| `NEWS_AWAITED` | 30 s | §13.3C |
 | `NEWS_LIFE` | 600 s | §8.11 |
 | scope fragment memory | 32 packets per direction | §8.3 |
 | `DATAGRAM_FLOOR` | 1100 bytes | §9 |
