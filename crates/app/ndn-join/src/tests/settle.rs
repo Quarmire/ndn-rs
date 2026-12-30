@@ -538,6 +538,9 @@ async fn js2_strangers_only_while_a_code_tells_them_something() {
         ndn_cert::rdr_prefix(&n("/alice")),
         ndn_cert::rdr_prefix(&n("/alice")).append_component(kw("sync")),
         ndn_cert::rdr_prefix(&n("/bob")).append_version(1),
+        n("/alice/member/tablet/KEY/1/CA").append_version(1),
+        n("/alice/KEY/1/self").append_version(1),
+        n("/bob/CA/KEY/1/self").append_version(1),
     ] {
         assert!(!s.carries(&x), "{x}");
     }
@@ -545,10 +548,15 @@ async fn js2_strangers_only_while_a_code_tells_them_something() {
     let context = ndn_cert::rdr_prefix(&n("/alice")).append_version(2);
     let pointer = ndn_cert::rdr_metadata_name(&n("/alice"));
     assert!(s.carries(&context) && s.carries(&pointer));
+    // And judges the answer by these, once he believes her.
+    let ca = n("/alice/CA/KEY/1/root").append_version(1);
+    let own = laptop.name().append("KEY").append("1").append("CA");
+    let own = own.append_version(1);
+    assert!(s.carries(&ca) && s.carries(&own));
     set_clock(START + HOUR + DAY - 1);
     assert!(s.open() && s.carries(&ask));
     set_clock(START + HOUR + DAY);
-    assert!(!s.open() && !s.carries(&ask) && !s.carries(&context));
+    assert!(!s.open() && ![&ask, &context, &ca, &own].iter().any(|x| s.carries(x)));
 
     set_clock(START + 2 * DAY);
     let code2 = laptop.joins.invite(&p, hour).await.unwrap();

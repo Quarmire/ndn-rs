@@ -1179,15 +1179,17 @@ mod tests {
         Mute,
     }
 
-    /// One more way to `ns`, to somebody who has `versions`, oldest first.
+    /// One more way to `ns`, to somebody who has `versions`, oldest first. How often he was asked.
     fn one_more_way(
         engine: &ForwarderEngine,
         ns: &Name,
         (id, cost): (FaceId, u32),
         says: Says,
         versions: Vec<ndn_packet::Data>,
-    ) {
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
         use ndn_packet::encode::DataBuilder;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
         let (face, handle) = ndn_face::local::InProcFace::new(id, 64);
         engine.add_face(face, CancellationToken::new());
         engine.fib().add_nexthop(ns, id, cost);
@@ -1206,6 +1208,7 @@ mod tests {
             let kept = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let _ = producer
                 .serve(move |interest, responder| {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let answer = match *interest.name == newest {
                         true => {
                             let names = matches!(says, Says::Newest | Says::Lies);
@@ -1232,6 +1235,7 @@ mod tests {
                 })
                 .await;
         });
+        asked
     }
 
     /// A stranger on the cheapest way says there is nothing newer, or nothing at all: whoever has
@@ -1490,7 +1494,15 @@ mod tests {
             // One for the news alone takes no question for the newest.
             let news = engine.faces().alloc_id();
             let versions = vec![copy(&v1), copy(&other2), copy(&other3)];
-            one_more_way(&engine, &ns, (news, 10), Says::Nothing, versions);
+            let asked = one_more_way(&engine, &ns, (news, 10), Says::Nothing, versions);
+            let far = engine.faces().alloc_id();
+            let versions = vec![
+                copy(&v1),
+                version(2, 1, &[1, 6]).await,
+                version(66, 6, &[6]).await,
+                version(67, 6, &[6]).await,
+            ];
+            one_more_way(&engine, &ns, (far, 10), Says::Nothing, versions);
             let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let store = crate::PibContextStore::new(device.path());
             let p = Participant::new(ParticipantParts {
@@ -1544,6 +1556,11 @@ mod tests {
 
             let told = look(&p, &ns, news).await.unwrap();
             assert!(matches!(told, Look::Another(l) if l.version == 3 && l.tied));
+            // Such a link carries 288 Interests a while, and the question comes again.
+            assert!(asked.load(std::sync::atomic::Ordering::SeqCst) < 100);
+            // From a kit's own copy a recovery goes on 64 numbers later.
+            let told = look(&p, &ns, far).await.unwrap();
+            assert!(matches!(told, Look::Another(l) if l.version == 67));
 
             // The disk is full just then: what was held is held again, and asks again.
             full.store(1, std::sync::atomic::Ordering::SeqCst);

@@ -120,7 +120,8 @@ pub fn is_ask(device: &Name, name: &Name) -> bool {
 
 /// Whether a stranger may ask for `name` while a code of `device` is open: an ask, or a version of
 /// `person`'s trust context or the pointer to the newest, for who knows them by another root key.
-/// Nothing of its sync group.
+/// Nothing of its sync group. And the certificates the answer to an ask is judged by, for who
+/// has taken that trust context in since, over a link that was made before.
 pub fn stranger_may_ask(device: &Name, person: &Name, name: &Name) -> bool {
     let context = |rest: &[NameComponent]| {
         let of = rest
@@ -131,7 +132,11 @@ pub fn stranger_may_ask(device: &Name, person: &Name, name: &Name) -> bool {
             None => false,
         })
     };
-    is_ask(device, name) || after(person, name).is_some_and(context)
+    let judged_by = |rest: &[NameComponent]| {
+        let of_ca = rest[0].typ == tlv_type::NAME_COMPONENT && rest[0].value.as_ref() == b"CA";
+        is_certificate(rest) && (of_ca || name.has_prefix(device))
+    };
+    is_ask(device, name) || after(person, name).is_some_and(|r| context(r) || judged_by(r))
 }
 
 fn first_half(c: &NameComponent) -> Option<Mark> {

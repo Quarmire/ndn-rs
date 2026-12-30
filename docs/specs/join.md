@@ -265,7 +265,8 @@ The names under the peer's own device are the link layer's to add.
   key: a name like `/` in a policy would cover everybody's. It is empty once the joins are closed.
 - **Strangers.** A link that proved nobody is taken only while a code is open or ended less than
   24 h ago, and carries only `/<D>/32=intro/<digest>`, and of the trust context of `D`'s person the
-  versions by name and the pointer to the newest, for who knows them by another root key (IJ4a).
+  versions by name and the pointer to the newest, for who knows them by another root key (IJ4a),
+  and the certificates of `D` and of that person's CA, by which who believed them judges the answer.
   A used code counts until its time is over, and 24 h more.
 - **Let go.** The link carries only the policy version that says so, its pieces and `O`'s trust
   context and certificates. The person's device takes it as any version

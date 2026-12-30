@@ -126,19 +126,19 @@ pub async fn last_of_these_roots(
     ndn_cert::last_of_these_roots(validator.as_deref(), &mut exchange, held, within).await
 }
 
-/// The trust contexts of `namespace` that whoever is behind the face `link` has, to judge
-/// them by, `kept` the ones this node has, oldest first ([`ndn_cert::read_line`]). Adopts
-/// nothing.
+/// The trust contexts of the namespace of `held` that whoever is behind the face `link` has,
+/// to judge them by, `kept` the ones this node has, oldest first ([`ndn_cert::read_line`]).
+/// Adopts nothing.
 pub async fn read_line_over_link(
     engine: &ForwarderEngine,
     own: Option<FaceId>,
     link: FaceId,
-    namespace: &Name,
+    held: &SignedTrustContext,
     kept: &[(SignedTrustContext, Data)],
 ) -> Result<OfferedLine, FetchContextError> {
     let validator = engine.validator();
     let mut exchange = EngineExchange::fetching_over(engine, own, link);
-    ndn_cert::read_line(validator.as_deref(), &mut exchange, namespace, kept).await
+    ndn_cert::read_line(validator.as_deref(), &mut exchange, held, kept).await
 }
 
 /// Confirm by name, through `engine`, every version a node took offline

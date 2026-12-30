@@ -63,20 +63,24 @@ pub async fn look(p: &Participant, namespace: &Name, link: FaceId) -> Result<Loo
     let _first = p.turns.first().await;
     let own = p.publisher().map(|publisher| publisher.face());
     let (engine, keyring) = (p.engine(), p.keyring());
-    let asked =
-        ndn_identity::refresh_context_over_link(engine, keyring, namespace, own, link).await;
-    match asked {
-        Ok(ContextRefresh::Updated(update)) => {
-            keep_update(p, &update, ContextChange::Refresh)?;
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::debug!(target: "security", %namespace, error = %e, "what a code's link has doesn't follow, or doesn't come")
-        }
-    }
-    let (held, kept) = here(p, namespace)?;
-    let line = ndn_identity::read_line_over_link(engine, own, link, namespace, &kept);
+    let (mut held, mut kept) = here(p, namespace)?;
+    let line = ndn_identity::read_line_over_link(engine, own, link, &held, &kept);
     let line = line.await.map_err(|e| no_line(namespace, e))?;
+    if line.follows {
+        let asked =
+            ndn_identity::refresh_context_over_link(engine, keyring, namespace, own, link).await;
+        match asked {
+            Ok(ContextRefresh::Updated(update)) => {
+                keep_update(p, &update, ContextChange::Refresh)?;
+            }
+            Ok(_) => {}
+            // A witness knows better, or the link ended.
+            Err(e) => {
+                tracing::debug!(target: "security", %namespace, error = %e, "what a code's link has isn't taken")
+            }
+        }
+        (held, kept) = here(p, namespace)?;
+    }
     judge(&held, &kept, line)
 }
 
@@ -99,23 +103,13 @@ pub async fn shown(p: &Participant, newest: Data, lineage: &[Bytes]) -> Result<L
             .filter_map(|d| Some((d.name.components().last()?.as_version()?, d)))
             .collect(),
     );
-    let line = ndn_cert::judge_line(&namespace, &kept, newest, &mut given).await;
+    let line = ndn_cert::judge_line(&held, &kept, newest, &mut given).await;
     let line = line.map_err(|e| no_line(&namespace, e))?;
-    let (version, anchor) = (
-        line.newest.context.version(),
-        anchor_fingerprint(&line.newest.signer),
-    );
-    if version > held.version() {
-        let after = held.version() + 1..=version;
-        let follows = ndn_cert::open_context_update(&held, &line.newest.data)
-            .await
-            .is_ok()
-            || ndn_cert::follow_versions(&held, after, &mut given)
-                .await
-                .is_ok();
-        if follows {
-            return Ok(Look::Follows { version, anchor });
-        }
+    if line.follows {
+        return Ok(Look::Follows {
+            version: line.newest.context.version(),
+            anchor: anchor_fingerprint(&line.newest.signer),
+        });
     }
     judge(&held, &kept, line)
 }

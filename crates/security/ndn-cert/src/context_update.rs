@@ -2594,6 +2594,9 @@ pub struct OfferedLine {
     pub newest: ContextStep,
     /// By the signatures alone it follows from a version kept here, or is one.
     pub tied: bool,
+    /// It is newer than the version held here, and follows from it by the rule for
+    /// roots: a refresh takes it.
+    pub follows: bool,
     /// Of a self-certifying namespace the versions from its first on that lead to the
     /// newest by the signatures, that one not among them: with it the line is adopted
     /// where nothing is held ([`crate::adopt_introduced`]).
@@ -2602,6 +2605,12 @@ pub struct OfferedLine {
 
 /// How long reading a line may take beside its newest version.
 const LINE_READ: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Up to how far behind the last one found a later version is looked for, when nothing says
+/// which is the newest: at each number close by, then at every other one. A recovery from a
+/// kit's own copy goes on 64 numbers later, and takes two versions.
+const EACH_UP_TO: u64 = 8;
+const LATER_UP_TO: u64 = 74;
 
 /// Versions by exact name, whoever signed them, each asked for once.
 struct AnyByName<'a, E: ?Sized> {
@@ -2634,24 +2643,28 @@ impl<E> AnyByName<'_, E>
 where
     E: CaExchange + Send + ?Sized,
 {
-    /// The newest version there, looked for by exact name from the last of `kept` on, which
-    /// may be missing itself; else the last one before it.
-    async fn newest_by_name(&mut self, kept: &[(SignedTrustContext, Data)]) -> Option<Data> {
-        let (held, _) = kept.last()?;
-        let (mut newest, mut misses) = (None, 0);
-        let mut at = held.version();
-        while misses < MAX_CATCH_UP_MISSES {
-            match self.fetch(at, held).await {
-                Ok(data) => (newest, misses) = (Some(data), 0),
-                Err(Unfetched::Missing(_)) => misses += 1,
+    /// The newest version there, looked for by exact name from `held` on, which may be
+    /// missing itself, up to [`LATER_UP_TO`]; else the last one before it. A link for the
+    /// news alone carries so many Interests a while, and more than one look is to fit.
+    async fn newest_by_name(&mut self, held: &SignedTrustContext) -> Option<Data> {
+        let mut newest = None;
+        let (mut from, mut on) = (held.version(), 0);
+        while on <= LATER_UP_TO {
+            match self.fetch(from + on, held).await {
+                Ok(data) => {
+                    newest = Some(data);
+                    (from, on) = (from + on, 0);
+                }
+                Err(Unfetched::Missing(_)) => {}
                 // A later one may be there: which is the last isn't known.
                 Err(_) => return None,
             }
-            at += 1;
+            on += if on < EACH_UP_TO { 1 } else { 2 };
         }
-        let mut before = held.version();
-        while newest.is_none() && before > 1 {
-            before -= 1;
+        for before in (1..held.version()).rev() {
+            if newest.is_some() {
+                break;
+            }
             match self.fetch(before, held).await {
                 Ok(data) => newest = Some(data),
                 Err(Unfetched::Missing(_)) => {}
@@ -2694,17 +2707,19 @@ where
     }
 }
 
-/// The newest trust context of `namespace` that `exchange` gives, whoever signed it, and
-/// how it hangs together with `kept`, the versions kept here, oldest first. Adopts nothing.
+/// The newest trust context of the namespace of `held` that `exchange` gives, whoever
+/// signed it, and how it hangs together with that and with `kept`, the versions kept here,
+/// oldest first. Adopts nothing.
 pub async fn read_line<E>(
     forwarder: Option<&Validator>,
     exchange: &mut E,
-    namespace: &Name,
+    held: &SignedTrustContext,
     kept: &[(SignedTrustContext, Data)],
 ) -> Result<OfferedLine, FetchContextError>
 where
     E: CaExchange + Send + ?Sized,
 {
+    let namespace = held.namespace();
     let pointer = fetch_context_pointer(&mut *exchange, namespace).await;
     let mut source = AnyByName {
         exchange,
@@ -2716,20 +2731,20 @@ where
     let data = match pointer {
         Ok(pointer) => source.get(&pointer).await?,
         // A link for a namespace's news alone takes nobody's word for which is the newest.
-        Err(e) => source.newest_by_name(kept).await.ok_or(e)?,
+        Err(e) => source.newest_by_name(held).await.ok_or(e)?,
     };
     let again = Data::decode(data.raw().clone()).expect("decoded before");
     if let Some(version) = version_of(&data) {
         source.had.insert(version, Some(again));
     }
-    judge_line(namespace, kept, data, &mut source).await
+    judge_line(held, kept, data, &mut source).await
 }
 
-/// How `newest`, whoever signed it, hangs together with `kept`, the versions of
-/// `namespace` kept here, oldest first; `source` gives those between, `newest` among
+/// How `data`, whoever signed it, hangs together with `held` and with `kept`, the versions
+/// of its namespace kept here, oldest first; `source` gives those between, `data` among
 /// them. Adopts nothing.
 pub async fn judge_line<S>(
-    namespace: &Name,
+    held: &SignedTrustContext,
     kept: &[(SignedTrustContext, Data)],
     data: Data,
     source: &mut S,
@@ -2737,6 +2752,7 @@ pub async fn judge_line<S>(
 where
     S: VersionSource + ?Sized,
 {
+    let namespace = held.namespace();
     let began = tokio::time::Instant::now();
     let unfit = |why: String| FetchContextError::Transport {
         name: data.name.to_string(),
@@ -2787,6 +2803,11 @@ where
             break;
         }
     }
+    let follows = last > held.version()
+        && (open_context_update(held, &data).await.is_ok()
+            || follow_versions(held, held.version() + 1..=last, source)
+                .await
+                .is_ok());
     Ok(OfferedLine {
         newest: ContextStep {
             context: Arc::new(context),
@@ -2794,6 +2815,7 @@ where
             signer,
         },
         tied,
+        follows,
         lineage,
     })
 }
