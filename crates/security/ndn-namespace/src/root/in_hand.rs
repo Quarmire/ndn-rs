@@ -284,7 +284,12 @@ pub(super) fn earlier(
     stored.sort_by_key(SignedTrustContext::version);
     let mut earlier = ndn_cert::Earlier::default();
     if let Some(copy) = &copy {
-        earlier.revoked_in_kit = copy.revocations().to_vec();
+        let named = copy.key_roles().iter().map(|(_, name)| name.clone());
+        earlier.in_kit = copy.revocations().to_vec();
+        earlier.in_kit.extend(named);
+        let anchors = copy.anchors().iter();
+        let anchors = anchors.map(|a| ndn_security::cert_name::key_name_of(a.key()));
+        earlier.in_kit.extend(anchors);
     }
     for version in copy.iter().chain(&stored) {
         for relay in version.relays() {

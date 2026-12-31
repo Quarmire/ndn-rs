@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use ndn_cert::{
-    BeforeLoss, Earlier, KeysToEnd, LeftOut, LostKeys, NewRootStore, RECOVERY_VERSION_MAX,
-    RecoveredNamespace, RecoverySeed, RootStore, add_recovery_anchors, init_namespace_in_pib,
-    recover_namespace_in_pib, recovery_anchor,
+    BeforeLoss, Earlier, EncRotation, KeysToEnd, LeftOut, LostKeys, NewRootStore,
+    RECOVERY_VERSION_MAX, RecoveredNamespace, RecoverySeed, RootStore, add_recovery_anchors,
+    init_namespace_in_pib, recover_namespace_in_pib, recovered_from, recovery_anchor,
 };
 use ndn_packet::Name;
 use ndn_security::{
@@ -95,21 +95,40 @@ impl Hers {
         earlier: Option<&Earlier>,
         fill: impl FnOnce(SignedTrustContext) -> SignedTrustContext,
     ) -> RecoveredNamespace {
-        let his = fill(self.known().await).with_version(5);
+        let known = self.known().await;
+        let before = (!empty).then_some(&known);
+        self.recovered_knowing(before, earlier, fill(self.known().await))
+            .await
+    }
+
+    /// The recovery from `his`, where `before` was stored here before the loss.
+    async fn recovered_knowing(
+        &self,
+        before: Option<&SignedTrustContext>,
+        earlier: Option<&Earlier>,
+        his: SignedTrustContext,
+    ) -> RecoveredNamespace {
+        let his = his.with_version(5);
         let his = his.sign_into_data_async(self.root.as_ref()).await.unwrap();
         let here = tempfile::tempdir().unwrap();
         let here = FilePib::create(here.path(), None, KeyStore::File).unwrap();
-        let version = self.known().await;
         let mut lost = LostKeys::at(LOST);
-        lost.before = (!empty).then_some(BeforeLoss {
-            version: &version,
-            keys: &[],
-        });
+        lost.before = before.map(|version| BeforeLoss { version, keys: &[] });
         lost.earlier = earlier;
         let kit = self.seed.signer(&n("/home/ann"));
         let file = NewRootStore::File;
+        let (held, _) = SignedTrustContext::open_signed(&his).await.unwrap();
+        let (held, _) = recovered_from(held, &[kit.key_name()]);
+        let old = held.keys_with_role(KeyRole::PERSON_ENCRYPTION).next();
+        let rotation = old.map(|old| EncRotation {
+            new_key: n("/home/ann/32=enc/KEY/0000000000000009"),
+            retire: Some(old.clone()),
+            revoke: true,
+            grant_set: n("/home/ann/32=enc/32=grant/0000000000000009/32=set").append_version(6),
+        });
+        let enc = rotation.as_ref();
         let made =
-            recover_namespace_in_pib(&here, &his, &kit, "laptop", &[], lost, &file, None, None);
+            recover_namespace_in_pib(&here, &his, &kit, "laptop", &[], lost, &file, None, enc);
         let made = made.await.unwrap();
         for data in [&made.version.bump.data, &made.root_version.data] {
             let octets = data.raw().len();
@@ -267,6 +286,103 @@ async fn a_filled_version_with_false_names_in_its_roles() {
     }
 }
 
+/// Few names, each as long as he likes, wherever a recovery would keep them: what he made goes, the
+/// longest first, and what she has stays. So too where the version stored here before the loss, or
+/// the kit's copy, is already his: she named the loss too late, or refreshed the kit after it.
+#[tokio::test]
+async fn his_long_names_fill_nothing() {
+    let hers = Hers::new().await;
+    let known = hers.known().await;
+    let desk: Vec<Name> = (known.keys_with_role(KeyRole::ROOT_DEVICE))
+        .cloned()
+        .collect();
+    let long =
+        |of: &str, i: usize, octets: usize| n(of).append(format!("{i:016x}{}", "0".repeat(octets)));
+    let mut kits = Vec::new();
+    for i in 0..30 {
+        let key = ndn_security::Ed25519Signer::from_seed(
+            &[i as u8 + 1; 32],
+            long("/home/ann/KEY", i, 1500),
+        );
+        kits.push(recovery_anchor(Arc::new(key)).await.unwrap());
+    }
+    let role = |ctx: SignedTrustContext, role: KeyRole, of: &str, count: usize, octets: usize| {
+        (0..count).fold(ctx, |ctx, i| ctx.with_key_role(role, long(of, i, octets)))
+    };
+    let cases = [
+        "root device",
+        "kits",
+        "encryption",
+        "escrow",
+        "unknown role",
+        "relays",
+    ];
+    let knowing = ["nothing", "hers", "his", "his in the kit"];
+    let all = cases.iter().flat_map(|c| knowing.map(|k| (*c, k)));
+    for (case, knows) in all {
+        let empty = ["nothing", "his in the kit"].contains(&knows);
+        let fill = |ctx: SignedTrustContext| match case {
+            // Hers last.
+            "root device" => {
+                let ctx = ctx.without_key_roles(|role, _| role == KeyRole::ROOT_DEVICE);
+                let of = "/home/ann/admin/his/KEY";
+                let ctx = role(ctx, KeyRole::ROOT_DEVICE, of, 14, 2500);
+                desk.iter().fold(ctx, |ctx, key| {
+                    ctx.with_key_role(KeyRole::ROOT_DEVICE, key.clone())
+                })
+            }
+            "kits" => kits.iter().fold(ctx, |ctx, kit| {
+                assert!(ctx.add_anchor(kit.clone()));
+                ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, kit.key_name())
+            }),
+            "encryption" => {
+                let of = "/home/ann/32=enc/KEY";
+                role(ctx, KeyRole::PERSON_ENCRYPTION, of, 1, 40_000)
+            }
+            "escrow" => role(ctx, KeyRole::ESCROW, "/home/ann/32=enc/ESCROW", 1, 40_000),
+            "unknown role" => role(ctx, KeyRole(200), "/home/ann/KEY", 2, 20_000),
+            _ => {
+                let relays = (0..10).map(|i| {
+                    let address = format!("10.0.0.{i}:6363");
+                    let device = long("/home/ann/node", i, 4000).to_string();
+                    relay(&device, &address)
+                });
+                let relays = relays.chain(ctx.relays().to_vec()).collect();
+                ctx.with_relays(relays)
+            }
+        };
+        let his = fill(hers.known().await);
+        let mut earlier = Earlier::default();
+        if knows == "his in the kit" {
+            earlier.in_kit = his.revocations().to_vec();
+            (earlier.in_kit).extend(his.key_roles().iter().map(|(_, name)| name.clone()));
+        }
+        let before = match knows {
+            "hers" => Some(hers.known().await),
+            "his" => Some(fill(hers.known().await)),
+            _ => None,
+        };
+        let made = hers.recovered_knowing(before.as_ref(), Some(&earlier), his);
+        let made = made.await;
+        let left = &made.version.left_out;
+        assert!(left.still.is_none(), "{case}, {knows}");
+        assert!(!left.settings || empty, "{case}");
+        // An encryption or escrow key's id has one length: another is no such key.
+        let made_up = &made.version.made_up;
+        let told = [&left.revocations, &left.relays, &left.roles, made_up];
+        let told = told.iter().any(|names| !names.is_empty());
+        let hers_known = knows == "hers";
+        assert_eq!(told, case != "relays" || !hers_known, "{case}: told");
+        for ctx in [&made.version.bump.context, &made.root_version.context] {
+            let mut keys = desk.iter().cloned().chain(OLD.map(n));
+            assert!(keys.all(|key| ctx.is_revoked(&key)), "{case}, {empty}");
+            assert_eq!(ctx.anchors().len(), 2, "{case}");
+            let hub = n("/home/ann/node/hub");
+            assert!(ctx.relays().iter().any(|r| r.device == hub), "{case}");
+        }
+    }
+}
+
 /// Below the limit nothing is left out, by a computer that knows nothing either.
 #[tokio::test]
 async fn of_a_version_of_ordinary_size_nothing_is_left_out() {
@@ -305,7 +421,7 @@ async fn an_empty_computer_keeps_the_revocations_of_earlier_versions() {
         let old: Vec<Name> = OLD.map(n).to_vec();
         let mut earlier = Earlier::default();
         if in_kit {
-            earlier.revoked_in_kit = old.clone();
+            earlier.in_kit = old.clone();
             earlier.revoked = vec![later.clone()];
         } else {
             earlier.revoked = old.iter().chain([&later]).cloned().collect();
@@ -319,7 +435,7 @@ async fn an_empty_computer_keeps_the_revocations_of_earlier_versions() {
     }
     // Filled with what isn't a device's: that goes too, but hers in the kit doesn't.
     let earlier = Earlier {
-        revoked_in_kit: vec![ended_root.clone()],
+        in_kit: vec![ended_root.clone()],
         ..Earlier::default()
     };
     let fill = |ctx: SignedTrustContext| {

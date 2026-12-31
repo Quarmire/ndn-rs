@@ -754,10 +754,20 @@ Then:
    cuts, then the revocations, of keys that nothing here knew before the loss; and, again only where
    nothing is known, the settings, for those of a new namespace. Of the keys, those of devices go
    first, and before all what only `N` revokes, then what the versions before it do, the newest first.
-   What the kit's copy revokes MUST stay, and of the keys that `N`'s roles name (root device,
-   encryption, escrow) the first 16 each; a thief can enter more, and those may go. Never by their
-   names, which the thief can choose. No key counts again by it: the CA
-   that certified them ends with `N`. What was left out is told. A recovery is never refused for size.
+   What the kit's copy revokes or names MUST stay, and of the keys that `N`'s roles name (root
+   device, encryption, escrow) the first 16 each; a thief can enter more, and those may go. Never by
+   their names, which the thief can choose. A thief chooses how long a name is, too. So names of more
+   than 512 octets go before all this, the longest first: names in roles this program doesn't know or
+   use, relays (with their addresses), then revocations with their cuts, whoever names them, for the
+   version from before the loss and the kit's copy may be the thief's already; only the keys of other
+   devices this recovery ends stay. If `N+1` is still too large at the very end, shorter ones go the
+   same way, relays only where nothing is known, but not what a version from before the loss or the
+   kit's copy revokes or names, or what this device verified something of before the loss. No key
+   counts again by it: the CA that certified them ends with `N`, and a kit that went is no anchor.
+   What was left out is told. A recovery is never refused for size.
+   Two limits of this: where nothing is known and the thief filled the settings (a huge schema), her
+   removed devices lose their revocations before the settings go; and hundreds of short names in a
+   kit's copy that is already the thief's stay, so `N+1` may have more than 32 KiB.
 9. The cuts carried from `N` were signed by the old root, which a thief may
    have held. The recovery MUST check each of them again — its key revoked
    by `N+1`, its names inside the key's device log — and MUST drop any cut

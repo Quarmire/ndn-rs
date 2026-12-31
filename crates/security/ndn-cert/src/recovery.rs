@@ -1388,8 +1388,8 @@ pub struct BeforeLoss<'a> {
 pub struct Earlier {
     /// The relays of the kit's own copy, then of the other versions, oldest first.
     pub relays: Vec<Name>,
-    /// What the kit's own copy revokes: never left out.
-    pub revoked_in_kit: Vec<Name>,
+    /// The keys the kit's own copy revokes, or names in a role or as an anchor: never left out.
+    pub in_kit: Vec<Name>,
     /// What the other versions revoke, those of the oldest first.
     pub revoked: Vec<Name>,
 }
@@ -1404,6 +1404,8 @@ pub struct LeftOut {
     pub cuts: Vec<Name>,
     /// Keys no longer revoked by name.
     pub revocations: Vec<Name>,
+    /// What roles named that this program doesn't know, or that nothing uses.
+    pub roles: Vec<Name>,
     /// The settings, the schema among them, are those a new namespace has.
     pub settings: bool,
     /// The version has this many octets all the same.
@@ -1454,6 +1456,20 @@ pub struct RecoveryPlan<'a> {
     /// recovery that jumps (recovery-kit.md §6.6), so a holder of a version
     /// between whose anchors still list the kit takes it directly.
     pub at: Option<u64>,
+}
+
+impl RecoveryPlan<'_> {
+    /// Whether `key` is hers for all that is known here: a version from before the loss or the
+    /// kit's copy revokes or names it, or this device verified something of it before the loss.
+    fn knew(&self, key: &Name) -> bool {
+        let before = |b: BeforeLoss<'_>| {
+            b.keys.contains(key)
+                || b.version.is_revoked(key)
+                || b.version.key_roles().iter().any(|(_, k)| k == key)
+                || (b.version.anchors().iter()).any(|a| key_name_of(a.key()) == *key)
+        };
+        self.before.is_some_and(before) || self.earlier.is_some_and(|e| e.in_kit.contains(key))
+    }
 }
 
 /// What a recovery says of the keys it newly revokes.
@@ -1885,8 +1901,6 @@ pub async fn recovery_version(
         None => next,
     };
     let may_go = |key: &Name| {
-        let known = |b: BeforeLoss<'_>| b.keys.contains(key) || b.version.is_revoked(key);
-        let in_kit = |e: &Earlier| e.revoked_in_kit.contains(key);
         // What this recovery ends itself, though `N` did so already.
         let ended = [
             &old_root_keys[..],
@@ -1900,8 +1914,7 @@ pub async fn recovery_version(
             && !cuts
                 .iter()
                 .any(|c| c.key() == key && c.key_digest().is_some())
-            && !plan.before.is_some_and(known)
-            && !plan.earlier.is_some_and(in_kit)
+            && !plan.knew(key)
     };
     let (next, left_out) = made_to_fit(next, plan, may_go)?;
     // Last, on what is signed.
@@ -1969,10 +1982,14 @@ fn check_recovered(
         None => Ok(()),
     }
 }
+
 /// `next` brought under [`RECOVERY_VERSION_MAX`], what is needed least first: where nothing is known
 /// from before the loss the relays above [`RELAYS_KEPT_MAX`]; the cuts, then the revocations, of the
 /// keys `may_go` takes, devices' first and what no earlier version revokes first; and, again where
 /// nothing is known, the settings. By their names nothing may go: who made them chose those.
+///
+/// A few long names would fill it all the same: those above [`NAME_LONG`] go before all that, and
+/// others only if nothing else is left ([`without_longest`]).
 fn made_to_fit(
     mut next: SignedTrustContext,
     plan: &RecoveryPlan<'_>,
@@ -2006,26 +2023,22 @@ fn made_to_fit(
     if over(&next) == 0 {
         return Ok((next, left));
     }
+    next = without_longest(next, plan, NAME_LONG, over, &mut left);
     if plan.before.is_none() && next.relays().len() > RELAYS_KEPT_MAX {
         let earlier = plan.earlier.map_or(&[][..], |e| &e.relays);
         let place = |device: &Name| earlier.iter().position(|d| d == device);
         let mut relays = next.relays().to_vec();
         relays.sort_by_key(|r| place(&r.device).unwrap_or(usize::MAX));
         let gone = relays.split_off(RELAYS_KEPT_MAX);
-        left.relays = gone.into_iter().map(|r| r.device).collect();
+        left.relays.extend(gone.into_iter().map(|r| r.device));
         next = next.with_relays(relays);
     }
     // A cut says the key's name, its digest and a time.
     let cut_keys = next.revocation_cuts().iter().map(RevocationCut::key);
     left.cuts = some(cut_keys.collect(), 40, over(&next));
     next = next.without_revocation_cuts(|c| left.cuts.contains(c.key()));
-    left.revocations = some(next.revocations().iter().collect(), 0, over(&next));
-    if !left.revocations.is_empty() {
-        let gone = &left.revocations;
-        next = next.without_revocations(|key| gone.contains(key));
-        next = next.without_revocation_cuts(|c| gone.contains(c.key()));
-        left.cuts.retain(|key| !gone.contains(key));
-    }
+    let gone = some(next.revocations().iter().collect(), 0, over(&next));
+    next = without_keys(next, gone, &mut left);
     if over(&next) > 0 && plan.before.is_none() {
         let relays = next.relays().to_vec();
         let ca = next.namespace().clone().append("CA");
@@ -2033,11 +2046,89 @@ fn made_to_fit(
         next = next.with_settings_of(&new)?.with_relays(relays);
         left.settings = true;
     }
+    next = without_longest(next, plan, 0, over, &mut left);
     left.still = (over(&next) > 0).then(|| next.encode_content().len());
     if left != LeftOut::default() {
-        tracing::warn!(target: "security", namespace = %next.namespace(), relays = left.relays.len(), cuts = left.cuts.len(), revocations = left.revocations.len(), settings = left.settings, still = ?left.still, "the version recovered from is too large: the recovery's leaves something out");
+        tracing::warn!(target: "security", namespace = %next.namespace(), relays = left.relays.len(), cuts = left.cuts.len(), revocations = left.revocations.len(), roles = left.roles.len(), settings = left.settings, still = ?left.still, "the version recovered from is too large: the recovery's leaves something out");
     }
     Ok((next, left))
+}
+
+/// Longer than any name an honest program makes (octets, encoded).
+const NAME_LONG: usize = 512;
+
+/// `next` without what isn't hers for all that is known ([`RecoveryPlan::knew`]) and takes more
+/// than `above` octets, the longest first, until `over` says it fits: names in roles that nothing
+/// here uses; relays, short ones only where nothing is known from before the loss; revocations with
+/// their cuts, except of the devices' keys this recovery ends. What is above [`NAME_LONG`] is hers
+/// for nobody's word: the version from before the loss and the kit's copy may be the thief's too.
+fn without_longest(
+    mut next: SignedTrustContext,
+    plan: &RecoveryPlan<'_>,
+    above: usize,
+    over: impl Fn(&SignedTrustContext) -> usize,
+    left: &mut LeftOut,
+) -> SignedTrustContext {
+    // Each with the octets that go with it.
+    let longest = |mut all: Vec<(usize, &Name)>, mut octets: usize| {
+        all.retain(|(size, _)| *size > above);
+        all.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let mut out = Vec::new();
+        for (size, name) in all {
+            if octets == 0 {
+                break;
+            }
+            octets = octets.saturating_sub(size);
+            out.push(name.clone());
+        }
+        out
+    };
+    let size = |name: &Name| name.encode_to_tlv().len();
+    let encrypts = (next.keys_with_role(KeyRole::PERSON_ENCRYPTION).next()).is_some();
+    let used = |role: KeyRole| match role {
+        KeyRole::RECOVERY_ANCHOR
+        | KeyRole::ROOT_DEVICE
+        | KeyRole::KEY_DIGEST
+        | KeyRole::PERSON_ENCRYPTION
+        | KeyRole::ESCROW => true,
+        KeyRole::GRANT_SET => encrypts,
+        _ => false,
+    };
+    let roles = next.key_roles().iter();
+    let hers = |name: &Name| size(name) <= NAME_LONG && plan.knew(name);
+    let roles = roles.filter(|(role, name)| !used(*role) && !hers(name));
+    let roles = roles.map(|(_, name)| (size(name), name)).collect();
+    let gone = longest(roles, over(&next));
+    next = next.without_key_roles(|role, name| !used(role) && gone.contains(name));
+    left.roles.extend(gone);
+    if plan.before.is_none() || above >= NAME_LONG {
+        let relays = next.relays().iter().map(|r| {
+            let addresses: usize = r.endpoints.iter().map(|e| e.len()).sum();
+            (size(&r.device) + addresses, &r.device)
+        });
+        let gone = longest(relays.collect(), over(&next));
+        let mut relays = next.relays().to_vec();
+        relays.retain(|r| !gone.contains(&r.device));
+        next = next.with_relays(relays);
+        left.relays.extend(gone);
+    }
+    let keys = next.revocations().iter();
+    let keys = keys.filter(|key| !plan.device_keys.contains(key) && !hers(key));
+    let gone = longest(keys.map(|key| (size(key), key)).collect(), over(&next));
+    without_keys(next, gone, left)
+}
+
+/// `next` without the revocations of `gone` and their cuts.
+fn without_keys(
+    next: SignedTrustContext,
+    gone: Vec<Name>,
+    left: &mut LeftOut,
+) -> SignedTrustContext {
+    let next = next.without_revocations(|key| gone.contains(key));
+    let next = next.without_revocation_cuts(|c| gone.contains(c.key()));
+    left.cuts.retain(|key| !gone.contains(key));
+    left.revocations.extend(gone);
+    next
 }
 
 /// A cut held in `N` that a recovery does not carry, and why.

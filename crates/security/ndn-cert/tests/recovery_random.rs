@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ndn_cert::{
-    EncRotation, KeysToEnd, LostKeys, NewRootStore, RecoveryPlan, RecoverySeed, RootStore,
-    StoodList, add_recovery_anchors, init_namespace_in_pib, open_context_update,
-    recover_namespace_in_pib, recovered_from, recovery_anchor, recovery_key_name, recovery_version,
-    reissue_version,
+    EncRotation, KeysToEnd, LostKeys, NewRootStore, RECOVERY_VERSION_MAX, RecoveryPlan,
+    RecoverySeed, RootStore, StoodList, add_recovery_anchors, init_namespace_in_pib,
+    open_context_update, recover_namespace_in_pib, recovered_from, recovery_anchor,
+    recovery_key_name, recovery_version, reissue_version,
 };
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Name};
@@ -90,6 +90,27 @@ async fn signed(ns: &Name, version: u64, fields: &[(u64, Bytes)], by: &dyn Signe
 struct His {
     names: Vec<Name>,
     anchors: Vec<Certificate>,
+    /// Whether he fills this one with long names.
+    long: bool,
+}
+
+impl His {
+    /// One of the names; where he fills his version with long ones, mostly a key's whose id he made
+    /// as long as he liked.
+    fn name(&self, dice: &mut Dice) -> Name {
+        if !self.long || dice.one_in(4) {
+            return dice.of(&self.names).clone();
+        }
+        let of = *dice.of(&[
+            "/home/bob/KEY",
+            "/home/bob/admin/his/KEY",
+            "/home/bob/member/his/KEY",
+            "/home/bob/32=enc/KEY",
+            "/home/bob/32=enc/ESCROW",
+        ]);
+        let long = "0".repeat(dice.below(8000));
+        n(of).append(format!("{:016x}{long}", dice.next()))
+    }
 }
 
 /// One version of his, from the fields `hers` of her last one.
@@ -117,10 +138,10 @@ fn made_up(dice: &mut Dice, hers: &[(u64, Bytes)], his: &His) -> Vec<(u64, Bytes
         value.extend_from_slice(&key.encode_to_tlv());
         (tlv::KEY_ROLE, Bytes::from(value))
     };
-    for _ in 0..dice.below(6) {
+    for _ in 0..dice.below(if his.long { 24 } else { 6 }) {
         // Mostly roles there are, and in half of the cases a name that a kit's listing needs.
         let which = *dice.of(&[1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 7, 200]);
-        let key = dice.of(&his.names).clone();
+        let key = his.name(dice);
         let one = role(which, &key);
         if dice.one_in(3) {
             all.push(one.clone());
@@ -134,12 +155,12 @@ fn made_up(dice: &mut Dice, hers: &[(u64, Bytes)], his: &His) -> Vec<(u64, Bytes
         }
     }
     for _ in 0..dice.below(3) {
-        let key = dice.of(&his.names).encode_to_tlv();
+        let key = his.name(dice).encode_to_tlv();
         all.push((tlv::REVOCATION, key));
     }
     let mut cut_keys: Vec<Name> = Vec::new();
     for _ in 0..dice.below(3) {
-        let key = dice.of(&his.names).clone();
+        let key = his.name(dice);
         if cut_keys.contains(&key) {
             continue;
         }
@@ -342,7 +363,11 @@ async fn she_recovers_from_whatever_her_devices_take() {
         let phone = n("/home/bob/member/his/KEY/k/NA").append_version(1);
         certified.push(certify(phone, &[1; 32], &as_it, 0).await);
     }
-    let his = His { names, anchors };
+    let his = His {
+        names,
+        anchors,
+        long: false,
+    };
     let new = New::new(&ns).await;
     let device_keys = [n("/home/bob/member/phone/KEY/p")];
     let hers = fields(hers.content().unwrap().clone());
@@ -354,6 +379,7 @@ async fn she_recovers_from_whatever_her_devices_take() {
         let his = His {
             names: his.names.clone(),
             anchors: some,
+            long: dice.one_in(6),
         };
         let fields = made_up(&mut dice, &hers, &his);
         let n3 = signed(&ns, 3, &fields, root.as_ref()).await;
@@ -416,6 +442,10 @@ async fn she_recovers_from_whatever_her_devices_take() {
             };
             let mut last = None;
             for data in versions {
+                let octets = data.raw().len();
+                if octets > RECOVERY_VERSION_MAX {
+                    return Err(format!("{octets} octets, of {}", n3.raw().len()));
+                }
                 let from = last.as_ref().unwrap_or(&before);
                 let next = open_context_update(from, data).await;
                 let next = next.map_err(|e| format!("a device doesn't follow: {e}"))?.0;
