@@ -658,10 +658,10 @@ impl Pairing {
     }
 
     /// An ordinary code for the node `device`, for a server whose link proved the key of
-    /// fingerprint `server` and is given the code over that link (`HUB-ON-A-SERVER.md`): it names
-    /// no first contact, and its record names this device by `own`, the key its links prove.
-    /// Lives as long as [`PairingPolicy::ttl`] says; [`withdraw`](Self::withdraw) it when the
-    /// server isn't reached, [`let_in`](Self::let_in) the server by it when it is.
+    /// fingerprint `server` and is given the code over that link (`docs/specs/pairing.md` §6.4): it
+    /// names no first contact, and its record names this device by `own`, the key its links prove.
+    /// Lives as long as [`PairingPolicy::ttl`] says; withdraw it
+    /// ([`CaInvites::withdraw`]) when the server isn't reached, [`let_in`](Self::let_in) the server by it when it is.
     pub async fn offer(
         &self,
         device: &str,
@@ -716,7 +716,7 @@ impl Pairing {
     /// former try, of which the server kept the key and only the certificate was missing. An
     /// error says that it isn't this person's node, and both begin anew by another code. A server
     /// that holds the link open and goes no further is waited for until the offer's end, and
-    /// [`CERTIFIED_WITHIN`] longer once it is approved. The offer is over in every case.
+    /// 15 s longer once it is approved. The offer is over in every case.
     pub async fn let_in(
         &self,
         offer: &HubOffer,
