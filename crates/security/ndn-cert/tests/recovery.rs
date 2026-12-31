@@ -452,6 +452,86 @@ async fn nothing_the_root_wrote_keeps_her_from_recovering() {
     }
 }
 
+/// `ctx` signed with each entry of `roles` in it as often as it's there, which no function here
+/// writes.
+async fn with_entries(
+    ctx: &SignedTrustContext,
+    roles: &[(KeyRole, Name)],
+    by: &dyn Signer,
+) -> Data {
+    use ndn_security::trust_context::tlv;
+    let content = ctx.encode_content();
+    let mut reader = ndn_tlv::TlvReader::new(content);
+    let (typ, inner) = reader.read_tlv().unwrap();
+    let mut w = ndn_tlv::TlvWriter::new();
+    w.write_nested(typ, |w| {
+        w.write_raw(&inner);
+        for (role, key) in roles {
+            let mut value = vec![role.0];
+            value.extend_from_slice(&key.encode_to_tlv());
+            w.write_tlv(tlv::KEY_ROLE, &value);
+        }
+    });
+    let wire = DataBuilder::new(ctx.rdr_name(), &w.finish()).sign_fallible(
+        by.sig_type(),
+        Some(by.key_name()),
+        |region| {
+            let region = region.to_vec();
+            async move { by.sign(&region).await }
+        },
+    );
+    Data::decode(wire.await.unwrap()).unwrap()
+}
+
+/// The same entry twice, in each role: she recovers, and it is ended once.
+#[tokio::test]
+async fn an_entry_listed_twice_keeps_her_from_nothing() {
+    let ns = n("/home/bob");
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let (seed, with_kit) = add_word_kit(&root_dev, &root_dev.held().1).await;
+    let hers = seed.signer(&ns);
+    let enc = n("/home/bob/32=enc/KEY/0000000000000001");
+    let new_key = n("/home/bob/32=enc/KEY/0000000000000009");
+    let rotation = ndn_cert::EncRotation {
+        new_key: new_key.clone(),
+        retire: Some(enc.clone()),
+        revoke: true,
+        grant_set: n("/home/bob/32=enc/32=grant/0000000000000009/32=set").append_version(1),
+    };
+    let twice = [
+        (KeyRole::PERSON_ENCRYPTION, enc.clone()),
+        (KeyRole::ROOT_DEVICE, root_dev.out.ca_key.clone()),
+        (KeyRole::ROOT_DEVICE, root_dev.out.device_key.clone()),
+        (
+            KeyRole::ESCROW,
+            n("/home/bob/32=enc/ESCROW/0000000000000001"),
+        ),
+        (KeyRole::RECOVERY_ANCHOR, hers.key_name().clone()),
+    ];
+    for (role, key) in twice {
+        let content = with_kit.content().unwrap();
+        let ctx = SignedTrustContext::decode_content(content, 3).unwrap();
+        let entries = [(role, key.clone()), (role, key.clone())];
+        let n3 = with_entries(&ctx, &entries, root.as_ref()).await;
+        let listed = open(&n3)
+            .keys_with_role(role)
+            .filter(|k| **k == key)
+            .count();
+        assert!(listed >= 2, "{role:?}");
+        let encrypts = role == KeyRole::PERSON_ENCRYPTION;
+        let enc = encrypts.then_some(&rotation);
+        let after = recovers(&with_kit, &n3, &hers, enc, &format!("{role:?} twice")).await;
+        let kit = role == KeyRole::RECOVERY_ANCHOR;
+        assert_eq!(after.is_revoked(&key), !kit, "{role:?}");
+        let mut roles = after.key_roles().to_vec();
+        let all = roles.len();
+        roles.sort_by_key(|(role, key)| (role.0, key.clone()));
+        roles.dedup();
+        assert_eq!(roles.len(), all, "{role:?}: each once");
+    }
+}
+
 /// Her kit's public key under other names and with others' signatures, kits and roots with names
 /// that are no key's: she recovers all the same, however often it is tried.
 #[tokio::test]

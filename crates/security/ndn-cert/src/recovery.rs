@@ -1484,13 +1484,15 @@ fn without_made_up(
     let first = (ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION))
         .find(|key| real(KeyRole::PERSON_ENCRYPTION, key))
         .cloned();
-    let ctx = ctx
-        .without_revocations(ends)
-        .without_key_roles(|role, key| {
-            let another = role == KeyRole::PERSON_ENCRYPTION && first.as_ref() != Some(key);
-            another || !real(role, key)
-        });
-    (ctx, ended, made_up)
+    // Each once: whoever writes the octets himself can enter one twice.
+    let mut roles = ctx.key_roles().to_vec();
+    roles.retain(|(role, key)| {
+        let another = *role == KeyRole::PERSON_ENCRYPTION && first.as_ref() != Some(key);
+        !another && real(*role, key)
+    });
+    let ctx = ctx.without_revocations(ends).without_key_roles(|_, _| true);
+    let once = |ctx: SignedTrustContext, (role, key)| ctx.with_key_role(role, key);
+    (roles.into_iter().fold(ctx, once), ended, made_up)
 }
 
 /// The anchors of `N` a recovery sorts: the old root's, the recovery
