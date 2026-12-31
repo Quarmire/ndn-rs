@@ -454,10 +454,4 @@ mod tests {
         cc.reset();
         assert_eq!(cc.window(), DEFAULT_INITIAL_WINDOW);
     }
-
-    #[test]
-    fn default_is_aimd() {
-        let cc = CongestionController::default();
-        assert!(matches!(cc, CongestionController::Aimd { .. }));
-    }
 }

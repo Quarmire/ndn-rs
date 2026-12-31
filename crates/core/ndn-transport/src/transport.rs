@@ -14,7 +14,7 @@ use std::pin::Pin;
 
 use crate::answer_token::AnswerToken;
 use crate::face::{FaceAddr, FaceError, FaceId, FaceKind, FacePersistency, FaceTrust, LinkType};
-use crate::side::{SideClass, SideFeedback, SideRefused};
+use crate::side::{SideClass, SideRefused};
 
 /// Why a `Transport::set_send_mtu` call failed.
 ///
@@ -147,19 +147,7 @@ pub trait Transport: Send + Sync + 'static {
         class: SideClass,
     ) -> impl Future<Output = Result<(), SideRefused>> + Send {
         async move {
-            let max = self.side_frame_max();
-            if max == 0 || !self.side_carries(class) {
-                return Err(SideRefused::NotCarried);
-            }
-            if frame.first() != Some(&crate::side::SIDE_MARKER) {
-                return Err(SideRefused::Malformed);
-            }
-            if frame.len() > max {
-                return Err(SideRefused::TooLarge {
-                    size: frame.len(),
-                    max,
-                });
-            }
+            crate::side::check_side_frame(&frame, self.side_frame_max(), self.side_carries(class))?;
             self.send_bytes(frame).await.map_err(Into::into)
         }
     }
@@ -187,22 +175,6 @@ pub trait Transport: Send + Sync + 'static {
     ) -> Result<(), SideRefused> {
         let _ = ingress;
         self.forward_side(frame, class)
-    }
-
-    /// End of a pass: the forwarder's ring reader has handed this transport every frame
-    /// of a pass with [`forward_side`](Transport::forward_side) and calls this once on each
-    /// transport it wrote, so a transport that batches (a relay ring publishes its tail
-    /// once, wakes its readers once) ends the batch here. A transport that sends each frame
-    /// at once has nothing to end: the default does nothing. Never blocks.
-    fn forward_side_flush(&self) {}
-
-    /// What the forwarder tells this transport **as the source of a channel route**
-    /// ([`SideFeedback`]): `hold` while no sink of the route has room for a datagram,
-    /// `sink_limit` the datagram size the sinks take. The ring's reader face writes it as
-    /// words in its page for the author. A transport that has nobody to tell does nothing
-    /// (the default). Never blocks.
-    fn side_feedback(&self, feedback: SideFeedback) {
-        let _ = feedback;
     }
 
     /// The longest side frame [`send_side`](Transport::send_side) accepts; 0
@@ -439,8 +411,6 @@ pub trait ErasedTransport: Send + Sync + 'static {
         class: SideClass,
         needed: usize,
     ) -> Pin<Box<dyn Future<Output = Option<()>> + Send + '_>>;
-    fn forward_side_flush(&self);
-    fn side_feedback(&self, feedback: SideFeedback);
     fn side_stream_lane(&self) -> bool;
     fn recv_side_stream(
         &self,
@@ -563,12 +533,6 @@ impl<T: Transport> ErasedTransport for T {
         needed: usize,
     ) -> Pin<Box<dyn Future<Output = Option<()>> + Send + '_>> {
         Box::pin(Transport::side_room_ready(self, class, needed))
-    }
-    fn forward_side_flush(&self) {
-        Transport::forward_side_flush(self)
-    }
-    fn side_feedback(&self, feedback: SideFeedback) {
-        Transport::side_feedback(self, feedback)
     }
     fn side_stream_lane(&self) -> bool {
         Transport::side_stream_lane(self)

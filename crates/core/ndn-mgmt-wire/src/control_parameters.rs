@@ -66,18 +66,8 @@ pub mod tlv {
     // introduction asks for. Carried in ApplicationParameters.
     pub const CONTEXT_LINEAGE: u64 = 0xB2;
 
-    // The forwarder as a ring reader (ndn-rs extension, `side/ring-attach`, `side/ring-detach`):
-    // this crate's own numbers, not the channel registry's blocks. Even, so non-critical.
-    /// The ring's name, opaque octets.
-    pub const RING_NAME: u64 = 0xB6;
-    /// The ring's secret, 32 octets.
-    pub const RING_SECRET: u64 = 0xB8;
-    /// The ring's relay secret, 32 octets.
-    pub const RING_RELAY_SECRET: u64 = 0xBA;
-    /// The route id, 8 octets big-endian.
-    pub const ROUTE_ID: u64 = 0xBC;
-    /// What the ring may send in, octets per second (NonNegativeInteger).
-    pub const MAX_BYTES_PER_SEC: u64 = 0xBE;
+    // Retired, never reassigned (formerly `side/ring-attach` / `side/ring-detach`):
+    // 0xB6 (RingName), 0xB8 (Secret), 0xBA (RelaySecret), 0xBC (RouteId), 0xBE (MaxBytesPerSec).
 
     pub const NAME: u64 = 0x07;
     pub const NAME_COMPONENT: u64 = 0x08;
@@ -170,20 +160,6 @@ pub struct ControlParameters {
     pub rl_overflow: Option<u8>,
     /// Used only when `rl_overflow == queue`.
     pub rl_queue_max: Option<u32>,
-    /// The ring's name, opaque octets (at most 255 once the verb has read them): `side/ring-attach`
-    /// (ndn-rs extension). Not checked here: the verb answers a field that is missing or the
-    /// wrong length, and says which.
-    pub ring_name: Option<Bytes>,
-    /// The ring's secret, 32 octets: `side/ring-attach`. A transport capability; send the
-    /// parameters in ApplicationParameters so that it is in no Interest name.
-    pub ring_secret: Option<Bytes>,
-    /// The ring's relay secret, 32 octets: `side/ring-attach`.
-    pub ring_relay_secret: Option<Bytes>,
-    /// The route id the ring's frames carry, 8 octets big-endian: `side/ring-attach`,
-    /// `side/ring-detach`.
-    pub route_id: Option<Bytes>,
-    /// What the ring may send in, octets per second (optional): `side/ring-attach`.
-    pub max_bytes_per_sec: Option<u64>,
     /// `(option_name, reason)` reported by idempotent faces/create on
     /// partial apply; empty in every other response body.
     pub partial_failures: Vec<(String, String)>,
@@ -197,8 +173,8 @@ fn redacted(secret: &Option<Bytes>) -> Option<alloc::string::String> {
 }
 
 impl core::fmt::Debug for ControlParameters {
-    /// Every field, but the capabilities (`ring_secret`, `ring_relay_secret`,
-    /// `shm_control_token`) are redacted: a `{params:?}` in a log must not leak one.
+    /// Every field, with capabilities (`shm_control_token`) redacted so `{params:?}`
+    /// in a log cannot leak one.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ControlParameters")
             .field("name", &self.name)
@@ -231,11 +207,6 @@ impl core::fmt::Debug for ControlParameters {
             .field("rl_data_burst_bytes", &self.rl_data_burst_bytes)
             .field("rl_overflow", &self.rl_overflow)
             .field("rl_queue_max", &self.rl_queue_max)
-            .field("ring_name", &self.ring_name)
-            .field("ring_secret", &redacted(&self.ring_secret))
-            .field("ring_relay_secret", &redacted(&self.ring_relay_secret))
-            .field("route_id", &self.route_id)
-            .field("max_bytes_per_sec", &self.max_bytes_per_sec)
             .field("partial_failures", &self.partial_failures)
             .finish()
     }
@@ -357,21 +328,6 @@ impl ControlParameters {
         }
         if let Some(q) = self.rl_queue_max {
             write_non_neg_int(w, tlv::RL_QUEUE_MAX, q as u64);
-        }
-        if let Some(v) = &self.ring_name {
-            w.write_tlv(tlv::RING_NAME, v);
-        }
-        if let Some(v) = &self.ring_secret {
-            w.write_tlv(tlv::RING_SECRET, v);
-        }
-        if let Some(v) = &self.ring_relay_secret {
-            w.write_tlv(tlv::RING_RELAY_SECRET, v);
-        }
-        if let Some(v) = &self.route_id {
-            w.write_tlv(tlv::ROUTE_ID, v);
-        }
-        if let Some(v) = self.max_bytes_per_sec {
-            write_non_neg_int(w, tlv::MAX_BYTES_PER_SEC, v);
         }
         if !self.partial_failures.is_empty() {
             w.write_nested(tlv::PARTIAL_FAILURES, |w| {
@@ -562,21 +518,6 @@ impl ControlParameters {
                     let v = read_non_neg_int(&val)?;
                     params.rl_queue_max =
                         Some(u32::try_from(v).map_err(|_| ControlParametersError::MalformedTlv)?);
-                }
-                tlv::RING_NAME => {
-                    params.ring_name = Some(val);
-                }
-                tlv::RING_SECRET => {
-                    params.ring_secret = Some(val);
-                }
-                tlv::RING_RELAY_SECRET => {
-                    params.ring_relay_secret = Some(val);
-                }
-                tlv::ROUTE_ID => {
-                    params.route_id = Some(val);
-                }
-                tlv::MAX_BYTES_PER_SEC => {
-                    params.max_bytes_per_sec = Some(read_non_neg_int(&val)?);
                 }
                 tlv::PARTIAL_FAILURES => {
                     let mut outer = TlvReader::new(val);
@@ -810,11 +751,6 @@ mod tests {
             rl_data_burst_bytes: Some(100_000),
             rl_overflow: Some(rl_overflow::NACK),
             rl_queue_max: None,
-            ring_name: None,
-            ring_secret: None,
-            ring_relay_secret: None,
-            route_id: None,
-            max_bytes_per_sec: None,
             partial_failures: vec![
                 ("mtu".to_owned(), "immutable-on-shm".to_owned()),
                 (
@@ -919,57 +855,22 @@ mod tests {
         assert_eq!(decoded.cost, Some(10));
         assert_eq!(decoded.face_id, Some(3));
     }
-
-    /// The `side/ring-attach` and `side/ring-detach` fields have numbers of this crate's own
-    /// (0xB6 to 0xBE, the even ones: non-critical, so an older reader skips them), and carry the
-    /// octets they were given whatever their length: the verb, not the codec, says which field
-    /// is the wrong length and what to send.
-    #[test]
-    fn the_ring_fields_have_their_own_numbers_and_carry_any_length() {
-        let params = ControlParameters {
-            ring_name: Some(Bytes::from_static(b"ab")),
-            ring_secret: Some(Bytes::from(vec![1u8; 32])),
-            ring_relay_secret: Some(Bytes::from(vec![2u8; 32])),
-            route_id: Some(Bytes::from_static(&[0, 0, 0, 0, 0, 0, 1, 2])),
-            max_bytes_per_sec: Some(1000),
-            ..Default::default()
-        };
-        let mut want = vec![0xB6, 2, b'a', b'b', 0xB8, 32];
-        want.extend_from_slice(&[1u8; 32]);
-        want.extend_from_slice(&[0xBA, 32]);
-        want.extend_from_slice(&[2u8; 32]);
-        want.extend_from_slice(&[0xBC, 8, 0, 0, 0, 0, 0, 0, 1, 2, 0xBE, 2, 0x03, 0xE8]);
-        assert_eq!(params.encode_value().as_ref(), want.as_slice());
-        assert_eq!(ControlParameters::decode(params.encode()).unwrap(), params);
-
-        // A field of the wrong length decodes: the verb refuses it, saying which.
-        let short = ControlParameters {
-            ring_secret: Some(Bytes::from(vec![9u8; 31])),
-            route_id: Some(Bytes::from_static(&[1, 2, 3])),
-            ring_name: Some(Bytes::new()),
-            ..Default::default()
-        };
-        assert_eq!(ControlParameters::decode(short.encode()).unwrap(), short);
-    }
 }
 
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
 
-    /// `{params:?}` never prints a capability: not the ring's secrets, nor the shm token.
+    /// `{params:?}` never prints a capability (such as the shm control token).
     #[test]
     fn the_debug_output_holds_no_secret_octets() {
         let params = ControlParameters {
-            ring_secret: Some(Bytes::from(vec![0xC7u8; 32])),
-            ring_relay_secret: Some(Bytes::from(vec![0xD9u8; 32])),
             shm_control_token: Some(Bytes::from(vec![0xE3u8; 32])),
-            route_id: Some(Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 9])),
             ..Default::default()
         };
         let shown = alloc::format!("{params:?}");
         assert!(shown.contains("32 octets, redacted"), "{shown}");
-        for octet in ["199", "c7", "C7", "217", "d9", "D9", "227", "e3", "E3"] {
+        for octet in ["227", "e3", "E3"] {
             assert!(!shown.contains(octet), "{octet} in {shown}");
         }
     }

@@ -14,6 +14,8 @@
 pub mod answer_token;
 pub mod any_map;
 pub mod congestion;
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+pub mod contract;
 pub mod face;
 pub mod face_event;
 pub mod face_factory;
@@ -77,7 +79,7 @@ pub use link_service::{
 pub use mac_addr::MacAddr;
 pub use ndn_packet::ContentHashTarget;
 pub use raw_packet::RawPacket;
-pub use side::{SIDE_MARKER, SideClass, SideFeedback, SideRefused};
+pub use side::{SIDE_MARKER, SideClass, SideRefused, check_side_frame};
 pub use side_header::{
     AnswerPrefix, HeaderError, QueryPrefix, SideHeader, SideKind, UpOp, UpRecord,
 };

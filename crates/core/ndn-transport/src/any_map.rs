@@ -40,42 +40,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn insert_get_roundtrip() {
-        let mut m = AnyMap::new();
-        m.insert(42u32);
-        assert_eq!(m.get::<u32>(), Some(&42u32));
-        assert!(m.get::<u64>().is_none());
-    }
-
-    #[test]
-    fn insert_overwrite() {
-        let mut m = AnyMap::new();
-        m.insert(1u32);
-        m.insert(2u32);
-        assert_eq!(m.get::<u32>(), Some(&2u32));
-    }
-
-    #[test]
-    fn remove_takes_value() {
-        let mut m = AnyMap::new();
-        m.insert(99u32);
-        let v = m.remove::<u32>();
-        assert_eq!(v, Some(99u32));
+    fn typed_insert_overwrite_coexist_and_remove() {
+        let mut m = AnyMap::default();
         assert!(m.get::<u32>().is_none());
-    }
-
-    #[test]
-    fn different_types_coexist() {
-        let mut m = AnyMap::new();
         m.insert(1u32);
         m.insert("hello");
-        assert_eq!(m.get::<u32>(), Some(&1u32));
+        m.insert(2u32);
+        assert_eq!(m.get::<u32>(), Some(&2u32));
         assert_eq!(m.get::<&str>(), Some(&"hello"));
-    }
-
-    #[test]
-    fn default_is_empty() {
-        let m = AnyMap::default();
+        assert!(m.get::<u64>().is_none());
+        assert_eq!(m.remove::<u32>(), Some(2u32));
         assert!(m.get::<u32>().is_none());
+        assert_eq!(m.get::<&str>(), Some(&"hello"));
     }
 }

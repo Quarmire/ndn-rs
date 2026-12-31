@@ -827,4 +827,46 @@ mod tests {
             Some(())
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn stream_face_satisfies_shared_transport_contract() {
+        use crate::contract::{
+            ContractPair, assert_send_batch_order, assert_side_refusal_contract,
+        };
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (nr, nw) = tokio::io::split(near);
+        let (fr, fw) = tokio::io::split(far);
+        let (tx_face, tx_pump) =
+            StreamFace::new(FaceId(1), FaceKind::Unix, None, None, nr, nw, SideTlvCodec)
+                .with_side_lane();
+        let (rx_face, rx_pump) =
+            StreamFace::new(FaceId(2), FaceKind::Unix, None, None, fr, fw, SideTlvCodec)
+                .with_side_lane();
+        tx_face.open_side();
+        rx_face.open_side();
+        let tx_pump_h = tokio::spawn(tx_pump.run());
+        let rx_pump_h = tokio::spawn(rx_pump.run());
+
+        let face = Arc::new(crate::Face::from_transport(tx_face));
+        let peer = Arc::new(rx_face);
+        let peer_recv = Arc::clone(&peer);
+        let peer_close = Arc::clone(&peer);
+        let mut pair = ContractPair {
+            face,
+            recv_peer: Box::new(move || {
+                let p = Arc::clone(&peer_recv);
+                Box::pin(async move { p.recv_bytes().await.ok() })
+            }),
+            recv_side_peer: None,
+            close_peer: Box::new(move || {
+                drop(peer_close);
+                tx_pump_h.abort();
+                rx_pump_h.abort();
+            }),
+        };
+        assert_send_batch_order(&mut pair, 32).await;
+        assert_side_refusal_contract(&mut pair).await;
+        (pair.close_peer)();
+    }
 }

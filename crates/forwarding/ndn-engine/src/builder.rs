@@ -566,7 +566,6 @@ impl EngineBuilder {
             let reflexive_clone = Arc::clone(&reflexive);
             let side_clone = Arc::clone(&side);
             let face_table_clone = Arc::clone(&face_table);
-            let face_states_for_expiry = Arc::clone(&face_states);
             let cancel_clone = cancel.clone();
             let runtime_clone = Arc::clone(&runtime);
             tasks.spawn(async move {
@@ -576,21 +575,12 @@ impl EngineBuilder {
                     reflexive_clone,
                     side_clone,
                     face_table_clone,
-                    face_states_for_expiry,
                     cancel_clone,
                     runtime_clone,
                 )
                 .await;
             });
         }
-
-        // A ring route's datagram hold is cleared the moment a sink has room again.
-        tasks.spawn(crate::side::run_hold_waker(
-            Arc::clone(&side),
-            Arc::clone(&face_table),
-            cancel.clone(),
-            Arc::clone(&runtime),
-        ));
 
         // G1: build the congestion-feedback bridge (opt-in). The source is driven by
         // the signal driver below; the feedback handle is given to the dispatcher.

@@ -26,7 +26,7 @@ struct World {
 /// Sources 1, 2, …, each with a stream lane and a route of the same number to every sink. The sinks
 /// are 11, 12, …, of these kinds.
 async fn world(sources: u64, sinks: &[FaceKind]) -> World {
-    let rt = WarpRuntime::still(1_000_000_000_000_000_000, Warp::All);
+    let rt = WarpRuntime::still(1_000_000_000_000_000_000, Warp::NoSweep);
     let mut builder = EngineBuilder::new(EngineConfig::default()).runtime(rt.clone());
     let (mut from, mut to) = (Vec::new(), Vec::new());
     for id in 1..=sources {
@@ -36,6 +36,7 @@ async fn world(sources: u64, sinks: &[FaceKind]) -> World {
     }
     for (id, kind) in (11..).zip(sinks) {
         let (f, h) = face(id, *kind);
+        h.log.event_ready.store(true, Ordering::Relaxed);
         builder = builder.face(f);
         to.push(h);
     }
@@ -97,10 +98,10 @@ impl World {
             // Some may belong to a look that had begun.
             let s = self.stats();
             let waits = s.stream_held > s.frames_in;
-            if looks() >= before + 8 || s.stream_demoted > given_up || !waits {
+            if looks() >= before + 4 || s.stream_demoted > given_up || !waits {
                 return;
             }
-            tokio::time::sleep(Duration::from_micros(500)).await;
+            tokio::time::sleep(Duration::from_micros(25)).await;
         }
         panic!("nobody looks");
     }
@@ -110,13 +111,13 @@ impl World {
             if done(&self.stats()) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_micros(25)).await;
         }
         panic!("never: {what}: {:?}", self.stats());
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stopped_program_is_waited_for_two_seconds_and_a_link_goes_on_being() {
     let w = world(1, &[FaceKind::Shm, FaceKind::Udp]).await;
     let [app, link] = &w.sinks[..] else {
@@ -146,7 +147,7 @@ async fn a_stopped_program_is_waited_for_two_seconds_and_a_link_goes_on_being() 
     assert!(app.side().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_program_that_takes_a_frame_now_and_then_is_not_waited_for_again_and_again() {
     let w = world(1, &[FaceKind::Shm, FaceKind::Shm]).await;
     let [slow, other] = &w.sinks[..] else {
@@ -174,7 +175,7 @@ async fn a_program_that_takes_a_frame_now_and_then_is_not_waited_for_again_and_a
     assert!(slow.side().len() <= 2, "what it had room for");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_program_that_keeps_taking_frames_is_waited_for() {
     let w = world(1, &[FaceKind::Shm]).await;
     let slow = &w.sinks[0];
@@ -198,7 +199,7 @@ async fn a_program_that_keeps_taking_frames_is_waited_for() {
     assert_eq!(slow.side().len(), 200, "it has every frame");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn two_senders_that_wait_for_one_program_count_its_time_once() {
     let w = world(2, &[FaceKind::Shm]).await;
     let app = &w.sinks[0];
@@ -218,7 +219,7 @@ async fn two_senders_that_wait_for_one_program_count_its_time_once() {
 }
 
 /// A program that goes on taking the frames of one sender has still no room for the other's.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn what_a_program_takes_from_one_sender_does_not_excuse_it_to_another() {
     let w = world(2, &[FaceKind::Shm]).await;
     let app = &w.sinks[0];
@@ -287,7 +288,7 @@ impl World {
 
 /// One that takes just enough not to hang holds the others up for 30 s, and a link for 40 s; alone it
 /// holds up nobody, and is waited for.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_that_drips_holds_the_others_up_for_so_long_and_no_longer() {
     let each = Duration::from_millis(30);
     let long = Duration::from_secs(60);
@@ -304,7 +305,7 @@ async fn one_that_drips_holds_the_others_up_for_so_long_and_no_longer() {
 }
 
 /// Whoever takes a mebibyte a second is waited for, however fast the others are.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_that_takes_a_mebibyte_a_second_is_waited_for() {
     let w = world(1, &[FaceKind::Udp, FaceKind::Shm]).await;
     let (len, each) = (64 << 10, Duration::from_millis(40));
@@ -315,7 +316,7 @@ async fn one_that_takes_a_mebibyte_a_second_is_waited_for() {
 
 /// Of the time in which nobody waits a tenth is given back: one that drips again and again is given
 /// up too.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_that_drips_now_and_then_is_given_up_too() {
     let w = world(1, &[FaceKind::Shm, FaceKind::Shm]).await;
     let each = Duration::from_millis(30);
@@ -328,7 +329,7 @@ async fn one_that_drips_now_and_then_is_given_up_too() {
 
 /// A link that takes nothing holds the others up for less than the 3 s after which they give the
 /// sender up; alone it is waited for 10 s a frame.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_link_that_takes_nothing_does_not_cost_the_others_the_sender() {
     for (sinks, stalled) in [
         (&[FaceKind::Udp, FaceKind::Shm][..], 0),
@@ -359,7 +360,7 @@ async fn a_link_that_takes_nothing_does_not_cost_the_others_the_sender() {
 
 /// Two programs that have no room by turns hold up the frame as one that never has: each is counted
 /// its time, and once one is given up the frame goes on when the other has room.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn programs_that_have_no_room_by_turns_do_not_excuse_each_other() {
     let w = world(1, &[FaceKind::Shm, FaceKind::Shm]).await;
     w.sinks[0].log.full.store(true, Ordering::Relaxed);
@@ -382,7 +383,7 @@ async fn programs_that_have_no_room_by_turns_do_not_excuse_each_other() {
     assert_eq!(told, (1, 0, 1), "{s:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_forwarder_that_was_not_run_blames_nobody_for_it() {
     let w = world(1, &[FaceKind::Shm]).await;
     let app = &w.sinks[0];
@@ -399,7 +400,7 @@ async fn a_forwarder_that_was_not_run_blames_nobody_for_it() {
     assert_eq!(app.wait_side(1).await.len(), 1, "it loses nothing");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn time_in_which_nobody_waited_is_given_back() {
     let w = world(1, &[FaceKind::Shm]).await;
     let app = &w.sinks[0];

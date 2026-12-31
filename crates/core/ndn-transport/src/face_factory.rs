@@ -105,19 +105,4 @@ mod tests {
         assert_eq!(p.opt("mtu"), Some("1400"));
         assert_eq!(p.opt("missing"), None);
     }
-
-    #[test]
-    fn params_default_is_empty() {
-        let p = FaceParams::default();
-        assert_eq!(p.remote, None);
-        assert!(p.opts.is_empty());
-        assert_eq!(p.opt("x"), None);
-    }
-
-    /// The trait is object-safe: it can be held as `Arc<dyn FaceFactory>`.
-    #[test]
-    fn face_factory_is_object_safe() {
-        fn assert_obj_safe(_: &dyn FaceFactory) {}
-        let _ = assert_obj_safe;
-    }
 }

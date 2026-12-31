@@ -75,8 +75,6 @@ mod side_frames;
 mod side_hold;
 #[path = "side_pit.rs"]
 mod side_pit;
-#[path = "side_ring.rs"]
-mod side_ring;
 #[path = "side_support.rs"]
 mod side_support;
 #[path = "side_table.rs"]

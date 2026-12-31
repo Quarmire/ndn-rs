@@ -12,6 +12,7 @@ classification = "spec"
 [features]
 default = []
 serde = ["dep:serde"]
+test-support = ["tokio/time", "tokio/rt"]
 
 [dependencies]
 portable-atomic = { workspace = true }

@@ -755,10 +755,6 @@ impl ForwarderEngine {
         self.inner.face_table.remove(face_id);
         self.inner.side.remove_face(face_id);
         self.inner.ask_again_after(face_id);
-        // A ring is its registrant's: the faces of the rings it leaves go with it.
-        for ring in self.inner.side.take_orphan_rings() {
-            self.remove_face(ring);
-        }
     }
 
     /// Remove every route of a restricted face (`Face::restricted`) whose name

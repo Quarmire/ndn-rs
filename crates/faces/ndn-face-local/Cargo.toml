@@ -26,8 +26,11 @@ ndn-transport = { workspace = true }
 tokio         = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-tokio   = { workspace = true, features = ["rt", "macros", "sync"] }
+tokio   = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 ndn-tlv = { workspace = true, features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+ndn-transport = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

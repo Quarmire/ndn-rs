@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use tokio::sync::{Mutex, mpsc};
 
 use ndn_packet::{Data, Interest, NackReason, lp::encode_lp_nack};
-use ndn_transport::{FaceError, FaceId, FaceKind, FaceTrust, SideClass, SideRefused, Transport};
+use ndn_transport::{FaceError, FaceId, FaceKind, FaceTrust, Transport};
 
 const RESP_QUEUE_CAP: usize = 64;
 
@@ -86,16 +86,6 @@ impl Transport for CallbackFace {
             .send(response)
             .await
             .map_err(|_| FaceError::Closed)
-    }
-
-    /// A callback answers Interests; it carries no side frames. Said so, rather
-    /// than reporting a frame the callback would silently discard as sent.
-    async fn send_side(&self, _frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
-        Err(SideRefused::NotCarried)
-    }
-
-    fn side_frame_max(&self) -> usize {
-        0
     }
 
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
@@ -295,7 +285,7 @@ mod tests {
 
     #[tokio::test]
     async fn callback_face_carries_no_side_frame() {
-        use ndn_transport::SIDE_MARKER;
+        use ndn_transport::{SIDE_MARKER, SideClass, SideRefused};
         let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::clone(&called);
         let face = CallbackFace::from_fn(FaceId(11), move |_| {

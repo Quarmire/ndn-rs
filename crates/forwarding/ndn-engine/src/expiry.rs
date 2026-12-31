@@ -63,11 +63,6 @@ impl Soonest {
         self.at.store(u64::MAX, Ordering::SeqCst);
     }
 
-    /// Wake the task for another reason than a deadline.
-    pub(crate) fn tell(&self) {
-        self.moved.notify_one();
-    }
-
     /// How long until it at `now`, a reading of the same clock; `None`: nothing expires.
     fn wait(&self, now: u64) -> Option<Duration> {
         let at = self.at.load(Ordering::SeqCst);
@@ -204,24 +199,12 @@ pub async fn run_rib_expiry_task(
     reflexive: Arc<crate::reflexive::ReflexiveTable>,
     side: Arc<crate::side::SideTable>,
     face_table: Arc<FaceTable>,
-    face_states: Arc<DashMap<FaceId, FaceState>>,
     cancel: CancellationToken,
     runtime: Arc<dyn Runtime>,
 ) {
     let is_due = |wait: Option<Duration>| wait.is_some_and(|wait| wait.is_zero());
     let mut swept_at: Option<ndn_runtime::Instant> = None;
     loop {
-        // The rings of a registrant that left (by any path that did not go through the
-        // engine's `remove_face`) go with it: their faces are removed as it would.
-        for ring in side.take_orphan_rings() {
-            if let Some((_, state)) = face_states.remove(&ring) {
-                state.cancel.cancel();
-            }
-            rib.handle_face_down(ring, &fib);
-            fib.remove_face(ring);
-            face_table.remove(ring);
-            side.remove_face(ring);
-        }
         let now = runtime.now();
         let to_route = rib
             .next_expiry()

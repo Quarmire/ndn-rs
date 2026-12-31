@@ -198,16 +198,9 @@ impl Transport for InProcFace {
     /// frame did not arrive over another face, so its ingress is this face's own id. Refused
     /// `Full` (and counted) if it would pass [`SIDE_INBOX_BYTES`].
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
-        let _ = class;
-        if frame.first() != Some(&ndn_transport::SIDE_MARKER) {
-            return Err(SideRefused::Malformed);
-        }
-        let max = self.side_frame_max();
-        if frame.len() > max {
-            return Err(SideRefused::TooLarge {
-                size: frame.len(),
-                max,
-            });
+        ndn_transport::check_side_frame(&frame, self.side_frame_max(), self.side_carries(class))?;
+        if self.side_tx.is_closed() {
+            return Err(SideRefused::Closed);
         }
         let len = frame.len();
         if !self.side.admit(len) {
@@ -243,7 +236,10 @@ impl Transport for InProcFace {
         class: SideClass,
         ingress: FaceId,
     ) -> Result<(), SideRefused> {
-        let _ = class;
+        ndn_transport::check_side_frame(&frame, self.side_frame_max(), self.side_carries(class))?;
+        if self.side_tx.is_closed() {
+            return Err(SideRefused::Closed);
+        }
         let len = frame.len();
         if !self.side.admit(len) {
             self.side.dropped.fetch_add(1, Ordering::Relaxed);
@@ -449,13 +445,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn face_kind_and_id() {
-        let (face, _handle) = InProcFace::new(FaceId(42), 4);
-        assert_eq!(face.id(), FaceId(42));
-        assert_eq!(face.kind(), FaceKind::App);
-    }
-
-    #[tokio::test]
     async fn app_to_pipeline() {
         let (face, handle) = InProcFace::new(FaceId(0), 4);
         handle.send(test_pkt(1)).await.unwrap();
@@ -601,17 +590,18 @@ mod tests {
             .unwrap();
         while handle.try_recv_side().is_some() {}
 
-        // The byte bound: a few big frames fill it long before the frame bound.
-        let big = Bytes::from(vec![SIDE_MARKER; SIDE_INBOX_BYTES / 4 + 1]);
+        // The byte bound: max-sized (1 MiB) frames fill the 8 MiB inbox long before the frame bound.
+        let big = Bytes::from(vec![SIDE_MARKER; face.side_frame_max()]);
+        let expected = SIDE_INBOX_BYTES / big.len();
         let mut taken = 0;
         while face
             .forward_side_from(big.clone(), SideClass::Stream, FaceId(2))
             .is_ok()
         {
             taken += 1;
-            assert!(taken <= 4, "the byte bound must hold");
+            assert!(taken <= expected + 1, "the byte bound must hold");
         }
-        assert_eq!(taken, 3);
+        assert_eq!(taken, expected);
         assert_eq!(handle.side_dropped(), 2);
         // Closed handle: the face says so instead of counting a drop.
         drop(handle);
@@ -773,5 +763,46 @@ mod tests {
             .unwrap();
         assert_eq!(woke, Some(()));
         assert!(face.side_room_for(&frame, SideClass::Stream));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn inproc_face_satisfies_shared_transport_contract() {
+        use ndn_transport::contract::{
+            ContractPair, assert_send_batch_order, assert_side_backpressure_and_peer_death,
+            assert_side_refusal_contract,
+        };
+        let (inproc, handle) = InProcFace::new(FaceId(1), 64);
+        let face = Arc::new(ndn_transport::Face::from_transport(inproc));
+        let handle = Arc::new(Mutex::new(Some(handle)));
+        let h_ndn = Arc::clone(&handle);
+        let h_side = Arc::clone(&handle);
+        let h_close = Arc::clone(&handle);
+        let mut pair = ContractPair {
+            face,
+            recv_peer: Box::new(move || {
+                let h = Arc::clone(&h_ndn);
+                Box::pin(async move {
+                    let guard = h.lock().await;
+                    guard.as_ref()?.recv().await
+                })
+            }),
+            recv_side_peer: Some(Box::new(move |_class| {
+                let h = Arc::clone(&h_side);
+                Box::pin(async move {
+                    let guard = h.lock().await;
+                    guard.as_ref()?.recv_side().await.map(|(f, _)| f)
+                })
+            })),
+            close_peer: Box::new(move || {
+                if let Ok(mut guard) = h_close.try_lock() {
+                    guard.take();
+                }
+            }),
+        };
+        assert_send_batch_order(&mut pair, 32).await;
+        assert_side_refusal_contract(&mut pair).await;
+        assert_side_backpressure_and_peer_death(pair, SideClass::Stream, 64, SIDE_INBOX_FRAMES + 4)
+            .await;
     }
 }

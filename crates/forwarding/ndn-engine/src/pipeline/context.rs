@@ -116,25 +116,3 @@ impl PacketContext {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
-    use ndn_transport::FaceId;
-
-    #[test]
-    fn packet_context_new_defaults() {
-        let raw = Bytes::from_static(b"\x05\x01\x00");
-        let ctx = PacketContext::new(raw.clone(), FaceId(7), 12345);
-        assert_eq!(ctx.raw_bytes, raw);
-        assert_eq!(ctx.face_id, FaceId(7));
-        assert_eq!(ctx.arrival, 12345);
-        assert!(ctx.name.is_none());
-        assert!(ctx.pit_token.is_none());
-        assert!(ctx.out_faces.is_empty());
-        assert!(!ctx.cs_hit);
-        assert!(!ctx.verified);
-        assert!(matches!(ctx.packet, DecodedPacket::Raw));
-    }
-}

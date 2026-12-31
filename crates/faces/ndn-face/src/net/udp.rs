@@ -761,12 +761,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn accessors() {
-        let peer: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        assert_eq!(FaceId(7).0, 7);
-        assert_eq!(FaceKind::Udp, FaceKind::Udp);
-        let _ = peer;
-    }
 }

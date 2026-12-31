@@ -66,10 +66,6 @@ const CREDIT_RATE: u32 = 128 << 10;
 /// The most that one look counts: who was not run itself blames nobody for it.
 const LOOK_MAX: Duration = Duration::from_millis(250);
 
-/// How often a sender that waits tells its ring ([`SideTable::ring_wait`]): at least once a second,
-/// inside the two seconds a ring's writer trusts a declared wait for.
-const NOTE_EVERY: Duration = Duration::from_secs(1);
-
 /// The time `octets` take at `rate` a second, in ns.
 fn at_rate(octets: u64, rate: u32) -> u64 {
     octets.saturating_mul(1_000_000_000) / u64::from(rate)
@@ -279,10 +275,6 @@ impl SideTable {
         faces: &FaceTable,
         runtime: &dyn Runtime,
     ) {
-        // A ring's writer must not take this wait for a stall of its reader: it is told, and told
-        // again within every second of it (SHAPES-RING §3.5).
-        self.ring_wait(from, faces, true);
-        let mut noted = runtime.now();
         let (mut yields, mut sleeps, mut waited) = (0u32, 0u32, Duration::ZERO);
         // If an event wake fires while room is still unavailable (e.g. another sink
         // on a multi-sink route is still full), take one backoff sleep before
@@ -352,13 +344,8 @@ impl SideTable {
                 self.stream_stalled(from, frame, faces);
                 break;
             }
-            if runtime.now().saturating_duration_since(noted) >= NOTE_EVERY {
-                self.ring_wait(from, faces, true);
-                noted = runtime.now();
-            }
         }
         waits.over(frame.len());
-        self.ring_wait(from, faces, false);
     }
 
     /// Hand over `frame`, of the ordered stream, for the application of `from`, which waits here as

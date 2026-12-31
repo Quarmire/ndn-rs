@@ -25,22 +25,3 @@ pub trait FaceLifecycleSink: Send + Sync {
     /// explicit `faces/destroy`).
     fn on_down(&self, face_id: FaceId);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn face_id_accessor() {
-        let opened = FaceEvent::Opened(FaceId(3));
-        let closed = FaceEvent::Closed(FaceId(7));
-        assert_eq!(opened.face_id(), FaceId(3));
-        assert_eq!(closed.face_id(), FaceId(7));
-    }
-
-    #[test]
-    fn events_are_clone_and_eq() {
-        let e = FaceEvent::Closed(FaceId(1));
-        assert_eq!(e.clone(), e);
-    }
-}

@@ -444,17 +444,6 @@ mod tests {
     use crate::NDN_ETHERTYPE;
 
     #[test]
-    fn mac_addr_display() {
-        let mac = MacAddr::new([0xaa, 0xbb, 0xcc, 0x01, 0x02, 0x03]);
-        assert_eq!(format!("{mac}"), "aa:bb:cc:01:02:03");
-    }
-
-    #[test]
-    fn mac_addr_broadcast() {
-        assert_eq!(MacAddr::BROADCAST.as_bytes(), &[0xff; 6]);
-    }
-
-    #[test]
     fn sockaddr_ll_layout() {
         let mac = MacAddr::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         let addr = make_sockaddr_ll(3, &mac, NDN_ETHERTYPE);

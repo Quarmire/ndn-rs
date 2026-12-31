@@ -32,30 +32,6 @@ pub enum SideClass {
     Stream,
 }
 
-/// What the forwarder tells the **source** face of a channel route about the route's sinks
-/// (see `Transport::side_feedback`): a note, never a frame.
-///
-/// A source that cannot be refused a write (a lossy ring: the writer does not wait for the
-/// reader) is told in words instead: [`hold`](SideFeedback::hold) while no sink of the route
-/// has room for a datagram (the frame is dropped there), and the datagram size the route's
-/// sinks accept. A transport that has nobody to tell ignores it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SideFeedback {
-    /// `true` when no sink of the route has room for a datagram frame, `false` when room
-    /// returned.
-    pub hold: bool,
-    /// The longest datagram frame every sink of the route takes (`SideTable::datagram_limit`):
-    /// what the route's author should size its datagrams by. 0 means not told.
-    pub sink_limit: usize,
-    /// `true` while the forwarder's stream lane for this source holds a stream frame in hand
-    /// waiting for room at a sink (`run_side_stream_lane`): the source is not stalled, the
-    /// forwarder is waiting for a sink, and the source's writer should not count the wait
-    /// against it. Repeated at least once a second while the wait lasts; `false` when it ends.
-    /// Every note carries the route's whole state (`hold` and `sink_limit` as last known), so
-    /// a face that writes the words writes them all.
-    pub stream_wait: bool,
-}
-
 /// Why a side frame was not sent. Every refusal is final for that frame; the
 /// face is unaffected unless the variant is [`Closed`](SideRefused::Closed).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -90,6 +66,25 @@ pub enum SideRefused {
     /// An I/O error from the carrier.
     #[error("I/O error: {0}")]
     Io(String),
+}
+
+/// Validate the universal side-frame admission invariants shared by every
+/// transport: carrier opt-in (`max > 0 && carries`), leading [`SIDE_MARKER`],
+/// and frame length `<= max`.
+pub fn check_side_frame(frame: &[u8], max: usize, carries: bool) -> Result<(), SideRefused> {
+    if max == 0 || !carries {
+        return Err(SideRefused::NotCarried);
+    }
+    if frame.first() != Some(&SIDE_MARKER) {
+        return Err(SideRefused::Malformed);
+    }
+    if frame.len() > max {
+        return Err(SideRefused::TooLarge {
+            size: frame.len(),
+            max,
+        });
+    }
+    Ok(())
 }
 
 impl From<FaceError> for SideRefused {

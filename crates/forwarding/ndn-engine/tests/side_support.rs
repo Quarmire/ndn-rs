@@ -14,8 +14,7 @@ use bytes::Bytes;
 use ndn_runtime::{BoxFuture, Now, Runtime, Sleep, Spawn};
 use ndn_transport::side_header::{AnswerPrefix, QueryPrefix, SideHeader, SideKind, UpOp, UpRecord};
 use ndn_transport::{
-    FaceError, FaceId, FaceKind, FaceTrust, SIDE_MARKER, SideClass, SideFeedback, SideRefused,
-    Transport,
+    FaceError, FaceId, FaceKind, FaceTrust, SIDE_MARKER, SideClass, SideRefused, Transport,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -64,11 +63,9 @@ pub struct Log {
     /// The face reads its channel stream apart, through `recv_side_stream` (a QUIC link's way):
     /// set by [`lane_face`].
     pub lane: AtomicBool,
-    /// The side frames the face held each time `forward_side_flush` was called on it: a
-    /// batching face (a relay ring) publishes them then.
-    pub flushes: Mutex<Vec<usize>>,
-    /// Every `side_feedback` the engine gave the face as the source of a route.
-    pub feedback: Mutex<Vec<SideFeedback>>,
+    /// Optional event-driven room waiter (mirrors real transports' `side_room_ready`).
+    pub event_ready: AtomicBool,
+    pub room_notify: tokio::sync::Notify,
 }
 
 /// The test's end of a face.
@@ -106,16 +103,6 @@ impl Handle {
 
     pub fn side(&self) -> Vec<SideRecord> {
         self.log.side.lock().unwrap().clone()
-    }
-
-    /// How many side frames the face held at each `forward_side_flush`.
-    pub fn flushes(&self) -> Vec<usize> {
-        self.log.flushes.lock().unwrap().clone()
-    }
-
-    /// Every `SideFeedback` the face was told as a route's source.
-    pub fn feedback(&self) -> Vec<SideFeedback> {
-        self.log.feedback.lock().unwrap().clone()
     }
 
     /// Wait until `n` NDN packets were sent on the face and return them.
@@ -292,6 +279,15 @@ impl Transport for TestFace {
                 || self.log.frames_left.load(Ordering::Relaxed) > 0)
             && self.side_room(class)
     }
+    async fn side_room_ready(&self, _class: SideClass, _needed: usize) -> Option<()> {
+        if !self.log.event_ready.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Park on room_notify so until_room skips the 256-yield legacy fallback
+        // and drives periodic looks cleanly via runtime.sleep(room_backoff).
+        self.log.room_notify.notified().await;
+        Some(())
+    }
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.forward_side_from(frame, class, FaceId::INVALID)
     }
@@ -340,13 +336,6 @@ impl Transport for TestFace {
             .recv()
             .await
             .ok_or(FaceError::Closed)
-    }
-    fn forward_side_flush(&self) {
-        let held = self.log.side.lock().unwrap().len();
-        self.log.flushes.lock().unwrap().push(held);
-    }
-    fn side_feedback(&self, feedback: SideFeedback) {
-        self.log.feedback.lock().unwrap().push(feedback);
     }
     fn side_stream_lane(&self) -> bool {
         self.log.lane.load(Ordering::Relaxed)
@@ -403,6 +392,9 @@ pub fn answer(class: SideClass, id: u64, token: u64, len: usize) -> Bytes {
 pub enum Warp {
     /// Every sleep is a thousand times shorter.
     All,
+    /// Sub-second backpressure sleeps are warped 1000x while 1 s+ housekeeping
+    /// sweeps are parked (for deterministic `start_paused = true` `side_hold` tests).
+    NoSweep,
     /// The idle reaper's 30 s sleep is a thousand times shorter and the 1 s
     /// sleeps (the side sweep among them) do not end within the test: only
     /// the reaper can remove an idle face.
@@ -474,6 +466,8 @@ impl Sleep for WarpRuntime {
         let reaper = Duration::from_secs(30);
         let dur = match self.warp {
             Warp::All => dur / 1000,
+            Warp::NoSweep if dur >= one_second => Duration::from_secs(3600),
+            Warp::NoSweep => dur / 1000,
             Warp::ReaperOnly if dur == reaper => dur / 1000,
             Warp::ReaperOnly if dur == one_second => Duration::from_secs(3600),
             Warp::Frozen if dur == one_second => Duration::from_secs(3600),

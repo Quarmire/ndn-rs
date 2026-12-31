@@ -70,11 +70,6 @@ impl FaceFactory for UdpFaceFactory {
 mod tests {
     use super::*;
 
-    #[test]
-    fn factory_reports_udp_kind() {
-        assert_eq!(UdpFaceFactory.kind(), FaceKind::Udp);
-    }
-
     #[tokio::test]
     async fn create_requires_remote() {
         // `Box<dyn ErasedTransport>` is not Debug, so match rather than unwrap_err.

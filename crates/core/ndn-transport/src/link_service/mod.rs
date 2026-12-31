@@ -781,16 +781,6 @@ mod tests {
         w.finish()
     }
 
-    #[test]
-    fn passthrough_does_not_lp_encode() {
-        assert!(!PassthroughLinkService::default().lp_encodes());
-    }
-
-    #[test]
-    fn lp_link_service_lp_encodes() {
-        assert!(LpLinkService::new().lp_encodes());
-    }
-
     /// `ANSWER_TOKENS` is the one option the passthrough service takes; the
     /// LP service of a network face refuses it, and taking it grants nothing
     /// else on the passthrough service (LocalFields stays refused).

@@ -66,31 +66,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drop_all_admits_nothing() {
-        let p = UnsolicitedDataPolicy::DropAll;
-        assert!(!p.admits(FaceScope::Local));
-        assert!(!p.admits(FaceScope::NonLocal));
-    }
-
-    #[test]
-    fn admit_network_only_network() {
-        let p = UnsolicitedDataPolicy::AdmitNetwork;
-        assert!(!p.admits(FaceScope::Local));
-        assert!(p.admits(FaceScope::NonLocal));
-    }
-
-    #[test]
-    fn admit_local_only_local() {
-        let p = UnsolicitedDataPolicy::AdmitLocal;
-        assert!(p.admits(FaceScope::Local));
-        assert!(!p.admits(FaceScope::NonLocal));
-    }
-
-    #[test]
-    fn admit_all_admits_both() {
-        let p = UnsolicitedDataPolicy::AdmitAll;
-        assert!(p.admits(FaceScope::Local));
-        assert!(p.admits(FaceScope::NonLocal));
+    fn policy_scope_matrix() {
+        for (policy, local, non_local) in [
+            (UnsolicitedDataPolicy::DropAll, false, false),
+            (UnsolicitedDataPolicy::AdmitNetwork, false, true),
+            (UnsolicitedDataPolicy::AdmitLocal, true, false),
+            (UnsolicitedDataPolicy::AdmitAll, true, true),
+        ] {
+            assert_eq!(policy.admits(FaceScope::Local), local, "{policy:?} local");
+            assert_eq!(
+                policy.admits(FaceScope::NonLocal),
+                non_local,
+                "{policy:?} non-local"
+            );
+        }
     }
 
     #[test]

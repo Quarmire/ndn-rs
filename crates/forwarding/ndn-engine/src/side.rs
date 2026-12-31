@@ -94,7 +94,7 @@
 //!   [`set_rate`](SideTable::set_rate) and per kind in [`SideConfig`].
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -102,9 +102,8 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use dashmap::DashMap;
 use ndn_runtime::Runtime;
-use ndn_transport::side_header::MIN_FRAME_LEN;
 use ndn_transport::side_header::{AnswerPrefix, QueryPrefix, SideHeader, SideKind, UpOp, UpRecord};
-use ndn_transport::{FaceId, FaceKind, FaceTable, SideClass, SideFeedback, SideRefused};
+use ndn_transport::{FaceId, FaceKind, FaceTable, SideClass, SideRefused};
 use tracing::warn;
 
 mod hold;
@@ -133,11 +132,6 @@ pub struct SideLimits {
     pub sinks_per_route: usize,
     /// Routes one face may be a sink of (default 1,024).
     pub per_sink_face: usize,
-    /// Rings the forwarder reads as a source face, bound by `bind_ring` or the `ring-attach`
-    /// command (default 256).
-    pub rings: usize,
-    /// Rings one registrant may have bound (default 64).
-    pub rings_per_registrant: usize,
     /// The TTL of a sink installed with a TTL of zero (default 30 s).
     pub ttl_default: Duration,
     /// The longest TTL a header may ask for (default 300 s); longer is clamped.
@@ -198,8 +192,6 @@ impl Default for SideLimits {
             routes: 4096,
             per_source_face: 256,
             sinks_per_route: 64,
-            rings: 256,
-            rings_per_registrant: 64,
             per_sink_face: 1024,
             ttl_default: Duration::from_secs(30),
             ttl_max: Duration::from_secs(300),
@@ -320,21 +312,6 @@ pub enum SideRefusal {
         "the Data did not come from a face its Interest was sent out of: a route is installed only from the face that answered the request"
     )]
     NotAsked,
-    /// A ring binding that cannot be made: the id is bound already (to this registrant or
-    /// another), the ring's name or its face serves a binding already, or the name is empty or
-    /// longer than 255 octets.
-    #[error(
-        "the ring binding is refused: the route id, the ring name or the ring's face is already bound, or the ring name is empty or over 255 octets: end the old binding with `side/ring-detach` first, or use another id and ring"
-    )]
-    BindingRefused,
-    /// The forwarder reads its most rings already.
-    #[error(
-        "this forwarder already reads the most rings it may (in all or for this registrant): detach one with `side/ring-detach`, or raise the ring limits (`rings`, `rings_per_registrant`) in its side configuration"
-    )]
-    RingFull,
-    /// No ring is bound to the id.
-    #[error("no ring is bound to this route id: it was never bound, or its ring ended")]
-    Unbound,
 }
 
 impl SideRefusal {
@@ -351,13 +328,10 @@ impl SideRefusal {
             SideRefusal::FaceGone => "face_gone",
             SideRefusal::NotCarried => "not_carried",
             SideRefusal::NotAsked => "not_asked",
-            SideRefusal::BindingRefused => "binding_refused",
-            SideRefusal::RingFull => "ring_full",
-            SideRefusal::Unbound => "unbound",
         }
     }
 
-    const COUNT: usize = 13;
+    const COUNT: usize = 10;
 
     const fn index(self) -> usize {
         self as usize
@@ -394,9 +368,6 @@ pub enum SideDrop {
     SinkFull,
     /// An `ANSWER` for a face whose [`SideRate`] had no room.
     Quota,
-    /// A frame from a ring's face over the source's own [`SideRate`] (a ring is owned by
-    /// another process: the first source the table does not trust to be polite).
-    SrcQuota,
 }
 
 /// What [`SideTable::on_frame`] did with a frame.
@@ -425,29 +396,6 @@ pub enum SideOutcome {
     Queried,
     /// An `ANSWER`: its breadcrumb was consumed and the face that asked was handed the frame.
     Answered,
-    /// A datagram from a ring that **no** live sink has room for: not routed and not lost. The
-    /// ring face is told `hold` (its writer stops), and the face's reader keeps the frame, reads
-    /// nothing more of the ring, waits for room ([`SideTable::ring_room`]) and offers it again
-    /// ([`SideTable::offer_held`]), or gives it up after [`RING_HOLD_WAIT`]
-    /// ([`SideTable::give_up_held`]). Counted `held_back`.
-    Held,
-}
-
-/// What a ring binding is ([`SideTable::bind_ring`]): the face that will answer the session
-/// Data, and the reader face the forwarder made for the ring pair, which is the source of the
-/// route that Data installs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RingBinding {
-    /// The route id the ring's frames carry.
-    pub id: SideId,
-    /// The face whose Data labelled `id` installs the route (the holder's node face, or the
-    /// face of the process that sent `ring-attach`). The only face that may.
-    pub registrant: FaceId,
-    /// The ring's reader face: the route's source for both lanes, and where `Keep`, `Unsub`
-    /// and `QUERY` records go.
-    pub ring: FaceId,
-    /// What the ring may send in, if bounded.
-    pub rate: Option<SideRate>,
 }
 
 /// One sink of a route, for [`RouteInfo`].
@@ -456,9 +404,6 @@ pub struct SinkInfo {
     pub face: FaceId,
     /// Time left until the sink lapses without a `Keep` (zero when overdue).
     pub expires_in: Duration,
-    /// The sink is pinned ([`SideTable::install_pinned`]): it has no TTL, and `expires_in` is
-    /// the time to the end of the clock.
-    pub pinned: bool,
 }
 
 /// One route, read-only.
@@ -474,16 +419,12 @@ pub struct RouteInfo {
     pub bytes: u64,
     /// Time since it was made.
     pub age: Duration,
-    /// A ring feeds the route: its source is a ring's reader face ([`SideTable::bind_ring`]).
-    pub ring: bool,
 }
 
 /// A snapshot of the table's counters: gauges (`routes`, `sinks`) and totals
 /// since start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SideStats {
-    /// Rings bound now (a gauge).
-    pub rings: u64,
     pub routes: u64,
     pub sinks: u64,
     /// Frames offered to [`SideTable::on_frame`] and their octets.
@@ -500,16 +441,13 @@ pub struct SideStats {
     pub class_unsupported: u64,
     /// A sink over its [`SideRate`].
     pub quota: u64,
-    /// A frame from a ring's face over the ring's own [`SideRate`] (see `bind_ring`).
-    pub src_quota: u64,
     pub quarantined: u64,
     /// A sink's queue or send buffer had no room (also a sink face that was
     /// gone from the face table).
     pub sink_full: u64,
     /// Frames a sender that hands them over itself ([`SideTable::send_local`]) was told `Full`
-    /// for, and datagrams a ring's reader held ([`SideOutcome::Held`]), because no live sink had
-    /// room: not lost, the sender or the reader keeps them and offers them again, so not in
-    /// `sink_full`.
+    /// for because no live sink had room: not lost, the sender keeps them and offers them again,
+    /// so not in `sink_full`.
     pub held_back: u64,
     /// Stream frames the link's stream lane had to wait for room for before routing them
     /// ([`SideTable::stream_room`]): not lost, the face stopped taking the stream meanwhile, so
@@ -541,9 +479,6 @@ pub struct SideStats {
     pub refused_face_gone: u64,
     pub refused_not_carried: u64,
     pub refused_not_asked: u64,
-    pub refused_binding_refused: u64,
-    pub refused_ring_full: u64,
-    pub refused_unbound: u64,
     /// Breadcrumbs held now (a gauge), and the `QUERY`s passed up and `ANSWER`s passed down.
     pub breadcrumbs: u64,
     pub queries: u64,
@@ -571,7 +506,6 @@ struct Counters {
     malformed: AtomicU64,
     class_unsupported: AtomicU64,
     quota: AtomicU64,
-    src_quota: AtomicU64,
     quarantined: AtomicU64,
     sink_full: AtomicU64,
     held_back: AtomicU64,
@@ -631,9 +565,6 @@ const BAR_CLEAN: Duration = Duration::from_secs(3600);
 /// Where a table's own clock starts, so that 0 can mean "never" in the stamps it keeps.
 pub const CLOCK_ORIGIN: u64 = 1_000_000_000;
 
-/// The longest ring name a binding takes, in octets (the `RingName` of `side/ring-attach`).
-pub const RING_NAME_MAX: usize = 255;
-
 fn ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
@@ -656,13 +587,6 @@ struct FaceEntry {
     stream_lossy_until: AtomicU64,
     /// How many times in a row the face held a stream lane for the bound.
     stream_strikes: AtomicU32,
-    /// The face is a ring's reader face bound by [`SideTable::bind_ring`], and the id it is
-    /// bound to: the only id its frames may carry.
-    ring_bound: AtomicBool,
-    ring_id: AtomicU64,
-    /// Frames were handed to this face (as a sink of a ring's route) since its last
-    /// `forward_side_flush`.
-    unflushed: AtomicBool,
 }
 
 struct Bucket {
@@ -689,23 +613,7 @@ impl FaceEntry {
             strikes: Mutex::new(Strikes::default()),
             stream_lossy_until: AtomicU64::new(0),
             stream_strikes: AtomicU32::new(0),
-            ring_bound: AtomicBool::new(false),
-            ring_id: AtomicU64::new(0),
-            unflushed: AtomicBool::new(false),
         }
-    }
-
-    /// Whether a frame would be admitted by the rate bucket now, which it does not charge: what
-    /// a stream lane waits on when the source is over its rate.
-    fn can_admit(&self, now: u64) -> bool {
-        let bucket = self.bucket.lock().unwrap();
-        let Some(b) = bucket.as_ref() else {
-            return true;
-        };
-        let elapsed = now.saturating_sub(b.last);
-        let add = (u128::from(elapsed) * u128::from(b.rate) / 1_000_000_000) as i64;
-        let burst = i64::try_from(b.rate).unwrap_or(i64::MAX);
-        b.tokens.saturating_add(add).min(burst) > 0
     }
 
     /// Whether a stream lane waits for this face as a sink at `now`.
@@ -784,9 +692,6 @@ struct Sink {
     /// The theoretical arrival time (ns) of this sink's share of its route's `QUERY` rate
     /// ([`query_share`]); made with the sink and gone with it.
     query_tat: AtomicU64,
-    /// A sink nobody sends `Keep`s to ([`SideTable::install_pinned`]): it never lapses, and
-    /// its own `UP` records are no sink's management.
-    pinned: bool,
 }
 
 impl Sink {
@@ -809,81 +714,6 @@ struct Route {
     /// The theoretical arrival time (ns) of the route's `QUERY` allowance, all its sinks together
     /// ([`SideLimits::route_query_rate`]); each sink's share is in the sink.
     query_tat: AtomicU64,
-    /// The state of a route a ring feeds ([`SideTable::bind_ring`]); `None` for any other.
-    ring: Option<RingRoute>,
-}
-
-/// What the table tells the source face of a ring's route, and the clock of it. One note carries
-/// all three words ([`SideFeedback`]); the lock makes the words and the call one step, so two
-/// lanes noting at once leave the face with a state that was true.
-struct RingRoute {
-    note: Mutex<()>,
-    /// No sink had room for a datagram at the last one.
-    hold: AtomicBool,
-    /// The stream lane is waiting for room at a sink.
-    wait: AtomicBool,
-    /// The datagram limit of the sinks at the last install or `Keep`; 0: not known.
-    limit: AtomicUsize,
-    /// Given by the hold waker when it clears the hold: what the ring face's reader, holding a
-    /// datagram no sink had room for, waits on ([`SideTable::ring_room`]). One reader per ring,
-    /// so a notice given before it waits is kept for it.
-    room: tokio::sync::Notify,
-    /// The datagram the ring face's reader holds ([`SideOutcome::Held`]), so the hold waker
-    /// judges its room as the reader does (`side_room_for` this frame), never by the class hint.
-    held: Mutex<Option<Bytes>>,
-}
-
-impl RingRoute {
-    fn new() -> Self {
-        Self {
-            note: Mutex::new(()),
-            hold: AtomicBool::new(false),
-            wait: AtomicBool::new(false),
-            limit: AtomicUsize::new(0),
-            room: tokio::sync::Notify::new(),
-            held: Mutex::new(None),
-        }
-    }
-
-    /// Set what changed and tell the face, always when `always`, else when `set` changed
-    /// something. Never blocks (the face's note is a word).
-    fn tell(
-        &self,
-        route: &Route,
-        faces: &FaceTable,
-        always: bool,
-        set: impl FnOnce(&Self) -> bool,
-    ) {
-        let _step = self.note.lock().unwrap();
-        let changed = set(self);
-        if !(always || changed) {
-            return;
-        }
-        if let Some(face) = faces.get(route.source) {
-            face.side_feedback(SideFeedback {
-                hold: self.hold.load(Ordering::Relaxed),
-                sink_limit: self.limit.load(Ordering::Relaxed),
-                stream_wait: self.wait.load(Ordering::Relaxed),
-            });
-        }
-    }
-}
-
-/// What the table keeps of ring bindings; taken after, never before, `quota`.
-#[derive(Default)]
-struct Rings {
-    by_id: HashMap<u64, RingEntry>,
-    /// The ring's name, to the id it is bound to: one binding per ring.
-    names: HashMap<Vec<u8>, u64>,
-    /// The ring's reader face, to its id: one binding per face.
-    by_face: HashMap<FaceId, u64>,
-    per_registrant: HashMap<FaceId, usize>,
-}
-
-struct RingEntry {
-    binding: RingBinding,
-    /// The ring's name, opaque octets (1 to 255).
-    name: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -1111,18 +941,8 @@ pub struct SideTable {
     /// The breadcrumbs of the `QUERY` frames in flight. Taken after, never before, `quota`.
     pit: Mutex<Pit>,
     counters: Counters,
-    /// The ring bindings. Taken after, never before, `quota`.
-    rings: Mutex<Rings>,
-    /// How many bindings there are: the data path looks at its face's binding only while this
-    /// is not 0.
-    ring_count: AtomicUsize,
-    /// Ring faces whose registrant left, for the engine to remove ([`take_orphan_rings`]).
-    orphans: Mutex<Vec<FaceId>>,
     /// When there is first something to sweep (this table's clock).
     pub(crate) soonest: crate::expiry::Soonest,
-    /// Notified when a ring route's datagram hold is set: what the hold waker
-    /// ([`run_hold_waker`]) parks on.
-    held: tokio::sync::Notify,
     /// What the readers of each route cost its sender, for senders inside this process
     /// ([`send_stream`](Self::send_stream)); only of routes that somebody held up.
     own: Mutex<HashMap<(FaceId, u64), Waits>>,
@@ -1154,11 +974,7 @@ impl SideTable {
             latest_bar_end: AtomicU64::new(0),
             pit: Mutex::new(Pit::default()),
             counters: Counters::default(),
-            rings: Mutex::new(Rings::default()),
-            ring_count: AtomicUsize::new(0),
-            orphans: Mutex::new(Vec::new()),
             soonest: Default::default(),
-            held: tokio::sync::Notify::new(),
             own: Mutex::default(),
         }
     }
@@ -1227,7 +1043,7 @@ impl SideTable {
         sink: FaceId,
         ttl: Duration,
     ) -> Result<(), SideRefusal> {
-        let result = self.install_inner(id, source, sink, ttl, None, false);
+        let result = self.install_inner(id, source, sink, ttl, None);
         if let Err(refusal) = result {
             self.note_refusal(refusal);
         }
@@ -1249,10 +1065,9 @@ impl SideTable {
         ttl: Duration,
         faces: &FaceTable,
     ) -> Result<(), SideRefusal> {
-        let result = self.install_inner(id, source, sink, ttl, Some(faces), false);
-        match result {
-            Err(refusal) => self.note_refusal(refusal),
-            Ok(()) => self.tell_limit(id, faces),
+        let result = self.install_inner(id, source, sink, ttl, Some(faces));
+        if let Err(refusal) = result {
+            self.note_refusal(refusal);
         }
         result
     }
@@ -1269,43 +1084,12 @@ impl SideTable {
         Ok(())
     }
 
-    /// The faces of a ring's route: the registrant that answered and the sink must be on the
-    /// forwarder, the ring's reader face must take an `UP` record (46 octets) as a datagram,
-    /// and the sink must carry channel frames. The ring face is the source for both lanes, but
-    /// only what goes up to it (`Keep`, `Unsub`) is carried by the face.
-    fn check_ring_faces(
-        faces: &FaceTable,
-        binding: RingBinding,
-        sink: FaceId,
-    ) -> Result<(), SideRefusal> {
-        if faces.get(binding.registrant).is_none() {
-            return Err(SideRefusal::FaceGone);
-        }
-        let Some(ring) = faces.get(binding.ring) else {
-            return Err(SideRefusal::FaceGone);
-        };
-        if ring.side_frame_max() < MIN_FRAME_LEN || !ring.side_carries(SideClass::Datagram) {
-            return Err(SideRefusal::NotCarried);
-        }
-        let Some(sink) = faces.get(sink) else {
-            return Err(SideRefusal::FaceGone);
-        };
-        if sink.side_frame_max() == 0 || !sink.side_carries(SideClass::Datagram) {
-            return Err(SideRefusal::NotCarried);
-        }
-        Ok(())
-    }
-
     /// Count an install refusal the caller decided (a face the table cannot
     /// see is gone).
     pub fn note_refusal(&self, refusal: SideRefusal) {
         bump(&self.counters.refused[refusal.index()]);
     }
 
-    /// `pinned`: the sink is [`install_pinned`](Self::install_pinned)'s. Otherwise, when `id`
-    /// is bound to a ring ([`bind_ring`](Self::bind_ring)), `source` must be the registrant (the
-    /// face that answered the Data: any other is [`SideRefusal::NotAsked`]) and the route's source
-    /// is the ring's reader face.
     fn install_inner(
         &self,
         id: SideId,
@@ -1313,7 +1097,6 @@ impl SideTable {
         sink: FaceId,
         ttl: Duration,
         live: Option<&FaceTable>,
-        pinned: bool,
     ) -> Result<(), SideRefusal> {
         let limits = &self.config.limits;
         if source == sink {
@@ -1323,41 +1106,11 @@ impl SideTable {
         if self.is_quarantined(source, now) {
             return Err(SideRefusal::Quarantined);
         }
-        let ttl_ns = if pinned {
-            u64::MAX
-        } else {
-            ns(self.clamp_ttl(ttl))
-        };
+        let ttl_ns = ns(self.clamp_ttl(ttl));
 
         let mut q = self.quota.lock().unwrap();
-        let ring = if !pinned && self.ring_count.load(Ordering::Relaxed) > 0 {
-            self.rings
-                .lock()
-                .unwrap()
-                .by_id
-                .get(&id.0)
-                .map(|e| e.binding)
-        } else {
-            None
-        };
-        let mut source = source;
-        if let Some(binding) = ring {
-            if source != binding.registrant {
-                return Err(SideRefusal::NotAsked);
-            }
-            if binding.ring == sink {
-                return Err(SideRefusal::SinkIsSource);
-            }
-            if self.is_quarantined(binding.ring, now) {
-                return Err(SideRefusal::Quarantined);
-            }
-            source = binding.ring;
-        }
         if let Some(faces) = live {
-            match ring {
-                Some(binding) => Self::check_ring_faces(faces, binding, sink)?,
-                None => Self::check_faces(faces, source, sink)?,
-            }
+            Self::check_faces(faces, source, sink)?;
         }
         let sink_entry = self.entry(sink);
         let share_tolerance = query_share(limits).1;
@@ -1371,7 +1124,6 @@ impl SideTable {
                 // A new sink's share starts with its burst spent: one `QUERY`, then its rate. A
                 // sink that leaves and joins again gains no fresh burst by it.
                 query_tat: AtomicU64::new(now.saturating_add(share_tolerance)),
-                pinned,
             })
         };
         let existing = self.routes.get(&id.0).map(|r| Arc::clone(&r));
@@ -1382,26 +1134,10 @@ impl SideTable {
                 }
                 let sinks = route.sinks.load_full();
                 if let Some(s) = sinks.iter().find(|s| s.face == sink) {
-                    if pinned && !s.pinned {
-                        // Pinning is the owner's word and replaces a sink that was kept by
-                        // `Keep`s: the counts do not change.
-                        let v: Vec<Arc<Sink>> = sinks
-                            .iter()
-                            .map(|k| {
-                                if k.face == sink {
-                                    new_sink()
-                                } else {
-                                    Arc::clone(k)
-                                }
-                            })
-                            .collect();
-                        route.sinks.store(Arc::new(v));
-                    } else if pinned == s.pinned {
-                        s.ttl_ns.store(ttl_ns, Ordering::Relaxed);
-                        s.refresh(now);
-                        // The new lifetime may be the shorter one.
-                        self.soonest.note(now.saturating_add(ttl_ns));
-                    }
+                    s.ttl_ns.store(ttl_ns, Ordering::Relaxed);
+                    s.refresh(now);
+                    // The new lifetime may be the shorter one.
+                    self.soonest.note(now.saturating_add(ttl_ns));
                     return Ok(());
                 }
                 if sinks.len() >= limits.sinks_per_route {
@@ -1437,7 +1173,6 @@ impl SideTable {
                         created: now,
                         source_entry: self.entry(source),
                         query_tat: AtomicU64::new(0),
-                        ring: ring.map(|_| RingRoute::new()),
                     }),
                 );
                 *q.per_source.entry(source).or_insert(0) += 1;
@@ -1446,9 +1181,7 @@ impl SideTable {
                 q.sinks += 1;
             }
         }
-        if !pinned {
-            self.soonest.note(now.saturating_add(ttl_ns));
-        }
+        self.soonest.note(now.saturating_add(ttl_ns));
         Ok(())
     }
 
@@ -1461,26 +1194,6 @@ impl SideTable {
         let c = &self.counters;
         bump(&c.frames_in);
         c.bytes_in.fetch_add(frame.len() as u64, Ordering::Relaxed);
-        self.route_frame(from, frame, faces, true)
-    }
-
-    /// Route `frame` as [`on_frame`](Self::on_frame) does, without counting it in or charging it
-    /// to the source's rate again: a ring datagram that was [`Held`](SideOutcome::Held), offered
-    /// again by the reader that holds it once room returned ([`ring_room`](Self::ring_room)). It
-    /// may be held again.
-    pub fn offer_held(&self, from: FaceId, frame: Bytes, faces: &FaceTable) -> SideOutcome {
-        self.route_frame(from, frame, faces, false)
-    }
-
-    /// The routing of [`on_frame`](Self::on_frame) (`fresh`: a frame just read, charged to its
-    /// source's rate) and of [`offer_held`](Self::offer_held).
-    fn route_frame(
-        &self,
-        from: FaceId,
-        frame: Bytes,
-        faces: &FaceTable,
-        fresh: bool,
-    ) -> SideOutcome {
         let Ok(header) = SideHeader::parse(&frame) else {
             return self.dropped(SideDrop::Malformed);
         };
@@ -1503,16 +1216,6 @@ impl SideTable {
         if !matches!(parsed, Parsed::Up(_) | Parsed::Query(_)) && self.is_quarantined(from, now) {
             return self.dropped(SideDrop::Quarantined);
         }
-        // A ring's reader face carries the frames of the one id it is bound to; a frame of any
-        // other id is another channel's, whatever route it names (or none).
-        if self.ring_count.load(Ordering::Relaxed) > 0
-            && self.faces.get(&from).is_some_and(|e| {
-                e.ring_bound.load(Ordering::Relaxed)
-                    && e.ring_id.load(Ordering::Relaxed) != header.id()
-            })
-        {
-            return self.dropped(SideDrop::WrongSource);
-        }
         let Some(route) = self.routes.get(&header.id()).map(|r| Arc::clone(&r)) else {
             return self.dropped(SideDrop::Unrouted);
         };
@@ -1523,38 +1226,6 @@ impl SideTable {
             Parsed::Fan => {
                 if route.source != from {
                     return self.dropped(SideDrop::WrongSource);
-                }
-                if let Some(ring) = &route.ring {
-                    // A ring is written by another process: what it may send in is bounded
-                    // (a stream frame has waited for it, `stream_room`), and a datagram that
-                    // no sink has room for is dropped here with the ring face told, as the
-                    // writer cannot be refused a write into a lossy lane.
-                    if fresh
-                        && route.source_entry.rate_on.load(Ordering::Relaxed)
-                        && !route.source_entry.admit(now, frame.len())
-                    {
-                        return self.dropped(SideDrop::SrcQuota);
-                    }
-                    if header.class() == SideClass::Datagram {
-                        let room = self.has_room(&route, &frame, SideClass::Datagram, faces, now);
-                        ring.tell(&route, faces, !room, |r| {
-                            r.hold.swap(!room, Ordering::Relaxed) == room
-                        });
-                        let mut held = ring.held.lock().unwrap();
-                        if !room {
-                            // No sink can take it: the reader keeps it and reads no more of the
-                            // ring until it or the hold waker finds room (one frame in hand, the
-                            // rest stays in the ring), so the link is fed from the ring's backlog
-                            // as fast as it drains, as a local sender told `Full` feeds it. The
-                            // waker judges its room by this frame, as this does.
-                            if held.replace(frame).is_none() {
-                                bump(&self.counters.held_back);
-                            }
-                            self.held.notify_one();
-                            return SideOutcome::Held;
-                        }
-                        *held = None;
-                    }
                 }
                 route.frames.fetch_add(1, Ordering::Relaxed);
                 route.bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
@@ -1633,12 +1304,6 @@ impl SideTable {
         let Some((route, class, now)) = self.stream_route(from, frame) else {
             return true;
         };
-        if route.ring.is_some()
-            && route.source_entry.rate_on.load(Ordering::Relaxed)
-            && !route.source_entry.can_admit(now)
-        {
-            return false;
-        }
         route
             .sinks
             .load()
@@ -1756,7 +1421,7 @@ impl SideTable {
         let sinks = route.sinks.load();
         let Some(sink) = sinks
             .iter()
-            .find(|s| s.face == from && !s.pinned && s.expires.load(Ordering::Relaxed) > now)
+            .find(|s| s.face == from && s.expires.load(Ordering::Relaxed) > now)
         else {
             return self.dropped(SideDrop::WrongSource);
         };
@@ -1912,7 +1577,6 @@ impl SideTable {
             SideDrop::Unrouted => &c.unrouted,
             SideDrop::WrongSource => &c.wrong_source,
             SideDrop::Quota => &c.quota,
-            SideDrop::SrcQuota => &c.src_quota,
             SideDrop::QueryRate => &c.query_rate_refused,
             SideDrop::PitDup => &c.pit_dup,
             SideDrop::PitFull => &c.pit_full,
@@ -1955,9 +1619,6 @@ impl SideTable {
                     delivered += 1;
                     bump(&c.frames_out);
                     sink.entry.last_sent.store(now, Ordering::Relaxed);
-                    if route.ring.is_some() {
-                        sink.entry.unflushed.store(true, Ordering::Relaxed);
-                    }
                     c.bytes_out.fetch_add(frame.len() as u64, Ordering::Relaxed);
                 }
                 Err(refused) => self.refused_by_sink(&refused),
@@ -1993,7 +1654,7 @@ impl SideTable {
         now: u64,
     ) -> SideOutcome {
         let sinks = route.sinks.load();
-        let Some(sink) = sinks.iter().find(|s| s.face == from && !s.pinned) else {
+        let Some(sink) = sinks.iter().find(|s| s.face == from) else {
             return self.dropped(SideDrop::WrongSource);
         };
         match op {
@@ -2014,7 +1675,6 @@ impl SideTable {
                         .store(owed_until.max(now).saturating_add(every), Ordering::Relaxed);
                     bump(&self.counters.keeps_forwarded);
                 }
-                self.tell_route_limit(route, faces);
                 SideOutcome::Kept { forwarded }
             }
             UpOp::Unsub => {
@@ -2124,19 +1784,6 @@ impl SideTable {
                     self.retain_sinks(&mut q, id, &route, |s| s.face != face);
                 }
             }
-            // A ring's reader face leaving takes its binding with it (the route went above, as
-            // the face was its source): the id and the ring's name are free again.
-            let mut rings = self.rings.lock().unwrap();
-            if let Some(id) = rings.by_face.get(&face).copied() {
-                self.forget_ring(&mut rings, id);
-            }
-            let owned: Vec<u64> = rings
-                .by_id
-                .iter()
-                .filter(|(_, e)| e.binding.registrant == face)
-                .map(|(id, _)| *id)
-                .collect();
-            self.drop_orphaned(&mut q, &mut rings, &mut sourceless, owned);
         }
         // Its breadcrumbs go with it, and those of the routes it was the source of: no answer
         // can come down a route that has no source.
@@ -2170,7 +1817,7 @@ impl SideTable {
                         s.expires.load(Ordering::Relaxed) > now
                     })
                     .0;
-                for sink in route.sinks.load().iter().filter(|s| !s.pinned) {
+                for sink in route.sinks.load().iter() {
                     self.soonest.left(sink.expires.load(Ordering::Relaxed));
                 }
             }
@@ -2189,7 +1836,6 @@ impl SideTable {
                     let lossy = e.stream_lossy_until.load(Ordering::Relaxed);
                     lossy != 0 && lossy.saturating_add(clean) > now
                 }
-                || e.ring_bound.load(Ordering::Relaxed)
                 || Arc::strong_count(e) > 1
         });
         let mut pit = self.pit.lock().unwrap();
@@ -2214,23 +1860,6 @@ impl SideTable {
                     self.retain_sinks(&mut q, id, &route, |s| faces.get(s.face).is_some());
                 }
             }
-            let mut rings = self.rings.lock().unwrap();
-            let gone: Vec<u64> = rings
-                .by_id
-                .iter()
-                .filter(|(_, e)| faces.get(e.binding.ring).is_none())
-                .map(|(id, _)| *id)
-                .collect();
-            for id in gone {
-                self.forget_ring(&mut rings, id);
-            }
-            let lost: Vec<u64> = rings
-                .by_id
-                .iter()
-                .filter(|(_, e)| faces.get(e.binding.registrant).is_none())
-                .map(|(id, _)| *id)
-                .collect();
-            self.drop_orphaned(&mut q, &mut rings, &mut sourceless, lost);
         }
         self.pit
             .lock()
@@ -2366,7 +1995,6 @@ impl SideTable {
                     .iter()
                     .map(|s| SinkInfo {
                         face: s.face,
-                        pinned: s.pinned,
                         expires_in: Duration::from_nanos(
                             s.expires.load(Ordering::Relaxed).saturating_sub(now),
                         ),
@@ -2375,7 +2003,6 @@ impl SideTable {
                 frames: route.frames.load(Ordering::Relaxed),
                 bytes: route.bytes.load(Ordering::Relaxed),
                 age: Duration::from_nanos(now.saturating_sub(route.created)),
-                ring: route.ring.is_some(),
             })
             .collect();
         out.sort_by_key(|r| r.id);
@@ -2418,8 +2045,6 @@ impl SideTable {
             malformed: get(&c.malformed),
             class_unsupported: get(&c.class_unsupported),
             quota: get(&c.quota),
-            src_quota: get(&c.src_quota),
-            rings: self.rings.lock().unwrap().by_id.len() as u64,
             quarantined: get(&c.quarantined),
             sink_full: get(&c.sink_full),
             held_back: get(&c.held_back),
@@ -2441,9 +2066,6 @@ impl SideTable {
             refused_face_gone: refused(SideRefusal::FaceGone),
             refused_not_carried: refused(SideRefusal::NotCarried),
             refused_not_asked: refused(SideRefusal::NotAsked),
-            refused_binding_refused: refused(SideRefusal::BindingRefused),
-            refused_ring_full: refused(SideRefusal::RingFull),
-            refused_unbound: refused(SideRefusal::Unbound),
             breadcrumbs: self.pit.lock().unwrap().crumbs.len() as u64,
             queries: get(&c.queries),
             answers: get(&c.answers),
@@ -2456,446 +2078,15 @@ impl SideTable {
             late: get(&c.late),
         }
     }
-
-    // ---- rings ----
-
-    /// Bind route `id` to a ring (SHAPES-RING §5.2): `registrant` is the face that will answer
-    /// the session Data labelled `id` (the holder's node face, or the face of the process that
-    /// sent `ring-attach`), `source` is the ring's reader face, already on the engine, and
-    /// `ring` the ring's name, opaque octets (1 to 255). The route is then installed from the
-    /// Data arriving from `registrant`, with `source` as its source: the ring face is the
-    /// source for both lanes, and `Keep`, `Unsub` and `QUERY` records go up to it. A Data
-    /// labelled `id` from any other face installs nothing ([`SideRefusal::NotAsked`]), and a
-    /// frame of any other id from `source` is `wrong_source`. `rate` bounds what the ring may send
-    /// in (over it a datagram is dropped, a stream frame waited for, counted `src_quota`).
-    ///
-    /// Refused, counted and with nothing changed: [`SideRefusal::BindingRefused`] (the id, the
-    /// ring's name or its face is bound already, a route already carries the id, or the name is
-    /// empty or over 255 octets) and [`SideRefusal::RingFull`] (`rings`, `rings_per_registrant`).
-    /// The face leaving ([`remove_face`](Self::remove_face)) or [`unbind_ring`](Self::unbind_ring)
-    /// ends the binding. A registrant that leaves does not: the ring lives with its face.
-    pub fn bind_ring(
-        &self,
-        id: SideId,
-        registrant: FaceId,
-        source: FaceId,
-        ring: &[u8],
-        rate: Option<SideRate>,
-    ) -> Result<RingBinding, SideRefusal> {
-        let result = self.bind_inner(id, registrant, source, ring, rate);
-        if let Err(refusal) = result {
-            self.note_refusal(refusal);
-        }
-        result
-    }
-
-    fn bind_inner(
-        &self,
-        id: SideId,
-        registrant: FaceId,
-        source: FaceId,
-        ring: &[u8],
-        rate: Option<SideRate>,
-    ) -> Result<RingBinding, SideRefusal> {
-        let _q = self.quota.lock().unwrap();
-        let mut rings = self.rings.lock().unwrap();
-        if source == registrant {
-            return Err(SideRefusal::BindingRefused);
-        }
-        self.bind_checks(&rings, id, registrant, Some(source), ring)?;
-        let binding = RingBinding {
-            id,
-            registrant,
-            ring: source,
-            rate,
-        };
-        rings.by_id.insert(
-            id.0,
-            RingEntry {
-                binding,
-                name: ring.to_vec(),
-            },
-        );
-        rings.names.insert(ring.to_vec(), id.0);
-        rings.by_face.insert(source, id.0);
-        *rings.per_registrant.entry(registrant).or_insert(0) += 1;
-        let entry = self.entry(source);
-        entry.ring_id.store(id.0, Ordering::Relaxed);
-        entry.ring_bound.store(true, Ordering::Relaxed);
-        if rate.is_some() {
-            entry.set_rate(rate, self.now());
-        }
-        self.ring_count.fetch_add(1, Ordering::Relaxed);
-        Ok(binding)
-    }
-
-    /// Whether a binding of `id` by `registrant` to a ring named `ring` would be accepted now,
-    /// before the ring's face exists: what `ring-attach` asks before it attaches to the ring
-    /// (which takes the ring's one relay slot), so a binding the table would refuse costs the
-    /// ring's owner nothing. Counts the refusal as a refused binding does.
-    pub fn can_bind_ring(
-        &self,
-        id: SideId,
-        registrant: FaceId,
-        ring: &[u8],
-    ) -> Result<(), SideRefusal> {
-        let _q = self.quota.lock().unwrap();
-        let rings = self.rings.lock().unwrap();
-        let result = self.bind_checks(&rings, id, registrant, None, ring);
-        if let Err(refusal) = result {
-            self.note_refusal(refusal);
-        }
-        result
-    }
-
-    fn bind_checks(
-        &self,
-        rings: &Rings,
-        id: SideId,
-        registrant: FaceId,
-        source: Option<FaceId>,
-        ring: &[u8],
-    ) -> Result<(), SideRefusal> {
-        if ring.is_empty()
-            || ring.len() > RING_NAME_MAX
-            || rings.by_id.contains_key(&id.0)
-            || rings.names.contains_key(ring)
-            || source.is_some_and(|s| rings.by_face.contains_key(&s))
-            || self.routes.contains_key(&id.0)
-        {
-            return Err(SideRefusal::BindingRefused);
-        }
-        let limits = &self.config.limits;
-        if rings.by_id.len() >= limits.rings
-            || rings.per_registrant.get(&registrant).copied().unwrap_or(0)
-                >= limits.rings_per_registrant
-        {
-            return Err(SideRefusal::RingFull);
-        }
-        Ok(())
-    }
-
-    /// End the binding of `id`: the route the ring feeds goes with it (and its breadcrumbs), the
-    /// ring's face stays on the engine as a face, and the id and the ring's name are free.
-    /// Returns the binding, so that a caller can remove its face. [`SideRefusal::Unbound`]
-    /// when no ring is bound to `id`.
-    pub fn unbind_ring(&self, id: SideId) -> Result<RingBinding, SideRefusal> {
-        self.unbind_inner(id, None)
-    }
-
-    /// [`unbind_ring`](Self::unbind_ring) for the registrant's own request (`ring-detach`): a
-    /// binding of another registrant is [`SideRefusal::BindingRefused`] and stays.
-    pub fn unbind_ring_for(
-        &self,
-        id: SideId,
-        registrant: FaceId,
-    ) -> Result<RingBinding, SideRefusal> {
-        self.unbind_inner(id, Some(registrant))
-    }
-
-    fn unbind_inner(
-        &self,
-        id: SideId,
-        registrant: Option<FaceId>,
-    ) -> Result<RingBinding, SideRefusal> {
-        let result = (|| {
-            let mut q = self.quota.lock().unwrap();
-            let binding = {
-                let mut rings = self.rings.lock().unwrap();
-                let Some(entry) = rings.by_id.get(&id.0) else {
-                    return Err(SideRefusal::Unbound);
-                };
-                if registrant.is_some_and(|r| r != entry.binding.registrant) {
-                    return Err(SideRefusal::BindingRefused);
-                }
-                self.forget_ring(&mut rings, id.0)
-                    .ok_or(SideRefusal::Unbound)?
-            };
-            let route = self.routes.get(&id.0).map(|r| Arc::clone(&r));
-            if let Some(route) = route
-                && route.source == binding.ring
-            {
-                self.remove_route(&mut q, id.0, &route);
-                self.pit.lock().unwrap().retain(|key, _| key.0 != id.0);
-            }
-            Ok(binding)
-        })();
-        if let Err(refusal) = result {
-            self.note_refusal(refusal);
-        }
-        result
-    }
-
-    /// Forget the binding of `id`: the maps, the counts and the ring face's flags. The caller
-    /// holds `quota` and `rings`.
-    fn forget_ring(&self, rings: &mut Rings, id: u64) -> Option<RingBinding> {
-        let entry = rings.by_id.remove(&id)?;
-        rings.names.remove(&entry.name);
-        rings.by_face.remove(&entry.binding.ring);
-        Quota::dec(&mut rings.per_registrant, entry.binding.registrant);
-        if let Some(face) = self.faces.get(&entry.binding.ring) {
-            face.ring_bound.store(false, Ordering::Relaxed);
-            if entry.binding.rate.is_some() {
-                face.set_rate(None, 0);
-            }
-        }
-        self.ring_count.fetch_sub(1, Ordering::Relaxed);
-        Some(entry.binding)
-    }
-
-    /// The binding of `id`, if one exists.
-    pub fn ring_binding(&self, id: SideId) -> Option<RingBinding> {
-        self.rings
-            .lock()
-            .unwrap()
-            .by_id
-            .get(&id.0)
-            .map(|e| e.binding)
-    }
-
-    /// Every binding, ordered by id. Read-only.
-    pub fn rings(&self) -> Vec<RingBinding> {
-        let mut out: Vec<RingBinding> = self
-            .rings
-            .lock()
-            .unwrap()
-            .by_id
-            .values()
-            .map(|e| e.binding)
-            .collect();
-        out.sort_by_key(|b| b.id);
-        out
-    }
-
-    /// The bindings `ids` lost their registrant: forget them (the registrant's count is freed),
-    /// remove the routes their rings fed, and name each ring's face for the engine to remove
-    /// ([`take_orphan_rings`](Self::take_orphan_rings)). The caller holds `quota` and `rings`.
-    fn drop_orphaned(
-        &self,
-        q: &mut Quota,
-        rings: &mut Rings,
-        sourceless: &mut HashSet<u64>,
-        ids: Vec<u64>,
-    ) {
-        for id in ids {
-            let Some(binding) = self.forget_ring(rings, id) else {
-                continue;
-            };
-            let route = self.routes.get(&id).map(|r| Arc::clone(&r));
-            if let Some(route) = route
-                && route.source == binding.ring
-            {
-                sourceless.insert(id);
-                self.remove_route(q, id, &route);
-            }
-            self.orphans.lock().unwrap().push(binding.ring);
-            // The engine's task takes what the caller does not.
-            self.soonest.tell();
-        }
-    }
-
-    /// The ring faces whose registrant left (by [`remove_face`](Self::remove_face) or the
-    /// sweep) since the last call: a ring is a registrant's, and goes with it. The engine
-    /// removes each face (which frees the ring's relay slot).
-    pub fn take_orphan_rings(&self) -> Vec<FaceId> {
-        std::mem::take(&mut *self.orphans.lock().unwrap())
-    }
-
-    /// Whether any ring is bound: the engine's readers look for passes to end only then.
-    pub fn reads_rings(&self) -> bool {
-        self.ring_count.load(Ordering::Relaxed) > 0
-    }
-
-    /// [`install`](Self::install) for a sink nobody sends `Keep`s to: the writer face of a relay
-    /// ring (SHAPES-RING §6.6), owned by the process that holds the engine. The sink has **no
-    /// TTL** (it never lapses), is removed with its face ([`remove_face`](Self::remove_face)),
-    /// counts in every cap as any sink does, and its own `UP` and `QUERY` records are no sink's
-    /// (`wrong_source`). `source` is the route's source as given, not resolved through a ring
-    /// binding. Its [`side_room_for`](ndn_transport::Face::side_room_for) for a stream frame is the
-    /// room the ring's `S` lane has for its slowest live reader, so the source's lane waits for a
-    /// local reader as for a link. Not reachable from a management command.
-    pub fn install_pinned(
-        &self,
-        route: SideId,
-        source: FaceId,
-        sink: FaceId,
-    ) -> Result<(), SideRefusal> {
-        let result = self.install_inner(route, source, sink, Duration::ZERO, None, true);
-        if let Err(refusal) = result {
-            self.note_refusal(refusal);
-        }
-        result
-    }
-
-    /// The datagram limit of the live sinks of a ring's route, to the ring face as `sink_limit`,
-    /// after an install.
-    fn tell_limit(&self, id: SideId, faces: &FaceTable) {
-        if self.ring_count.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        let route = self.routes.get(&id.0).map(|r| Arc::clone(&r));
-        if let Some(route) = route {
-            self.tell_route_limit(&route, faces);
-        }
-    }
-
-    fn tell_route_limit(&self, route: &Route, faces: &FaceTable) {
-        let Some(ring) = &route.ring else {
-            return;
-        };
-        let limit = Self::sinks_datagram_limit(route, faces).unwrap_or(0);
-        ring.tell(route, faces, true, |r| {
-            r.limit.store(limit, Ordering::Relaxed);
-            true
-        });
-    }
-
-    /// The route a ring's reader face feeds, if `face` is one.
-    fn ring_route(&self, face: FaceId) -> Option<Arc<Route>> {
-        if self.ring_count.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let id = self.faces.get(&face).and_then(|e| {
-            e.ring_bound
-                .load(Ordering::Relaxed)
-                .then(|| e.ring_id.load(Ordering::Relaxed))
-        })?;
-        self.routes.get(&id).map(|r| Arc::clone(&r))
-    }
-
-    /// The stream lane of ring face `from` waits (`wait`) for room at a sink, or no longer does:
-    /// the face is told ([`SideFeedback::stream_wait`]), at every call while it waits (the
-    /// lane calls at least once a second) and once when it ends, so the ring's writer does not
-    /// count the forwarder's wait as a stall (SHAPES-RING §3.5).
-    pub(crate) fn ring_wait(&self, from: FaceId, faces: &FaceTable, wait: bool) {
-        let Some(route) = self.ring_route(from) else {
-            return;
-        };
-        if let Some(ring) = &route.ring {
-            ring.tell(&route, faces, wait, |r| {
-                r.wait.swap(wait, Ordering::Relaxed) != wait
-            });
-        }
-    }
-
-    /// The reader of ring face `from` holds a datagram no sink had room for
-    /// ([`SideOutcome::Held`]): wait until the hold waker finds room for its route (`true`: offer
-    /// it again, [`offer_held`](Self::offer_held)), or for at most `wait`, what is left of
-    /// [`RING_HOLD_WAIT`] since the frame was first held (`false`: give it up,
-    /// [`give_up_held`](Self::give_up_held)). `true` at once for a face whose route
-    /// is gone, which the frame offered again then says.
-    pub async fn ring_room(&self, from: FaceId, runtime: &dyn Runtime, wait: Duration) -> bool {
-        let Some(route) = self.ring_route(from) else {
-            return true;
-        };
-        let Some(ring) = &route.ring else {
-            return true;
-        };
-        tokio::select! {
-            _ = ring.room.notified() => true,
-            _ = runtime.sleep(wait) => false,
-        }
-    }
-
-    /// A held ring datagram waited [`RING_HOLD_WAIT`] for room: it is lost to the full sinks as
-    /// any datagram they had no room for, counted `sink_full`, and the reader reads on (the next
-    /// frame that finds no room is held, and the hold told again, so the writer stays stopped).
-    pub fn give_up_held(&self, from: FaceId) -> SideOutcome {
-        if let Some(route) = self.ring_route(from)
-            && let Some(ring) = &route.ring
-        {
-            ring.held.lock().unwrap().take();
-        }
-        self.dropped(SideDrop::SinkFull)
-    }
-
-    /// A pass of frames from ring face `from` is over (its reader found nothing more to take, or
-    /// is about to wait for a sink): every sink of its route that was handed frames since is told
-    /// ([`Face::forward_side_flush`](ndn_transport::Face::forward_side_flush)), so a sink that
-    /// batches (a relay ring's writer) publishes them. Nothing for a face that is no ring's.
-    pub fn flush_sinks(&self, from: FaceId, faces: &FaceTable) {
-        let Some(route) = self.ring_route(from) else {
-            return;
-        };
-        for sink in route.sinks.load().iter() {
-            if sink.entry.unflushed.swap(false, Ordering::Relaxed)
-                && let Some(face) = faces.get(sink.face)
-            {
-                face.forward_side_flush();
-            }
-        }
-    }
-
-    /// One look of the hold waker ([`run_hold_waker`]): clear the hold of each ring route whose
-    /// sinks have room for a datagram again, telling its ring face `hold: false` (one note each).
-    /// A held author sends nothing (its carrier refuses its datagrams while the hold is set), so
-    /// no frame of its would clear it. Every held route is looked at on every look, so one route
-    /// whose sink stays full holds back no other. Returns how many holds this look cleared and
-    /// how many are still set. Never blocks, allocates nothing.
-    pub fn release_holds(&self, faces: &FaceTable) -> (usize, usize) {
-        let (mut cleared, mut held) = (0, 0);
-        if self.ring_count.load(Ordering::Relaxed) == 0 {
-            return (cleared, held);
-        }
-        let now = self.now();
-        for entry in self.routes.iter() {
-            let route = entry.value();
-            let Some(ring) = &route.ring else {
-                continue;
-            };
-            if !ring.hold.load(Ordering::Relaxed) {
-                continue;
-            }
-            let room = match ring.held.lock().unwrap().as_ref() {
-                Some(frame) => self.has_room(route, frame, SideClass::Datagram, faces, now),
-                None => Self::has_datagram_room(route, faces, now),
-            };
-            if room {
-                ring.tell(route, faces, false, |r| {
-                    r.hold.swap(false, Ordering::Relaxed)
-                });
-                ring.room.notify_one();
-                cleared += 1;
-            } else {
-                held += 1;
-            }
-        }
-        (cleared, held)
-    }
-
-    /// Whether some live sink of `route` takes a datagram now, by the class hint alone (there
-    /// is no frame to ask `side_room_for` about), or the route has no live sink.
-    fn has_datagram_room(route: &Route, faces: &FaceTable, now: u64) -> bool {
-        let mut live = false;
-        for sink in route.sinks.load().iter() {
-            if sink.expires.load(Ordering::Relaxed) <= now {
-                continue;
-            }
-            live = true;
-            if faces
-                .get(sink.face)
-                .is_some_and(|f| f.side_room(SideClass::Datagram))
-            {
-                return true;
-            }
-        }
-        !live
-    }
 }
 
-/// The longest a ring face's reader holds a datagram no sink has room for
-/// ([`SideOutcome::Held`]) before giving it up: a sink that stays full this long costs the ring
-/// one frame for each wait, and the hold, told again at the next frame held, stays fresh for the
-/// writer (which ignores a hold older than 2 s).
-pub const RING_HOLD_WAIT: Duration = Duration::from_secs(1);
-
 /// Looks for room a waiter makes, yielding between them, before it sleeps ([`room_backoff`]):
-/// a local sender told `Full`, a stream lane, and a ring reader holding a datagram (then parked
-/// on the hold waker). A link's datagram buffer drains in well under one sleep.
+/// a local sender told `Full` and a stream lane. A link's datagram buffer drains in well under
+/// one sleep.
 pub const ROOM_YIELDS: u32 = 256;
 
 /// The first sleep between two looks for room at a sink, by a sender held back for want of it
-/// ([`SideTable::room`]) and by the hold waker ([`run_hold_waker`]).
+/// ([`SideTable::room`]) or a stream lane without event-driven readiness.
 pub const ROOM_RECHECK: Duration = Duration::from_millis(1);
 /// The sleep between looks doubles, to 16 times [`ROOM_RECHECK`], after each this many looks
 /// that found no room.
@@ -2906,41 +2097,6 @@ pub const ROOM_BACKOFF_EVERY: u32 = 32;
 /// looked at 60 times a second, not 1,000. The one schedule of every wait for room at a sink.
 pub fn room_backoff(looks: u32) -> Duration {
     ROOM_RECHECK * (1 << (looks / ROOM_BACKOFF_EVERY).min(4))
-}
-
-/// The table's **hold waker**: clears a ring route's datagram hold as soon as a sink has room
-/// again ([`SideTable::release_holds`]), so the ring's author is told `hold: false` within
-/// milliseconds and with no frame of its own (it sends none while held). Parked on the table's
-/// `held` notice while no hold is set: setting one notifies it, and a notice given while it
-/// looks is kept for its next wait, so no hold is missed. While any hold is set it looks every
-/// [`room_backoff`] (1 ms, backing off to 16 ms while no hold clears, back to 1 ms when one
-/// does): never a spin. Ends with `cancel`.
-pub async fn run_hold_waker(
-    side: Arc<SideTable>,
-    faces: Arc<FaceTable>,
-    cancel: tokio_util::sync::CancellationToken,
-    runtime: Arc<dyn Runtime>,
-) {
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            _ = side.held.notified() => {}
-        }
-        let mut looks = 0u32;
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                _ = runtime.sleep(room_backoff(looks)) => {}
-            }
-            match side.release_holds(&faces) {
-                (_, 0) => break,
-                (0, _) => looks = looks.saturating_add(1),
-                _ => looks = 0,
-            }
-        }
-    }
 }
 
 #[cfg(test)]

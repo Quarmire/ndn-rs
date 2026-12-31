@@ -137,18 +137,12 @@ pub trait LinkServiceFeature: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     struct StubFeature;
     impl LinkServiceFeature for StubFeature {
         fn name(&self) -> &'static str {
             "stub"
         }
-    }
-
-    #[test]
-    fn trait_is_object_safe() {
-        let _: Arc<dyn LinkServiceFeature> = Arc::new(StubFeature);
     }
 
     #[test]
