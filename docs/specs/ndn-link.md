@@ -181,7 +181,7 @@ All TLV-TYPEs are in the application range (types above 252, written as 3-byte V
 | 0x044A | KeyDigest | PresentDevice | 32 bytes: a key fingerprint (§3.3) |
 | 0x044C | Departure | control stream, after the verdict, inviter → the person it let go | Name (the folder), Name (the members record's log entry) (§5.9) |
 | 0x044E | ChannelCaps | LinkHello | 1 byte, a bit set: bit 0 = channel frames, version 1 (§5.2, §9 item 7); bit 1 = as a relay, it routes 256 followed groups (§5.10) |
-| 0x0450 | LinkHello | control stream, message 1 | LinkVersion, Data*, Membership*, Follows?, DirectPath?, HubProof?, ChannelCaps |
+| 0x0450 | LinkHello | control stream, message 1 | LinkVersion, Data*, Membership*, Follows?, DirectPath?, HubProof?, ChannelCaps, LineProofs? |
 | 0x0451 | LinkVersion | LinkHello | 1 byte: the protocol version, `0x01` |
 | 0x0452 | LinkVerdict | control stream, message 2 | EnrollmentLink?, HubOffer?, HubProof? |
 | 0x0453 | HubOffer | LinkVerdict | octets: what a server that proved its code enrolls by (§8.12) |
@@ -192,7 +192,7 @@ All TLV-TYPEs are in the application range (types above 252, written as 3-byte V
 | 0x045C | Membership | LinkHello, PunchMessage | Data+, MembershipBinding (§5.8) |
 | 0x045E | MembershipBinding | Membership | the signature of the membership certificate's key over the binding transcript (§5.8) |
 | 0x046E | HubProof | LinkHello, LinkVerdict | 32 octets: the sender's proof of a server's code, for this connection ([hub-code.md](hub-code.md) §3) |
-| 0x0900 | (reserved) | LinkHello | the proof of who looks for a person's trust context that it knows an earlier version of it; not built yet. 0x0900–0x090F are this document's second block |
+| 0x0900 | LineProofs | LinkHello | up to 4 times 32 octets: what shows that the sender knows a trust context (§5.11). 0x0900–0x090F are this document's second block |
 | 0x06 | Data | LinkHello, Membership | a certificate Data packet, whole |
 | 0x07 | Name | EnrollmentLink, Presence, PresentDevice, Departure, Follows | a Name: a namespace (EnrollmentLink, Presence), a device (PresentDevice), a folder and a log entry (Departure) or a space's sync group (Follows) |
 
@@ -209,6 +209,7 @@ LinkHello      = LINK-HELLO-TYPE TLV-LENGTH
                  [DirectPath]
                  [HubProof]        ; §8.12
                  ChannelCaps
+                 [LineProofs]      ; §5.11
 LinkVersion    = LINK-VERSION-TYPE TLV-LENGTH(=1) %x01
 Certificate    = Data              ; NDN Certificate Format v2 Data packet
 DirectPath     = DIRECT-PATH-TYPE TLV-LENGTH(=8) 8OCTET
@@ -409,6 +410,27 @@ A device that follows a space tells the relay it uses (§15.5), in its hello, th
 - **How a daemon learns the set.** A daemon runs the links, and the data layer runs in a host process beside it, so the host says which spaces the device follows over management: it marks the space's group on `security/transit` ([mgmt-trust.md](mgmt-trust.md) "Transit"), over a management connection it keeps open, and the daemon calls `Links::set_followed_groups` with the groups all its faces mark. A mark is owned by its connection and gone when it closes, so a host that ends or crashes leaves no space followed. It carries nothing in transit and is gated as the transit marks are (a local operator or a member of a transit group). A name that is no group, more than `FOLLOWED_GROUPS_MAX` groups together, or a daemon with no links is refused (`transit-not-personal`, `transit-follows-full`, `links-not-running`), saying why. A host marks the group of each space it follows whose owner is not its own namespace (the relays route a namespace's own group for the devices they serve, §10): `ndn-heap` marks `<owner>/32=sync/<space>` of each space open as a member or carried, and `ndn-repo follow` of each space it carries.
 
 The test vector is §19.21.
+
+### 5.11 LineProofs (0x0900)
+
+```
+LineProofs = LINE-PROOFS-TYPE TLV-LENGTH 1*4Proof
+Proof      = 32OCTET   ; HMAC-SHA-256(K, label || channel_binding)
+```
+
+A person's trust context is a line of versions, each a signed packet. Whoever holds one of them can show it to whoever holds the same, and to nobody else:
+
+- `K` is SHA-256 over `"ndn-link line key"`, one zero octet and the version's whole Data packet. It is not the packet's plain digest, which can stand in a name.
+- `label` is `"ndn-link line proof, dialer"` or `"ndn-link line proof, listener"`, by the side that sends it, and one zero octet. So nobody can give a proof back to who made it.
+- `channel_binding` is the value of §5.8, so a proof is good for one connection.
+
+**Sender.** It shows version 1, the oldest and the newest it holds, and the last one before the newest in which the roots changed, each once. A device that shows its certificates shows the line of its own person. One that looks for the device of a person where another key answers (§13.3C) shows that person's, and nothing else of itself. Any other hello without a certificate has none: a first contact, a dial by a code, and a device that asks to be let in again.
+
+**Receiver.** It takes the first four, passes over the rest and what is left of a shorter one, and checks each against every version it keeps. A proof that fits none counts as none, and MUST NOT be told apart in anything that is sent. What a proof is good for is in §8.11.
+
+A receiver that keeps a version learns that the sender knows the person; one that keeps none learns nothing until it has one itself: it can then test a proof it noted down. While a code of the person is open, strangers get the versions ([join.md](join.md) §6), and can make proofs with them from then on. A name that doesn't prove its key (`/home/bob`) may be held here by its newest version alone; who knows an older one can't show it then.
+
+Tests: ndn-ext `crates/faces/ndn-link`, `admission.rs` (`who_shows_that_they_know_the_line…`, `news_that_need_a_proof…`), `line_proof.rs`, and `tests/collections/recovered.rs` (`w1k_…`).
 
 ## 6. Closing a link
 
@@ -925,6 +947,8 @@ After a recovery the devices of a person hold two versions of their trust contex
 - **The joiner of an open code.** A first contact's hello (§13.3A) shows no certificate either, and the inviter may know the joiner's key: the two were linked before, and the joiner left. While an offer is open, a link the peer dialed therefore carries what an introduction link carries (§8.6) besides. If no slot for news is free then, it is an introduction link (§8.6), in a slot of those.
 - **A peer revoked itself**, by the certificate shown or by its key, gets such a link only if its hello also shows an issuer that `ns`'s held context revokes. A recovery can revoke the devices' keys together with the old authority, and those devices need the news of it. One removed for itself, whose authority stands, is refused as before (§7.1). Whether that issuer made the certificate isn't checked: what crosses is public, and a stranger with a key nobody revoked gets it too.
 - **Never** over the dial of a code (§13.3), or a direct path (§14).
+- **Who shows that they know the trust context** (§5.11) of this device's person, dialled in, says nothing else of themselves and is unknown here: a device of somebody who knew only a computer that is lost, and finds the recovered one at its address, or one of the person's own. It gets a link that **it only reads by**, in the slots of those links, also while a recovery lets devices ask again (§8.1): its Interests for `/<ns>/32=trust-context/v=<n>` and for the metadata that names the newest, and the answers. Not the lists of what stood before, not the cut manifests, not the sync group; this side gets no route by it and asks nothing. A peer that one of the points above gives this link to gets it as said there. A thief with a new key gets it too: they know the trust context, and what they read is public. This never takes the place of a refusal for a revoked key. A device that wants to be let in again shows no proof, or it would get this link and no other.
+- **Whose certificate doesn't hold will have to show it too.** Anybody can make up a certificate in a device's name, and gets the names of the person's devices by it. Every device therefore sends the proof of its own person's trust context beside its certificates. It isn't asked for yet, since what was released until 2026-12-30 sends none (`policy::NEWS_NEED_PROOF`, one switch, for the release with the first app that has collections). Then a device gets the news by a certificate that doesn't hold only with a proof, or if that certificate holds by a version kept here, as that of an old device does. A computer that shows nothing and recovers through a side that was cut off gets a link it only reads by.
 - **It admits nobody.** Whoever has the old authority's key can certify any key in any device's name. So the peer has no identity on this link, and it can't have anything certified over it. A device comes back by the certificate that the recovery made for it, over this link, or over an enrollment link (§8.1), with an empty hello: by asking with the key it has ([ndncert-extensions.md](ndncert-extensions.md) §6.7) or by a code.
 - **The certificate a recovery made for the peer.** A recovery certifies the devices again that its person had in hand ([recovery-kit.md](recovery-kit.md) §6.7). Such a device asks for the certificate here. The side that knows one answers Interests under `<K>/NDNCERT`, `K` a key name of the key that the peer proved **in this link's handshake**, and under the name of the CA key that made it, `/<ns>/CA/KEY/<id>`, without which the peer can't judge the first. Only where this side has a certificate of a device of `ns` itself, so between a person's own devices; not where the held version revokes `K` or that CA key. The cut-off side asks for these names of its own key, once the version it holds ends its certificate and doesn't revoke its key, and answers for none. Judged at every packet.
 
@@ -943,7 +967,7 @@ After a recovery the devices of a person hold two versions of their trust contex
 
 What crosses is public and carries its own signature: a version counts only by the continuity rule ([trust-context.md](trust-context.md)), whoever gave it. Which version is the newest is signed by nobody, and anybody can show a certificate that gets such a link. So what a peer says about that isn't taken: with it a stranger could make a held version count as looked up just now, and a removed device's key would go on counting. News comes by the sync group, and by the exact names of the versions after the held one (trust-context.md §5.4). An announcement of a version that isn't there costs a bounded walk and changes nothing.
 
-**Made again.** When this side adopts a version of `ns`, whoever gave it, it closes each of its links for the news of `ns` with **0x03** (Enrolled), and whoever dialed one dials again; the two then judge each other by that version. It does the same when its own certificates change (it was paired again), as §8.5 does. A link for the news alone is no link to somebody who dials the same device by a code: the code's link takes its place.
+**Made again.** When this side adopts a version of `ns`, whoever gave it, it closes each of its links for the news of `ns` with **0x03** (Enrolled), and each introduction link (§8.6) that has carried no packet and whose peer showed a certificate of `ns`, which nobody held here vouched for then (one that carried something may be in the middle of its introduction). Whoever dialed one dials again; the two then judge each other by that version. It does the same when its own certificates change (it was paired again), as §8.5 does. A link for the news alone is no link to somebody who dials the same device by a code: the code's link takes its place.
 
 ### 8.12 A server that waits to be a Hub
 
@@ -1220,8 +1244,8 @@ The owner's devices say inside a shared collection where they are, so that each 
 
 After a recovery on a device a person had, it answers where it did with a new key, and may have another role and so another name. Its new certificate is of an authority nobody else knows yet. The memory of another person's device (§17C) would dial the old key there for ever.
 
-1. When a dial of the memory fails because another key answers (§3.4), and the device dialled is an admin's or member's of **another person who shares a collection with this device's** (§8.10 rule 7), that address is dialled once more, for the key that answered. Not where the entry is of a code: the code vouches for its key alone.
-2. The hello of that dial is **empty**: no certificate and no membership. The handshake still shows this device's link key, so whoever knows that key can tell which device dialled; a stranger learns no name.
+1. When a dial of the memory fails because another key answers (§3.4), and the device dialled is an admin's or member's of **another person who shares a collection with this device's** (§8.10 rule 7), or of **this device's own person**, that address is dialled once more, for the key that answered. Not where the entry is of a code: the code vouches for its key alone.
+2. The hello of that dial shows no certificate and no membership, but only that this device knows that person's trust context (§5.11). A computer the person recovered on that knows nobody gives the news to who shows that (§8.11). The handshake still shows this device's link key, so whoever knows that key can tell which device dialled; a stranger learns no name.
 3. The party's hello is judged as any (§7.1). There are three outcomes:
    - It proves an admin's or member's device **of that person**, whatever its name: the dial ends with **0x03**. The memory keeps the device's key, its name and that address, and dials by it with a full hello. That link is judged as any other. The new record takes the place of the old one only if the old key counts no more by the context held now: it, or an issuer of the certificate it showed on its last link, is revoked. The record names those certificates (§17C.4), so this holds after a restart too. Else the old one stays as it was, and the new one is added if there is room for one more. So two devices of a person that swapped addresses are both kept, and a lost device at another's address pushes nobody out.
    - Its certificate is of a device of that person and doesn't hold here: a link for that person's trust context alone (§8.11). It is held for `NEWS_AWAITED` = 30 s at most. Then the memory begins anew with the old record, and what is held then decides; the wait before grows as after any failed dial, and begins small again only if a newer version of the context came. Anybody can make up such a certificate.
