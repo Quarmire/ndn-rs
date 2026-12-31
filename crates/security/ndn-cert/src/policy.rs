@@ -385,7 +385,7 @@ pub const TOKEN_SCOPE_EVIDENCE: &str = "scope";
 #[derive(Clone)]
 pub struct RolePolicy {
     namespace: Name,
-    terms: [RoleTerms; 4],
+    terms: [RoleTerms; crate::roles::Role::ALL.len()],
     approval: ApprovalPolicy,
 }
 
@@ -655,6 +655,10 @@ impl IssuancePolicy for RolePolicy {
         IssuanceDecision::Deny(match role {
             Role::Guest => format!(
                 "guest certificates need a guest-scoped invite token (scoped to {role_scope}) \
+                 or an admin's device approval"
+            ),
+            Role::Service => format!(
+                "service certificates need a service-scoped invite token (scoped to {role_scope}) \
                  or an admin's device approval"
             ),
             _ => format!(

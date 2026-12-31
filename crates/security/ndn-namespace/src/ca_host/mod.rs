@@ -122,6 +122,7 @@ pub struct RoleLifetimes {
     pub member: Option<Duration>,
     pub node: Option<Duration>,
     pub guest: Option<Duration>,
+    pub service: Option<Duration>,
 }
 
 impl RoleLifetimes {
@@ -133,6 +134,7 @@ impl RoleLifetimes {
             member: None,
             node: None,
             guest: None,
+            service: None,
         }
     }
 
@@ -143,6 +145,7 @@ impl RoleLifetimes {
             Role::Member => self.member,
             Role::Node => self.node,
             Role::Guest => self.guest,
+            Role::Service => self.service,
         }
         .unwrap_or(self.default)
     }

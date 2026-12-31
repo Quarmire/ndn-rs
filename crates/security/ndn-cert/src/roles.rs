@@ -62,7 +62,7 @@ use ndn_packet::{Name, NameComponent};
 use ndn_security::cert_name::NDNCERT_ISSUER;
 use ndn_security::{LvsCompileError, SchemaBlob, compile_lvs_to_binary};
 
-/// One of the four roles a device holds in a namespace.
+/// One of the five roles a device or workload holds in a namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// The owner's devices allowed to approve enrollments.
@@ -73,10 +73,20 @@ pub enum Role {
     Node,
     /// A friend's device, short-lived.
     Guest,
+    /// A headless daemon, CI runner, server workload, or IoT sensor:
+    /// narrow prefix (`/<ns>/service/<name>/<!KEY>/<**data>`), auto-renewing,
+    /// short-lived, no `shared/` write and no admin rights (T7).
+    Service,
 }
 
 impl Role {
-    pub const ALL: [Role; 4] = [Role::Admin, Role::Member, Role::Node, Role::Guest];
+    pub const ALL: [Role; 5] = [
+        Role::Admin,
+        Role::Member,
+        Role::Node,
+        Role::Guest,
+        Role::Service,
+    ];
 
     /// The roles a namespace `ndn-fwd init` makes lists in its trust
     /// context's `DataRequiresCut`: every role. Data a key of a listed role
@@ -94,7 +104,7 @@ impl Role {
     /// access. An owner may narrow the list (`ndn-fwd schema
     /// data-requires-cut`,
     /// [`crate::bump_context_data_requires_cut`]).
-    pub const DATA_REQUIRES_CUT: [Role; 4] = Role::ALL;
+    pub const DATA_REQUIRES_CUT: [Role; 5] = Role::ALL;
 
     /// The name component naming this role (`admin`, `member`, …).
     pub fn as_str(self) -> &'static str {
@@ -103,6 +113,7 @@ impl Role {
             Role::Member => "member",
             Role::Node => "node",
             Role::Guest => "guest",
+            Role::Service => "service",
         }
     }
 
@@ -140,7 +151,7 @@ pub const MAX_DEVICE_NAME_LEN: usize = 63;
 /// Why a role-layout name or namespace was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum RoleError {
-    #[error("unknown role {0:?}: expected admin, member, node or guest")]
+    #[error("unknown role {0:?}: expected admin, member, node, guest or service")]
     UnknownRole(String),
     #[error("invalid device name {name:?}: {reason}")]
     InvalidDevice { name: String, reason: &'static str },
@@ -190,7 +201,7 @@ pub fn validate_device_name(device: &str) -> Result<(), RoleError> {
     if reserved.into_iter().any(|w| w.eq_ignore_ascii_case(device)) {
         return Err(device_err(
             device,
-            "it is reserved by the role layout (KEY, CA, admin, member, node, guest)",
+            "it is reserved by the role layout (KEY, CA, admin, member, node, guest, service)",
         ));
     }
     Ok(())
@@ -1003,6 +1014,29 @@ mod tests {
             &ctx,
             "/home/bob/32=obj/o1/v=1",
             "/home/bob/admin/laptop/KEY/k1"
+        ));
+    }
+
+    #[test]
+    fn t7_service_role_least_privilege_schema() {
+        let ctx = context();
+        let ca = "/home/bob/CA/KEY/ca1/root/v=1";
+        let svc_cert = "/home/bob/service/ci-bot/KEY/k1/NDNCERT/v=1";
+        let svc_key = "/home/bob/service/ci-bot/KEY/k1";
+        // CA can certify service keys.
+        assert!(hop(&ctx, svc_cert, ca));
+        // Service can sign strictly under its own prefix (non-KEY).
+        assert!(hop(&ctx, "/home/bob/service/ci-bot/metrics/v=1", svc_key));
+        // Service CANNOT sign another service's prefix, sub-keys, shared/, data keywords, or admin approvals.
+        assert!(!hop(&ctx, "/home/bob/service/other-bot/metrics/v=1", svc_key));
+        assert!(!hop(&ctx, "/home/bob/service/ci-bot/KEY/k2/self/v=1", svc_key));
+        assert!(!hop(&ctx, "/home/bob/shared/notes/1", svc_key));
+        assert!(!hop(&ctx, "/home/bob/32=obj/o1/v=1", svc_key));
+        assert!(!hop(&ctx, "/home/bob/32=enc/32=grant/0011223344556677/r1", svc_key));
+        assert!(!hop(
+            &ctx,
+            "/home/bob/member/phone/KEY/k2/ndncert-approve/req1",
+            svc_key
         ));
     }
 }

@@ -539,7 +539,7 @@ pub async fn enroll(
             code::IDENTITY_INVALID,
             format!(
                 "the identity to enroll, {identity}, is not /<namespace>/<role>/<device> in the \
-                 namespace {namespace} the link names (roles: admin, member, node, guest; a \
+                 namespace {namespace} the link names (roles: admin, member, node, guest, service; a \
                  device name of letters, digits, '-', '_', '.')"
             ),
         )

@@ -110,13 +110,14 @@ impl PairRole {
         }
     }
 
-    /// The pairing role of a namespace role; `None` for admin, which no code offers.
+    /// The pairing role of a namespace role; `None` for `Admin` (approval invite only) and
+    /// `Service` (headless single-use token or PION IoT enrollment, never 6-digit human pairing).
     pub fn from_role(role: Role) -> Option<Self> {
         match role {
             Role::Member => Some(PairRole::Member),
             Role::Guest => Some(PairRole::Guest),
             Role::Node => Some(PairRole::Node),
-            Role::Admin => None,
+            Role::Admin | Role::Service => None,
         }
     }
 }

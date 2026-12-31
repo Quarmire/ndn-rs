@@ -173,6 +173,7 @@ fn lifetimes(table: &CertValidityDays) -> Result<RoleLifetimes, TrustRefusal> {
         member: role("member"),
         node: role("node"),
         guest: role("guest"),
+        service: None,
     })
 }
 
