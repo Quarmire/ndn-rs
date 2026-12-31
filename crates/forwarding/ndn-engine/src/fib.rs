@@ -124,7 +124,9 @@ impl Fib {
         }
     }
 
-    /// A receiver told after every change of the FIB (a write counter): a
+    /// A receiver told after every change of the FIB (a write counter; a
+    /// removal that finds nothing to remove is none, as when a face closes
+    /// that no route points at): a
     /// route whose presence depends on the other routes is re-evaluated on
     /// each change, never on a timer.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -224,6 +226,9 @@ impl Fib {
     }
 
     pub fn remove_prefix(&self, prefix: &Name) {
+        if self.get(prefix).is_none() {
+            return;
+        }
         self.trie.rcu(|cur| {
             let mut t = FibTrie::clone(cur);
             t.remove(prefix);
@@ -279,6 +284,9 @@ impl Fib {
     }
 
     pub fn remove_face(&self, face_id: FaceId) {
+        if !self.routes_to(face_id) {
+            return;
+        }
         self.trie.rcu(|cur| {
             let mut t = FibTrie::clone(cur);
             let mut entries = Vec::new();
@@ -304,6 +312,10 @@ impl Fib {
     }
 
     pub fn remove_nexthop(&self, prefix: &Name, face_id: FaceId) {
+        let leads = |e: Arc<FibEntry>| e.nexthops.iter().any(|n| n.face_id == face_id);
+        if !self.get(prefix).is_some_and(leads) {
+            return;
+        }
         self.trie.rcu(|cur| {
             let mut t = FibTrie::clone(cur);
             if let Some(existing) = t.get(prefix) {
@@ -487,5 +499,27 @@ mod tests {
         let filtered = entry.nexthops_excluding(FaceId(1));
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].face_id, FaceId(2));
+    }
+
+    /// Every question of a consumer opens a face and closes it: whoever asks again on a change
+    /// of the routes would hear of each and never stop.
+    #[test]
+    fn removing_what_is_not_there_is_no_change() {
+        let fib = Fib::new();
+        let (there, gone): (Name, Name) = ("/a".parse().unwrap(), "/b".parse().unwrap());
+        fib.add_nexthop(&there, FaceId(1), 0);
+        let mut changes = fib.changes();
+        fib.remove_face(FaceId(2));
+        fib.remove_nexthop(&there, FaceId(2));
+        fib.remove_nexthop(&gone, FaceId(1));
+        fib.remove_prefix(&gone);
+        assert!(!changes.has_changed().unwrap());
+        fib.remove_face(FaceId(1));
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        fib.add_nexthop(&there, FaceId(1), 0);
+        changes.borrow_and_update();
+        fib.remove_nexthop(&there, FaceId(1));
+        assert!(changes.has_changed().unwrap() && fib.get(&there).is_none());
     }
 }
