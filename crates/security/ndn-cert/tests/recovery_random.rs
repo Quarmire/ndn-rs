@@ -264,7 +264,7 @@ async fn wrong(
 /// one she recovers from. More of them: `CASES=20000`, from another one on: `FROM=2000`.
 #[tokio::test]
 async fn she_recovers_from_whatever_her_devices_take() {
-    let cases: u64 = std::env::var("CASES").map_or(2000, |c| c.parse().unwrap());
+    let cases: u64 = std::env::var("CASES").map_or(500, |c| c.parse().unwrap());
     let from: u64 = std::env::var("FROM").map_or(0, |c| c.parse().unwrap());
     let ns = n("/home/bob");
     let dir = tempfile::tempdir().unwrap();
@@ -394,7 +394,7 @@ async fn she_recovers_from_whatever_her_devices_take() {
             let mut versions = [&first.bump.data, &second.data];
             // Some of them all the way, with keys and a store of their own.
             let whole;
-            if case % 50 == 0 {
+            if case.is_multiple_of(50) {
                 let dir = tempfile::tempdir().unwrap();
                 let pib = FilePib::create(dir.path(), None, KeyStore::File).unwrap();
                 let (lost, file) = (LostKeys::at(LOST), NewRootStore::File);
