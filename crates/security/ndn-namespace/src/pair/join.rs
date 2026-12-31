@@ -340,7 +340,7 @@ pub async fn verify(
     resolver: &dyn Resolver,
     now: u64,
 ) -> Result<Verified, Refused> {
-    verify_from(code, data, held, None, resolver, now).await
+    verify_from(code, data, held, LinkTarget::Contact, resolver, now).await
 }
 
 /// [`verify`] of what a server was offered over a link whose other end proved the key of
@@ -352,16 +352,26 @@ pub async fn verify_offered(
     linked: [u8; 32],
     now: u64,
 ) -> Result<Verified, Refused> {
-    verify_from(code, data, held, Some(linked), &NoNames, now).await
+    verify_from(code, data, held, LinkTarget::Linked(linked), &NoNames, now).await
 }
 
-/// [`verify`]; with `linked`, the code came over a link whose other end proved the key of that
-/// fingerprint, and the record has to name just that device as the CA's (check 6).
+/// How check 6 resolves the transport path to the CA.
+enum LinkTarget {
+    /// IP overlay: require `code.contact` to match a certified relay or the CA's own link hint.
+    Contact,
+    /// Reverse-dial Hub offer: require `hint.link.key == key`.
+    Linked([u8; 32]),
+    /// Pure-NDN or pre-scoped open-relay enrollment already routed on the forwarder engine.
+    Engine([u8; 32]),
+}
+
+/// [`verify`], parameterized by [`LinkTarget`] for IP contact, reverse-dial Hub offer, or
+/// transport-agnostic engine routing (L2/AdHoc or scoped open-relay link).
 async fn verify_from(
     code: &ShortCode,
     data: &Data,
     held: &Held,
-    linked: Option<[u8; 32]>,
+    target: LinkTarget,
     resolver: &dyn Resolver,
     now: u64,
 ) -> Result<Verified, Refused> {
@@ -496,8 +506,8 @@ async fn verify_from(
         Some(Contact::Address(addr)) => Some(*addr),
         _ => None,
     };
-    let relay = match (contact, linked) {
-        (_, Some(key)) => {
+    let relay = match (contact, target) {
+        (_, LinkTarget::Linked(key)) => {
             let is_it = hint.link.as_ref().is_some_and(|link| link.key == key);
             is_it.then(|| RelayDial {
                 namespace: namespace.clone(),
@@ -506,8 +516,16 @@ async fn verify_from(
                 addrs: Vec::new(),
             })
         }
-        (Some(contact), None) => relay_for(&namespace, &ctx, hint, contact, resolver).await,
-        (None, None) => None,
+        (_, LinkTarget::Engine(key)) => Some(RelayDial {
+            namespace: namespace.clone(),
+            device: None,
+            key,
+            addrs: Vec::new(),
+        }),
+        (Some(contact), LinkTarget::Contact) => {
+            relay_for(&namespace, &ctx, hint, contact, resolver).await
+        }
+        (None, LinkTarget::Contact) => None,
     };
     let Some(relay) = relay else {
         let contact = contact.map(|c| c.to_string()).unwrap_or_default();
@@ -784,6 +802,40 @@ pub async fn join(
         resolver,
         (code, namespace),
         device,
+        None,
+        on_code,
+        cancel,
+    )
+    .await
+}
+
+/// Pair this device over whatever NDN faces are already mounted on `p.engine()` — with no IP
+/// dialing or `PairLinks` required. Works identically for:
+/// - pure-NDN L2 Ethernet (`0x8624`), Wi-Fi Aware, and `ndn-radio` MANET faces (`contact: None`),
+/// - an already-established scoped community-relay enrollment link (`Enrollment::OpenRelay`).
+///
+/// If `prefetched_hint` is `Some` (e.g., delivered confidentially inside a SPAKE2 PAKE-over-NDN
+/// exchange), it is verified directly instead of fetching `<ca>/32=hint/<T>` in the clear.
+#[allow(clippy::too_many_arguments)]
+pub async fn join_over_ndn(
+    p: &Participant,
+    vault: &dyn KeyVault,
+    code: &str,
+    device: Option<String>,
+    link_fingerprint: [u8; 32],
+    prefetched_hint: Option<Data>,
+    on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<Joined, TrustRefusal> {
+    let read = read_offer(code)?;
+    join_reached(
+        p,
+        vault,
+        Reached::Engine(link_fingerprint),
+        &NoNames,
+        read,
+        device,
+        prefetched_hint,
         on_code,
         cancel,
     )
@@ -832,7 +884,17 @@ pub async fn join_offered(
         .with("offered", &read.1));
     }
     let reached = Reached::Linked(links, linked);
-    let joining = join_reached(p, vault, reached, &NoNames, read, None, &|_| (), cancel);
+    let joining = join_reached(
+        p,
+        vault,
+        reached,
+        &NoNames,
+        read,
+        None,
+        None,
+        &|_| (),
+        cancel,
+    );
     tokio::pin!(joining);
     let joined = tokio::select! {
         biased;
@@ -867,6 +929,7 @@ impl Resolver for NoNames {
 enum Reached<'a> {
     Dialled(&'a dyn PairLinks, SocketAddr),
     Linked(&'a dyn HubLinks, [u8; 32]),
+    Engine([u8; 32]),
 }
 
 impl Reached<'_> {
@@ -875,6 +938,7 @@ impl Reached<'_> {
         match self {
             Self::Dialled(_, contact) => contact.to_string(),
             Self::Linked(..) => "this link".to_owned(),
+            Self::Engine(..) => "mounted NDN faces".to_owned(),
         }
     }
 
@@ -894,6 +958,7 @@ async fn join_reached(
     resolver: &dyn Resolver,
     (code, namespace): (ShortCode, Name),
     device: Option<String>,
+    prefetched_hint: Option<Data>,
     on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<Joined, TrustRefusal> {
@@ -933,8 +998,14 @@ async fn join_reached(
         .with("contact", &contact)
         .with("error", e)
     })?;
-    let asked = hint_record_name(&ca_prefix, &code.secret);
-    let verified = match fetch_record(p.engine(), &asked, &asking).await {
+    let fetched = match prefetched_hint {
+        Some(data) => Ok(data),
+        None => {
+            let asked = hint_record_name(&ca_prefix, &code.secret);
+            fetch_record(p.engine(), &asked, &asking).await
+        }
+    };
+    let verified = match fetched {
         Err(tries) => Err(TrustRefusal::new(
             code::PAIR_UNREACHABLE,
             format!(
@@ -949,8 +1020,9 @@ async fn join_reached(
             &data,
             &Held::of(p, vault),
             match links {
-                Reached::Linked(_, key) => Some(key),
-                Reached::Dialled(..) => None,
+                Reached::Linked(_, key) => LinkTarget::Linked(key),
+                Reached::Engine(key) => LinkTarget::Engine(key),
+                Reached::Dialled(..) => LinkTarget::Contact,
             },
             resolver,
             crate::now_secs(),
@@ -1031,7 +1103,7 @@ async fn join_reached(
             Reached::Dialled(links, _) => {
                 dialled(&asking, || links.dial_enrollment(&relay, RELAY_WITHIN)).await
             }
-            Reached::Linked(..) => Ok(()),
+            Reached::Linked(..) | Reached::Engine(..) => Ok(()),
         }
     };
     linked.await.map_err(|e| {
@@ -1048,6 +1120,7 @@ async fn join_reached(
     let link_fingerprint = match links {
         Reached::Dialled(links, _) => links.link_fingerprint(),
         Reached::Linked(links, _) => links.link_fingerprint(),
+        Reached::Engine(fp) => Some(fp),
     };
     let Some(link_fingerprint) = link_fingerprint else {
         links.undial(&relay);
@@ -1083,6 +1156,7 @@ async fn join_reached(
         Ok(Joined::Enrolled { .. }) => match links {
             Reached::Dialled(links, _) => links.relink(&relay),
             Reached::Linked(links, _) => links.enrolled(),
+            Reached::Engine(..) => {}
         },
         Ok(Joined::Pending(_)) => {}
         Err(_) => links.undial(&relay),

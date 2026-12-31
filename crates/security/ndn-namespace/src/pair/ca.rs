@@ -214,6 +214,41 @@ impl std::fmt::Debug for MadeCode {
 /// How long past its offer's end a server that was let in may take to get its certificate.
 const CERTIFIED_WITHIN: Duration = Duration::from_secs(15);
 
+/// A pure-NDN pairing code with no IP first contact ([`Pairing::make_local`]): works over
+/// L2 Ethernet, Wi-Fi Aware, `ndn-radio` MANETs, or any mounted NDN face. Its `Debug` prints the
+/// code redacted.
+#[derive(Clone)]
+pub struct LocalCode {
+    /// The invite's id (to list and withdraw it).
+    pub id: String,
+    /// The code: `/<ns>/CA <20 or 36 words>` (no IP address).
+    pub code: String,
+    /// The code's expiry `U`, Unix seconds.
+    pub until: u64,
+    /// The role it enrols.
+    pub role: Role,
+    /// What the joiner runs (today [`PairMode::TokenThenApproval`]).
+    pub mode: PairMode,
+    /// The name of the CA's record for the code.
+    pub hint_name: Name,
+    /// The recorded invite, as listed.
+    pub entry: InviteEntry,
+}
+
+impl std::fmt::Debug for LocalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalCode")
+            .field("id", &self.id)
+            .field("code", &"<secret>")
+            .field("until", &self.until)
+            .field("role", &self.role)
+            .field("mode", &self.mode)
+            .field("hint_name", &self.hint_name)
+            .field("entry", &self.entry)
+            .finish()
+    }
+}
+
 /// A code given to a server over the link both proved its code on ([`Pairing::offer`]). Its
 /// `Debug` prints the code redacted.
 #[derive(Clone)]
@@ -654,6 +689,37 @@ impl Pairing {
             hint_name,
             entry,
             warnings,
+        })
+    }
+
+    /// Make a pairing code with no IP first contact (`contact: None`), for pure-NDN L2/MANET
+    /// faces (Ethernet `0x8624`, Wi-Fi Aware, `ndn-radio`) where devices route directly by name.
+    pub async fn make_local(&self, request: &PairRequest) -> Result<LocalCode, TrustRefusal> {
+        let making = self.begin(request).await?;
+        let ca = making.ca;
+        let short = ShortCode {
+            device: ca.ca_prefix.clone(),
+            contact: None,
+            secret: *making.secret,
+            fingerprint: code_fingerprint(&ca.ca_prefix, &making.secret, &ca.anchor),
+        };
+        let code = short.encode().map_err(|e| {
+            TrustRefusal::new(
+                code::INVITE_NOT_MADE,
+                format!("the pairing code could not be written ({e}); none was made"),
+            )
+            .with("error", e)
+        })?;
+        let (role, mode) = (making.role, making.mode);
+        let (entry, until, hint_name) = self.record(&making, request)?;
+        Ok(LocalCode {
+            id: entry.id.clone(),
+            code,
+            until,
+            role,
+            mode,
+            hint_name,
+            entry,
         })
     }
 
