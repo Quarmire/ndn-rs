@@ -182,11 +182,19 @@ impl Validator {
         held: &SignedTrustContext,
         ttl: Duration,
     ) -> ContextExpectation<'_> {
-        let fingerprints = held
+        let mut fingerprints: Vec<[u8; 32]> = held
             .anchors()
             .iter()
             .map(|r| anchor_fingerprint(r.value()))
             .collect();
+        for da in held.delegated_admins() {
+            if !held.is_revoked(&da.name) && !held.is_revoked(&da.key_name()) {
+                let fp = anchor_fingerprint(da);
+                if !fingerprints.contains(&fp) {
+                    fingerprints.push(fp);
+                }
+            }
+        }
         self.register_expectation(
             held.namespace().clone(),
             fingerprints,

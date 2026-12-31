@@ -372,6 +372,8 @@ pub enum BumpError {
         /// What the version does without the rotation it needs.
         why: String,
     },
+    #[error("delegated admin operation refused: {0}")]
+    DelegatedAdmin(String),
     #[error("the schema cannot be read: {0}")]
     Schema(String),
     #[error("signing the new version: {0}")]
@@ -932,7 +934,7 @@ pub async fn bump_context_ending(
     enc: Option<&EncRotation>,
 ) -> Result<Option<ContextBump>, BumpError> {
     let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
-    ensure_anchor(signer, &ctx)?;
+    let role = ensure_anchor_or_delegated_admin(signer, &ctx)?;
 
     let added = ending.to_add(&ctx)?;
     let relisted = match &ending.stood {
@@ -945,12 +947,128 @@ pub async fn bump_context_ending(
     }
 
     let next = next_of(held, next_version(&ctx)?)?;
-    let next = ending.apply(&ctx, next, &added, enc)?;
+    let next = match role {
+        UpdateSignerRole::Anchor => ending.apply(&ctx, next, &added, enc)?,
+        UpdateSignerRole::DelegatedAdmin => {
+            if enc.is_some() {
+                return Err(BumpError::DelegatedAdmin(
+                    "a delegated admin cannot rotate the person encryption key; pass enc = None \
+                     for emergency signing-key revocation"
+                        .into(),
+                ));
+            }
+            if relisted {
+                return Err(BumpError::DelegatedAdmin(
+                    "a delegated admin cannot modify the stood-before list".into(),
+                ));
+            }
+            if !ending.digests.is_empty() {
+                return Err(BumpError::DelegatedAdmin(
+                    "a delegated admin cannot modify key digests".into(),
+                ));
+            }
+            let mut next = next;
+            if !added.is_empty() {
+                let orphans = orphan_cuts(&ctx);
+                next = next.without_revocation_cuts(|c| orphans.contains(c.key()));
+            }
+            for name in &added {
+                next = next.with_revocation(name.clone());
+            }
+            for cut in &ending.cuts {
+                next = next.with_revocation_cut(cut.clone());
+            }
+            if let Some(field) = ctx.delegated_admin_diff_forbidden(&next) {
+                return Err(BumpError::DelegatedAdmin(format!(
+                    "delegated admin cannot modify {field}"
+                )));
+            }
+            next
+        }
+    };
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
         data,
         added,
+    }))
+}
+
+/// Version `N+1` of `held` adding `add` and removing `remove` from its
+/// delegated admins (`tlv::DELEGATED_ADMIN`), signed by `signer` — which MUST
+/// be an anchor of `held` (delegated admins can never promote or demote).
+/// Returns `Ok(None)` when the resulting delegated-admin set is unchanged.
+pub async fn bump_context_delegated_admins(
+    signer: &dyn Signer,
+    held: &Data,
+    add: &[Certificate],
+    remove: &[Name],
+) -> Result<Option<ContextBump>, BumpError> {
+    bump_context_delegated_admins_revoking(signer, held, add, remove, &[]).await
+}
+
+/// Like [`bump_context_delegated_admins`], and atomically revokes `revoke`
+/// (e.g., a demoted device's delegated CA key `<ns>/CA/KEY/ca-<device>`) in the
+/// same root-signed version `N+1`.
+pub async fn bump_context_delegated_admins_revoking(
+    signer: &dyn Signer,
+    held: &Data,
+    add: &[Certificate],
+    remove: &[Name],
+    revoke: &[Name],
+) -> Result<Option<ContextBump>, BumpError> {
+    let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
+    ensure_anchor(signer, &ctx)?;
+
+    let added_revocations = revocations_to_add(&ctx, revoke)?;
+    let mut next = next_of(held, next_version(&ctx)?)?;
+    for name in remove {
+        next = next.without_delegated_admin(name);
+    }
+    for cert in add {
+        if !cert.name.has_prefix(ctx.namespace()) {
+            return Err(BumpError::NotAKeyOfNamespace {
+                name: cert.name.to_string(),
+                namespace: ctx.namespace().to_string(),
+            });
+        }
+        if cert.data_wire().is_none() {
+            return Err(BumpError::DelegatedAdmin(format!(
+                "delegated admin certificate {} has no wire encoding",
+                cert.name
+            )));
+        }
+        if ctx.is_revoked(&cert.name) || ctx.is_revoked(&cert.key_name()) {
+            return Err(BumpError::DelegatedAdmin(format!(
+                "cannot delegate to revoked certificate {}",
+                cert.name
+            )));
+        }
+        next = next.with_delegated_admin(cert.clone());
+    }
+    if next.delegated_admins().len() > ndn_security::MAX_DELEGATED_ADMINS {
+        return Err(BumpError::DelegatedAdmin(format!(
+            "cannot list more than {} delegated admins",
+            ndn_security::MAX_DELEGATED_ADMINS
+        )));
+    }
+    if !added_revocations.is_empty() {
+        next = with_revocations(&ctx, next, &added_revocations, &[], None)?;
+    }
+    let same_da = ctx.delegated_admins().len() == next.delegated_admins().len()
+        && ctx
+            .delegated_admins()
+            .iter()
+            .zip(next.delegated_admins().iter())
+            .all(|(a, b)| a.name == b.name && a.data_wire() == b.data_wire());
+    if same_da && added_revocations.is_empty() {
+        return Ok(None);
+    }
+    let data = next.sign_into_data_async(signer).await?;
+    Ok(Some(ContextBump {
+        context: next,
+        data,
+        added: added_revocations,
     }))
 }
 
@@ -1127,6 +1245,12 @@ pub async fn bump_context_data_requires_cut(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateSignerRole {
+    Anchor,
+    DelegatedAdmin,
+}
+
 /// Refuse `signer` unless it is the key of an anchor of `ctx`: only those
 /// sign its next version (the continuity rule every node applies).
 fn ensure_anchor(signer: &dyn Signer, ctx: &SignedTrustContext) -> Result<(), BumpError> {
@@ -1137,6 +1261,31 @@ fn ensure_anchor(signer: &dyn Signer, ctx: &SignedTrustContext) -> Result<(), Bu
     });
     if is_anchor {
         return Ok(());
+    }
+    Err(BumpError::NotAnAnchor {
+        key: signer.key_name().to_string(),
+        namespace: ctx.namespace().to_string(),
+        version: ctx.version(),
+    })
+}
+
+/// Refuse `signer` unless it is an anchor or a non-revoked delegated admin of `ctx`.
+fn ensure_anchor_or_delegated_admin(
+    signer: &dyn Signer,
+    ctx: &SignedTrustContext,
+) -> Result<UpdateSignerRole, BumpError> {
+    if ensure_anchor(signer, ctx).is_ok() {
+        return Ok(UpdateSignerRole::Anchor);
+    }
+    let is_da = signer.public_key().is_some_and(|pk| {
+        ctx.delegated_admins().iter().any(|da| {
+            !ctx.is_revoked(&da.name)
+                && !ctx.is_revoked(&da.key_name())
+                && crate::root_store::same_public_key(&da.public_key, &pk)
+        })
+    });
+    if is_da {
+        return Ok(UpdateSignerRole::DelegatedAdmin);
     }
     Err(BumpError::NotAnAnchor {
         key: signer.key_name().to_string(),
@@ -1597,6 +1746,15 @@ pub enum UpdateRefusal {
     )]
     NotSignedByHeldAnchor { signer: String, held: u64 },
     #[error(
+        "it is signed by delegated admin {signer}, which is not permitted to modify {field} \
+         of the held version v{held} (delegated admins may only add non-anchor revocations)"
+    )]
+    DelegatedAdminForbidden {
+        signer: String,
+        field: &'static str,
+        held: u64,
+    },
+    #[error(
         "it adds or ends a root of the held version v{held}, and {signer}, which signed it, is no \
          recovery kit that counts here: whoever has the root alone can't replace it. If it is the \
          person's own recovery, this device can't tell which kit is theirs: pair it again"
@@ -1922,7 +2080,11 @@ pub async fn open_context_update(
     held: &SignedTrustContext,
     data: &Data,
 ) -> Result<(SignedTrustContext, Certificate), UpdateRefusal> {
-    let (next, signer) = open_signed_update(held, data).await?;
+    let (next, signer, role) = open_signed_update_with_role(held, data).await?;
+    if role == UpdateSignerRole::DelegatedAdmin {
+        next.set_kits(held.kits_after(&next, None));
+        return Ok((next, signer));
+    }
     if held.changes_roots(&next) && !held.kits().counts(&signer.public_key) {
         return Err(UpdateRefusal::RootsWithoutKit {
             signer: signer.name.to_string(),
@@ -2012,11 +2174,21 @@ pub fn asks_between(
     Follow::Rule.asks_between(held, next, opened)
 }
 
-/// A newer version of `held`'s namespace signed by an anchor of `held`.
+/// A newer version of `held`'s namespace signed by an anchor of `held` or a
+/// non-revoked delegated admin of `held` (subject to strict revocation-only
+/// least privilege).
 async fn open_signed_update(
     held: &SignedTrustContext,
     data: &Data,
 ) -> Result<(SignedTrustContext, Certificate), UpdateRefusal> {
+    let (ctx, signer, _) = open_signed_update_with_role(held, data).await?;
+    Ok((ctx, signer))
+}
+
+async fn open_signed_update_with_role(
+    held: &SignedTrustContext,
+    data: &Data,
+) -> Result<(SignedTrustContext, Certificate, UpdateSignerRole), UpdateRefusal> {
     let (ctx, signer) = SignedTrustContext::open_received(data).await?;
     if ctx.namespace() != held.namespace() {
         return Err(UpdateRefusal::OtherNamespace {
@@ -2030,18 +2202,40 @@ async fn open_signed_update(
             held: held.version(),
         });
     }
-    // `open_signed` verified the signature under `signer`'s key; that key
-    // must be one the held version names as an anchor.
-    let held_anchor = held
+    // `open_signed` verified the signature under `signer`'s key; check held
+    // anchors first (full authority), else non-revoked held delegated admins
+    // (strictly revocation-only, never touching anchors/schema/relays/roles).
+    if let Some(held_anchor) = held
         .anchors()
         .iter()
-        .find(|a| a.value().public_key == signer.public_key)
+        .find(|a| crate::root_store::same_public_key(&a.value().public_key, &signer.public_key))
         .map(|a| a.value().clone())
-        .ok_or_else(|| UpdateRefusal::NotSignedByHeldAnchor {
-            signer: signer.name.to_string(),
-            held: held.version(),
-        })?;
-    Ok((ctx, held_anchor))
+    {
+        return Ok((ctx, held_anchor, UpdateSignerRole::Anchor));
+    }
+    if let Some(held_da) = held
+        .delegated_admins()
+        .iter()
+        .find(|da| {
+            !held.is_revoked(&da.name)
+                && !held.is_revoked(&da.key_name())
+                && crate::root_store::same_public_key(&da.public_key, &signer.public_key)
+        })
+        .cloned()
+    {
+        if let Some(field) = held.delegated_admin_diff_forbidden(&ctx) {
+            return Err(UpdateRefusal::DelegatedAdminForbidden {
+                signer: held_da.name.to_string(),
+                field,
+                held: held.version(),
+            });
+        }
+        return Ok((ctx, held_da, UpdateSignerRole::DelegatedAdmin));
+    }
+    Err(UpdateRefusal::NotSignedByHeldAnchor {
+        signer: signer.name.to_string(),
+        held: held.version(),
+    })
 }
 
 /// Why [`fetch_update`] returned no Data.

@@ -63,6 +63,8 @@ pub const DEVICE_CERT_VALIDITY_MS: u64 = CA_CERT_VALIDITY_MS - 24 * 3600 * 1000;
 /// ([`certify_enc_key`]): 365 days. The root device renews it in the last
 /// third (stage 1d rule 4).
 pub const ENC_CERT_VALIDITY_MS: u64 = 365 * 24 * 3600 * 1000;
+/// Lifetime of a delegated CA signing cert ([`certify_delegated_ca`]): 90 days.
+pub const DELEGATED_CA_VALIDITY_MS: u64 = 90 * 24 * 3600 * 1000;
 /// Version of the root anchor certificate a self-certifying namespace's
 /// genesis lists, `<root key>/self/v=0` ([`sign_genesis`]): fixed, where
 /// an ordinary certificate's version is the time it was issued, so the
@@ -86,6 +88,17 @@ pub fn root_key_name(namespace: &Name) -> Name {
 /// The namespace CA signing key name: `<namespace>/CA/KEY/ca` (identity `<ns>/CA`).
 pub fn ca_key_name(namespace: &Name) -> Name {
     namespace.clone().append("CA").append("KEY").append("ca")
+}
+
+/// A delegated CA signing key name for `device`: `<namespace>/CA/KEY/ca-<device>`.
+/// Matches `#ca: /<ns>/CA/KEY/_ <= #root` in the existing namespace LVS schema.
+pub fn delegated_ca_key_name(namespace: &Name, device: &str) -> Result<Name, RoleError> {
+    crate::roles::validate_device_name(device)?;
+    Ok(namespace
+        .clone()
+        .append("CA")
+        .append("KEY")
+        .append(format!("ca-{device}")))
 }
 
 /// The primary device's signing key name: `<device identity>/KEY/device`.
@@ -1002,6 +1015,155 @@ pub async fn certify_enc_key(
     })?;
     Data::decode(wire).map_err(|e| CertError::InvalidRequest(format!("certificate of {key}: {e}")))
 }
+
+/// Certify a delegated CA key (`<namespace>/CA/KEY/<id>`, e.g. from
+/// [`delegated_ca_key_name`]) under the namespace root `root_signer`, bounded
+/// to `validity_ms` (at most [`CA_CERT_VALIDITY_MS`]). No private key leaves the
+/// promoted device: only its public key crosses to the root for signing.
+pub async fn certify_delegated_ca(
+    namespace: &Name,
+    root_signer: &dyn Signer,
+    ca_key_name: &Name,
+    ca_public_key: &[u8],
+    validity_ms: u64,
+) -> Result<Certificate, CertError> {
+    let ca_keys_prefix = namespace.clone().append("CA").append("KEY");
+    if !(ca_key_name.has_prefix(&ca_keys_prefix) && ca_key_name.len() == ca_keys_prefix.len() + 1) {
+        return Err(CertError::InvalidRequest(format!(
+            "{ca_key_name} is not a CA key name under {ca_keys_prefix}/<id>"
+        )));
+    }
+    if validity_ms == 0 || validity_ms > CA_CERT_VALIDITY_MS {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA validity must be between 1 ms and {CA_CERT_VALIDITY_MS} ms"
+        )));
+    }
+    if ca_public_key.is_empty() {
+        return Err(CertError::InvalidRequest(
+            "delegated CA public key is empty".into(),
+        ));
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let not_before_ns = now_ms.saturating_mul(1_000_000);
+    let not_after_ns = now_ms
+        .saturating_add(validity_ms)
+        .saturating_mul(1_000_000);
+    let name = cert_name(ca_key_name, "NA", now_ms);
+    let wire = encode_cert_data(
+        &name,
+        ca_public_key,
+        root_signer,
+        not_before_ns,
+        not_after_ns,
+    )
+    .await
+    .map_err(|e| CertError::InvalidRequest(format!("signing delegated CA cert: {e}")))?;
+    let data = Data::decode(wire)
+        .map_err(|e| CertError::InvalidRequest(format!("decoding delegated CA cert: {e}")))?;
+    Certificate::decode(&data)
+        .map_err(|e| CertError::InvalidRequest(format!("parsing delegated CA cert: {e}")))
+}
+
+/// Verify and install a root-issued delegated CA certificate into `pib` so
+/// `CaHost` (`PreparedCa`) starts for `<namespace>/CA` on this device.
+/// Requires the matching private key to already exist in `pib`, `ca_cert` to be
+/// valid now and unrevoked in `held`, and `ca_cert`'s signature to verify under
+/// a held root anchor of `held`.
+pub async fn install_delegated_ca_in_pib(
+    pib: &FilePib,
+    namespace: &Name,
+    ca_cert: &Certificate,
+    held: &SignedTrustContext,
+) -> Result<PathBuf, CertError> {
+    let ca_identity = namespace.clone().append("CA");
+    let ca_keys_prefix = ca_identity.clone().append("KEY");
+    let key_name = ca_cert.key_name();
+    if !(key_name.has_prefix(&ca_keys_prefix) && key_name.len() == ca_keys_prefix.len() + 1) {
+        return Err(CertError::InvalidRequest(format!(
+            "{} is not a CA certificate under {ca_keys_prefix}/<id>",
+            ca_cert.name
+        )));
+    }
+    if !ca_cert.is_valid_now() {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA certificate {} is expired or not yet valid",
+            ca_cert.name
+        )));
+    }
+    if held.is_revoked(&ca_cert.name) || held.is_revoked(&key_name) {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA certificate {} is revoked in held trust context",
+            ca_cert.name
+        )));
+    }
+    let signer = pib.get_signer(&key_name).map_err(|e| {
+        CertError::InvalidRequest(format!(
+            "delegated CA private key {key_name} not found in PIB: {e}"
+        ))
+    })?;
+    let Some(pk) = signer.public_key() else {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA key {key_name} exposes no public key"
+        )));
+    };
+    if !crate::root_store::same_public_key(&pk, &ca_cert.public_key) {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA certificate {} does not match the local private key {key_name}",
+            ca_cert.name
+        )));
+    }
+    let issuer = ca_cert.issuer.as_ref().ok_or_else(|| {
+        CertError::InvalidRequest(format!(
+            "delegated CA certificate {} has no issuer KeyLocator",
+            ca_cert.name
+        ))
+    })?;
+    let anchor = held.anchor_for(issuer).ok_or_else(|| {
+        CertError::InvalidRequest(format!(
+            "delegated CA certificate {} is issued by {issuer}, which is not a held anchor of {namespace}",
+            ca_cert.name
+        ))
+    })?;
+    let (Some(region), Some(sig)) = (&ca_cert.signed_region, &ca_cert.sig_value) else {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA certificate {} has no signature",
+            ca_cert.name
+        )));
+    };
+    let verdict = ndn_security::verifier::verify_by_sig_type(
+        ca_cert.sig_type,
+        region,
+        sig,
+        &anchor.public_key,
+    )
+    .await;
+    if !matches!(verdict, Ok(ndn_security::VerifyOutcome::Valid)) {
+        return Err(CertError::InvalidRequest(format!(
+            "delegated CA certificate {} failed signature verification under anchor {}",
+            ca_cert.name, anchor.name
+        )));
+    }
+
+    let dir = ca_dir(pib.root(), namespace);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| CertError::InvalidRequest(format!("creating CA dir {}: {e}", dir.display())))?;
+    let ca_cert_path = dir.join(CA_CERT_FILE);
+    let anchor_cert_path = dir.join(ANCHOR_CERT_FILE);
+    ndn_security::secure_fs::write_private(&ca_cert_path, serialize_cert(ca_cert))
+        .map_err(|e| CertError::InvalidRequest(format!("writing {}: {e}", ca_cert_path.display())))?;
+    ndn_security::secure_fs::write_private(&anchor_cert_path, serialize_cert(&anchor))
+        .map_err(|e| {
+            CertError::InvalidRequest(format!("writing {}: {e}", anchor_cert_path.display()))
+        })?;
+    let _ = &ca_identity;
+    pib.store_cert(&key_name, ca_cert)
+        .map_err(|e| CertError::InvalidRequest(format!("storing delegated CA cert in PIB: {e}")))?;
+    Ok(ca_cert_path)
+}
+
 
 /// What a name under a namespace's `<ns>/32=enc` is, by its shape alone
 /// ([`enc_material`]): the namespace's sealed encryption material a

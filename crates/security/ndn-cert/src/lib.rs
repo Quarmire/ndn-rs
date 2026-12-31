@@ -86,8 +86,10 @@ pub use context_update::{
     KeysToEnd, MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, OfferedLine,
     RefreshError, RefusedVersion, SchemaBump, SchemaChange, StoodList, Unfetched, UpdateRefusal,
     VersionSource, Walk, adopt_by_name, adopt_scoped, asks_between, bump_context_data_requires_cut,
-    bump_context_ending, bump_context_naming_keys, bump_context_readmitting, bump_context_revoking,
-    bump_context_schema, check_cut, check_cuts, check_recoveries, confirm_lineage, device_log_of,
+    bump_context_delegated_admins, bump_context_delegated_admins_revoking, bump_context_ending,
+    bump_context_naming_keys, bump_context_readmitting, bump_context_revoking, bump_context_schema,
+    check_cut, check_cuts,
+    check_recoveries, confirm_lineage, device_log_of,
     follow_versions, judge_line, key_name_of, keys_under_kits_names, last_of_these_roots,
     link_narrowing, open_context_by_hand, open_context_update, orphan_cuts, read_line,
     read_versions, readmissions_to_add, refresh_context, refresh_context_within, relay_narrowing,
@@ -111,12 +113,13 @@ pub use invites::{
 };
 pub use issued::{CaIssued, CaIssuedListing, HostCas, HostIssued, IssuedEntry};
 pub use namespace::{
-    ENC_CERT_VALIDITY_MS, EncMaterial, ExistingGenesisKey, GENESIS_ROOT_CERT_VERSION,
-    GENESIS_ROOT_VALID_FROM_NS, GENESIS_ROOT_VALID_UNTIL_NS, GenesisCheck, GenesisKey,
-    NamespaceInit, NamespaceInitError, PersistedNamespace, ValidityMode, ca_dir, ca_dir_of,
-    ca_key_name, certify_enc_key, device_key_name, enc_material, init_namespace,
-    init_namespace_in_pib, init_namespace_in_pib_with, init_self_certifying,
-    init_self_certifying_in_pib, init_self_certifying_in_pib_with, root_key_name, sign_genesis,
+    DELEGATED_CA_VALIDITY_MS, ENC_CERT_VALIDITY_MS, EncMaterial, ExistingGenesisKey,
+    GENESIS_ROOT_CERT_VERSION, GENESIS_ROOT_VALID_FROM_NS, GENESIS_ROOT_VALID_UNTIL_NS,
+    GenesisCheck, GenesisKey, NamespaceInit, NamespaceInitError, PersistedNamespace, ValidityMode,
+    ca_dir, ca_dir_of, ca_key_name, certify_delegated_ca, certify_enc_key, delegated_ca_key_name,
+    device_key_name, enc_material, init_namespace, init_namespace_in_pib,
+    init_namespace_in_pib_with, init_self_certifying, init_self_certifying_in_pib,
+    init_self_certifying_in_pib_with, install_delegated_ca_in_pib, root_key_name, sign_genesis,
 };
 pub use node_identity::{NodeIdentity, NodeIdentitySource, choose_node_identity};
 pub use offline_mark::{KitAloneMark, OfflineMark};

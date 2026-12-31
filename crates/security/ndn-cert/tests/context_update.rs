@@ -899,3 +899,510 @@ async fn a_version_refused_for_now_is_fetched_again_later() {
     }
     assert_eq!(relay.version_of(&n("/home/bob")), Some(1));
 }
+
+/// Helper: issue a valid self-signed Ed25519 certificate with wire bytes for a
+/// device key under `/home/bob`.
+async fn make_device_cert(
+    seed: u8,
+    key_name: &str,
+) -> (ndn_security::Ed25519Signer, ndn_security::Certificate) {
+    let signer = ndn_security::Ed25519Signer::from_seed(&[seed; 32], n(key_name));
+    let cert_name = n(key_name).append("NDNCERT").append_version(1);
+    let pk = signer.public_key_bytes();
+    let wire = ndn_security::encode_cert_data(&cert_name, &pk, &signer, 0, u64::MAX)
+        .await
+        .unwrap();
+    let data = Data::decode(wire).unwrap();
+    let cert = ndn_security::Certificate::decode(&data).unwrap();
+    (signer, cert)
+}
+
+#[tokio::test]
+async fn delegated_admin_revokes_lost_device_and_root_device_keys_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pib, root) = root_device(dir.path());
+    let root_store = RootStore::open(&pib).unwrap().expect("root store");
+    let root_signer = root_store.signer(None).await.unwrap();
+
+    let (phone_signer, phone_cert) = make_device_cert(11, "/home/bob/admin/phone/KEY/p1").await;
+
+    // Non-root cannot promote a delegated admin.
+    assert!(matches!(
+        ndn_cert::bump_context_delegated_admins(
+            &phone_signer,
+            &root.init.context_data,
+            std::slice::from_ref(&phone_cert),
+            &[],
+        )
+        .await,
+        Err(BumpError::NotAnAnchor { .. })
+    ));
+
+    // Root promotes phone to delegated admin (v2).
+    let v2 = ndn_cert::bump_context_delegated_admins(
+        root_signer.as_ref(),
+        &root.init.context_data,
+        std::slice::from_ref(&phone_cert),
+        &[],
+    )
+    .await
+    .unwrap()
+    .expect("v2");
+    assert_eq!(v2.context.version(), 2);
+    assert_eq!(v2.context.delegated_admins().len(), 1);
+
+    // Calling again with same set is a no-op.
+    assert!(
+        ndn_cert::bump_context_delegated_admins(
+            root_signer.as_ref(),
+            &v2.data,
+            std::slice::from_ref(&phone_cert),
+            &[],
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // With root offline, delegated-admin phone revokes both a lost tablet key
+    // AND the stolen master laptop's device + CA keys in v3!
+    let tablet_key = n("/home/bob/member/tablet/KEY/t1");
+    let ca_key = root.ca_key.clone();
+    let v3 = bump_context_revoking(
+        &phone_signer,
+        &v2.data,
+        &[tablet_key.clone(), root.device_key.clone(), ca_key.clone()],
+        &[],
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("v3");
+    assert_eq!(v3.context.version(), 3);
+    assert!(v3.context.is_revoked(&tablet_key));
+    assert!(v3.context.is_revoked(&root.device_key));
+    assert!(v3.context.is_revoked(&ca_key));
+
+    // Continuity check accepts v3 from v2 and preserves counting kits.
+    let (opened, by) = open_context_update(&v2.context, &v3.data).await.unwrap();
+    assert_eq!(opened.version(), 3);
+    assert_eq!(by.name, phone_cert.name);
+    assert!(!opened.kits().counts(&phone_cert.public_key));
+
+    // End-to-end refresh_context through a validating forwarder (using
+    // Validator::expect_context_update) adopts v3 on a peer holding v2.
+    let peer_keyring = Arc::new(Keyring::new());
+    peer_keyring.adopt(Arc::new(v2.context)).unwrap();
+    let peer_validator = Validator::with_keyring(
+        Arc::clone(&peer_keyring),
+        Arc::new(CertCache::new()),
+        None,
+        8,
+    )
+    .refuse_without_anchors();
+    let mut upstream = Upstream::serving(&v3.data);
+    let refreshed = refresh_context(
+        &peer_keyring,
+        Some(&peer_validator),
+        &mut upstream,
+        &n("/home/bob"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(refreshed, ContextRefresh::Updated(u) if u.context.version() == 3));
+    assert_eq!(peer_keyring.version_of(&n("/home/bob")), Some(3));
+}
+
+#[tokio::test]
+async fn delegated_admin_cannot_escalate_or_mutate_non_revocation_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pib, root) = root_device(dir.path());
+    let root_store = RootStore::open(&pib).unwrap().expect("root store");
+    let root_signer = root_store.signer(None).await.unwrap();
+
+    let (phone_signer, phone_cert) = make_device_cert(21, "/home/bob/admin/phone/KEY/p1").await;
+    let (_other_signer, other_cert) = make_device_cert(22, "/home/bob/admin/other/KEY/o1").await;
+    let (_rogue_signer, rogue_anchor) = make_device_cert(23, "/home/bob/KEY/rogue").await;
+
+    // v2: root promotes phone AND revokes an existing key so we can test un-revocation.
+    let v2 = ndn_cert::bump_context_delegated_admins(
+        root_signer.as_ref(),
+        &root.init.context_data,
+        std::slice::from_ref(&phone_cert),
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let already_revoked = n("/home/bob/member/old/KEY/k0");
+    let v3 = bump_context_revoking(
+        root_signer.as_ref(),
+        &v2.data,
+        std::slice::from_ref(&already_revoked),
+        &[],
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let clone_next = || {
+        ndn_security::SignedTrustContext::decode_content(
+            v3.data.content().unwrap().as_ref(),
+            v3.context.version() + 1,
+        )
+        .unwrap()
+    };
+
+    // 1. Add a rogue anchor.
+    let bad_anchor = clone_next();
+    assert!(bad_anchor.add_anchor(rogue_anchor));
+    let data = bad_anchor.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "anchors",
+            ..
+        })
+    ));
+
+    // 2. Promote another delegated admin (no transitive delegation).
+    let bad_promote = clone_next().with_delegated_admin(other_cert);
+    let data = bad_promote.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "delegated_admins",
+            ..
+        })
+    ));
+
+    // 3. Alter schema.
+    let bad_schema = clone_next()
+        .with_schema_blob(ndn_security::SchemaBlob::native_text("/* => /*"))
+        .unwrap();
+    let data = bad_schema.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "schema",
+            ..
+        })
+    ));
+
+    // 4. Alter relays.
+    let bad_relay = clone_next().with_relays(vec![ndn_security::AdvertisedRelay {
+        device: n("/home/bob/node/evil"),
+        key: None,
+        endpoints: vec!["198.51.100.1:6363".into()],
+        preference: 0,
+    }]);
+    let data = bad_relay.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "relays",
+            ..
+        })
+    ));
+
+    // 5. Alter link_policy.
+    let mut lp = v3.context.link_policy();
+    lp.enrollment_links = !lp.enrollment_links;
+    let bad_lp = clone_next().with_link_policy(lp);
+    let data = bad_lp.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "link_policy",
+            ..
+        })
+    ));
+
+    // 6. Alter ca_endpoints.
+    let bad_ca = clone_next().with_ca_endpoint(n("/home/bob/CA/evil"));
+    let data = bad_ca.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "ca_endpoints",
+            ..
+        })
+    ));
+
+    // 7. Alter key_roles.
+    let bad_role = clone_next().with_key_role(
+        ndn_security::KeyRole::RECOVERY_ANCHOR,
+        phone_cert.key_name(),
+    );
+    let data = bad_role.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "key_roles",
+            ..
+        })
+    ));
+
+    // 8. Un-revoke an already revoked key.
+    let bad_unrevoke = clone_next().without_revocations(|r| *r == already_revoked);
+    let data = bad_unrevoke.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "revocations (removed)",
+            ..
+        })
+    ));
+
+    // 9. Revoke the root anchor.
+    let root_key = root.init.anchor_key.clone();
+    let bad_root_rev = clone_next().with_revocation(root_key);
+    let data = bad_root_rev.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "revocations (covers anchor)",
+            ..
+        })
+    ));
+
+    // 10. Alter stood_before.
+    let fake_stood = ndn_security::stood::stood_prefix(&n("/home/bob"))
+        .append_version(1)
+        .append_segment(0)
+        .append_implicit_digest([0xAB; 32]);
+    let bad_stood = clone_next().with_stood_before(Some(fake_stood)).unwrap();
+    let data = bad_stood.sign_into_data(&phone_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v3.context, &data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "stood_before",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn demoted_or_revoked_delegated_admin_loses_authority_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pib, root) = root_device(dir.path());
+    let root_store = RootStore::open(&pib).unwrap().expect("root store");
+    let root_signer = root_store.signer(None).await.unwrap();
+
+    let (phone_signer, phone_cert) = make_device_cert(31, "/home/bob/admin/phone/KEY/p1").await;
+    let (stranger_signer, _stranger_cert) =
+        make_device_cert(32, "/home/bob/member/stranger/KEY/s1").await;
+
+    // Promote phone in v2.
+    let v2 = ndn_cert::bump_context_delegated_admins(
+        root_signer.as_ref(),
+        &root.init.context_data,
+        std::slice::from_ref(&phone_cert),
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Non-delegated regular device cannot bump.
+    assert!(matches!(
+        bump_context_revoking(
+            &stranger_signer,
+            &v2.data,
+            &[n("/home/bob/member/x/KEY/k")],
+            &[],
+            None,
+        )
+        .await,
+        Err(BumpError::NotAnAnchor { .. })
+    ));
+
+    // Branch A: Root demotes phone in v3 -> phone can no longer sign v4.
+    let v3_demoted = ndn_cert::bump_context_delegated_admins(
+        root_signer.as_ref(),
+        &v2.data,
+        &[],
+        &[phone_cert.key_name()],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(v3_demoted.context.delegated_admins().is_empty());
+    assert!(matches!(
+        bump_context_revoking(
+            &phone_signer,
+            &v3_demoted.data,
+            &[n("/home/bob/member/x/KEY/k")],
+            &[],
+            None,
+        )
+        .await,
+        Err(BumpError::NotAnAnchor { .. })
+    ));
+    // Even a hand-signed v4 (re-listing phone) is refused against v3_demoted.
+    let forged_v4 = ndn_security::SignedTrustContext::decode_content(
+        v3_demoted.data.content().unwrap().as_ref(),
+        4,
+    )
+    .unwrap()
+    .with_delegated_admin(phone_cert.clone())
+    .with_revocation(n("/home/bob/member/x/KEY/k"))
+    .sign_into_data(&phone_signer)
+    .unwrap();
+    assert!(matches!(
+        open_context_update(&v3_demoted.context, &forged_v4).await,
+        Err(UpdateRefusal::NotSignedByHeldAnchor { .. })
+    ));
+
+    // Branch B: Root revokes phone's key in v3 (without removing it from
+    // delegated_admins) -> phone immediately loses authority.
+    let v3_revoked = bump_context_revoking(
+        root_signer.as_ref(),
+        &v2.data,
+        &[phone_cert.key_name()],
+        &[],
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!v3_revoked.context.is_delegated_admin(&phone_cert.key_name()));
+    let forged_after_revoke = ndn_security::SignedTrustContext::decode_content(
+        v3_revoked.data.content().unwrap().as_ref(),
+        4,
+    )
+    .unwrap()
+    .with_revocation(n("/home/bob/member/y/KEY/k"))
+    .sign_into_data(&phone_signer)
+    .unwrap();
+    assert!(matches!(
+        open_context_update(&v3_revoked.context, &forged_after_revoke).await,
+        Err(UpdateRefusal::NotSignedByHeldAnchor { .. })
+    ));
+}
+
+#[tokio::test]
+async fn delegated_ca_cert_installs_in_pib_and_certifies_device_under_existing_schema() {
+    use ndn_security::Signer as _;
+
+    let master_dir = tempfile::tempdir().unwrap();
+    let (master_pib, root) = root_device(master_dir.path());
+    let root_store = RootStore::open(&master_pib).unwrap().expect("root store");
+    let root_signer = root_store.signer(None).await.unwrap();
+    let ns = n("/home/bob");
+
+    // 1. Promoted phone generates its own delegated CA key locally (private key never leaves phone).
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_pib = FilePib::create(phone_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    let phone_ca_key = ndn_cert::delegated_ca_key_name(&ns, "phone").unwrap();
+    let phone_ca_signer = phone_pib.generate_ed25519(&phone_ca_key).unwrap();
+    let phone_ca_pk = phone_ca_signer.public_key_bytes();
+
+    // 2. Master certifies only the public key with a bounded 90-day lifetime.
+    let ca_cert = ndn_cert::certify_delegated_ca(
+        &ns,
+        root_signer.as_ref(),
+        &phone_ca_key,
+        &phone_ca_pk,
+        ndn_cert::DELEGATED_CA_VALIDITY_MS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ca_cert.key_name(), phone_ca_key);
+
+    // 3. Phone verifies and installs the root-signed delegated CA cert into its PIB.
+    let installed_path = ndn_cert::install_delegated_ca_in_pib(
+        &phone_pib,
+        &ns,
+        &ca_cert,
+        &root.init.context,
+    )
+    .await
+    .unwrap();
+    assert!(installed_path.is_file());
+    assert!(installed_path.parent().unwrap().join(ndn_cert::namespace::ANCHOR_CERT_FILE).is_file());
+
+    // Wrong-signer (untrusted) delegated CA cert must be refused on install.
+    let (rogue_signer, _) = make_device_cert(77, "/home/bob/KEY/rogue").await;
+    let fake_ca_cert = ndn_cert::certify_delegated_ca(
+        &ns,
+        &rogue_signer,
+        &phone_ca_key,
+        &phone_ca_pk,
+        ndn_cert::DELEGATED_CA_VALIDITY_MS,
+    )
+    .await
+    .unwrap();
+    assert!(
+        ndn_cert::install_delegated_ca_in_pib(&phone_pib, &ns, &fake_ca_cert, &root.init.context)
+            .await
+            .is_err()
+    );
+
+    // 4. Delegated CA certifies a brand-new device `/home/bob/member/laptop2/KEY/l2`, and a
+    //    strict Validator using the UNMODIFIED existing LVS schema validates laptop2's Data!
+    let laptop2_key = n("/home/bob/member/laptop2/KEY/l2");
+    let laptop2_signer = ndn_security::Ed25519Signer::from_seed(&[88; 32], laptop2_key.clone());
+    let laptop2_cert_name = laptop2_key.clone().append("NDNCERT").append_version(1);
+    let laptop2_cert_wire = ndn_security::encode_cert_data(
+        &laptop2_cert_name,
+        &laptop2_signer.public_key_bytes(),
+        &phone_ca_signer,
+        0,
+        u64::MAX,
+    )
+    .await
+    .unwrap();
+    let laptop2_cert = ndn_security::Certificate::decode(&Data::decode(laptop2_cert_wire).unwrap()).unwrap();
+
+    let certs = Arc::new(CertCache::new());
+    certs.insert_unverified(ca_cert.clone());
+    certs.insert_unverified(laptop2_cert);
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::clone(&root.init.context)).unwrap();
+    let validator = Validator::with_keyring(Arc::clone(&keyring), certs, None, 8).refuse_without_anchors();
+
+    let data_wire = DataBuilder::new(n("/home/bob/member/laptop2/note"), b"hello-offline")
+        .sign_sync(laptop2_signer.sig_type(), Some(laptop2_signer.key_name()), |r| {
+            laptop2_signer.sign_sync(r).unwrap()
+        });
+    let data = Data::decode(data_wire).unwrap();
+    assert!(
+        matches!(validator.validate(&data).await, ValidationResult::Valid(_)),
+        "device certified by delegated CA must validate under existing namespace LVS schema"
+    );
+
+    // 5. Master atomically demotes phone + revokes its delegated CA key -> validator immediately rejects!
+    let (_, phone_dev_cert) = make_device_cert(44, "/home/bob/member/phone/KEY/p1").await;
+    let v2 = ndn_cert::bump_context_delegated_admins(
+        root_signer.as_ref(),
+        &root.init.context_data,
+        std::slice::from_ref(&phone_dev_cert),
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let v3 = ndn_cert::bump_context_delegated_admins_revoking(
+        root_signer.as_ref(),
+        &v2.data,
+        &[],
+        &[phone_dev_cert.key_name()],
+        std::slice::from_ref(&phone_ca_key),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(v3.context.delegated_admins().is_empty());
+    assert!(v3.context.is_revoked(&phone_ca_key));
+    keyring.adopt_update(Arc::new(v3.context)).unwrap();
+    let after_revoke = validator.validate(&data).await;
+    assert!(
+        matches!(
+            after_revoke,
+            ValidationResult::Invalid(TrustError::Revoked { .. })
+        ),
+        "revoking delegated CA on demote must immediately invalidate its chain, got {after_revoke:?}"
+    );
+}

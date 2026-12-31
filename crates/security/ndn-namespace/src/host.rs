@@ -85,9 +85,15 @@ pub trait ContextStore: Send + Sync {
 
     /// Whether this device holds the root key of `ctx`'s namespace (the key
     /// of one of its anchors): it is the namespace's root device, where new
-    /// versions are made, and never fetches them. Public keys only; the
-    /// root key stays locked.
+    /// versions are made. Public keys only; the root key stays locked.
     fn holds_root_key(&self, ctx: &SignedTrustContext) -> bool;
+
+    /// Whether this device holds an active (non-revoked) delegated admin key
+    /// of `ctx`'s namespace: like the root device, it can author revocation-only
+    /// versions and announces them in the trust-context sync group.
+    fn holds_delegated_admin_key(&self, _ctx: &SignedTrustContext) -> bool {
+        false
+    }
 
     /// Keep the cut manifest packet `wire` (a Data wire, self-certifying:
     /// fetched by its full name) of `namespace`'s revocation cuts, so the
@@ -350,6 +356,17 @@ impl ContextStore for PibContextStore {
             return false;
         };
         RootStore::any_holds_anchor_of(&pib, ctx).unwrap_or(false)
+    }
+
+    fn holds_delegated_admin_key(&self, ctx: &SignedTrustContext) -> bool {
+        let Ok(pib) = FilePib::open(&self.root, None) else {
+            return false;
+        };
+        ctx.delegated_admins().iter().any(|da| {
+            !ctx.is_revoked(&da.name)
+                && !ctx.is_revoked(&da.key_name())
+                && pib.has_private_key(&da.key_name())
+        })
     }
 
     fn persist_cut_manifest(&self, namespace: &Name, wire: &Bytes) -> Result<String, String> {

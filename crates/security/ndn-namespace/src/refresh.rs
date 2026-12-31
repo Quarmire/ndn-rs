@@ -56,13 +56,20 @@ const FIRST_CHECK_LATEST: Duration = Duration::from_secs(30);
 /// How often [`faces_up`] looks at the FIB and the face table.
 const FACE_POLL: Duration = Duration::from_millis(50);
 
-/// The namespaces this device fetches: those it holds whose root key it
-/// does not hold.
+fn has_active_delegated_admin(ctx: &SignedTrustContext) -> bool {
+    ctx.delegated_admins()
+        .iter()
+        .any(|da| !ctx.is_revoked(&da.name) && !ctx.is_revoked(&da.key_name()))
+}
+
+/// The namespaces this device fetches: those whose root key it does not hold,
+/// plus any root-held namespace with active delegated admins (which can author
+/// offline revocation versions).
 pub fn fetched_namespaces(p: &Participant) -> Vec<Name> {
     p.keyring()
         .contexts()
         .into_iter()
-        .filter(|ctx| !p.store().holds_root_key(ctx))
+        .filter(|ctx| !p.store().holds_root_key(ctx) || has_active_delegated_admin(ctx))
         .map(|ctx| ctx.namespace().clone())
         .collect()
 }
@@ -218,7 +225,8 @@ async fn refresh_one(
         revoked,
         detail,
     };
-    if p.store().holds_root_key(held) {
+    let is_root = p.store().holds_root_key(held);
+    if is_root && !has_active_delegated_admin(held) {
         let detail = match probe_kit_line(p, &namespace).await {
             Some(diverged) => diverged,
             None => Detail::new(
@@ -228,7 +236,9 @@ async fn refresh_one(
         };
         return info(RefreshState::Source, held_version, Vec::new(), detail);
     }
-    confirm_offline(p, &namespace).await;
+    if !is_root {
+        confirm_offline(p, &namespace).await;
+    }
 
     let own = p.publisher().map(|publisher| publisher.face());
     let (engine, keyring) = (p.engine(), p.keyring());
@@ -273,6 +283,16 @@ async fn refresh_one(
             outcome(p, &namespace, held_version, asked)
         }
     };
+    if is_root && told.state != RefreshState::Updated {
+        let detail = match probe_kit_line(p, &namespace).await {
+            Some(diverged) => diverged,
+            None => Detail::new(
+                detail_code::REFRESH_SOURCE,
+                "this node holds the namespace root key: new versions are made here",
+            ),
+        };
+        return info(RefreshState::Source, held_version, Vec::new(), detail);
+    }
     if told.state == RefreshState::Unreachable {
         tracing::warn!(
             target: "security", %namespace, error = %told.detail.text,

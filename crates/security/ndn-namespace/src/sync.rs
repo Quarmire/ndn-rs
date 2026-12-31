@@ -132,7 +132,7 @@ impl ContextSync {
             namespace: ctx.namespace().clone(),
             version: ctx.version(),
             data: data.raw().clone(),
-            root: self.store.holds_root_key(ctx),
+            root: self.store.holds_root_key(ctx) || self.store.holds_delegated_admin_key(ctx),
         };
         if self.kept.send(ToGroups::Kept(kept)).is_err() {
             tracing::debug!(
@@ -267,7 +267,10 @@ impl Groups {
             .keyring()
             .contexts()
             .into_iter()
-            .partition(|held| admin.store().holds_root_key(held));
+            .partition(|held| {
+                admin.store().holds_root_key(held)
+                    || admin.store().holds_delegated_admin_key(held)
+            });
         // The root device announces the version it holds as its sequence
         // number; the versions it stores are served by it.
         for held in roots {

@@ -554,12 +554,7 @@ impl Keyring {
             }
         };
         // In force already: a walk ending now finds it, and vouches for nothing there.
-        let caches = (self.held.caches.read())
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for cache in caches.iter().filter_map(Weak::upgrade) {
-            cache.unvouch_walked(ctx.namespace());
-        }
+        self.unvouch_caches(ctx.namespace());
         self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
@@ -595,6 +590,9 @@ impl Keyring {
                 revoked
             }
         };
+        // Revoking a CA or tightening schema/anchors must invalidate previously
+        // walked leaf certificates so the next validation re-walks their chain.
+        self.unvouch_caches(ctx.namespace());
         self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
@@ -629,10 +627,20 @@ impl Keyring {
                 revoked
             }
         };
+        self.unvouch_caches(ctx.namespace());
         self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
         Ok(())
+    }
+
+    fn unvouch_caches(&self, namespace: &Name) {
+        let caches = (self.held.caches.read())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for cache in caches.iter().filter_map(Weak::upgrade) {
+            cache.unvouch_walked(namespace);
+        }
     }
 
     /// Run `listener` whenever this keyring adopts a context (by

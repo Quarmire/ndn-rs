@@ -272,6 +272,15 @@ pub const MANIFEST_CHILD: u64 = 0x043C;
 /// SequenceNumNameComponent (`0x3A`).
 pub const MANIFEST_BOUND: u64 = 0x043E;
 
+/// A delegated admin certificate (a `Data`, `0x06`), repeatable up to
+/// [`MAX_DELEGATED_ADMINS`](super::MAX_DELEGATED_ADMINS), sorted canonically
+/// by certificate name. A key listed here (and not revoked) may sign
+/// revocation-only updates to this context when the root is offline, and may
+/// not modify anchors, delegated admins, schemas, relays, policies, or key
+/// roles. Non-critical (even, `0x04F4`): an older node skips it and fails
+/// closed (accepting updates only from [`ANCHOR_SET`]).
+pub const DELEGATED_ADMIN: u64 = 0x04F4;
+
 /// `SchemaFormat` value: native ndn-rs text grammar (local authoring).
 pub const SCHEMA_FORMAT_NATIVE: u8 = 1;
 /// `SchemaFormat` value: LightVerSec binary.

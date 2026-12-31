@@ -91,6 +91,10 @@ pub const FOLLOWED_GROUPS_MAX: usize = 256;
 /// them in one message.
 pub const FOLLOWED_OCTETS_MAX: usize = 32 * 1024;
 
+/// Maximum number of [`tlv::DELEGATED_ADMIN`] certificates a trust context may
+/// list. Bounded to prevent wire bloat and unbounded verification fan-out.
+pub const MAX_DELEGATED_ADMINS: usize = 16;
+
 /// Which encoding the schema bytes use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaFormat {
@@ -1413,6 +1417,11 @@ pub struct SignedTrustContext {
     /// The index packet's full name of the list of what stood before
     /// ([`tlv::STOOD_BEFORE`]).
     stood_before: Option<Name>,
+    /// Delegated admin certificates ([`tlv::DELEGATED_ADMIN`]), sorted
+    /// canonically by certificate name. A non-revoked key listed here may sign
+    /// revocation-only updates when the root is offline, and never has anchor
+    /// authority over anchors, schemas, policies, relays, or delegation.
+    delegated_admins: Vec<Certificate>,
     /// The [`edit_stamp`] of this context's last local edit (a schema set,
     /// an anchor added); 0 while never edited. Local, never on the wire:
     /// the keyring's [`generation`](crate::Keyring::generation) reads it.
@@ -1450,6 +1459,7 @@ impl SignedTrustContext {
             relays: Vec::new(),
             data_requires_cut: Vec::new(),
             stood_before: None,
+            delegated_admins: Vec::new(),
             edited: Default::default(),
             kits: Default::default(),
         }
@@ -1667,6 +1677,27 @@ impl SignedTrustContext {
         self.relays.sort_by(AdvertisedRelay::canonical_cmp);
         self
     }
+    /// Add `cert` as a delegated admin ([`tlv::DELEGATED_ADMIN`]), replacing
+    /// any existing entry with the same certificate name and keeping the list
+    /// in canonical certificate-name order.
+    pub fn with_delegated_admin(mut self, cert: Certificate) -> Self {
+        match self
+            .delegated_admins
+            .binary_search_by(|c| c.name.cmp(&cert.name))
+        {
+            Ok(i) => self.delegated_admins[i] = cert,
+            Err(i) => self.delegated_admins.insert(i, cert),
+        }
+        self
+    }
+    /// Remove any delegated admin whose certificate name or key name matches
+    /// `name`.
+    pub fn without_delegated_admin(mut self, name: &Name) -> Self {
+        let key = crate::cert_name::key_name_of(name);
+        self.delegated_admins
+            .retain(|c| c.name.as_ref() != name && c.key_name() != key);
+        self
+    }
 
     // ── accessors ───────────────────────────────────────────────────────────
 
@@ -1831,6 +1862,175 @@ impl SignedTrustContext {
     /// The relays the namespace advertises, in canonical order.
     pub fn relays(&self) -> &[AdvertisedRelay] {
         &self.relays
+    }
+    /// Delegated admin certificates ([`tlv::DELEGATED_ADMIN`]), in canonical
+    /// certificate-name order.
+    pub fn delegated_admins(&self) -> &[Certificate] {
+        &self.delegated_admins
+    }
+    /// Resolve `name` (a certificate name or key name) to a listed delegated
+    /// admin certificate: exact certificate name wins, else newest valid cert
+    /// of that key. Does not check revocations (callers enforcing trust check
+    /// [`is_delegated_admin`](Self::is_delegated_admin) or `is_revoked`).
+    pub fn delegated_admin_for(&self, name: &Name) -> Option<Certificate> {
+        if let Ok(i) = self
+            .delegated_admins
+            .binary_search_by(|c| c.name.as_ref().cmp(name))
+        {
+            return Some(self.delegated_admins[i].clone());
+        }
+        let key = crate::cert_name::key_name_of(name);
+        let now = crate::validator::now_ns();
+        self.delegated_admins
+            .iter()
+            .filter(|c| {
+                c.key_name() == key
+                    || (c.name.len() == name.len() + 2 && c.name.has_prefix(name))
+            })
+            .cloned()
+            .max_by_key(|c| (c.is_valid_at(now), c.valid_from, Arc::clone(&c.name)))
+    }
+    /// Whether `name` (a certificate or key name) is a listed delegated admin
+    /// of this context that is not revoked here.
+    pub fn is_delegated_admin(&self, name: &Name) -> bool {
+        self.delegated_admin_for(name)
+            .is_some_and(|c| !self.is_revoked(&c.name) && !self.is_revoked(&c.key_name()))
+    }
+    /// Check whether `next` respects the strict least-privilege rule for a
+    /// delegated-admin update relative to `self`: only additive revocations
+    /// (never covering any anchor of `self`) and cuts strictly for newly
+    /// revoked keys may change. Returns `Some(field_name)` describing the
+    /// first forbidden mutation, or `None` when the diff is permitted.
+    pub fn delegated_admin_diff_forbidden(&self, next: &SignedTrustContext) -> Option<&'static str> {
+        let mut self_anchors: Vec<(Arc<Name>, Bytes, u64, u64)> = self
+            .anchors
+            .iter()
+            .map(|r| {
+                let c = r.value();
+                (
+                    Arc::clone(&c.name),
+                    c.data_wire().unwrap_or_else(|| c.public_key.clone()),
+                    c.valid_from,
+                    c.valid_until,
+                )
+            })
+            .collect();
+        self_anchors.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut next_anchors: Vec<(Arc<Name>, Bytes, u64, u64)> = next
+            .anchors
+            .iter()
+            .map(|r| {
+                let c = r.value();
+                (
+                    Arc::clone(&c.name),
+                    c.data_wire().unwrap_or_else(|| c.public_key.clone()),
+                    c.valid_from,
+                    c.valid_until,
+                )
+            })
+            .collect();
+        next_anchors.sort_by(|a, b| a.0.cmp(&b.0));
+        if self_anchors != next_anchors {
+            return Some("anchors");
+        }
+
+        let da_key = |list: &[Certificate]| -> Vec<(Arc<Name>, Bytes, u64, u64)> {
+            let mut v: Vec<_> = list
+                .iter()
+                .map(|c| {
+                    (
+                        Arc::clone(&c.name),
+                        c.data_wire().unwrap_or_else(|| c.public_key.clone()),
+                        c.valid_from,
+                        c.valid_until,
+                    )
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        if da_key(&self.delegated_admins) != da_key(&next.delegated_admins) {
+            return Some("delegated_admins");
+        }
+
+        if self.enforce_hierarchy != next.enforce_hierarchy
+            || self.schema_authoritative != next.schema_authoritative
+        {
+            return Some("schema_authoritative");
+        }
+        let self_schemas = self.schema_blobs_or_derive();
+        let next_schemas = next.schema_blobs_or_derive();
+        if self_schemas.len() != next_schemas.len()
+            || self_schemas
+                .iter()
+                .zip(next_schemas.iter())
+                .any(|(a, b)| a.format != b.format || a.body != b.body)
+        {
+            return Some("schema");
+        }
+        if self.ca_endpoints != next.ca_endpoints {
+            return Some("ca_endpoints");
+        }
+        if self.enrollment_hint != next.enrollment_hint {
+            return Some("enrollment_hint");
+        }
+        if self.source_bundle_hash != next.source_bundle_hash {
+            return Some("source_bundle_hash");
+        }
+        if self.key_roles != next.key_roles {
+            return Some("key_roles");
+        }
+        if self.link_policy != next.link_policy {
+            return Some("link_policy");
+        }
+        if self.relays != next.relays {
+            return Some("relays");
+        }
+        if self.data_requires_cut != next.data_requires_cut {
+            return Some("data_requires_cut");
+        }
+        if self.stood_before != next.stood_before {
+            return Some("stood_before");
+        }
+
+        // Revocations must be a monotonic superset, stay under this namespace,
+        // and never cover any anchor (root or recovery kit) of `self`.
+        if self
+            .revocations
+            .iter()
+            .any(|r| !next.revocations.contains(r))
+        {
+            return Some("revocations (removed)");
+        }
+        for rev in &next.revocations {
+            if !self.is_revoked(rev) {
+                if !rev.has_prefix(&self.namespace) {
+                    return Some("revocations (outside namespace)");
+                }
+                if self.anchors.iter().any(|a| a.key().has_prefix(rev)) {
+                    return Some("revocations (covers anchor)");
+                }
+            }
+        }
+
+        // Historical cuts for already-revoked keys must stay verbatim; any new
+        // cut must belong strictly to a key newly revoked in `next`.
+        for cut in &self.revocation_cuts {
+            if self.is_revoked(&cut.key) && next.revocation_cut(&cut.key) != Some(cut) {
+                return Some("revocation_cuts (altered existing)");
+            }
+        }
+        for cut in &next.revocation_cuts {
+            let was_present = self.revocation_cut(&cut.key) == Some(cut);
+            if !was_present {
+                let newly_revoked = next.is_revoked(&cut.key) && !self.is_revoked(&cut.key);
+                if !newly_revoked {
+                    return Some("revocation_cuts (not newly revoked)");
+                }
+            }
+        }
+
+        None
     }
     /// Whether a relay of this namespace admits enrollment links: its link
     /// policy allows them and the context names a CA endpoint to enroll at.
@@ -2140,6 +2340,12 @@ impl SignedTrustContext {
             for relay in &self.relays {
                 w.write_tlv(tlv::ADVERTISED_RELAY, &relay.encode());
             }
+            // DelegatedAdmin entries, in canonical cert-name order.
+            for cert in &self.delegated_admins {
+                if let Some(wire) = cert.data_wire() {
+                    w.write_tlv(tlv::DELEGATED_ADMIN, &wire);
+                }
+            }
         });
         w.finish()
     }
@@ -2243,6 +2449,7 @@ impl SignedTrustContext {
         let mut relays: Vec<AdvertisedRelay> = Vec::new();
         let mut data_requires_cut: Vec<String> = Vec::new();
         let mut stood_before: Option<Name> = None;
+        let mut delegated_admins: Vec<Certificate> = Vec::new();
 
         let mut seen: Vec<u64> = Vec::new();
         let mut once = |t: u64, field: &'static str| {
@@ -2399,6 +2606,26 @@ impl SignedTrustContext {
                 // A malformed entry is a relay lost, not a rejected context
                 // (non-critical).
                 tlv::ADVERTISED_RELAY => relays.extend(AdvertisedRelay::decode(fval)),
+                // Delegated admin certificate (0x04F4): repeatable up to
+                // MAX_DELEGATED_ADMINS. Malformed entry rejects the context on
+                // nodes that understand 0x04F4; older nodes skip 0x04F4 and
+                // fail closed.
+                tlv::DELEGATED_ADMIN => {
+                    if delegated_admins.len() >= MAX_DELEGATED_ADMINS {
+                        return Err(SignedTrustContextError::BadField(
+                            "too many DelegatedAdmin entries",
+                        ));
+                    }
+                    let data = Data::decode(Bytes::copy_from_slice(fval))
+                        .map_err(|_| SignedTrustContextError::BadField("DelegatedAdmin Data"))?;
+                    let cert = Certificate::decode(&data).map_err(|_| {
+                        SignedTrustContextError::BadField("DelegatedAdmin Certificate")
+                    })?;
+                    match delegated_admins.binary_search_by(|c| c.name.cmp(&cert.name)) {
+                        Ok(i) => delegated_admins[i] = cert,
+                        Err(i) => delegated_admins.insert(i, cert),
+                    }
+                }
                 // Unknown critical sub-TLV → reject; unknown non-critical → skip.
                 other if is_critical(other) => {
                     return Err(SignedTrustContextError::UnknownCritical(other));
@@ -2443,6 +2670,7 @@ impl SignedTrustContext {
             relays,
             data_requires_cut,
             stood_before,
+            delegated_admins,
             edited: Default::default(),
             kits: Default::default(),
         })
@@ -2543,10 +2771,13 @@ impl SignedTrustContext {
         let signer = sig_info
             .key_locator_name()
             .ok_or(OpenContextError::MissingKeyLocator)?;
-        // The anchor of the signer's key, whether the KeyLocator names the key
-        // or one of its certificates.
+        // The anchor (or listed delegated admin) of the signer's key, whether
+        // the KeyLocator names the key or one of its certificates. Callers
+        // enforcing continuity (`open_context_update`) restrict delegated
+        // admins to revocation-only diffs.
         let anchor = ctx
             .anchor_for(&signer)
+            .or_else(|| ctx.delegated_admin_for(&signer))
             .ok_or_else(|| OpenContextError::SignerNotAnchor(signer.to_string()))?;
 
         // Only public-key signatures authenticate a signer; a digest or
@@ -4832,5 +5063,84 @@ mod tests {
         // A cut without a revocation changes nothing.
         let alone = SignedTrustContext::hierarchical(n("/home/bob")).with_revocation_cut(t8_cut());
         assert!(!alone.refuses_data(&n(PHONE_KEY), &outside, &d));
+    }
+
+    #[tokio::test]
+    async fn delegated_admin_tlv_roundtrip_cap_and_open_signed() {
+        use crate::cert_cache::Certificate;
+        use crate::signer::Ed25519Signer;
+
+        let make_cert = |seed: u8, name: &str| {
+            let signer = Ed25519Signer::from_seed(&[seed; 32], n(name));
+            let cert_name = n(name).append("self").append_version(1);
+            let pk = signer.public_key_bytes();
+            let wire = futures::executor::block_on(crate::manager::encode_cert_data(
+                &cert_name,
+                &pk,
+                &signer,
+                0,
+                u64::MAX,
+            ))
+            .unwrap();
+            let data = Data::decode(wire).unwrap();
+            let cert = Certificate::decode(&data).unwrap();
+            (signer, cert)
+        };
+
+        let (root_signer, root_cert) = make_cert(1, "/home/bob/KEY/root");
+        let (da_a_signer, da_a_cert) = make_cert(2, "/home/bob/admin/phone/KEY/k1");
+        let (_da_b_signer, da_b_cert) = make_cert(3, "/home/bob/admin/backup/KEY/k2");
+
+        let ctx = SignedTrustContext::hierarchical(n("/home/bob"))
+            .with_version(1)
+            .with_delegated_admin(da_a_cert.clone())
+            .with_delegated_admin(da_b_cert.clone());
+        assert!(ctx.add_anchor(root_cert.clone()));
+
+        let wire = ctx.encode_content();
+        let decoded = SignedTrustContext::decode_content(&wire, 1).unwrap();
+        assert_eq!(decoded.delegated_admins().len(), 2);
+        // Canonical NDN name order (length-first per component): "phone" (5) before "backup" (6).
+        assert_eq!(decoded.delegated_admins()[0].name, da_a_cert.name);
+        assert_eq!(decoded.delegated_admins()[1].name, da_b_cert.name);
+        assert!(decoded.is_delegated_admin(&da_a_cert.key_name()));
+        assert!(decoded.is_delegated_admin(&da_a_cert.name));
+
+        // open_signed verifies a context signed by a listed delegated admin.
+        let da_signed = decoded
+            .with_version(2)
+            .with_revocation(n("/home/bob/member/tablet/KEY/t1"))
+            .sign_into_data(&da_a_signer)
+            .unwrap();
+        let (opened, signer_cert) = SignedTrustContext::open_signed(&da_signed).await.unwrap();
+        assert_eq!(opened.version(), 2);
+        assert_eq!(signer_cert.name, da_a_cert.name);
+
+        // Root-signed context also opens cleanly.
+        let root_signed = ctx.sign_into_data(&root_signer).unwrap();
+        let (_, r_cert) = SignedTrustContext::open_signed(&root_signed).await.unwrap();
+        assert_eq!(r_cert.name, root_cert.name);
+
+        // Enforce MAX_DELEGATED_ADMINS cap on decode.
+        let mut too_many = SignedTrustContext::hierarchical(n("/home/bob")).with_version(1);
+        assert!(too_many.add_anchor(root_cert));
+        for i in 0..=MAX_DELEGATED_ADMINS {
+            let (_, c) = make_cert(10 + i as u8, &format!("/home/bob/admin/d{i:02}/KEY/k"));
+            too_many = too_many.with_delegated_admin(c);
+        }
+        let oversized = too_many.encode_content();
+        assert!(matches!(
+            SignedTrustContext::decode_content(&oversized, 1),
+            Err(SignedTrustContextError::BadField("too many DelegatedAdmin entries"))
+        ));
+
+        // Malformed DELEGATED_ADMIN entry is rejected on decode.
+        let mut w = TlvWriter::new();
+        w.write_tlv(tlv::DELEGATED_ADMIN, b"not-a-cert");
+        let bad_wire = with_fields(&wire, &[w.finish()]);
+        assert!(matches!(
+            SignedTrustContext::decode_content(&bad_wire, 1),
+            Err(SignedTrustContextError::BadField("DelegatedAdmin Data"))
+        ));
     }
 }
