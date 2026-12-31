@@ -94,7 +94,7 @@ use super::collections::Told;
 use super::device::{Adoption, DeviceSession, hand_over, not_taken, session_on};
 use super::in_hand::{self, InHand};
 use super::init::{RootStoreChoice, absolute, anchor_link, new_root_store};
-use super::kit::{KitSpec, kit_namespace, kit_public_key, open_read_kit};
+use super::kit::{KitSpec, kit_public_key, open_read_kit};
 use super::{RootError, RunningDevice, SecretPurpose, SecretSource, create_pib, new_keys_store};
 use crate::admin::{HandedOver, NewestRefusal, NotTaken, newest_of};
 
@@ -372,7 +372,7 @@ fn namespace_of(
         return Ok(named);
     }
     if *from == RecoverFrom::Held {
-        return kit_namespace(None, Some(kit), pib_dir);
+        return Ok(ndn_cert::kit_namespace(pib_dir)?);
     }
     Err(RootError::new(
         code::KIT_NAMES_NO_NAMESPACE,
@@ -438,10 +438,7 @@ pub async fn recover(
         .map(ndn_cert::GivenCut::into_signed_file)
         .collect();
     let cuts: Vec<RevocationCut> = cut_files.iter().map(|file| file.cut.clone()).collect();
-    let file_kit = match &kit {
-        KitSpec::File(path) => Some(FileKit::read(path)?),
-        _ => None,
-    };
+    let file_kit = kit.read()?;
     let namespace = namespace_of(namespace, &kit, file_kit.as_ref(), &from, &pib_dir)?;
     let record = new_keys_store(&pib_dir, keeper.as_deref(), key_store)?;
     let pib = create_pib(&pib_dir, keeper.clone(), record)?;

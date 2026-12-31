@@ -1542,14 +1542,16 @@ async fn devices_may_ask_again_though_no_answer_came() {
 /// No Hub answers: a file kit carrying its lineage (made at v5) recovers
 /// alone, once the person said yes (`from_held`): keeping
 /// nothing, signed at `V_kit + 64`, then `+ 65` by the new root. The old
-/// root's certificates stop chaining, and the kit-alone mark is kept.
+/// root's certificates stop chaining, and the kit-alone mark is kept. The kit
+/// is given by what its file holds, as a phone has it.
 #[tokio::test]
 async fn recover_from_file_kit_alone() {
     let line = Line::new(5).await;
     let (kit_dir, b) = dirs();
-    let kit = line.kit_file(kit_dir.path(), 5);
+    let kit = std::fs::read(line.kit_file(kit_dir.path(), 5)).unwrap();
+    let kit = KitSpec::Text(ndn_cert::KitText::new(kit));
     let device = Device::new(b.path(), None).await;
-    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
+    let asked = request(b.path(), kit, None, else_kit(Some(5)));
 
     let done = recover(asked, &device, &secrets(&line))
         .await

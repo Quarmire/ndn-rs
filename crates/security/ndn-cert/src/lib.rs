@@ -138,13 +138,13 @@ pub use protocol::{
 };
 pub use recovery::{
     AskedCuts, BeforeLoss, BeforeRecovery, CutKeyCertificates, CutsAsked, DroppedCut, Earlier,
-    EscrowListing, FileKit, KitFormat, KitPublic, KitRefreshed, LeftOut, LostKeys,
-    RECOVERY_VERSION_MAX, RecoveredNamespace, RecoveryError, RecoveryPlan, RecoverySeed,
-    RecoveryVersion, YubikeyKit, add_recovery_anchor, add_recovery_anchors, kit_anchor,
-    kit_lineage, kit_public, kit_written_date, one_key_digest, own_device_keys, recertify_cut_keys,
-    recertify_cut_keys_in_pib, recover_namespace_in_pib, recovered_from, recovery_anchor,
-    recovery_key_name, recovery_version, refresh_file_kit, reissue_version, remove_recovery_anchor,
-    revoked_cuts, revokes_a_key, seal_file_kit,
+    EscrowListing, FileKit, KIT_FILE_OCTETS_MAX, KitFormat, KitPublic, KitRefreshed, KitText,
+    LeftOut, LostKeys, RECOVERY_VERSION_MAX, RecoveredNamespace, RecoveryError, RecoveryPlan,
+    RecoverySeed, RecoveryVersion, YubikeyKit, add_recovery_anchor, add_recovery_anchors,
+    kit_anchor, kit_lineage, kit_public, kit_written_date, one_key_digest, own_device_keys,
+    recertify_cut_keys, recertify_cut_keys_in_pib, recover_namespace_in_pib, recovered_from,
+    recovery_anchor, recovery_key_name, recovery_version, refresh_file_kit, reissue_version,
+    remove_recovery_anchor, revoked_cuts, revokes_a_key, seal_file_kit,
 };
 pub use renewal::{
     RENEWAL_CHALLENGE, RenewalError, certified_again, issuing_ca_prefix, renew_certificate,

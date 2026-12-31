@@ -1015,6 +1015,10 @@ async fn a_recovery_kit_changes_only_its_namespace() {
         .await
         .unwrap_err();
     assert_code(&elsewhere, code::KIT_NOT_AN_ANCHOR);
+    // What holds no kit is refused before a passphrase is asked for.
+    let photo = KitSpec::Text(ndn_cert::KitText::new([0xff, 0xd8]));
+    let no_kit = kit::check(&pib, &photo, None, &secrets).await.unwrap_err();
+    assert_code(&no_kit, code::NOT_A_KIT);
     let purposes: Vec<SecretPurpose> = secrets.asked().into_iter().map(|r| r.purpose).collect();
     assert_eq!(
         purposes,

@@ -63,6 +63,7 @@
 //! certified again.
 
 use std::fmt;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -77,7 +78,9 @@ use ndn_security::{
     SecurityManager, SignedTrustContext, SignedTrustContextError, Signer, TrustError,
     public_key_digest,
 };
-use ndn_trust_envelope::{KIT_ENDPOINTS_MAX, KIT_LINEAGE_MAX, TrustEnvelope};
+use ndn_trust_envelope::{
+    KIT_ENDPOINTS_MAX, KIT_LINEAGE_MAX, KIT_LINEAGE_OCTETS_MAX, TrustEnvelope,
+};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -460,7 +463,7 @@ pub fn kit_written_date(written_secs: u64) -> String {
 /// The most octets a file kit is written with, all versions together: it is
 /// handed to the running device in one message of 64 KiB, with the rest of it
 /// and at worst in base64 (4 octets for 3). A reader takes more
-/// ([`KIT_LINEAGE_OCTETS_MAX`](ndn_trust_envelope::KIT_LINEAGE_OCTETS_MAX)).
+/// ([`KIT_LINEAGE_OCTETS_MAX`]).
 pub const KIT_COPY_OCTETS_MAX: usize = 44 * 1024;
 
 /// The lineage a file kit carries, from the versions of its namespace held
@@ -550,7 +553,34 @@ fn kit_envelope(
     }
 }
 
-/// A file kit read from disk, still sealed.
+/// The most octets a kit file has: its lineage takes 4 for 3 in base64url,
+/// which leaves plenty for what is beside it. No more is read of one.
+pub const KIT_FILE_OCTETS_MAX: usize = 2 * KIT_LINEAGE_OCTETS_MAX;
+
+/// What a kit file holds, given by a host that has no path of it: a phone's
+/// file picker gives a stream. Read no more of that than
+/// [`KIT_FILE_OCTETS_MAX`] and one octet; nothing of it goes to the disk.
+/// Its key is sealed, as in the file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KitText(Arc<[u8]>);
+
+impl KitText {
+    pub fn new(held: impl AsRef<[u8]>) -> Self {
+        Self(held.as_ref().into())
+    }
+}
+
+/// Not what it holds: whoever has that can try passphrases.
+impl fmt::Debug for KitText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KitText")
+    }
+}
+
+/// What a kit given as [`KitText`] is called where another has its path.
+const GIVEN: &str = "the kit file given";
+
+/// A file kit that was read, still sealed.
 #[derive(Debug)]
 pub struct FileKit {
     path: PathBuf,
@@ -572,15 +602,36 @@ impl FileKit {
     /// it carries one, is read as Data only: what verifies it is the
     /// recovery that uses it.
     pub fn read(path: &Path) -> Result<FileKit, RecoveryError> {
+        let mut held = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                let most = KIT_FILE_OCTETS_MAX as u64 + 1;
+                file.take(most).read_to_end(&mut held)
+            })
+            .map_err(|source| RecoveryError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Self::of(&held, path)
+    }
+
+    /// [`read`](Self::read) of what the file holds.
+    pub fn given(text: &KitText) -> Result<FileKit, RecoveryError> {
+        Self::of(&text.0, Path::new(GIVEN))
+    }
+
+    fn of(held: &[u8], path: &Path) -> Result<FileKit, RecoveryError> {
         let shown = path.display().to_string();
         let not_a_kit = |reason: String| RecoveryError::NotAKit {
             path: shown.clone(),
             reason,
         };
-        let text = std::fs::read_to_string(path).map_err(|source| RecoveryError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        if held.len() > KIT_FILE_OCTETS_MAX {
+            return Err(not_a_kit(format!(
+                "it has more than {KIT_FILE_OCTETS_MAX} octets"
+            )));
+        }
+        let text = std::str::from_utf8(held).map_err(|_| not_a_kit("it isn't text".into()))?;
         let envelope =
             TrustEnvelope::from_uri(text.trim()).map_err(|e| not_a_kit(e.to_string()))?;
         let TrustEnvelope::Bag {
@@ -649,7 +700,8 @@ impl FileKit {
         })
     }
 
-    /// Where it was read from.
+    /// Where it was read from; words that say so when it was
+    /// [`given`](Self::given).
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -2479,6 +2531,41 @@ mod tests {
         recovery_anchor(Arc::new(seed.signer(&"/home/bob".parse().unwrap())))
             .await
             .unwrap()
+    }
+
+    /// A kit given by what its file holds is the kit its path gives; what is
+    /// longer than any kit, or no text, is none either way.
+    #[tokio::test]
+    async fn a_kit_given_by_its_text_is_the_one_its_path_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit");
+        let seed = RecoverySeed::generate().unwrap();
+        let anchor = kit_anchor_of(&seed).await;
+        let ns: Name = "/home/bob".parse().unwrap();
+        let secret = RootSecret::new(b"a passphrase".to_vec());
+        let text = seal_file_kit(&seed, &anchor, &ns, &KitPublic::default(), &secret).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let read = FileKit::read(&path).unwrap();
+        let text = KitText::new(&text);
+        let given = FileKit::given(&text).unwrap();
+        assert_eq!(
+            (given.namespace.clone(), given.key_name.clone()),
+            (ns, read.key_name)
+        );
+        assert!(given.open(&secret).is_ok());
+        assert_eq!(format!("{text:?}"), "KitText");
+
+        let mut long = text.0.to_vec();
+        long.resize(KIT_FILE_OCTETS_MAX + 1, b' ');
+        let photo = [0xff, 0xd8, 0xff, 0xe0];
+        for (held, why) in [(&long[..], "more than"), (&photo, "isn't text")] {
+            std::fs::write(&path, held).unwrap();
+            for refused in [FileKit::read(&path), FileKit::given(&KitText::new(held))] {
+                let refused = refused.unwrap_err();
+                assert!(matches!(refused, RecoveryError::NotAKit { .. }));
+                assert!(refused.to_string().contains(why), "{refused}");
+            }
+        }
     }
 
     /// Write a kit file carrying `bag` for `anchor`.

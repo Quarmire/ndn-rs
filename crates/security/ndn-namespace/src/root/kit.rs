@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use ndn_cert::report::code;
 use ndn_cert::{
-    FileKit, KitFormat, RecoverySeed, RootStore, SlotGuard, YubikeyKit, add_recovery_anchors,
-    anchor_fingerprint, held_context, kit_anchor, recovery_anchor, remove_recovery_anchor,
-    seal_file_kit,
+    FileKit, KitFormat, KitText, RecoverySeed, RootStore, SlotGuard, YubikeyKit,
+    add_recovery_anchors, anchor_fingerprint, held_context, kit_anchor, recovery_anchor,
+    remove_recovery_anchor, seal_file_kit,
 };
 use ndn_packet::Name;
 use ndn_security::{KeyRole, Signer};
@@ -44,12 +44,14 @@ use crate::admin::{HandedOver, NotTaken};
 /// What `operation` the root device does, for `not-root-device`.
 const KIT_WORK: &str = "recovery kits are made and revoked";
 
-/// A kit to open: its words, a YubiKey (token and slot), or a kit file.
+/// A kit to open: its words, a YubiKey (token and slot), or a kit file, by
+/// its path or by what it holds.
 #[derive(Debug, Clone)]
 pub enum KitSpec {
     Words,
     Yubikey(YubikeyKit),
     File(PathBuf),
+    Text(KitText),
 }
 
 impl KitSpec {
@@ -57,26 +59,18 @@ impl KitSpec {
         match self {
             KitSpec::Words => KitFormat::Words,
             KitSpec::Yubikey(_) => KitFormat::Yubikey,
-            KitSpec::File(_) => KitFormat::File,
+            KitSpec::File(_) | KitSpec::Text(_) => KitFormat::File,
         }
     }
-}
 
-/// The namespace a kit operation acts on: `named`, else the one a file kit
-/// names, else the only context the PIB at `pib_dir` holds.
-pub fn kit_namespace(
-    named: Option<&Name>,
-    spec: Option<&KitSpec>,
-    pib_dir: &Path,
-) -> Result<Name, RootError> {
-    if let Some(namespace) = named {
-        return Ok(namespace.clone());
+    /// The kit file, read; `None`: the kit is none.
+    pub(crate) fn read(&self) -> Result<Option<FileKit>, RootError> {
+        Ok(match self {
+            KitSpec::File(path) => Some(FileKit::read(path)?),
+            KitSpec::Text(text) => Some(FileKit::given(text)?),
+            KitSpec::Words | KitSpec::Yubikey(_) => None,
+        })
     }
-    let kit_file = match spec {
-        Some(KitSpec::File(path)) => Some(path.as_path()),
-        _ => None,
-    };
-    Ok(ndn_cert::kit_namespace(kit_file, pib_dir)?)
 }
 
 /// An opened kit: its key and, for a YubiKey kit, its token's serial.
@@ -96,10 +90,7 @@ pub async fn open_kit(
     purpose: SecretPurpose,
     secrets: &dyn SecretSource,
 ) -> Result<OpenedKit, RootError> {
-    let read = match spec {
-        KitSpec::File(path) => Some(FileKit::read(path)?),
-        _ => None,
-    };
+    let read = spec.read()?;
     open_read_kit(spec, read.as_ref(), namespace, purpose, secrets).await
 }
 
@@ -121,15 +112,14 @@ pub(crate) async fn open_read_kit(
                 seed: Some(seed),
             }
         }
-        (KitSpec::File(path), None) => {
+        (KitSpec::File(_) | KitSpec::Text(_), None) => {
             return Err(RootError::new(
                 code::ROOT_LOCAL_FAILURE,
                 "the kit file was not read before it was opened",
             )
-            .with("path", path.display())
             .with("error", "the kit file was not read before it was opened"));
         }
-        (KitSpec::File(_), Some(kit)) => {
+        (KitSpec::File(_) | KitSpec::Text(_), Some(kit)) => {
             if kit.namespace != *namespace {
                 return Err(RootError::new(
                     code::KIT_OTHER_NAMESPACE,
@@ -824,18 +814,24 @@ pub struct KitChecked {
 }
 
 /// Check that the kit `spec` opens and its key is a recovery anchor of the
-/// held version of `namespace` (else the one [`kit_namespace`] finds).
-/// Nothing is signed.
+/// held version of `namespace` (else the one a file kit names, else the only
+/// one held). Nothing is signed.
 pub async fn check(
     pib_dir: &Path,
     spec: &KitSpec,
     namespace: Option<&Name>,
     secrets: &dyn SecretSource,
 ) -> Result<KitChecked, RootError> {
-    let namespace = kit_namespace(namespace, Some(spec), pib_dir)?;
+    let read = spec.read()?;
+    let named = namespace.or(read.as_ref().map(|kit| &kit.namespace));
+    let namespace = match named {
+        Some(namespace) => namespace.clone(),
+        None => ndn_cert::kit_namespace(pib_dir)?,
+    };
     let (ctx, _) = held_context(pib_dir, &namespace)?;
-    let kit = open_kit(
+    let kit = open_read_kit(
         spec,
+        read.as_ref(),
         &namespace,
         SecretPurpose::CheckKit {
             namespace: namespace.clone(),

@@ -16,7 +16,7 @@ use ndn_packet::{Data, Name};
 use ndn_security::{FilePib, SignedTrustContext};
 
 use crate::context_store::{ContextStoreError, read_stored_context, read_stored_contexts};
-use crate::recovery::{FileKit, RecoveryError};
+use crate::recovery::RecoveryError;
 use crate::root_store::{RootStore, RootStoreError};
 
 /// Why this PIB is not the root device, or what a root-device command acts
@@ -175,12 +175,9 @@ fn of_store(pib: &FilePib, store: RootStore) -> Result<RootDevice, RootDeviceErr
     })
 }
 
-/// The namespace a recovery-kit command acts on when none is named: the one
-/// the file kit `kit_file` recovers, else the only context `pib_dir` holds.
-pub fn kit_namespace(kit_file: Option<&Path>, pib_dir: &Path) -> Result<Name, RootDeviceError> {
-    if let Some(path) = kit_file {
-        return Ok(FileKit::read(path)?.namespace);
-    }
+/// The namespace a recovery-kit command acts on when neither the person nor
+/// the kit names one: that of the only context `pib_dir` holds.
+pub fn kit_namespace(pib_dir: &Path) -> Result<Name, RootDeviceError> {
     let held: Vec<Name> = read_stored_contexts(pib_dir)?
         .into_iter()
         .filter_map(|(_, r)| r.ok().map(|(ctx, _)| ctx.namespace().clone()))
@@ -223,7 +220,7 @@ mod tests {
         let root = root_device(&pib, None, "devices are revoked").unwrap();
         assert_eq!(root.context.namespace(), &ns);
         assert_eq!(root.data.raw(), out.init.context_data.raw());
-        assert_eq!(kit_namespace(None, dir.path()).unwrap(), ns);
+        assert_eq!(kit_namespace(dir.path()).unwrap(), ns);
 
         // A device holding the context but no root store.
         let other = tempfile::tempdir().unwrap();
@@ -248,7 +245,7 @@ mod tests {
     fn a_pib_holding_no_or_several_contexts_names_no_namespace() {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            kit_namespace(None, dir.path()),
+            kit_namespace(dir.path()),
             Err(RootDeviceError::NoContext { .. })
         ));
         assert!(matches!(
@@ -261,7 +258,7 @@ mod tests {
             crate::persist_context(dir.path(), &init.context, &init.context_data).unwrap();
         }
         assert!(matches!(
-            kit_namespace(None, dir.path()),
+            kit_namespace(dir.path()),
             Err(RootDeviceError::SeveralContexts { .. })
         ));
     }
