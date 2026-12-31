@@ -1,8 +1,21 @@
 use bytes::Bytes;
-use ndn_tlv::TlvWriter;
+use ndn_tlv::{TlvWriter, varu64_size};
 
 use super::{CachePolicyType, LpHeaders, is_lp_packet, nni};
 use crate::tlv_type;
+
+#[inline]
+fn tlv_len(typ: u64, val_len: usize) -> usize {
+    varu64_size(typ) + varu64_size(val_len as u64) + val_len
+}
+
+#[inline]
+fn begin_lp(inner_len: usize) -> TlvWriter {
+    let mut w = TlvWriter::with_capacity(tlv_len(tlv_type::LP_PACKET, inner_len));
+    w.write_varu64(tlv_type::LP_PACKET);
+    w.write_varu64(inner_len as u64);
+    w
+}
 
 pub fn encode_lp_nack(reason: crate::nack::NackReason, interest_wire: &[u8]) -> Bytes {
     encode_lp_nack_with_pit_token(reason, interest_wire, None)
@@ -18,17 +31,21 @@ pub fn encode_lp_nack_with_pit_token(
     interest_wire: &[u8],
     pit_token: Option<&[u8]>,
 ) -> Bytes {
-    let mut w = TlvWriter::new();
-    w.write_nested(tlv_type::LP_PACKET, |w| {
-        if let Some(token) = pit_token {
-            w.write_tlv(tlv_type::LP_PIT_TOKEN, token);
-        }
-        w.write_nested(tlv_type::NACK, |w| {
-            let (buf, len) = nni(reason.code());
-            w.write_tlv(tlv_type::NACK_REASON, &buf[..len]);
-        });
-        w.write_tlv(tlv_type::LP_FRAGMENT, interest_wire);
-    });
+    let (reason_buf, reason_len) = nni(reason.code());
+    let nack_inner = tlv_len(tlv_type::NACK_REASON, reason_len);
+    let mut inner_len =
+        tlv_len(tlv_type::NACK, nack_inner) + tlv_len(tlv_type::LP_FRAGMENT, interest_wire.len());
+    if let Some(token) = pit_token {
+        inner_len += tlv_len(tlv_type::LP_PIT_TOKEN, token.len());
+    }
+    let mut w = begin_lp(inner_len);
+    if let Some(token) = pit_token {
+        w.write_tlv(tlv_type::LP_PIT_TOKEN, token);
+    }
+    w.write_varu64(tlv_type::NACK);
+    w.write_varu64(nack_inner as u64);
+    w.write_tlv(tlv_type::NACK_REASON, &reason_buf[..reason_len]);
+    w.write_tlv(tlv_type::LP_FRAGMENT, interest_wire);
     w.finish()
 }
 
@@ -38,11 +55,19 @@ pub fn encode_lp_packet(packet: &[u8]) -> Bytes {
     if is_lp_packet(packet) {
         return Bytes::copy_from_slice(packet);
     }
-    let mut w = TlvWriter::new();
-    w.write_nested(tlv_type::LP_PACKET, |w| {
-        w.write_tlv(tlv_type::LP_FRAGMENT, packet);
-    });
+    let inner_len = tlv_len(tlv_type::LP_FRAGMENT, packet.len());
+    let mut w = begin_lp(inner_len);
+    w.write_tlv(tlv_type::LP_FRAGMENT, packet);
     w.finish()
+}
+
+/// Like [`encode_lp_packet`], but returns `packet.clone()` (zero-copy) when
+/// `packet` is already LP-framed.
+pub fn encode_lp_packet_bytes(packet: &Bytes) -> Bytes {
+    if is_lp_packet(packet) {
+        return packet.clone();
+    }
+    encode_lp_packet(packet)
 }
 
 /// Encode an NDNLPv2 reliability-tracked LP packet. Every reliability frame
@@ -56,78 +81,120 @@ pub fn encode_lp_reliable(
     frag_info: Option<(u64, u64, u64)>,
     acks: &[u64],
 ) -> Bytes {
-    let mut w = TlvWriter::new();
-    w.write_nested(tlv_type::LP_PACKET, |w| {
-        // Ascending TLV-TYPE order: Sequence(81), FragIndex(82), FragCount(83),
-        // Ack(836), TxSequence(840), Fragment(80) at end.
-        if let Some((seq, idx, count)) = frag_info {
-            // NDNLPv2 §6.3: Sequence/FragIndex/FragCount MUST be exactly
-            // 8-byte NonNegativeInteger (NFD rejects shorter encodings).
-            w.write_tlv(tlv_type::LP_SEQUENCE, &seq.to_be_bytes());
-            let (buf, len) = nni(idx);
-            w.write_tlv(tlv_type::LP_FRAG_INDEX, &buf[..len]);
-            let (buf, len) = nni(count);
-            w.write_tlv(tlv_type::LP_FRAG_COUNT, &buf[..len]);
-        }
-        for &ack in acks {
-            let (buf, len) = nni(ack);
-            w.write_tlv(tlv_type::LP_ACK, &buf[..len]);
-        }
-        let (buf, len) = nni(tx_sequence);
-        w.write_tlv(tlv_type::LP_TX_SEQUENCE, &buf[..len]);
-        w.write_tlv(tlv_type::LP_FRAGMENT, fragment);
+    let (tx_buf, tx_len) = nni(tx_sequence);
+    let mut inner_len =
+        tlv_len(tlv_type::LP_TX_SEQUENCE, tx_len) + tlv_len(tlv_type::LP_FRAGMENT, fragment.len());
+    let frag_encoded = frag_info.map(|(seq, idx, count)| {
+        let (idx_buf, idx_len) = nni(idx);
+        let (cnt_buf, cnt_len) = nni(count);
+        inner_len += tlv_len(tlv_type::LP_SEQUENCE, 8)
+            + tlv_len(tlv_type::LP_FRAG_INDEX, idx_len)
+            + tlv_len(tlv_type::LP_FRAG_COUNT, cnt_len);
+        (seq.to_be_bytes(), idx_buf, idx_len, cnt_buf, cnt_len)
     });
+    for &ack in acks {
+        let (_, ack_len) = nni(ack);
+        inner_len += tlv_len(tlv_type::LP_ACK, ack_len);
+    }
+
+    let mut w = begin_lp(inner_len);
+    // Ascending TLV-TYPE order: Sequence(81), FragIndex(82), FragCount(83),
+    // Ack(836), TxSequence(840), Fragment(80) at end.
+    if let Some((seq_bytes, idx_buf, idx_len, cnt_buf, cnt_len)) = frag_encoded {
+        // NDNLPv2 §6.3: Sequence/FragIndex/FragCount MUST be exactly
+        // 8-byte NonNegativeInteger (NFD rejects shorter encodings).
+        w.write_tlv(tlv_type::LP_SEQUENCE, &seq_bytes);
+        w.write_tlv(tlv_type::LP_FRAG_INDEX, &idx_buf[..idx_len]);
+        w.write_tlv(tlv_type::LP_FRAG_COUNT, &cnt_buf[..cnt_len]);
+    }
+    for &ack in acks {
+        let (buf, len) = nni(ack);
+        w.write_tlv(tlv_type::LP_ACK, &buf[..len]);
+    }
+    w.write_tlv(tlv_type::LP_TX_SEQUENCE, &tx_buf[..tx_len]);
+    w.write_tlv(tlv_type::LP_FRAGMENT, fragment);
     w.finish()
 }
 
 pub fn encode_lp_acks(acks: &[u64]) -> Bytes {
-    let mut w = TlvWriter::new();
-    w.write_nested(tlv_type::LP_PACKET, |w| {
-        for &ack in acks {
-            let (buf, len) = nni(ack);
-            w.write_tlv(tlv_type::LP_ACK, &buf[..len]);
-        }
-    });
+    let mut inner_len = 0usize;
+    for &ack in acks {
+        let (_, len) = nni(ack);
+        inner_len += tlv_len(tlv_type::LP_ACK, len);
+    }
+    let mut w = begin_lp(inner_len);
+    for &ack in acks {
+        let (buf, len) = nni(ack);
+        w.write_tlv(tlv_type::LP_ACK, &buf[..len]);
+    }
     w.finish()
 }
 
 /// LP header fields are written in increasing TLV-TYPE order per spec.
 pub fn encode_lp_with_headers(fragment: &[u8], headers: &LpHeaders) -> Bytes {
-    let mut w = TlvWriter::new();
-    w.write_nested(tlv_type::LP_PACKET, |w| {
-        if let Some(ref token) = headers.pit_token {
-            w.write_tlv(tlv_type::LP_PIT_TOKEN, token);
-        }
-        if let Some(id) = headers.incoming_face_id {
-            let (buf, len) = nni(id);
-            w.write_tlv(tlv_type::LP_INCOMING_FACE_ID, &buf[..len]);
-        }
-        if let Some(id) = headers.next_hop_face_id {
-            let (buf, len) = nni(id);
-            w.write_tlv(tlv_type::LP_NEXT_HOP_FACE_ID, &buf[..len]);
-        }
-        if let Some(ref cp) = headers.cache_policy {
-            w.write_nested(tlv_type::LP_CACHE_POLICY, |w| {
-                let code = match cp {
-                    CachePolicyType::NoCache => 1u64,
-                    CachePolicyType::Other(c) => *c,
-                };
-                let (buf, len) = nni(code);
-                w.write_tlv(tlv_type::LP_CACHE_POLICY_TYPE, &buf[..len]);
-            });
-        }
-        if let Some(mark) = headers.congestion_mark {
-            let (buf, len) = nni(mark);
-            w.write_tlv(tlv_type::LP_CONGESTION_MARK, &buf[..len]);
-        }
-        if let Some(route) = headers.side_route {
-            w.write_tlv(tlv_type::LP_SIDE_ROUTE, &route.to_value());
-        }
-        if headers.private_answer {
-            w.write_tlv(tlv_type::LP_PRIVATE_ANSWER, &[]);
-        }
-        w.write_tlv(tlv_type::LP_FRAGMENT, fragment);
+    let mut inner_len = tlv_len(tlv_type::LP_FRAGMENT, fragment.len());
+    if let Some(ref token) = headers.pit_token {
+        inner_len += tlv_len(tlv_type::LP_PIT_TOKEN, token.len());
+    }
+    let incoming = headers.incoming_face_id.map(|id| {
+        let pair = nni(id);
+        inner_len += tlv_len(tlv_type::LP_INCOMING_FACE_ID, pair.1);
+        pair
     });
+    let next_hop = headers.next_hop_face_id.map(|id| {
+        let pair = nni(id);
+        inner_len += tlv_len(tlv_type::LP_NEXT_HOP_FACE_ID, pair.1);
+        pair
+    });
+    let cache_policy = headers.cache_policy.as_ref().map(|cp| {
+        let code = match cp {
+            CachePolicyType::NoCache => 1u64,
+            CachePolicyType::Other(c) => *c,
+        };
+        let (buf, len) = nni(code);
+        let cp_inner = tlv_len(tlv_type::LP_CACHE_POLICY_TYPE, len);
+        inner_len += tlv_len(tlv_type::LP_CACHE_POLICY, cp_inner);
+        (buf, len, cp_inner)
+    });
+    let congestion = headers.congestion_mark.map(|mark| {
+        let pair = nni(mark);
+        inner_len += tlv_len(tlv_type::LP_CONGESTION_MARK, pair.1);
+        pair
+    });
+    let side_route = headers.side_route.map(|route| {
+        let v = route.to_value();
+        inner_len += tlv_len(tlv_type::LP_SIDE_ROUTE, v.len());
+        v
+    });
+    if headers.private_answer {
+        inner_len += tlv_len(tlv_type::LP_PRIVATE_ANSWER, 0);
+    }
+
+    let mut w = begin_lp(inner_len);
+    if let Some(ref token) = headers.pit_token {
+        w.write_tlv(tlv_type::LP_PIT_TOKEN, token);
+    }
+    if let Some((buf, len)) = incoming {
+        w.write_tlv(tlv_type::LP_INCOMING_FACE_ID, &buf[..len]);
+    }
+    if let Some((buf, len)) = next_hop {
+        w.write_tlv(tlv_type::LP_NEXT_HOP_FACE_ID, &buf[..len]);
+    }
+    if let Some((buf, len, cp_inner)) = cache_policy {
+        w.write_varu64(tlv_type::LP_CACHE_POLICY);
+        w.write_varu64(cp_inner as u64);
+        w.write_tlv(tlv_type::LP_CACHE_POLICY_TYPE, &buf[..len]);
+    }
+    if let Some((buf, len)) = congestion {
+        w.write_tlv(tlv_type::LP_CONGESTION_MARK, &buf[..len]);
+    }
+    if let Some(val) = side_route {
+        w.write_tlv(tlv_type::LP_SIDE_ROUTE, &val);
+    }
+    if headers.private_answer {
+        w.write_tlv(tlv_type::LP_PRIVATE_ANSWER, &[]);
+    }
+    w.write_tlv(tlv_type::LP_FRAGMENT, fragment);
     w.finish()
 }
 

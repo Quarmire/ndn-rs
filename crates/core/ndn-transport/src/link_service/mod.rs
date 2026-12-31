@@ -227,6 +227,23 @@ impl LinkService for PassthroughLinkService {
         })
     }
 
+    fn send_batch<'a>(
+        &'a self,
+        transport: &'a dyn ErasedTransport,
+        wires: &'a [Bytes],
+        source: Option<FaceId>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + 'a>> {
+        Box::pin(async move {
+            if wires.is_empty() {
+                return Ok(());
+            }
+            match source {
+                Some(src) => transport.send_batch_with_source(wires, src).await,
+                None => transport.send_batch(wires).await,
+            }
+        })
+    }
+
     fn recv<'a>(
         &'a self,
         transport: &'a dyn ErasedTransport,

@@ -338,8 +338,8 @@ impl Transport for UdpFace {
     }
 
     /// Batch a packet's fragment burst into one `sendmmsg` syscall (all to
-    /// `self.peer`), resuming on partial sends. Off-by-default `udp-sendmmsg`,
-    /// Linux only; otherwise the trait default ships one datagram at a time.
+    /// `self.peer`), resuming on partial sends. Default-on `udp-sendmmsg` on
+    /// Linux; otherwise the trait default ships one datagram at a time.
     #[cfg(all(feature = "udp-sendmmsg", target_os = "linux"))]
     async fn send_batch(&self, wires: &[Bytes]) -> Result<(), FaceError> {
         use std::os::unix::io::AsRawFd;
@@ -415,7 +415,7 @@ impl UdpFace {
 
     /// Batched receive: drain the spillover buffer, else refill it with one
     /// `recvmmsg` (up to `BATCH` datagrams), keeping only peer-matched ones.
-    /// Off-by-default (`udp-recvmmsg`, Linux); see `net::recvmmsg`.
+    /// Default-on (`udp-recvmmsg`, Linux); see `net::recvmmsg`.
     #[cfg(all(feature = "udp-recvmmsg", target_os = "linux"))]
     async fn recv_bytes_batched(&self) -> Result<Bytes, FaceError> {
         use std::os::unix::io::AsRawFd;

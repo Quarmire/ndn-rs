@@ -167,6 +167,13 @@ impl FaceKind {
     pub fn is_management(&self) -> bool {
         matches!(self, FaceKind::Management)
     }
+
+    /// Whether this face is a unicast UDP-backed datagram face that should apply
+    /// the UDP fragmentation MTU and lossy-link reliability profile when
+    /// reliability is enabled.
+    pub fn uses_udp_datagram_reliability(&self) -> bool {
+        matches!(self, Self::Udp | Self::WifiDirect | Self::InfraTunnel)
+    }
 }
 
 impl core::fmt::Display for FaceKind {
@@ -214,11 +221,13 @@ impl core::str::FromStr for FaceKind {
             "wfb" => Ok(Self::Wfb),
             "wifi-aware" => Ok(Self::WifiAware),
             "wifi-direct" => Ok(Self::WifiDirect),
+            "infra-tunnel" => Ok(Self::InfraTunnel),
             "compute" => Ok(Self::Compute),
             "internal" => Ok(Self::Internal),
             "multicast" => Ok(Self::Multicast),
             "web-socket" => Ok(Self::WebSocket),
             "web-transport" => Ok(Self::WebTransport),
+            "web-rtc" => Ok(Self::WebRtc),
             "quic" => Ok(Self::Quic),
             "management" => Ok(Self::Management),
             _ => Err(()),
@@ -706,6 +715,12 @@ impl Face {
     /// a sender holding the frame back waits on.
     pub fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool {
         self.transport.side_room_for(frame, class)
+    }
+
+    /// Event-driven wait for side-frame room for `needed` octets on `class` (see
+    /// [`Transport::side_room_ready`]).
+    pub async fn side_room_ready(&self, class: SideClass, needed: usize) -> Option<()> {
+        self.transport.side_room_ready(class, needed).await
     }
 
     /// Whether the transport hands over its channel stream's frames apart from the rest of
@@ -1198,5 +1213,44 @@ mod tests {
         let plain = Face::new(Arc::new(Plain), Arc::new(crate::LpLinkService::new()));
         plain.forward_side_flush();
         plain.side_feedback(SideFeedback::default());
+    }
+
+    #[test]
+    fn every_face_kind_roundtrips_display_and_from_str() {
+        let all = [
+            FaceKind::Udp,
+            FaceKind::Tcp,
+            FaceKind::Unix,
+            FaceKind::Ethernet,
+            FaceKind::EtherMulticast,
+            FaceKind::App,
+            FaceKind::Shm,
+            FaceKind::Serial,
+            FaceKind::Bluetooth,
+            FaceKind::Wfb,
+            FaceKind::WifiAware,
+            FaceKind::WifiDirect,
+            FaceKind::InfraTunnel,
+            FaceKind::Compute,
+            FaceKind::Internal,
+            FaceKind::Multicast,
+            FaceKind::WebSocket,
+            FaceKind::WebTransport,
+            FaceKind::WebRtc,
+            FaceKind::Quic,
+            FaceKind::Management,
+        ];
+        for kind in all {
+            let s = kind.to_string();
+            let parsed: FaceKind = s
+                .parse()
+                .unwrap_or_else(|_| panic!("FaceKind::{kind:?} displayed as {s:?} failed FromStr"));
+            assert_eq!(parsed, kind);
+        }
+        assert!(FaceKind::Udp.uses_udp_datagram_reliability());
+        assert!(FaceKind::WifiDirect.uses_udp_datagram_reliability());
+        assert!(FaceKind::InfraTunnel.uses_udp_datagram_reliability());
+        assert!(!FaceKind::Tcp.uses_udp_datagram_reliability());
+        assert!(!FaceKind::Shm.uses_udp_datagram_reliability());
     }
 }

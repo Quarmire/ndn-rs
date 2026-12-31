@@ -2,10 +2,8 @@
 //! `BATCH` datagrams, amortising the per-packet syscall cost that dominates
 //! a busy forwarder's receive path.
 //!
-//! **Unvalidated on this machine.** This is unsafe FFI gated behind the
-//! off-by-default `udp-recvmmsg` feature; it must be benchmarked and tested on
-//! Linux before being enabled in production (see the UDP batched-I/O note).
-//! The non-batched single-`recv_from` path remains the default everywhere.
+//! Enabled by default on Linux via the `udp-recvmmsg` feature; non-Linux
+//! targets and builds disabling the feature use single `recv_from`.
 
 #![cfg(all(feature = "udp-recvmmsg", target_os = "linux"))]
 

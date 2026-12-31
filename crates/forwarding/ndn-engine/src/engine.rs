@@ -32,7 +32,6 @@ use ndn_security::SecurityManager;
 use ndn_security::Validator;
 use ndn_store::{ErasedContentStore, Pit, PitToken, StrategyTable};
 use ndn_strategy::{MeasurementsTable, SignalsTable};
-use ndn_transport::FaceKind;
 use ndn_transport::{
     BIT_CONGESTION_MARKING, BIT_LOCAL_FIELDS, BIT_LP_RELIABILITY, FACE_FLAG_BITS, FaceId,
     FacePersistency, FaceTable,
@@ -150,7 +149,7 @@ pub async fn send_with_intent(
     match intent.answer_token {
         Some(token) => face.send_interest_with_token(payload, source, token).await,
         None => {
-            let wire = frame_with_intent(&payload, intent, face.kind().uses_lp_framing());
+            let wire = frame_bytes_with_intent(&payload, intent, face.kind().uses_lp_framing());
             face.send_bytes_with_source(wire, source).await
         }
     }
@@ -160,6 +159,39 @@ pub async fn send_with_intent(
 /// face id ([`FaceId::INVALID`] = locally produced — Nacks, beacons), and the
 /// LP framing intent. Framing happens once in the send loop, not the pipeline.
 pub type EgressItem = (bytes::Bytes, FaceId, EgressIntent);
+
+/// Zero-copy counterpart of [`frame_with_intent`] for an owned [`bytes::Bytes`]:
+/// bare-IPC packets and already-LP packets return `payload.clone()` (refcount
+/// bump only, no heap allocation or memcpy).
+pub fn frame_bytes_with_intent(
+    payload: &bytes::Bytes,
+    intent: &EgressIntent,
+    uses_lp: bool,
+) -> bytes::Bytes {
+    use ndn_packet::lp::{
+        encode_lp_nack_with_pit_token, encode_lp_packet_bytes, encode_lp_with_headers, is_lp_packet,
+    };
+    use ndn_packet::wire::encode_nack;
+    if let Some(reason) = intent.nack {
+        return match intent.headers.pit_token.as_deref() {
+            Some(token) => encode_lp_nack_with_pit_token(reason, payload, Some(token)),
+            None => encode_nack(reason, payload),
+        };
+    }
+    if is_lp_packet(payload) {
+        // Already framed (e.g. a reliability retransmission) — zero-copy passthrough.
+        return encode_lp_packet_bytes(payload);
+    }
+    if uses_lp
+        || intent.headers.pit_token.is_some()
+        || intent.headers.side_route.is_some()
+        || intent.headers.cache_policy.is_some()
+    {
+        encode_lp_with_headers(payload, &intent.headers)
+    } else {
+        payload.clone()
+    }
+}
 
 /// Turn a bare network packet + [`EgressIntent`] into wire bytes — the one
 /// place egress LP framing happens. Reproduces, byte-for-byte, what the
@@ -185,10 +217,8 @@ pub fn frame_with_intent(payload: &[u8], intent: &EgressIntent, uses_lp: bool) -
         // Already framed (e.g. a reliability retransmission) — never re-wrap.
         return encode_lp_packet(payload);
     }
-    if uses_lp {
-        // All-`None` headers make this identical to `encode_lp_packet`.
-        encode_lp_with_headers(payload, &intent.headers)
-    } else if intent.headers.pit_token.is_some()
+    if uses_lp
+        || intent.headers.pit_token.is_some()
         || intent.headers.side_route.is_some()
         || intent.headers.cache_policy.is_some()
     {
@@ -1453,7 +1483,7 @@ pub(crate) async fn run_face_sender(
     // when this was applied globally.
     if let Some(feature) = lp_reliability_feature.as_ref() {
         const DATAGRAM_FRAGMENT_MTU: usize = 1452; // matches NFD's peer faces
-        if matches!(face.kind(), FaceKind::Udp) {
+        if face.kind().uses_udp_datagram_reliability() {
             // Never above what the transport itself sends (`UdpFace` advertises
             // 1400). A reliable frame of 1401-1452 B otherwise hit
             // `LpLinkService::send`'s re-fragment branch, which re-framed its
@@ -1623,7 +1653,12 @@ pub(crate) async fn run_face_sender(
                     // size can fall between the two (a QUIC link's datagram
                     // size does), and a retransmission goes out as it is.
                     for wire in feature.take_retransmissions(face.transport.send_mtu()) {
-                        if let Err(e) = face.send_bytes(wire).await
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            r = face.send_bytes(wire) => r,
+                        };
+                        if let Err(e) = res
                             && handle_send_error(e)
                         {
                             return;
@@ -1641,7 +1676,11 @@ pub(crate) async fn run_face_sender(
                     // one. The recv path does not Ack per frame; this and
                     // `on_send`'s piggybacking are the only Ack emitters.
                     while let Some(ack) = feature.take_acks(face.transport.send_mtu()) {
-                        let _ = face.send_bytes(ack).await;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            _ = face.send_bytes(ack) => {}
+                        }
                     }
                 }
             }
@@ -1649,11 +1688,17 @@ pub(crate) async fn run_face_sender(
                 && due(beacon_at)
             {
                 // Egress since the timer was set put the beacon off.
-                if let Some(beacon) = a.due_beacon()
-                    && let Err(e) = face.send_bytes(beacon).await
-                    && handle_send_error(e)
-                {
-                    return;
+                if let Some(beacon) = a.due_beacon() {
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        r = face.send_bytes(beacon) => r,
+                    };
+                    if let Err(e) = res
+                        && handle_send_error(e)
+                    {
+                        return;
+                    }
                 }
                 // Still due: its source had none. It is asked again an interval on.
                 beacon_at = a.beacon_in().map(|wait| {
@@ -1691,7 +1736,12 @@ pub(crate) async fn run_face_sender(
                 // bytes, never framed, batched or reliability-tracked.
                 if let Some(token) = first.2.answer_token {
                     bump(std::slice::from_ref(&first.0));
-                    if let Err(e) = face.send_interest_with_token(first.0, first.1, token).await
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        r = face.send_interest_with_token(first.0, first.1, token) => r,
+                    };
+                    if let Err(e) = res
                         && handle_send_error(e)
                     {
                         return;
@@ -1721,14 +1771,19 @@ pub(crate) async fn run_face_sender(
                             .unwrap()
                             .frame(&first.0, face.transport.send_mtu())
                     } else {
-                        vec![frame_with_intent(
+                        vec![frame_bytes_with_intent(
                             &first.0,
                             &first.2,
                             face.kind().uses_lp_framing(),
                         )]
                     };
                     bump(&wires);
-                    if let Err(e) = face.send_batch(&wires, Some(first.1)).await
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        r = face.send_batch(&wires, Some(first.1)) => r,
+                    };
+                    if let Err(e) = res
                         && handle_send_error(e)
                     {
                         return;
@@ -1737,8 +1792,9 @@ pub(crate) async fn run_face_sender(
                     // Opportunistic egress batching: drain whatever is already
                     // queued (non-blocking — no added latency at low load) and
                     // coalesce same-`source` runs into one `send_batch`, i.e. a
-                    // single `sendmmsg` on UDP. Source grouping keeps the egress
-                    // feature context (e.g. IncomingFaceId) correct per frame.
+                    // single `sendmmsg` on UDP, one ring tail advance on SHM, or
+                    // one flushed write on Unix/TCP. Source grouping keeps the
+                    // egress feature context (e.g. IncomingFaceId) correct.
                     //
                     // Drain from whichever queue `first` came from: the scheduler when QoS
                     // is installed (the raw `rx` is bypassed in that mode — enqueue feeds
@@ -1765,7 +1821,12 @@ pub(crate) async fn run_face_sender(
                             let payload = items[idx].0.clone();
                             idx += 1;
                             bump(std::slice::from_ref(&payload));
-                            if let Err(e) = face.send_interest_with_token(payload, src, token).await
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return,
+                                r = face.send_interest_with_token(payload, src, token) => r,
+                            };
+                            if let Err(e) = res
                                 && handle_send_error(e)
                             {
                                 return;
@@ -1777,11 +1838,16 @@ pub(crate) async fn run_face_sender(
                             && items[idx].1 == src
                             && items[idx].2.answer_token.is_none()
                         {
-                            wires.push(frame_with_intent(&items[idx].0, &items[idx].2, lp));
+                            wires.push(frame_bytes_with_intent(&items[idx].0, &items[idx].2, lp));
                             idx += 1;
                         }
                         bump(&wires);
-                        if let Err(e) = face.send_batch(&wires, Some(src)).await
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            r = face.send_batch(&wires, Some(src)) => r,
+                        };
+                        if let Err(e) = res
                             && handle_send_error(e)
                         {
                             return;

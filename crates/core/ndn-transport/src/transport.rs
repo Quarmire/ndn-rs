@@ -254,6 +254,23 @@ pub trait Transport: Send + Sync + 'static {
         self.side_room(class)
     }
 
+    /// Wait until this transport may have side-frame room for a frame of `needed` octets in
+    /// `class` again (or is closed / would refuse the frame another way).
+    ///
+    /// Returns `Some(())` when an event-driven wake fired (or room is already available / the
+    /// transport is closed), so a caller waiting on backpressure can re-check immediately without
+    /// waiting for a poll timer. Returns `None` (the default) when this transport has no
+    /// event-driven room notification for the current block (e.g. quota-only wait or a transport
+    /// without wake hooks) and the caller should fall back to its bounded poll schedule.
+    /// Must be cancel-safe.
+    fn side_room_ready(
+        &self,
+        _class: SideClass,
+        _needed: usize,
+    ) -> impl Future<Output = Option<()>> + Send {
+        async { None }
+    }
+
     /// Whether this transport hands over the frames of its **ordered channel stream** through
     /// [`recv_side_stream`](Transport::recv_side_stream) and not through
     /// [`recv_bytes`](Transport::recv_bytes). A transport with a stream of its own for channel
@@ -288,6 +305,18 @@ pub trait Transport: Send + Sync + 'static {
             }
             Ok(())
         }
+    }
+
+    /// Batched counterpart of [`send_bytes_with_source`](Transport::send_bytes_with_source):
+    /// ships a run of packets that share originating face `source`. Wire-level and SHM
+    /// transports ignore `source` and delegate to [`send_batch`](Transport::send_batch);
+    /// in-process transports override to preserve per-packet source tagging.
+    fn send_batch_with_source(
+        &self,
+        wires: &[Bytes],
+        _source: FaceId,
+    ) -> impl Future<Output = Result<(), FaceError>> + Send {
+        self.send_batch(wires)
     }
 
     fn recv_bytes(&self) -> impl Future<Output = Result<Bytes, FaceError>> + Send;
@@ -405,6 +434,11 @@ pub trait ErasedTransport: Send + Sync + 'static {
     fn side_carries(&self, class: SideClass) -> bool;
     fn side_room(&self, class: SideClass) -> bool;
     fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool;
+    fn side_room_ready(
+        &self,
+        class: SideClass,
+        needed: usize,
+    ) -> Pin<Box<dyn Future<Output = Option<()>> + Send + '_>>;
     fn forward_side_flush(&self);
     fn side_feedback(&self, feedback: SideFeedback);
     fn side_stream_lane(&self) -> bool;
@@ -441,6 +475,12 @@ pub trait ErasedTransport: Send + Sync + 'static {
     fn send_batch<'a>(
         &'a self,
         wires: &'a [Bytes],
+    ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + 'a>>;
+
+    fn send_batch_with_source<'a>(
+        &'a self,
+        wires: &'a [Bytes],
+        source: FaceId,
     ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + 'a>>;
 
     fn recv_bytes(&self) -> Pin<Box<dyn Future<Output = Result<Bytes, FaceError>> + Send + '_>>;
@@ -517,6 +557,13 @@ impl<T: Transport> ErasedTransport for T {
     fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool {
         Transport::side_room_for(self, frame, class)
     }
+    fn side_room_ready(
+        &self,
+        class: SideClass,
+        needed: usize,
+    ) -> Pin<Box<dyn Future<Output = Option<()>> + Send + '_>> {
+        Box::pin(Transport::side_room_ready(self, class, needed))
+    }
     fn forward_side_flush(&self) {
         Transport::forward_side_flush(self)
     }
@@ -575,6 +622,14 @@ impl<T: Transport> ErasedTransport for T {
         wires: &'a [Bytes],
     ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + 'a>> {
         Box::pin(Transport::send_batch(self, wires))
+    }
+
+    fn send_batch_with_source<'a>(
+        &'a self,
+        wires: &'a [Bytes],
+        source: FaceId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FaceError>> + Send + 'a>> {
+        Box::pin(Transport::send_batch_with_source(self, wires, source))
     }
 
     fn recv_bytes(&self) -> Pin<Box<dyn Future<Output = Result<Bytes, FaceError>> + Send + '_>> {

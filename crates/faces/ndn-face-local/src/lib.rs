@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 use ndn_transport::face::ScopePolicy;
 use ndn_transport::{
@@ -30,6 +30,7 @@ pub const SIDE_INBOX_BYTES: usize = 8 * 1024 * 1024;
 struct SideGauge {
     queued: AtomicUsize,
     dropped: AtomicU64,
+    room_notify: Notify,
 }
 
 impl SideGauge {
@@ -263,9 +264,12 @@ impl Transport for InProcFace {
     }
 
     /// Whether the side inbox has room for a frame now: under its frame bound and its byte
-    /// bound, the two reads `forward_side_from` makes first. Room is not reserved.
+    /// bound, the two reads `forward_side_from` makes first (or closed, which refuses `Closed`
+    /// rather than `Full`). Room is not reserved.
     fn side_room(&self, _class: SideClass) -> bool {
-        self.side_tx.capacity() > 0 && self.side.queued.load(Ordering::Acquire) < SIDE_INBOX_BYTES
+        self.side_tx.is_closed()
+            || (self.side_tx.capacity() > 0
+                && self.side.queued.load(Ordering::Acquire) < SIDE_INBOX_BYTES)
     }
 
     /// [`side_room`](Self::side_room) for this frame: the inbox must hold the frame under its
@@ -274,7 +278,22 @@ impl Transport for InProcFace {
     /// `forward_side_from` and lost at the first hop, which a sender's hold-back claims to
     /// prevent.
     fn side_room_for(&self, frame: &[u8], _class: SideClass) -> bool {
-        self.side_tx.capacity() > 0 && self.side.fits(frame.len())
+        self.side_tx.is_closed() || (self.side_tx.capacity() > 0 && self.side.fits(frame.len()))
+    }
+
+    async fn side_room_ready(&self, _class: SideClass, needed: usize) -> Option<()> {
+        loop {
+            let notified = self.side.room_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.side_tx.is_closed() || (self.side_tx.capacity() > 0 && self.side.fits(needed)) {
+                return Some(());
+            }
+            tokio::select! {
+                () = notified => {}
+                () = self.side_tx.closed() => return Some(()),
+            }
+        }
     }
 
     async fn send_bytes_with_source(&self, pkt: Bytes, source: FaceId) -> Result<(), FaceError> {
@@ -286,6 +305,24 @@ impl Transport for InProcFace {
             })
             .await
             .map_err(|_| FaceError::Closed)
+    }
+
+    async fn send_batch_with_source(
+        &self,
+        wires: &[Bytes],
+        source: FaceId,
+    ) -> Result<(), FaceError> {
+        for pkt in wires {
+            self.app_tx
+                .send(TaggedBytes {
+                    wire: pkt.clone(),
+                    source_face: Some(source),
+                    pit_token: None,
+                })
+                .await
+                .map_err(|_| FaceError::Closed)?;
+        }
+        Ok(())
     }
 
     /// An in-process face of an in-process kind answers its own Interests,
@@ -368,6 +405,7 @@ impl InProcHandle {
     pub async fn recv_side(&self) -> Option<(Bytes, FaceId)> {
         let item = self.side_rx.lock().await.recv().await?;
         self.side.queued.fetch_sub(item.0.len(), Ordering::AcqRel);
+        self.side.room_notify.notify_waiters();
         Some(item)
     }
 
@@ -375,6 +413,7 @@ impl InProcHandle {
     pub fn try_recv_side(&self) -> Option<(Bytes, FaceId)> {
         let item = self.side_rx.try_lock().ok()?.try_recv().ok()?;
         self.side.queued.fetch_sub(item.0.len(), Ordering::AcqRel);
+        self.side.room_notify.notify_waiters();
         Some(item)
     }
 
@@ -675,5 +714,64 @@ mod tests {
         handle.answer(test_pkt(6), token).await.unwrap();
         let wire = face.recv_bytes().await.unwrap();
         assert_eq!(wire, token.frame_answer(&test_pkt(6)));
+    }
+
+    #[tokio::test]
+    async fn send_batch_with_source_preserves_origin_and_side_room_ready_wakes_on_recv() {
+        let (face, handle) = InProcFace::new(FaceId(1), 8);
+        let batch = vec![test_pkt(1), test_pkt(2), test_pkt(3)];
+        face.send_batch_with_source(&batch, FaceId(99))
+            .await
+            .unwrap();
+        for expected in &batch {
+            let got = handle.recv_tagged().await.unwrap();
+            assert_eq!(&got.wire, expected);
+            assert_eq!(got.source_face, Some(FaceId(99)));
+        }
+
+        // Fill side inbox completely (SIDE_INBOX_FRAMES = 256), then verify
+        // side_room_ready wakes immediately when one frame is drained.
+        let mut frame = vec![0x55u8; 32];
+        frame[0] = ndn_transport::SIDE_MARKER;
+        let frame = Bytes::from(frame);
+        for _ in 0..SIDE_INBOX_FRAMES {
+            face.forward_side_from(frame.clone(), SideClass::Stream, FaceId(7))
+                .unwrap();
+        }
+        assert!(!face.side_room(SideClass::Stream));
+
+        let face = Arc::new(face);
+        let waiter = {
+            let face = Arc::clone(&face);
+            let len = frame.len();
+            tokio::spawn(async move { face.side_room_ready(SideClass::Stream, len).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(handle.recv_side().await.is_some());
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("side_room_ready must wake promptly")
+            .unwrap();
+        assert_eq!(woke, Some(()));
+        assert!(face.side_room(SideClass::Stream));
+
+        // Re-fill and verify dropping InProcHandle wakes side_room_ready and
+        // makes side_room_for report true (so callers hit Closed instead of stalling).
+        face.forward_side_from(frame.clone(), SideClass::Stream, FaceId(7))
+            .unwrap();
+        assert!(!face.side_room_for(&frame, SideClass::Stream));
+        let waiter = {
+            let face = Arc::clone(&face);
+            let len = frame.len();
+            tokio::spawn(async move { face.side_room_ready(SideClass::Stream, len).await })
+        };
+        tokio::task::yield_now().await;
+        drop(handle);
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("dropping handle must wake side_room_ready")
+            .unwrap();
+        assert_eq!(woke, Some(()));
+        assert!(face.side_room_for(&frame, SideClass::Stream));
     }
 }

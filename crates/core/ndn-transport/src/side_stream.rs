@@ -401,11 +401,26 @@ impl SideLane {
     /// Completes when [`try_push`](Self::try_push) may take a datagram frame again (at once if it
     /// may).
     pub(crate) async fn ready(&self) {
+        self.ready_for(SideClass::Datagram, 1).await;
+    }
+
+    /// Completes when [`try_push`](Self::try_push) may take a frame of `needed` octets in `class`
+    /// again (at once if it fits, the lane is closed/unopened, or `needed` exceeds `RECORD_MAX`).
+    pub(crate) async fn ready_for(&self, class: SideClass, needed: usize) {
+        let stream = class == SideClass::Stream;
+        let octets = needed.saturating_add(RECORD_HEADER_LEN);
         loop {
             let room = self.room.notified();
             tokio::pin!(room);
             room.as_mut().enable();
-            if self.has_room(SideClass::Datagram) {
+            if needed > RECORD_MAX || !self.is_open() {
+                return;
+            }
+            let fits = {
+                let state = self.lock();
+                state.closed || state.fits(stream, octets)
+            };
+            if fits {
                 return;
             }
             room.await;

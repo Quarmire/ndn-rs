@@ -243,6 +243,22 @@ where
         writer.send(wire).await.map_err(FaceError::Io)
     }
 
+    /// Coalesce a batch under one writer lock and one `flush()` syscall instead
+    /// of flushing per packet.
+    async fn send_batch(&self, wires: &[Bytes]) -> Result<(), FaceError> {
+        if wires.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.writer.lock().await;
+        if let Some(lane) = &self.lane {
+            lane.put_due(writer.write_buffer_mut());
+        }
+        for wire in wires {
+            writer.feed(wire.clone()).await.map_err(FaceError::Io)?;
+        }
+        writer.flush().await.map_err(FaceError::Io)
+    }
+
     /// Streams have no link MTU; the override has no wire effect today.
     fn set_send_mtu(&self, _mtu: Option<u64>) -> Result<Option<u64>, MtuError> {
         Err(MtuError::NotSupported)
@@ -306,6 +322,12 @@ where
         self.lane
             .as_ref()
             .is_none_or(|lane| lane.has_room_for(frame))
+    }
+
+    async fn side_room_ready(&self, class: SideClass, needed: usize) -> Option<()> {
+        let lane = self.lane.as_ref()?;
+        lane.ready_for(class, needed).await;
+        Some(())
     }
 
     /// What the peer has said it reads: [`RECORD_MAX`] once it opened the lane (a forwarder's
@@ -742,5 +764,67 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_batch_delivers_all_frames_in_order() {
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        let (nr, nw) = tokio::io::split(near);
+        let (fr, fw) = tokio::io::split(far);
+        let tx = StreamFace::new(FaceId(1), FaceKind::Unix, None, None, nr, nw, SideTlvCodec);
+        let rx = StreamFace::new(FaceId(2), FaceKind::Unix, None, None, fr, fw, SideTlvCodec);
+
+        let batch: Vec<Bytes> = (0u8..32)
+            .map(|i| Bytes::from(vec![0x05, 0x02, 0xAA, i]))
+            .collect();
+        tx.send_batch(&batch).await.unwrap();
+        for expected in &batch {
+            assert_eq!(&rx.recv_bytes().await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn side_room_ready_waits_for_stream_queue_not_datagram_queue() {
+        let (near, _far) = tokio::io::duplex(64 * 1024);
+        let (r, w) = tokio::io::split(near);
+        let (face, pump) =
+            StreamFace::new(FaceId(1), FaceKind::Unix, None, None, r, w, SideTlvCodec)
+                .with_side_lane();
+        face.open_side();
+        // Fill the stream queue completely (LANE_FRAMES = 1024) while the
+        // datagram queue remains empty.
+        let hdr = crate::side_header::SideHeader::new(
+            SideClass::Stream,
+            crate::side_header::SideKind::Data,
+            7,
+        )
+        .unwrap();
+        let mut frame = Vec::with_capacity(crate::side_header::HEADER_LEN + 32);
+        frame.extend_from_slice(&hdr.encode());
+        frame.resize(crate::side_header::HEADER_LEN + 32, 0x55);
+        let frame = Bytes::from(frame);
+        for _ in 0..crate::side_stream::LANE_FRAMES {
+            face.forward_side(frame.clone(), SideClass::Stream).unwrap();
+        }
+        assert!(!face.side_room_for(&frame, SideClass::Stream));
+        assert!(face.side_room(SideClass::Datagram));
+
+        // Without the pump running, side_room_ready(Stream, ...) must NOT
+        // return immediately just because Datagram still has room.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            face.side_room_ready(SideClass::Stream, frame.len()),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "side_room_ready(Stream) must wait when only the stream queue is full"
+        );
+        // Dropping pump closes the lane and wakes side_room_ready immediately.
+        drop(pump);
+        assert_eq!(
+            face.side_room_ready(SideClass::Stream, frame.len()).await,
+            Some(())
+        );
     }
 }

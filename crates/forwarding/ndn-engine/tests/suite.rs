@@ -65,6 +65,8 @@ mod rejected_interest_pit;
 mod reliable_face_nack;
 #[path = "self_learning.rs"]
 mod self_learning;
+#[path = "sender_cancel.rs"]
+mod sender_cancel;
 #[path = "side_fanout.rs"]
 mod side_fanout;
 #[path = "side_frames.rs"]

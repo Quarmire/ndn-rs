@@ -248,6 +248,26 @@ impl SideTable {
         behind
     }
 
+    /// First live, waited-for sink that currently lacks room for `frame`, with its class.
+    fn first_blocked_sink(
+        &self,
+        from: FaceId,
+        frame: &Bytes,
+        faces: &FaceTable,
+    ) -> Option<(Arc<ndn_transport::Face>, ndn_transport::SideClass)> {
+        let now = self.now();
+        let (route, class, _) = self.stream_route(from, frame)?;
+        let sinks = route.sinks.load();
+        for sink in sinks.iter() {
+            if Self::stream_blocks(sink, frame, class, faces, now)
+                && let Some(face) = faces.get(sink.face)
+            {
+                return Some((face, class));
+            }
+        }
+        None
+    }
+
     /// Wait until every sink of `frame`, of the ordered stream and from `from`, that is waited for
     /// has room for it. It ends: a sink that costs the others too much is waited for no more, and no
     /// frame waits longer than [`STREAM_HOLD_MAX`]. `lane`: see [`look`](Self::look).
@@ -264,11 +284,51 @@ impl SideTable {
         self.ring_wait(from, faces, true);
         let mut noted = runtime.now();
         let (mut yields, mut sleeps, mut waited) = (0u32, 0u32, Duration::ZERO);
+        // If an event wake fires while room is still unavailable (e.g. another sink
+        // on a multi-sink route is still full), take one backoff sleep before
+        // re-arming event wait so we never spin.
+        let mut skip_event_once = false;
         self.wait(waits);
         self.look(waits, lane, from, frame, faces);
         loop {
-            // The one schedule of every wait for room at a sink.
-            if yields < ROOM_YIELDS {
+            let mut woke_by_event = false;
+            let skipped_event = std::mem::take(&mut skip_event_once);
+            let blocked = (!skipped_event)
+                .then(|| self.first_blocked_sink(from, frame, faces))
+                .flatten();
+
+            if let Some((sink_face, class)) = blocked {
+                let step = room_backoff(sleeps);
+                let mut event_ready = std::pin::pin!(sink_face.side_room_ready(class, frame.len()));
+                let sleep_fut = runtime.sleep(step);
+                tokio::pin!(sleep_fut);
+                let event_out = tokio::select! {
+                    biased;
+                    r = &mut event_ready => Some(r),
+                    () = &mut sleep_fut => None,
+                };
+                match event_out {
+                    Some(Some(())) => {
+                        woke_by_event = true;
+                    }
+                    Some(None) => {
+                        // Transport has no event-driven readiness for this block:
+                        // fall back to the bounded yield + backoff schedule.
+                        if yields < ROOM_YIELDS {
+                            yields += 1;
+                            tokio::task::yield_now().await;
+                        } else {
+                            sleeps += 1;
+                            waited += step;
+                            sleep_fut.await;
+                        }
+                    }
+                    None => {
+                        sleeps += 1;
+                        waited += step;
+                    }
+                }
+            } else if !skipped_event && yields < ROOM_YIELDS {
                 yields += 1;
                 tokio::task::yield_now().await;
             } else {
@@ -277,12 +337,16 @@ impl SideTable {
                 waited += step;
                 runtime.sleep(step).await;
             }
+
             let room = self.stream_room(from, frame, faces);
-            if room || sleeps > 0 {
+            if room || sleeps > 0 || woke_by_event {
                 self.look(waits, lane, from, frame, faces);
             }
             if room {
                 break;
+            }
+            if woke_by_event {
+                skip_event_once = true;
             }
             if waited >= STREAM_HOLD_MAX {
                 self.stream_stalled(from, frame, faces);

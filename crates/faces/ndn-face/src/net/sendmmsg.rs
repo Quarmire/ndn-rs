@@ -3,9 +3,8 @@
 //! amortising the per-datagram syscall cost on the egress path. The symmetric
 //! counterpart to [`super::recvmmsg`].
 //!
-//! Behind the off-by-default `udp-sendmmsg` feature (Linux); validate +
-//! benchmark before trusting in production. The single-`send_to` path is the
-//! default everywhere.
+//! Enabled by default on Linux via the `udp-sendmmsg` feature; non-Linux
+//! targets and builds disabling the feature use single `send_to`.
 
 #![cfg(all(feature = "udp-sendmmsg", target_os = "linux"))]
 

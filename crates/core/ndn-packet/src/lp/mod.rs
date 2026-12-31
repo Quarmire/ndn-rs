@@ -12,7 +12,7 @@ pub use al_lal::{extract_lp_header, splice_lp_header};
 pub use decode::LpPacket;
 pub use encode::{
     encode_lp_acks, encode_lp_nack, encode_lp_nack_with_pit_token, encode_lp_packet,
-    encode_lp_reliable, encode_lp_with_headers,
+    encode_lp_packet_bytes, encode_lp_reliable, encode_lp_with_headers,
 };
 pub use fragment::{
     FragmentHeader, PeekedName, extract_acks, extract_fragment, lp_ndn_packet_bytes, peek_lp_name,
