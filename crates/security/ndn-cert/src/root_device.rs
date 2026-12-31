@@ -13,10 +13,12 @@
 use std::path::{Path, PathBuf};
 
 use ndn_packet::{Data, Name};
-use ndn_security::{FilePib, SignedTrustContext};
+use ndn_security::{FilePib, KeyRole, PibError, SignedTrustContext};
 
-use crate::context_store::{ContextStoreError, read_stored_context, read_stored_contexts};
-use crate::recovery::RecoveryError;
+use crate::context_store::{
+    ContextStoreError, read_stored_context, read_stored_contexts, read_stored_versions,
+};
+use crate::recovery::{RecoveryError, one_key_digest};
 use crate::root_store::{RootStore, RootStoreError};
 
 /// Why this PIB is not the root device, or what a root-device command acts
@@ -173,6 +175,69 @@ fn of_store(pib: &FilePib, store: RootStore) -> Result<RootDevice, RootDeviceErr
         context,
         data,
     })
+}
+
+/// The digest of the public key of each key `context` has of the root device
+/// ([`KeyRole::ROOT_DEVICE`]), as `pib`, the root device's own, knows them:
+/// what its versions say ([`KeysToEnd::digests`](crate::KeysToEnd::digests)).
+pub fn root_device_digests(
+    pib: &FilePib,
+    context: &SignedTrustContext,
+) -> Result<Vec<(Name, [u8; 32])>, PibError> {
+    let mut digests = Vec::new();
+    for key in context.keys_with_role(KeyRole::ROOT_DEVICE) {
+        if pib.has_private_key(key)
+            && let Some(digest) = one_key_digest(&pib.certs(key)?)
+        {
+            digests.push((key.clone(), digest));
+        }
+    }
+    Ok(digests)
+}
+
+/// A key of the root device for which a later version says another public key
+/// than an earlier one ([`KeyRole::KEY_DIGEST`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedOtherwise {
+    pub key: Name,
+    /// The number of the oldest version that says one, and that digest.
+    pub first: (u64, [u8; 32]),
+    /// The same of the first one after it that says another.
+    pub other: (u64, [u8; 32]),
+}
+
+/// The keys of the root device for which the versions of `namespace` stored
+/// at `pib_dir` say more than one public key. A new key gets a new name, so
+/// somebody else has signed with the root: tell the person. The versions
+/// count all the same, and the first word is the one gone by.
+pub fn keys_named_otherwise(
+    pib_dir: &Path,
+    namespace: &Name,
+) -> Result<Vec<NamedOtherwise>, ContextStoreError> {
+    let mut first: Vec<(Name, (u64, [u8; 32]))> = Vec::new();
+    let mut otherwise: Vec<NamedOtherwise> = Vec::new();
+    for (_, read) in read_stored_versions(pib_dir, namespace)? {
+        let Ok((version, _)) = read else { continue };
+        for key in version.keys_with_role(KeyRole::ROOT_DEVICE) {
+            let Some(digest) = version.key_digest(key) else {
+                continue;
+            };
+            let said = (version.version(), digest);
+            match first.iter().find(|(k, _)| k == key) {
+                None => first.push((key.clone(), said)),
+                Some((_, before)) => {
+                    if before.1 != digest && !otherwise.iter().any(|o| o.key == *key) {
+                        otherwise.push(NamedOtherwise {
+                            key: key.clone(),
+                            first: *before,
+                            other: said,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(otherwise)
 }
 
 /// The namespace a recovery-kit command acts on when neither the person nor

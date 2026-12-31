@@ -780,8 +780,12 @@ pub async fn add(
     let change = VersionChange::StoodBefore {
         namespace: namespace.clone(),
     };
+    let digests = super::root_digests(pib_dir, &root)?;
     let signer = unlock_root(&root.store, secrets, change, &Ending::none()).await?;
-    let mut ending = KeysToEnd::default();
+    let mut ending = KeysToEnd {
+        digests,
+        ..KeysToEnd::default()
+    };
     let stood = made.keep_for(pib_dir, &namespace, &mut ending);
     let bump = bump_context_ending(signer.as_ref(), &root.data, &ending, None).await;
     drop(signer);

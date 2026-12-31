@@ -72,6 +72,10 @@ pub enum VersionChange {
     /// Letting more of what a removed device of `namespace` made before it
     /// was lost count again.
     StoodBefore { namespace: Name },
+    /// Saying which public keys the root device of `namespace` has, so that
+    /// a recovery kit can end them for good
+    /// ([`root_names_its_keys`](super::kit::root_names_its_keys)).
+    NameKeys { namespace: Name },
 }
 
 /// What a secret is asked for.

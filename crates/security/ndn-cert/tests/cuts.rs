@@ -1665,8 +1665,16 @@ async fn ending_the_escrow_key_drops_code_4_and_rotates() {
     .data;
     let v3 = list_role(&root_dev, &v2, KeyRole::PERSON_ENCRYPTION, ENC_OLD).await;
     let held = list_role(&root_dev, &v3, KeyRole::ESCROW, ESCROW).await;
+    let list = n("/home/bob/32=trust-context/32=stood")
+        .append_version(5)
+        .append_segment(0);
+    let list = list.append_component(ndn_packet::NameComponent::new(
+        1,
+        bytes::Bytes::from_static(&[3; 32]),
+    ));
     let ending = KeysToEnd {
         keys: vec![n(ESCROW)],
+        stood: ndn_cert::StoodList::Named(list.clone()),
         ..KeysToEnd::default()
     };
     match remove_recovery_anchor(root.as_ref(), &held, &kit.key_name(), &ending, None).await {
@@ -1685,4 +1693,5 @@ async fn ending_the_escrow_key_drops_code_4_and_rotates() {
     assert_rotated(&bump.context, true);
     assert!(bump.context.is_revoked(&n(ESCROW)));
     assert_eq!(bump.context.keys_with_role(KeyRole::ESCROW).count(), 0);
+    assert_eq!(bump.context.stood_before(), Some(&list));
 }

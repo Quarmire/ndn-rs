@@ -27,7 +27,7 @@ use ndn_security::self_certifying::{
 use ndn_security::{
     AdvertisedRelay, Certificate, EnrollmentHint, FilePib, KeyRole, LinkPolicy, PibError,
     SecurityManager, SignedTrustContext, SignedTrustContextError, Signer, TrustError,
-    encode_cert_data,
+    encode_cert_data, public_key_digest,
 };
 use ndn_trust_envelope::TrustEnvelope;
 use zeroize::Zeroizing;
@@ -455,8 +455,9 @@ pub(crate) fn new_settings(namespace: &Name) -> Result<SignedTrustContext, Names
 /// Build the namespace around the root key `root_key_name(namespace)` already held
 /// by `mgr` (in memory or a hardware signer registered with it). The
 /// `root_device_keys` (the CA and admin keys that will live beside the root)
-/// get the [`KeyRole::ROOT_DEVICE`] role in the context, which advertises
-/// `relays` and lists `enc_key` as [`KeyRole::PERSON_ENCRYPTION`] when given.
+/// get the [`KeyRole::ROOT_DEVICE`] role in the context, which says the
+/// digests of their public keys, advertises `relays` and lists `enc_key` as
+/// [`KeyRole::PERSON_ENCRYPTION`] when given.
 ///
 /// Given `genesis_check`, the namespace is self-certifying: the root first
 /// signs its genesis ([`sign_genesis`]), whose anchor certificate is the
@@ -467,7 +468,7 @@ async fn build_namespace(
     namespace: &Name,
     genesis_check: Option<GenesisCheck>,
     ca_endpoint: Option<Name>,
-    root_device_keys: &[Name],
+    root_device_keys: &[&Certificate],
     hint: EnrollmentHint,
     link: LinkPolicy,
     relays: Vec<AdvertisedRelay>,
@@ -498,8 +499,11 @@ async fn build_namespace(
     if let Some(ca) = ca_endpoint {
         context = context.with_ca_endpoint(ca);
     }
-    for key in root_device_keys {
-        context = context.with_key_role(KeyRole::ROOT_DEVICE, key.clone());
+    for cert in root_device_keys {
+        let key = cert.key_name();
+        context = context
+            .with_key_role(KeyRole::ROOT_DEVICE, key.clone())
+            .with_key_digest(&key, public_key_digest(&cert.public_key));
     }
     if let Some(key) = enc_key {
         context = context.with_key_role(KeyRole::PERSON_ENCRYPTION, key.clone());
@@ -830,44 +834,60 @@ async fn init_in_pib(
     let pending = PendingRoot::create(pib, &anchor_key, root, seed).await?;
     let mgr = SecurityManager::new();
     mgr.register_signer(anchor_key.clone(), pending.signer());
-    let init = build_namespace(
-        &mgr,
-        namespace,
-        genesis.map(|key| key.check.clone()),
-        Some(namespace.clone().append("CA")),
-        &[ca_key.clone(), device_key.clone()],
-        policies.approval.to_hint(),
-        policies.link.clone(),
-        policies.relays.clone(),
-        policies.enc_key.as_ref().map(|k| &k.key),
-    )
-    .await?;
-    let root_store = pending.commit(pib, namespace, &init.anchor)?;
-    pib.add_trust_anchor(&anchor_key, &init.anchor)?;
-
     // The CA is certified by the root; the primary device by the CA, as the
     // schema's chain requires of every device. Certificates are cert-v2
     // named: the CA's `<ca key>/NA/<v>` (ndn-cxx's default issuer id), the
     // device's `<device key>/NDNCERT/<v>` like every certificate the CA issues.
-    let ca_cert = certify_new_key(
-        pib,
-        &mgr,
-        &ca_key,
-        &anchor_key,
-        CA_CERT_VALIDITY_MS,
-        ndn_security::cert_name::DEFAULT_ISSUER,
-    )
-    .await?;
-    mgr.register_signer(ca_key.clone(), pib.get_signer(&ca_key)?);
-    let device_cert = certify_new_key(
-        pib,
-        &mgr,
-        &device_key,
-        &ca_key,
-        DEVICE_CERT_VALIDITY_MS,
-        ndn_security::cert_name::NDNCERT_ISSUER,
-    )
-    .await?;
+    // Both keys come before the version, which says their digests.
+    let made: Result<_, NamespaceInitError> = async {
+        let ca_cert = certify_new_key(
+            pib,
+            &mgr,
+            &ca_key,
+            &anchor_key,
+            CA_CERT_VALIDITY_MS,
+            ndn_security::cert_name::DEFAULT_ISSUER,
+        )
+        .await?;
+        mgr.register_signer(ca_key.clone(), pib.get_signer(&ca_key)?);
+        let device_cert = certify_new_key(
+            pib,
+            &mgr,
+            &device_key,
+            &ca_key,
+            DEVICE_CERT_VALIDITY_MS,
+            ndn_security::cert_name::NDNCERT_ISSUER,
+        )
+        .await?;
+        let init = build_namespace(
+            &mgr,
+            namespace,
+            genesis.map(|key| key.check.clone()),
+            Some(namespace.clone().append("CA")),
+            &[&ca_cert, &device_cert],
+            policies.approval.to_hint(),
+            policies.link.clone(),
+            policies.relays.clone(),
+            policies.enc_key.as_ref().map(|k| &k.key),
+        )
+        .await?;
+        let root_store = pending.commit(pib, namespace, &init.anchor)?;
+        Ok((ca_cert, device_cert, init, root_store))
+    }
+    .await;
+    let (ca_cert, device_cert, init, root_store) = match made {
+        Ok(made) => made,
+        Err(e) => {
+            // Without a root these two would only refuse the next try.
+            for key in [&ca_key, &device_key] {
+                if let Err(e) = pib.delete_key(key) {
+                    tracing::warn!(target: "security", %key, error = %e, "a key of the namespace that wasn't made stays here");
+                }
+            }
+            return Err(e);
+        }
+    };
+    pib.add_trust_anchor(&anchor_key, &init.anchor)?;
     let enc_cert = match &policies.enc_key {
         Some(enc) => Some(
             certify_enc_key(&mgr, &enc.key, enc.spki, &ca_key, ENC_CERT_VALIDITY_MS)

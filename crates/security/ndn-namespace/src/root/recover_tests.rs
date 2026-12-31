@@ -161,6 +161,15 @@ impl Line {
         key
     }
 
+    /// The next version, saying `digest` of the public key of `key`.
+    async fn say(&mut self, key: &Name, digest: [u8; 32]) {
+        let held = open(self.versions.last().unwrap());
+        let version = held.version() + 1;
+        let next = held.with_key_digest(key, digest).with_version(version);
+        let next = next.sign_into_data_async(self.genesis.as_ref()).await;
+        self.versions.push(next.unwrap());
+    }
+
     /// The next version, without the kit.
     async fn remove_kit(&mut self) {
         let next = ndn_cert::remove_recovery_anchor(
@@ -1264,6 +1273,120 @@ async fn lt1_lt3_a_recovery_says_when_the_old_root_device_was_lost() {
     }
 }
 
+/// Which public key of the lost root device's a recovery goes by: the kit's copy, then what this
+/// device verified before the loss, then the oldest version that says one.
+#[tokio::test]
+async fn which_public_key_the_lost_root_device_had() {
+    const HERS: [u8; 32] = [1; 32];
+    const HIS: [u8; 32] = [2; 32];
+    let digest = |public: &[u8]| ndn_security::public_key_digest(public);
+    let mut line = Line::new(3).await;
+    let desk = line.record_root_device().await;
+    let said = async |line: &Line, kit: Option<u64>, seen: &[(&[u8], u64)]| {
+        let (dir, pib) = dirs();
+        line.keep_in(pib.path(), line.versions.len() as u64);
+        for (public, at) in seen {
+            verified(pib.path(), &desk, public, *at);
+        }
+        let kit = kit.map(|v| ndn_cert::FileKit::read(&line.kit_file(dir.path(), v)).unwrap());
+        let held = open(line.versions.last().unwrap());
+        let keys = [desk.clone()];
+        let known =
+            super::in_hand::root_device_digests(pib.path(), &held, kit.as_ref(), 100, &keys);
+        let known = known.await;
+        let digest = known.digests.first().map(|(_, digest)| *digest);
+        (digest, !known.otherwise.is_empty())
+    };
+    assert_eq!(said(&line, None, &[]).await, (None, false), "nobody says");
+    assert_eq!(said(&line, Some(4), &[]).await, (None, false));
+    let seen: (&[u8], u64) = (b"seen", 50);
+    let one = Some(digest(b"seen"));
+    assert_eq!(said(&line, None, &[seen]).await, (one, false));
+    let late: (&[u8], u64) = (b"late", 100);
+    assert_eq!(said(&line, None, &[seen, late]).await, (one, false));
+    let second: (&[u8], u64) = (b"second", 60);
+    assert_eq!(said(&line, None, &[seen, second]).await, (None, false));
+
+    line.say(&desk, HERS).await;
+    line.say(&desk, HIS).await;
+    assert_eq!(said(&line, None, &[]).await, (Some(HERS), false), "oldest");
+    assert_eq!(said(&line, None, &[seen]).await, (one, false));
+    assert_eq!(said(&line, Some(5), &[seen]).await, (Some(HERS), true));
+    // A kit from before that says nothing.
+    assert_eq!(said(&line, Some(4), &[]).await, (Some(HERS), false));
+
+    // Another root's version of a lower number: whose it is isn't known.
+    let mut hers = Line::ordinary(4).await;
+    let root = Ed25519Signer::from_seed(&[72u8; 32], hers.ns.clone().append("KEY").append("other"));
+    let root: Arc<dyn Signer> = Arc::new(root);
+    let (seed, kit) = (Arc::clone(&hers.seed), hers.kit.clone());
+    let mut other = Line::build(hers.ns.clone(), root, seed, kit, None, 2).await;
+    let desk = hers.record_root_device().await;
+    hers.say(&desk, HERS).await;
+    let held = open(hers.versions.last().unwrap());
+    other.record_root_device().await;
+    for (theirs, expected) in [(HERS, Some(HERS)), (HIS, None)] {
+        other.versions.truncate(3);
+        other.say(&desk, theirs).await;
+        let (_dir, pib) = dirs();
+        for data in other.versions.last().into_iter().chain(&hers.versions[4..]) {
+            let ctx = ndn_cert::open_signed_context(data).unwrap().0;
+            ndn_cert::persist_context(pib.path(), &ctx, data).unwrap();
+        }
+        let keys = [desk.clone()];
+        let known = super::in_hand::root_device_digests(pib.path(), &held, None, 100, &keys).await;
+        assert_eq!(known.digests.first().map(|(_, d)| *d), expected);
+    }
+}
+
+/// A recovery puts the lost root device's public key in its cut, so that its time counts, and says
+/// those of the new root device. By a thief's word the lost key is ended all the same.
+#[tokio::test]
+async fn a_recovery_ends_the_public_key_the_versions_say() {
+    use ndn_security::KeyRole;
+    for digest in [[1; 32], [2; 32]] {
+        let mut line = Line::new(3).await;
+        let desk = line.record_root_device().await;
+        line.say(&desk, digest).await;
+        line.say(&desk, [2; 32]).await;
+        let (_kit, b) = dirs();
+        let device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        // It followed them one by one.
+        line.keep_in(b.path(), line.versions.len() as u64);
+        let asked = on_held(b.path(), &line, 1_234);
+        let done = recover(asked, &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+        assert!(done.keys_otherwise.is_empty());
+        let recovered = &done.recovered;
+        let versions = [
+            &recovered.version.bump.context,
+            &recovered.root_version.context,
+        ];
+        for ctx in versions {
+            assert!(ctx.is_revoked(&desk));
+            let cut = ctx.revocation_cut(&desk).unwrap();
+            let said = (cut.key_digest(), cut.lost_at());
+            assert_eq!(said, (Some(&digest), Some(1_234)));
+            assert!(cut.names_nothing() && ctx.names_root_device_digests());
+            assert_eq!(ctx.key_digest(&desk), None, "the new ones' alone");
+            assert_eq!(ctx.keys_with_role(KeyRole::ROOT_DEVICE).count(), 2);
+        }
+        let pib = ndn_security::FilePib::open(b.path(), None).unwrap();
+        let own = ndn_cert::root_device_digests(&pib, versions[1]).unwrap();
+        for (key, digest) in own {
+            assert_eq!(versions[1].key_digest(&key), Some(digest));
+        }
+        device.stop().await;
+    }
+}
 /// hk1, hk2: a recovery tells the collections of the old root device's key before the kit signs,
 /// and signs what they keep into its cut. Their refusal undoes it.
 #[tokio::test]

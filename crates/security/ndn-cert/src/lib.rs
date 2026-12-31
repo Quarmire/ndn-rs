@@ -86,12 +86,12 @@ pub use context_update::{
     KeysToEnd, MAX_CATCH_UP_MISSES, MAX_CATCH_UP_TIME, MAX_CATCH_UP_VERSIONS, OfferedLine,
     RefreshError, RefusedVersion, SchemaBump, SchemaChange, StoodList, Unfetched, UpdateRefusal,
     VersionSource, Walk, adopt_by_name, adopt_scoped, asks_between, bump_context_data_requires_cut,
-    bump_context_ending, bump_context_readmitting, bump_context_revoking, bump_context_schema,
-    check_cut, check_cuts, check_recoveries, confirm_lineage, device_log_of, follow_versions,
-    judge_line, key_name_of, last_of_these_roots, link_narrowing, open_context_by_hand,
-    open_context_update, orphan_cuts, read_line, read_versions, readmissions_to_add,
-    refresh_context, refresh_context_within, relay_narrowing, revocations_to_add, schema_change,
-    split_full_name, tell_refused, with_loss_times,
+    bump_context_ending, bump_context_naming_keys, bump_context_readmitting, bump_context_revoking,
+    bump_context_schema, check_cut, check_cuts, check_recoveries, confirm_lineage, device_log_of,
+    follow_versions, judge_line, key_name_of, last_of_these_roots, link_narrowing,
+    open_context_by_hand, open_context_update, orphan_cuts, read_line, read_versions,
+    readmissions_to_add, refresh_context, refresh_context_within, relay_narrowing,
+    revocations_to_add, schema_change, split_full_name, tell_refused, with_loss_times,
 };
 pub use cut_file::{CutFile, CutFileError};
 pub use devices::{DeviceEntry, DeviceState, DeviceStates, RevokedBy};
@@ -153,7 +153,8 @@ pub use renewal::{
 pub use revocation::{GivenCut, RevocationError, RevocationPlan, keys_to_revoke, plan_revocation};
 pub use roles::{NamespaceSchema, Role, RoleError, namespace_schema};
 pub use root_device::{
-    RootDevice, RootDeviceError, held_context, kit_namespace, root_device, root_device_covering,
+    NamedOtherwise, RootDevice, RootDeviceError, held_context, keys_named_otherwise, kit_namespace,
+    root_device, root_device_covering, root_device_digests,
 };
 pub use root_store::{
     NewRootStore, RootSecret, RootStore, RootStoreError, RootStoreKind, RootUnlockKind, SlotGuard,

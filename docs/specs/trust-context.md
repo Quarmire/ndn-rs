@@ -412,9 +412,23 @@ value = RoleCode Name      ; RoleCode = 1 OCTET; Name = complete 0x07 TLV
 | `2` | **root-device**: the named key lives on the root device beside the root, e.g. the CA key `/<ns>/CA/KEY/ca` and the root device's admin key. A recovery after a compromise revokes these keys. Unlike the root these keys are used unattended; they are kept in the root device PIB's key store (sealed by the OS keychain, or in files by recorded choice: [personal-namespace.md](personal-namespace.md) §2), protected together by `ndn-fwd key protect --all`, and never exported: moving the CA is a new CA key on the new device (personal-namespace.md, F3). The role is a fact of the context, not of custody. |
 | `3` | **person-encryption**: the named key is the person's X25519 encryption key, `<ns>/32=enc/KEY/<id>` (§3.3.14). A context lists at most one. |
 | `4` | **escrow**: the named key is the escrow key of a recovery kit, `<ns>/32=enc/ESCROW/<id>`, which receives grants of the person encryption key (§3.3.14). A context lists at most one. |
+| `5` | **grant-set**: the Name is the grant set of the person encryption key current when the version was signed (§3.3.14). |
+| `6` | **key-digest**: the Name is that of a key with the code `2` and one GenericNameComponent more, 32 octets: the SHA-256 of its public key, as CutKeyDigest has it (§3.3.12). |
 | other | Unknown. A decoder MUST keep the entry and MUST re-emit it unchanged when it makes a new version from this one. |
 
-The Name is a key name. Entries are unique per (code, name). A value of
+**Code `6`.** Every version the root device signs says the public key of each
+key it lists with the code `2`, and a recovery's says those of the new root
+device alone. It is a hint for the cut a later recovery makes of a lost root
+device's key ([recovery-kit.md](recovery-kit.md) §6.4) and for nothing else:
+it makes no key valid and stands for no certificate. A new key gets a new
+name, so a version that says another public key for a key than an older one was
+signed by somebody else with the root. It MUST NOT be refused for that; the
+older word is the one gone by, and the person is told. Two entries for one key
+say nothing. An entry takes 41 octets and those of the key name's components:
+143 for both keys of `/home/bob`'s root device `desk`.
+
+The Name is a key name, but for the codes `5` and `6`. Entries are unique per
+(code, name). A value of
 length ≤ 1, or one whose remainder is not a valid Name TLV, MUST be dropped
 without rejecting the context. A node that does not understand KeyRole
 treats every anchor alike, which is correct for a recovery anchor.

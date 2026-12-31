@@ -352,14 +352,18 @@ pub struct ContextBump {
 /// Keys to end carried into the one version another root operation signs
 /// (a re-admission, a schema or DataRequiresCut change, a recovery anchor
 /// added or removed): each key revoked as [`bump_context_revoking`] revokes
-/// it, with `cuts` beside them ([`check_cuts`]). Empty: nothing is ended
-/// and the operation's version is what it is without it.
+/// it, with `cuts` beside them ([`check_cuts`]). Without keys nothing is
+/// ended.
 #[derive(Debug, Clone, Default)]
 pub struct KeysToEnd {
     pub keys: Vec<Name>,
     pub cuts: Vec<RevocationCut>,
     /// The list of what stood before that the version names.
     pub stood: StoodList,
+    /// The root device's keys and the digests of their public keys, which the
+    /// version says ([`crate::root_device_digests`]). No version is signed
+    /// for them alone, but by [`bump_context_naming_keys`].
+    pub digests: Vec<(Name, [u8; 32])>,
 }
 
 /// The list of what stood before that a new version names
@@ -604,10 +608,43 @@ impl KeysToEnd {
     ) -> Result<SignedTrustContext, BumpError> {
         let cuts: &[RevocationCut] = if added.is_empty() { &[] } else { &self.cuts };
         let next = with_revocations(ctx, next, added, cuts, enc)?;
-        Ok(self.stood.apply(next)?)
+        let next = self.stood.apply(next)?;
+        Ok(with_digests(next, &self.digests))
     }
 }
 
+fn with_digests(next: SignedTrustContext, digests: &[(Name, [u8; 32])]) -> SignedTrustContext {
+    (digests.iter()).fold(next, |next, (key, digest)| {
+        next.with_key_digest(key, *digest)
+    })
+}
+
+/// Version `N+1` of the held context `held` that says the digests `digests`
+/// of the root device's public keys ([`crate::root_device_digests`]) and is
+/// otherwise the same, signed by `signer`, an anchor key of `held`; `None`
+/// when `held` says them all.
+pub async fn bump_context_naming_keys(
+    signer: &dyn Signer,
+    held: &Data,
+    digests: &[(Name, [u8; 32])],
+) -> Result<Option<ContextBump>, BumpError> {
+    let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
+    ensure_anchor(signer, &ctx)?;
+    if (digests.iter()).all(|(key, digest)| ctx.key_digest(key) == Some(*digest)) {
+        return Ok(None);
+    }
+    let version = next_version(&ctx)?;
+    // `held` verified above, so its Content is present and decodes.
+    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
+    let next = SignedTrustContext::decode_content(content, version)?;
+    let next = with_digests(next, digests);
+    let data = next.sign_into_data_async(signer).await?;
+    Ok(Some(ContextBump {
+        context: next,
+        data,
+        added: Vec::new(),
+    }))
+}
 /// The entries of `revoke` that a version after `ctx` would add to its
 /// revocations — the ones `ctx` does not revoke already, each once; empty when
 /// it revokes all of them. Refused when an entry is not a key name
@@ -844,7 +881,7 @@ pub async fn bump_context_revoking(
     let ending = KeysToEnd {
         keys: revoke.to_vec(),
         cuts: cuts.to_vec(),
-        stood: StoodList::Carried,
+        ..KeysToEnd::default()
     };
     bump_context_ending(signer, held, &ending, enc).await
 }

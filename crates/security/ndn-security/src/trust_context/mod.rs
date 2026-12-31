@@ -333,6 +333,12 @@ impl KeyRole {
     /// Not a key name; at most one. Signed durable data, so a node learns a
     /// newer set exists from the version, never by timing.
     pub const GRANT_SET: KeyRole = KeyRole(5);
+    /// Which public key a key with the role [`ROOT_DEVICE`](Self::ROOT_DEVICE)
+    /// has: its name and one component, the digest of its public key
+    /// ([`key_digest`](SignedTrustContext::key_digest)). Not a key name.
+    /// Whoever recovers without anything else of the lost root device ends
+    /// that public key by it. A hint: it makes no key valid.
+    pub const KEY_DIGEST: KeyRole = KeyRole(6);
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -341,6 +347,7 @@ impl KeyRole {
             Self::PERSON_ENCRYPTION => "person-encryption",
             Self::ESCROW => "escrow",
             Self::GRANT_SET => "grant-set",
+            Self::KEY_DIGEST => "key-digest",
             _ => "unknown",
         }
     }
@@ -1629,6 +1636,16 @@ impl SignedTrustContext {
         }
         self
     }
+    /// Say that the public key of `key` has the digest `digest`
+    /// ([`KeyRole::KEY_DIGEST`]), in place of what was said of it.
+    pub fn with_key_digest(self, key: &Name, digest: [u8; 32]) -> Self {
+        let digest = Bytes::copy_from_slice(&digest);
+        let named = key.clone().append_component(NameComponent::generic(digest));
+        self.without_key_roles(|role, name| {
+            role == KeyRole::KEY_DIGEST && name.len() == key.len() + 1 && name.has_prefix(key)
+        })
+        .with_key_role(KeyRole::KEY_DIGEST, named)
+    }
     /// Drop every role entry `drop` selects.
     pub fn without_key_roles(mut self, drop: impl Fn(KeyRole, &Name) -> bool) -> Self {
         self.key_roles.retain(|(r, k)| !drop(*r, k));
@@ -1783,6 +1800,23 @@ impl SignedTrustContext {
     /// Whether `key` has `role`.
     pub fn has_key_role(&self, key: &Name, role: KeyRole) -> bool {
         self.key_roles.iter().any(|(r, k)| *r == role && k == key)
+    }
+    /// The digest of the public key of `key`, as this version says it
+    /// ([`KeyRole::KEY_DIGEST`]); none if it says two.
+    pub fn key_digest(&self, key: &Name) -> Option<[u8; 32]> {
+        let mut said = (self.keys_with_role(KeyRole::KEY_DIGEST))
+            .filter(|name| name.len() == key.len() + 1 && name.has_prefix(key))
+            .filter_map(|name| <[u8; 32]>::try_from(name.components().last()?.value.as_ref()).ok());
+        let digest = said.next()?;
+        said.all(|other| other == digest).then_some(digest)
+    }
+    /// Whether this version says the public key of every key it has of the
+    /// root device, its CA's among them ([`key_digest`](Self::key_digest)).
+    /// If not, let the root sign one that does, so that a recovery can end
+    /// the lost device's key by it.
+    pub fn names_root_device_digests(&self) -> bool {
+        self.keys_with_role(KeyRole::ROOT_DEVICE)
+            .all(|key| self.key_digest(key).is_some())
     }
     /// Which devices of the namespace may link and relay: the context's
     /// policy, else the default.

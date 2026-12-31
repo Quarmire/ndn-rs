@@ -163,6 +163,77 @@ pub(super) fn before(
     Ok(version.map(|version| (version, keys)))
 }
 
+/// Which public key each of `keys`, of the lost root device, had, as far as a word on it can be
+/// gone by: a digest that isn't hers ends a key nobody has, and says no time for hers. First what
+/// the kit's own copy says: nobody else writes that. Then what this device verified before
+/// `lost_at`, where that was one public key: it may have met only the thief's. Then the oldest
+/// version on the line that leads to `held`, unless one stored beside that line says another.
+pub(super) async fn root_device_digests(
+    pib_dir: &Path,
+    held: &SignedTrustContext,
+    kit: Option<&ndn_cert::FileKit>,
+    lost_at: u64,
+    keys: &[Name],
+) -> RootDeviceKeys {
+    let copy = kit.iter().flat_map(|kit| &kit.public.lineage);
+    let copy = copy.filter_map(|data| Some(ndn_cert::open_signed_context(data).ok()?.0));
+    let mut copy: Vec<_> = copy.collect();
+    copy.sort_by_key(SignedTrustContext::version);
+    let records = PibSuspectStore::new(pib_dir).records();
+    let stored = ndn_cert::read_stored_versions(pib_dir, held.namespace()).unwrap_or_default();
+    let stored = stored.into_iter().filter_map(|(_, read)| read.ok());
+    let stored: Vec<_> = stored.collect();
+    // Backwards from `held`: each the one the next follows.
+    let (mut line, mut beside) = (vec![held], Vec::new());
+    let mut after = (stored.iter())
+        .find(|(ctx, _)| ctx.version() == held.version())
+        .map(|(_, data)| data);
+    for (ctx, data) in stored.iter().rev() {
+        if ctx.version() >= held.version() {
+            continue;
+        }
+        let follows = match after {
+            Some(after) => ndn_cert::open_context_by_hand(ctx, after).await.is_ok(),
+            None => false,
+        };
+        if follows {
+            line.push(ctx);
+            after = Some(data);
+        } else {
+            beside.push(ctx);
+        }
+    }
+    let mut known = RootDeviceKeys::default();
+    for key in keys {
+        let kits = copy.iter().find_map(|ctx| ctx.key_digest(key));
+        let seen: BTreeSet<[u8; 32]> = (records.iter())
+            .filter(|(k, rec)| k == key && rec.at_ms < lost_at)
+            .map(|(_, rec)| rec.key_digest)
+            .collect();
+        let seen = seen.first().copied().filter(|_| seen.len() == 1);
+        if kits.is_some() && seen.is_some() && kits != seen {
+            tracing::warn!(target: "security", %key, "the recovery kit says another public key for this key than this device had verified: the kit's counts");
+            known.otherwise.push(key.clone());
+        }
+        let of_line = line.iter().rev().find_map(|ctx| ctx.key_digest(key));
+        let agreed = |digest: &[u8; 32]| {
+            let mut said = beside.iter().filter_map(|ctx| ctx.key_digest(key));
+            said.all(|other| other == *digest)
+        };
+        if let Some(digest) = kits.or(seen).or(of_line.filter(agreed)) {
+            known.digests.push((key.clone(), digest));
+        }
+    }
+    known
+}
+
+/// [`root_device_digests`] as far as they are known.
+#[derive(Default)]
+pub(super) struct RootDeviceKeys {
+    pub(super) digests: Vec<(Name, [u8; 32])>,
+    /// The keys the kit and this device know another public key of.
+    pub(super) otherwise: Vec<Name>,
+}
 /// What the kit's own copy and the versions of `namespace` stored at `pib_dir` before `newest` have.
 pub(super) fn earlier(
     pib_dir: &Path,

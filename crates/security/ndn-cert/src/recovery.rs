@@ -87,7 +87,7 @@ use zeroize::Zeroizing;
 use crate::ca::{deserialize_cert, serialize_cert};
 use crate::context_update::{
     BumpError, ContextBump, EncRotation, KeysToEnd, StoodList, UpdateRefusal, check_cut,
-    open_context_by_hand, with_enc_rotation, with_revocations,
+    open_context_by_hand, with_enc_rotation,
 };
 use crate::error::CertError;
 use crate::namespace::{
@@ -1318,7 +1318,9 @@ pub async fn remove_recovery_anchor(
             revoking.push(k);
         }
     }
-    let next = with_revocations(&ctx, next, &revoking, &ending.cuts, enc).map_err(refused_bump)?;
+    let next = ending
+        .apply(&ctx, next, &revoking, enc)
+        .map_err(refused_bump)?;
     finish(signer, &ctx, next).await
 }
 
@@ -1399,8 +1401,9 @@ pub struct RecoveryPlan<'a> {
     /// The new root's self-signed anchor certificate.
     pub new_root: &'a Certificate,
     /// The keys of the new root device (its CA key and admin key), marked
-    /// [`KeyRole::ROOT_DEVICE`] in place of the old ones.
-    pub new_root_device_keys: &'a [Name],
+    /// [`KeyRole::ROOT_DEVICE`] in place of the old ones, each with the
+    /// digest of its public key ([`KeyRole::KEY_DIGEST`]).
+    pub new_root_device_keys: &'a [(Name, [u8; 32])],
     /// The recovery anchors of `N`, besides
     /// the kit that signs, the operator vouches for — kits they made and
     /// still hold. Whoever held the old root could have added a recovery
@@ -1720,11 +1723,13 @@ pub async fn recovery_version(
     } = split;
 
     let mut next = next.without_key_roles(|role, key| {
-        role == KeyRole::ROOT_DEVICE
+        matches!(role, KeyRole::ROOT_DEVICE | KeyRole::KEY_DIGEST)
             || (role == KeyRole::RECOVERY_ANCHOR && removed_kits.contains(key))
     });
-    for key in plan.new_root_device_keys {
-        next = next.with_key_role(KeyRole::ROOT_DEVICE, key.clone());
+    for (key, digest) in plan.new_root_device_keys {
+        next = next
+            .with_key_role(KeyRole::ROOT_DEVICE, key.clone())
+            .with_key_digest(key, *digest);
     }
     if !next.add_anchor(plan.new_root.clone()) {
         return Err(RecoveryError::AnchorNotValid(
@@ -2419,7 +2424,8 @@ pub async fn recover_namespace_in_pib(
             held,
             &RecoveryPlan {
                 new_root: &anchor,
-                new_root_device_keys: &[ca_key.clone(), device_key.clone()],
+                new_root_device_keys: &[&ca_cert, &device_cert]
+                    .map(|cert| (cert.key_name(), public_key_digest(&cert.public_key))),
                 kept_kits,
                 device_keys: &others,
                 cuts: &asked.cuts,

@@ -488,13 +488,17 @@ pub async fn end(
 /// manifest packets (a cut that has some) are stored beside the contexts
 /// first, so the running device serves them with the version. Each cut says
 /// its key was lost now ([`ndn_cert::with_loss_times`]). The held
-/// version re-checks every key and cut as it signs.
+/// version re-checks every key and cut as it signs. Every version made so
+/// says the root device's public keys ([`KeysToEnd::digests`]).
 pub(super) fn prepare(
     pib_dir: &Path,
     root: &RootDevice,
     ending: &Ending,
 ) -> Result<KeysToEnd, RootError> {
-    let mut to_end = KeysToEnd::default();
+    let mut to_end = KeysToEnd {
+        digests: super::root_digests(pib_dir, root)?,
+        ..KeysToEnd::default()
+    };
     let Some((namespace, version)) = &ending.planned_on else {
         return Ok(to_end);
     };

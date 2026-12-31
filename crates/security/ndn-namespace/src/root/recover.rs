@@ -294,6 +294,11 @@ pub struct Recovered {
     /// What the keys `N+1` revokes had signed for apps before and goes on
     /// counting ([`super::stood`]).
     pub stood: super::stood::Stood,
+    /// The keys of the lost root device for which this device had verified
+    /// something by another public key than the kit's own copy says: tell
+    /// the person that somebody else may have used that name. The kit's
+    /// counts.
+    pub keys_otherwise: Vec<Name>,
 }
 
 impl Recovered {
@@ -562,7 +567,7 @@ pub async fn recover(
         without_escrow,
     )
     .await;
-    let (recovered, enc, (told, stood), own_keys) = match prepared {
+    let (recovered, enc, (told, stood), (own_keys, keys_otherwise)) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return Err(forget(e).await),
     };
@@ -705,6 +710,7 @@ pub async fn recover(
         recertified,
         enc,
         stood,
+        keys_otherwise,
     })
 }
 
@@ -1080,13 +1086,13 @@ impl ndn_cert::BeforeRecovery for Asking<'_, '_> {
 }
 
 /// What [`prepare`] made: the recovered namespace, the encryption key's rotation, who hears
-/// whether the version was signed with the list of what stood before, and the keys this device
-/// had until now.
+/// whether the version was signed with the list of what stood before, the keys this device
+/// had until now, and [`Recovered::keys_otherwise`].
 type Prepared<'a> = (
     RecoveredNamespace,
     Option<super::enc::EncRotated>,
     (Told<'a>, super::stood::Stood),
-    Vec<Name>,
+    (Vec<Name>, Vec<Name>),
 );
 
 /// Steps 2 and 3, from the stored version `version` the device holds.
@@ -1220,6 +1226,21 @@ async fn prepare<'a>(
         cuts.push(cut);
     }
     let others: Vec<Name> = known.into_iter().map(|o| o.key).collect();
+    // The lost root device's own: without the public key in it, a cut says no time that readers
+    // count by, and nothing the device made can be listed.
+    let lost = held.keys_with_role(KeyRole::ROOT_DEVICE).filter(|key| {
+        let device = ndn_cert::roles::parse_device_key(namespace, key).is_some();
+        device && !held.is_revoked(key) && !own_keys.contains(key) && !given(key)
+    });
+    let lost: Vec<Name> = lost.cloned().collect();
+    let known = in_hand::root_device_digests(pib_dir, &held, file_kit, lost_at, &lost).await;
+    let keys_otherwise = known.otherwise;
+    for (key, digest) in known.digests {
+        let mut cut = RevocationCut::new(key);
+        cut.set_key_digest(digest);
+        cut.set_lost_at(lost_at);
+        cuts.push(cut);
+    }
     let asking = Asking {
         device,
         held: &held,
@@ -1307,7 +1328,7 @@ async fn prepare<'a>(
         None => None,
     };
     super::stood::note_unread(pib_dir, namespace, &stood);
-    Ok((recovered, enc, (told, stood), own_keys))
+    Ok((recovered, enc, (told, stood), (own_keys, keys_otherwise)))
 }
 
 /// The person dismissed the kit-alone mark of `namespace` (the line the

@@ -1164,6 +1164,65 @@ async fn kits_made_together_or_by_an_old_one_count() {
     assert!(!pib.join("other").exists());
 }
 
+/// Every version the root signs says the public keys of its device, the first one too. Where the
+/// newest is from a program that didn't, the root signs one for that, once; another public key said
+/// later is told, and the next version says the right one again.
+#[tokio::test]
+async fn the_versions_say_the_root_device_s_public_keys() {
+    use ndn_security::KeyRole;
+    let (_dir, pib) = two_roots().await;
+    let (ns, secrets) = (n("/a"), Secrets::new(b"unused"));
+    let held = || read_stored_context(&pib, &ns).unwrap().unwrap().0;
+    let store = FilePib::open(&pib, None).unwrap();
+    let own = ndn_cert::root_device_digests(&store, &held()).unwrap();
+    let says_them = || own.iter().all(|(k, d)| held().key_digest(k) == Some(*d));
+    assert!(own.len() == 2 && says_them() && held().names_root_device_digests());
+    let once = async || {
+        kit::root_names_its_keys(&pib, None, Some(&ns), &Device::NotRunning, &secrets)
+            .await
+            .unwrap()
+    };
+    assert_eq!(once().await, None);
+    assert!(secrets.asked().is_empty());
+
+    let root = ndn_cert::root_device(&store, Some(&ns), "a test").unwrap();
+    let signer = root.store.signer(None).await.unwrap();
+    let keep = async |next: ndn_security::SignedTrustContext| {
+        let data = next.sign_into_data_async(signer.as_ref()).await.unwrap();
+        ndn_cert::persist_context(&pib, &next, &data).unwrap();
+    };
+    let older = |version| {
+        held()
+            .without_key_roles(|role, _| role == KeyRole::KEY_DIGEST)
+            .with_version(version)
+    };
+    keep(older(2)).await;
+    assert!(!held().names_root_device_digests());
+    assert_eq!(once().await, Some(3));
+    assert!(says_them());
+    assert_eq!(once().await, None);
+
+    keep(older(4)).await;
+    let phone = n("/a/member/phone/KEY/1");
+    let planned = revoke::plan(&pib, None, &phone, None, None).unwrap();
+    let ending = end_keys::Ending::none();
+    let removed = revoke::revoke(planned, &phone, ending, &pib, &Device::NotRunning, &secrets);
+    removed.await.unwrap();
+    assert!(held().is_revoked(&phone) && says_them());
+    let otherwise = || ndn_cert::keys_named_otherwise(&pib, &ns).unwrap();
+    assert!(otherwise().is_empty());
+
+    let (key, hers) = own[0].clone();
+    keep(held().with_key_digest(&key, [9; 32]).with_version(6)).await;
+    assert_eq!(once().await, Some(7));
+    let told = ndn_cert::NamedOtherwise {
+        key,
+        first: (1, hers),
+        other: (6, [9; 32]),
+    };
+    assert_eq!(otherwise(), [told]);
+    assert!(says_them());
+}
 /// Killed between keeping the version of a removal and making it the newest, the root
 /// signs the one after it next, not another of the same number that forgets the removal.
 #[tokio::test]

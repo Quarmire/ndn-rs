@@ -111,6 +111,15 @@ pub(crate) fn root_pib(pib_dir: &Path, root: &ndn_cert::RootDevice) -> Result<Fi
     open_pib(pib_dir, root.store.keeper())
 }
 
+/// The digests of the public keys of `root`, the root device whose PIB is at
+/// `pib_dir` ([`ndn_cert::root_device_digests`]).
+pub(crate) fn root_digests(
+    pib_dir: &Path,
+    root: &ndn_cert::RootDevice,
+) -> Result<Vec<(ndn_packet::Name, [u8; 32])>, RootError> {
+    let pib = root_pib(pib_dir, root)?;
+    ndn_cert::root_device_digests(&pib, &root.context).map_err(|e| pib_unreadable(pib_dir, e))
+}
 /// Where the PIB at `pib_dir` is to keep new keys, decided before anything
 /// is made or asked: `key_store` when given; else what the PIB records
 /// (`Ok(None)`: keep it); else, with nothing recorded, the OS keychain when

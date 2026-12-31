@@ -714,6 +714,18 @@ Then:
    `<ns>/32=enc/ESCROW/<id>`), as every removal does: none of the namespace, its CA, a role or a
    device's name. Nor one of the kit that signs or of a kit kept. What isn't carried is told (ndn-rs:
    `not_carried = …`).
+   *The lost root device's public key.* A cut without a CutKeyDigest says no time that readers believe,
+   and nothing its key signed can ever be listed (trust-context.md §3.3.12). So the cut of the lost
+   root device's key has one where a word can be gone by, the first of these: what the oldest version
+   in the kit's own copy says of the key (KeyRole `6`, trust-context.md §3.3.9), which nobody else
+   writes; the public key this device verified something of before the loss, if it was one only, for
+   it may have met only a thief's; the oldest version that says it on the line that leads to `N`,
+   unless one stored beside that line says another. Else it has none. If the first two differ, the
+   kit's counts and the person is told (ndn-rs: `Recovered::keys_otherwise`). The key is ended by its
+   name whatever the digest says: a wrong one keeps nothing of a thief's and lists nothing of hers.
+   Where all versions are from programs that said none, a thief may be the first to say one. So a
+   root device whose newest version says none SHOULD sign one that does, once
+   (`root::kit::root_names_its_keys`), and then bring the kit's file up to date.
    *Size.* The thief may have filled `N`. A device that had stored a version before the loss takes the
    relays, the CA's endpoints and hint, the link policy and the schema from the newest of those. If
    `N+1` would then have more than 32 KiB, it leaves out, until it fits: relays above 16, those of the

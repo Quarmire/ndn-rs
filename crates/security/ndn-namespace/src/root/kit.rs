@@ -681,6 +681,44 @@ pub async fn root_signs_newest(
     Ok(Some(version))
 }
 
+/// Have the root sign one version that says which public keys the root device of `namespace` (else
+/// of the only one whose root the PIB at `pib_dir` holds) has: the version it signed; `None` when
+/// the newest says them ([`names_root_device_digests`]), and then no secret is asked for. Every
+/// version the root signs says them, so this has work once, for a namespace whose newest version is
+/// from before that. A recovery that has only the kit and the versions ends the lost device's key
+/// by it, and only so can what that device made count again.
+/// Bring a kit file up to date afterwards ([`ndn_cert::refresh_file_kit`]): its copy is asked first.
+///
+/// [`names_root_device_digests`]: ndn_security::SignedTrustContext::names_root_device_digests
+pub async fn root_names_its_keys(
+    pib_dir: &std::path::Path,
+    keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
+    namespace: Option<&Name>,
+    device: &dyn RunningDevice,
+    secrets: &dyn SecretSource,
+) -> Result<Option<u64>, RootError> {
+    let pib = open_pib(pib_dir, keeper)?;
+    let root = ndn_cert::root_device(&pib, namespace, KIT_WORK)?;
+    let digests = super::root_digests(pib_dir, &root)?;
+    let held = &root.context;
+    if (digests.iter()).all(|(key, digest)| held.key_digest(key) == Some(*digest)) {
+        return Ok(None);
+    }
+    super::device::check_device(device, pib_dir).await?;
+    let change = VersionChange::NameKeys {
+        namespace: held.namespace().clone(),
+    };
+    let signer = unlock_root(&root.store, secrets, change, &Ending::none()).await?;
+    let next = ndn_cert::bump_context_naming_keys(signer.as_ref(), &root.data, &digests).await;
+    drop(signer);
+    let Some(next) = next? else {
+        return Ok(None);
+    };
+    let version = next.context.version();
+    let handed = hand_over(device, pib_dir, &next).await;
+    settle(handed, version, held.version(), &[])?;
+    Ok(Some(version))
+}
 /// Make the key of the kit `new`: in memory, or on its token.
 async fn make_key(
     new: &NewKit,

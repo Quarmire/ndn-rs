@@ -350,6 +350,7 @@ pub(super) async fn sign_revoking(
         keys: revoking,
         cuts,
         stood: Default::default(),
+        digests: to_end.digests,
     };
     let (revoking, cuts) = (&to_end.keys, &mut to_end.cuts);
     let told = Told::tell(device, &root.context, revoking, cuts, new_enc).await?;
