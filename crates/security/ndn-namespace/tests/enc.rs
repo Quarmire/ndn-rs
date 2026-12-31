@@ -4445,3 +4445,433 @@ async fn an_escrow_kit_brings_every_secret_held_for_an_earlier_key() {
     let escrow = made_kit.escrow.unwrap().to_string();
     assert_eq!(handed.lines().filter(|l| l.ends_with(&escrow)).count(), 2);
 }
+
+fn root_delivery_prefix() -> Name {
+    ns().append_component(enc_component())
+        .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"grant",
+        )))
+        .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"older",
+        )))
+        .append_component(ndn_packet::NameComponent::keyword(Bytes::from_static(
+            b"root",
+        )))
+}
+
+fn paired_to_root(pib_dir: &Path, device_identity: &Name) -> ndn_namespace::older::Paired {
+    let pib = FilePib::open(pib_dir, None).unwrap();
+    let prefix = device_identity.clone().append("KEY");
+    let key = pib
+        .list_keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.has_prefix(&prefix))
+        .expect("root device key");
+    let bits = pib.get_signer(&key).unwrap().public_key().unwrap();
+    ndn_namespace::older::Paired {
+        root: Some(ndn_namespace::older::PairedRoot {
+            key,
+            digest: ndn_security::public_key_digest(&bits),
+        }),
+        taken: 0,
+        last: None,
+    }
+}
+
+/// A device approved via `ask_again` (no `ENC_DELIVERY` in NEW) is noted for older keys,
+/// `<ns>/32=enc/32=grant/32=older/32=root` is served at once, `hand_up_older` succeeds, and
+/// `RootEnc::pass` takes the handed-up earlier keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_again_approves_device_for_older_keys_and_serves_root_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let first = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+    let second = current(&root.held());
+    let kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("a kit");
+    let words = kit.words.as_ref().unwrap().to_words().to_string();
+    phone.refresh().await;
+    until("phone holds both keys", || {
+        phone.holds(&first) && phone.holds(&second)
+    })
+    .await;
+    let phone_key = device_key(&phone);
+    let (held, data) = read_stored_context(dir.path(), &ns()).unwrap().unwrap();
+    root.stop().await;
+
+    let new_dir = tempfile::tempdir().unwrap();
+    let (running, _) = replacement(new_dir.path(), None).await;
+    let p = running.p.as_ref().unwrap();
+    PibContextStore::new(new_dir.path())
+        .persist(&held, &data)
+        .unwrap();
+    p.keyring().adopt(Arc::new(held)).unwrap();
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words);
+    let mut request = recover_request(new_dir.path(), &made.fingerprint_link);
+    request.lost = Some(1_000);
+    ndn_namespace::root::recover::recover(request, &running, &secrets)
+        .await
+        .expect("recovered");
+
+    let root = Root::start(new_dir.path()).await;
+    rejoin(phone.p.engine(), &root.engine, &phone.identity);
+    phone.refresh().await;
+    assert!(
+        ndn_namespace::older::readers_of_older(&root.pib, &ns())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        phone.fetch(root_delivery_prefix(), true).await.is_none(),
+        "root delivery is not served before any device is approved"
+    );
+
+    let ndn_cert::report::EnrollOutcome::Pending(pending) =
+        ndn_namespace::enroll::ask_again(&phone.p, &phone.vault, &phone_key)
+            .await
+            .expect("ask_again starts")
+    else {
+        panic!("ask_again waits for approval");
+    };
+    root.host
+        .asked_again()
+        .unwrap()
+        .accept(&pending.code, "her")
+        .unwrap();
+    // Complete the approved `ask_again` request WITHOUT `ENC_DELIVERY`, matching the
+    // no-delivery path in `CaState::with_grant`.
+    let signer = phone.vault.signer(&phone_key).unwrap();
+    let issued = ndn_identity::poll_approval_via_engine(
+        phone.p.engine(),
+        phone.p.keyring(),
+        &ns(),
+        &ns(),
+        Arc::clone(&signer),
+        Some(&pending.request),
+        None,
+        None,
+        None,
+        &ndn_identity::Asking::default(),
+    )
+    .await
+    .expect("poll_approval succeeds");
+    assert!(
+        matches!(issued, ndn_cert::ApprovalPoll::Issued(_)),
+        "ask_again must issue: {issued:?}"
+    );
+    let found = ndn_namespace::renewal::certified_again(&phone.p, &phone.vault)
+        .await
+        .expect("certified_again");
+    assert_eq!(found.len(), 1);
+
+    let readers = ndn_namespace::older::readers_of_older(&root.pib, &ns()).unwrap();
+    assert!(
+        readers.contains(&phone_key),
+        "ask_again must note the approved device for older keys: {readers:?}"
+    );
+    assert!(
+        phone.fetch(root_delivery_prefix(), true).await.is_some(),
+        "root delivery must be served immediately at SUCCESS"
+    );
+
+    let paired = paired_to_root(new_dir.path(), &n("/home/bob/admin/laptop2"));
+    PibContextStore::new(&phone.vault.root)
+        .keep_paired(&ns(), &paired)
+        .unwrap();
+    let signer = phone.vault.signer(&phone_key).unwrap();
+    assert_eq!(phone.p.hand_up_older(&ns(), signer).await, Ok(2));
+    root.enc.pass().await;
+    let root_keys = EncKeys::open(Arc::new(FilePib::open(new_dir.path(), None).unwrap()));
+    let root_holds = |k: &Name| root_keys.held().unwrap().iter().any(|(h, _)| h == k);
+    assert!(
+        root_holds(&first) && root_holds(&second),
+        "RootEnc::pass must take the handed-up earlier keys"
+    );
+    root.stop().await;
+}
+
+/// A `RunningDevice` wrapper that also supplies extra device certificates (e.g. a Hub's, which
+/// `record_devices` does not store) and optionally refuses `N+1` at `hand_over`.
+struct WithCerts {
+    inner: Running,
+    extra_certs: Vec<Certificate>,
+    refuse_take: bool,
+}
+
+struct MaybeRefusingSession {
+    inner: Session,
+    refuse_take: bool,
+}
+
+#[async_trait::async_trait]
+impl RunningDevice for WithCerts {
+    fn address(&self) -> String {
+        self.inner.address()
+    }
+    async fn collections(
+        &self,
+        lost: &[LostKey],
+        new_enc: Option<&Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        self.inner.collections(lost, new_enc).await
+    }
+    fn collections_done(&self, signed: bool) {
+        self.inner.collections_done(signed)
+    }
+    async fn device_certificates(&self, ns: &Name) -> Result<Vec<Certificate>, RootError> {
+        let mut certs = self.inner.device_certificates(ns).await?;
+        certs.extend(self.extra_certs.clone());
+        Ok(certs)
+    }
+    async fn reach(&self) -> Result<Reach, RootError> {
+        Ok(match &self.inner.p {
+            Some(p) => Reach::Running(Box::new(MaybeRefusingSession {
+                inner: Session {
+                    pib: self.inner.pib.clone(),
+                    p: Arc::clone(p),
+                    hub: self.inner.hub.clone(),
+                },
+                refuse_take: self.refuse_take,
+            })),
+            None => Reach::NotRunning {
+                error: "nothing listens".into(),
+            },
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl DeviceSession for MaybeRefusingSession {
+    async fn pib(&self) -> Result<PathBuf, RootError> {
+        self.inner.pib().await
+    }
+    async fn take(&self, data: &Data) -> Result<ContextRefreshInfo, SinkError<RootError>> {
+        if self.refuse_take {
+            return Err(SinkError::Refused(TrustRefusal::new(
+                code::UPDATE_REFUSED,
+                "refused for test",
+            )));
+        }
+        self.inner.take(data).await
+    }
+    async fn refresh(&self, namespace: &Name) -> Result<Option<ContextRefreshInfo>, RootError> {
+        self.inner.refresh(namespace).await
+    }
+    async fn adopt(&self, adoption: &Adoption<'_>) -> Result<u64, RootError> {
+        self.inner.adopt(adoption).await
+    }
+    async fn forget(&self, namespace: &Name) -> Result<(), RootError> {
+        self.inner.forget(namespace).await
+    }
+    async fn route(
+        &self,
+        namespace: &Name,
+        endpoints: &[std::net::SocketAddr],
+    ) -> Result<Vec<RecoveryLink>, RootError> {
+        self.inner.route(namespace, endpoints).await
+    }
+    async fn unroute(&self, namespace: &Name, links: &[RecoveryLink]) {
+        self.inner.unroute(namespace, links).await
+    }
+}
+
+/// Ticked `in_hand` devices in `recover`:
+/// - a recovery undone before `hand_over` leaves no `older::notes` or `32=root` outbox packet;
+/// - a ticked `Role::Node` Hub is never added to `older::notes` and does not publish `32=root`;
+/// - a ticked `Member` IS added to `older::notes`, `32=root` is served right after `recover`, and
+///   `hand_up_older` + `RootEnc::pass` succeed.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_hand_recovery_approves_ticked_device_and_excludes_hub_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let first = current(&root.held());
+    let phone = Device::new(&root.engine, "/home/bob/member/phone", true).await;
+    phone.enroll(root.invite("member")).await;
+    let hub = Device::new(&root.engine, "/home/bob/node/hub", false).await;
+    match hub.enroll(root.invite("node")).await {
+        ndn_cert::report::EnrollOutcome::Enrolled(_) => {}
+        ndn_cert::report::EnrollOutcome::Pending(pending) => hub.approved(&root, pending).await,
+    }
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+    let second = current(&root.held());
+    let kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, false),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("a kit");
+    let words = kit.words.as_ref().unwrap().to_words().to_string();
+    phone.refresh().await;
+    until("phone holds both keys", || {
+        phone.holds(&first) && phone.holds(&second)
+    })
+    .await;
+    let phone_key = device_key(&phone);
+    let phone_cert = phone.vault.issued_certificate(&phone_key).unwrap().unwrap();
+    let hub_key = device_key(&hub);
+    let hub_cert = hub.vault.issued_certificate(&hub_key).unwrap().unwrap();
+    let (held, held_data) = read_stored_context(dir.path(), &ns()).unwrap().unwrap();
+    root.stop().await;
+
+    let hub_cert_parsed = Certificate::decode(&Data::decode(hub_cert.clone()).unwrap()).unwrap();
+    let prepare_node = async |target_dir: &Path, refuse_take: bool| {
+        let (running, engine) = replacement(target_dir, None).await;
+        let p = running.p.as_ref().unwrap();
+        PibContextStore::new(target_dir)
+            .persist(&held, &held_data)
+            .unwrap();
+        let ctx = ndn_cert::open_signed_context(&held_data).unwrap().0;
+        p.keyring().adopt(Arc::new(ctx)).unwrap();
+        let cache = engine.security().unwrap().cert_cache_arc();
+        for wire in [phone_cert.clone(), hub_cert.clone()]
+            .into_iter()
+            .chain(phone.vault.issuers())
+        {
+            cache.insert(Certificate::decode(&Data::decode(wire).unwrap()).unwrap());
+        }
+        ndn_namespace::enc_device::record_devices(p);
+        let records = ndn_namespace::PibSuspectStore::new(target_dir);
+        for (key, wire) in [(&phone_key, &phone_cert), (&hub_key, &hub_cert)] {
+            let its = Certificate::decode(&Data::decode(wire.clone()).unwrap()).unwrap();
+            let said = ndn_security::FirstVerified {
+                name: key.clone().append("said"),
+                implicit_digest: [1; 32],
+                signed_digest: [2; 32],
+                key_digest: ndn_security::public_key_digest(&its.public_key),
+                at_ms: 500,
+                seq: 1,
+            };
+            ndn_security::SuspectStore::put_record(&records, key, &said).unwrap();
+        }
+        let dev = WithCerts {
+            inner: running,
+            extra_certs: vec![hub_cert_parsed.clone()],
+            refuse_take,
+        };
+        (dev, engine)
+    };
+    let has_root_delivery = |pib_dir: &Path| {
+        let store = PibContextStore::new(pib_dir);
+        let of = root_delivery_prefix();
+        let stored = store.stored_enc_packets(&ns()).unwrap_or_default();
+        let outbox = store.take_enc_outbox(&ns()).unwrap_or_default();
+        stored
+            .into_iter()
+            .chain(outbox)
+            .any(|w| Data::decode(w).is_ok_and(|d| d.name.has_prefix(&of)))
+    };
+
+    // (3c) Recovery refused at hand_over of N+1: leaves no older::notes and no 32=root packet.
+    let undo_dir = tempfile::tempdir().unwrap();
+    let (refusing, _undo_engine) = prepare_node(undo_dir.path(), true).await;
+    let mut request = recover_request(undo_dir.path(), &made.fingerprint_link);
+    request.lost = Some(1_000);
+    request.in_hand = vec![phone_key.clone()];
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words.clone());
+    assert!(
+        ndn_namespace::root::recover::recover(request, &refusing, &secrets)
+            .await
+            .is_err()
+    );
+    assert!(
+        ndn_namespace::older::readers_of_older(undo_dir.path(), &ns())
+            .unwrap()
+            .is_empty(),
+        "undone recovery must leave no older::notes"
+    );
+    assert!(
+        !has_root_delivery(undo_dir.path()),
+        "undone recovery must leave no 32=root packet"
+    );
+
+    // (3a) Only a Role::Node Hub ticked: NOT added to older::notes, does NOT publish 32=root.
+    let hub_only_dir = tempfile::tempdir().unwrap();
+    let (running, _hub_engine) = prepare_node(hub_only_dir.path(), false).await;
+    let mut request = recover_request(hub_only_dir.path(), &made.fingerprint_link);
+    request.lost = Some(1_000);
+    request.in_hand = vec![hub_key.clone()];
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words.clone());
+    ndn_namespace::root::recover::recover(request, &running, &secrets)
+        .await
+        .expect("hub-only recovery succeeds");
+    assert!(
+        ndn_namespace::older::readers_of_older(hub_only_dir.path(), &ns())
+            .unwrap()
+            .is_empty(),
+        "ticked Node Hub must not be noted for older keys"
+    );
+    assert!(
+        !has_root_delivery(hub_only_dir.path()),
+        "ticked Node Hub must not trigger publish_own"
+    );
+
+    // (2) Member phone ticked (alongside Hub): phone IS noted (Hub is NOT), 32=root is published
+    // right after recover, and hand_up_older + RootEnc::pass succeed.
+    let new_dir = tempfile::tempdir().unwrap();
+    let (running, _new_engine) = prepare_node(new_dir.path(), false).await;
+    let mut request = recover_request(new_dir.path(), &made.fingerprint_link);
+    request.lost = Some(1_000);
+    request.in_hand = vec![phone_key.clone(), hub_key.clone()];
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(words);
+    ndn_namespace::root::recover::recover(request, &running, &secrets)
+        .await
+        .expect("member+hub recovery succeeds");
+    let readers = ndn_namespace::older::readers_of_older(new_dir.path(), &ns()).unwrap();
+    assert_eq!(readers, vec![phone_key.clone()]);
+    assert!(
+        PibContextStore::new(new_dir.path())
+            .stored_enc_packets(&ns())
+            .unwrap()
+            .into_iter()
+            .any(|w| Data::decode(w).is_ok_and(|d| d.name.has_prefix(&root_delivery_prefix()))),
+        "32=root must be drained and stored right after recover"
+    );
+
+    let root = Root::start(new_dir.path()).await;
+    rejoin(phone.p.engine(), &root.engine, &phone.identity);
+    phone.refresh().await;
+    let found = ndn_namespace::renewal::certified_again(&phone.p, &phone.vault)
+        .await
+        .expect("certified_again");
+    assert_eq!(found.len(), 1);
+    assert!(
+        phone.fetch(root_delivery_prefix(), true).await.is_some(),
+        "32=root must be served"
+    );
+    let paired = paired_to_root(new_dir.path(), &n("/home/bob/admin/laptop2"));
+    PibContextStore::new(&phone.vault.root)
+        .keep_paired(&ns(), &paired)
+        .unwrap();
+    let signer = phone.vault.signer(&phone_key).unwrap();
+    assert_eq!(phone.p.hand_up_older(&ns(), signer).await, Ok(2));
+    root.enc.pass().await;
+    let root_keys = EncKeys::open(Arc::new(FilePib::open(new_dir.path(), None).unwrap()));
+    let root_holds = |k: &Name| root_keys.held().unwrap().iter().any(|(h, _)| h == k);
+    assert!(
+        root_holds(&first) && root_holds(&second),
+        "RootEnc::pass must take the handed-up earlier keys"
+    );
+    root.stop().await;
+}

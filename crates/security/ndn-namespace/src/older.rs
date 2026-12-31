@@ -472,7 +472,7 @@ fn own_delivery(pib: &FilePib, ns: &Name) -> Result<Option<Data>, RootError> {
 
 /// Put the root device's delivery key into the outbox, for the devices that hand keys up, unless
 /// it is served.
-async fn publish_own(pib: &FilePib, ns: &Name) -> Result<(), RootError> {
+pub(crate) async fn publish_own(pib: &FilePib, ns: &Name) -> Result<(), RootError> {
     let Some(own) = own_delivery(pib, ns)? else {
         return Ok(());
     };

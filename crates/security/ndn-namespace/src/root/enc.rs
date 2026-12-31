@@ -1625,6 +1625,44 @@ impl RootGrants {
         );
         Ok(grant)
     }
+
+    async fn approved(&self, subject_key: &Name) -> Result<(), RootError> {
+        let ns = &self.namespace;
+        if !is_target_role(ns, subject_key) {
+            return Err(RootError::new(
+                code::ENC_DELIVERY_ROLE,
+                "a device that is neither admin nor member does not get older keys",
+            )
+            .with("key", subject_key));
+        }
+        let Some(ctx) = self
+            .keyring
+            .contexts()
+            .into_iter()
+            .find(|c| c.namespace() == ns)
+        else {
+            return Err(local(
+                "the CA's forwarder holds no context of its namespace, so older keys are not \
+                 opened to this device; load the namespace's contexts into the engine's keyring \
+                 before the CA runs its encryption duties",
+                ns,
+            ));
+        };
+        crate::older::approve(self.pib.root(), ns, subject_key).map_err(|e| {
+            local(
+                "a device the person let in does not get the earlier encryption keys: it was not \
+                 written down; let it read older things on this device",
+                e,
+            )
+        })?;
+        give_older(&self.pib, &ctx, &self.published).await;
+        drain(
+            &PibContextStore::new(self.pib.root()),
+            Some(&self.published),
+            ns,
+        );
+        Ok(())
+    }
 }
 
 impl GrantSource for RootGrants {
@@ -1639,6 +1677,18 @@ impl GrantSource for RootGrants {
                     tracing::warn!(target: "security", key = %delivery.subject_key, error = %e.refusal.reason, "no grant at pairing; the catch-up pass at the next start grants the device");
                     None
                 }
+            }
+        })
+    }
+
+    fn device_approved<'a>(
+        &'a self,
+        subject_key: &'a Name,
+        _role: Role,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.approved(subject_key).await {
+                tracing::warn!(target: "security", key = %subject_key, error = %e.refusal.reason, "a device the person let in was not noted for older keys");
             }
         })
     }

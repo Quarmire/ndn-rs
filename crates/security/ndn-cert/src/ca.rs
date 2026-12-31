@@ -149,6 +149,18 @@ pub trait GrantSource: Send + Sync {
         &'a self,
         delivery: &'a EncDelivery,
     ) -> futures::future::BoxFuture<'a, Option<bytes::Bytes>>;
+
+    /// Called once per SUCCESS of an admin or member subject approved by a
+    /// person (`device_approval`) whose NEW carried no `ENC_DELIVERY` (e.g.
+    /// `ask_again`), so the root device notes it for older keys and publishes
+    /// its own delivery key.
+    fn device_approved<'a>(
+        &'a self,
+        _subject_key: &'a ndn_packet::Name,
+        _role: crate::roles::Role,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub struct CaState {
@@ -1606,7 +1618,7 @@ impl CaState {
         delivery: Option<&bytes::Bytes>,
         approved: bool,
     ) -> ChallengeResponseTlv {
-        let (Some(delivery), Some(source)) = (delivery, self.grant_source.get()) else {
+        let Some(source) = self.grant_source.get() else {
             return response;
         };
         if response.status != STATUS_SUCCESS {
@@ -1634,9 +1646,17 @@ impl CaState {
                 d.role
             }
             _ => {
-                tracing::debug!(key = %subject_key, "ENC_DELIVERY ignored: not an admin or member key");
+                if delivery.is_some() {
+                    tracing::debug!(key = %subject_key, "ENC_DELIVERY ignored: not an admin or member key");
+                }
                 return response;
             }
+        };
+        let Some(delivery) = delivery else {
+            if approved {
+                source.device_approved(&subject_key, role).await;
+            }
+            return response;
         };
         let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&req.public_key)

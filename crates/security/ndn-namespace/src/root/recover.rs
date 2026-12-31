@@ -628,8 +628,26 @@ pub async fn recover(
         tracing::warn!(target: "security", %namespace, error = %e, "the recovery-adoption mark of a recovery taken was not removed: the next recovery of it is refused as the root device's");
     }
     drop(session);
-    // N+1 is the namespace's from here on: nothing is undone any more. N+2
-    // makes the new root the signer of the newest version.
+    // N+1 is the namespace's from here on: nothing is undone any more. Ticked
+    // admin and member devices were approved by the person here, so note them
+    // for older keys and queue the root device's delivery key before N+2 is
+    // handed over (which drains the outbox onto the publisher).
+    let mut approved_older = false;
+    for one in &ticked {
+        if !super::enc::is_target_role(&namespace, &one.key) {
+            continue;
+        }
+        match crate::older::approve(&pib_dir, &namespace, &one.key) {
+            Ok(()) => approved_older = true,
+            Err(e) => {
+                tracing::warn!(target: "security", device = %one.key, error = %e, "a ticked device was not noted for older keys; let it read older things on this device");
+            }
+        }
+    }
+    if approved_older && let Err(e) = crate::older::publish_own(&pib, &namespace).await {
+        tracing::warn!(target: "security", %namespace, error = %e.refusal.reason, "the root device's delivery key was not queued for older keys; the next pass publishes it");
+    }
+    // N+2 makes the new root the signer of the newest version.
     let root_handed = hand_over(device, &pib_dir, &recovered.root_version).await;
     // N+1 is taken: the keys it revokes with
     // a cut are certified again by the new CA — once the person has seen

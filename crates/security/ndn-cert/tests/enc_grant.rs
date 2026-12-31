@@ -35,6 +35,17 @@ type Seen = (Name, Role, Name, [u8; 32]);
 struct FakeGrants {
     grant: Bytes,
     seen: Mutex<Vec<Seen>>,
+    approved: Mutex<Vec<(Name, Role)>>,
+}
+
+impl FakeGrants {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            grant: grant_wire(),
+            seen: Mutex::new(Vec::new()),
+            approved: Mutex::new(Vec::new()),
+        })
+    }
 }
 
 impl GrantSource for FakeGrants {
@@ -46,6 +57,11 @@ impl GrantSource for FakeGrants {
             delivery.public,
         ));
         Box::pin(async move { Some(self.grant.clone()) })
+    }
+
+    fn device_approved<'a>(&'a self, subject_key: &'a Name, role: Role) -> BoxFuture<'a, ()> {
+        self.approved.lock().push((subject_key.clone(), role));
+        Box::pin(async {})
     }
 }
 
@@ -115,10 +131,7 @@ fn grant_wire() -> Bytes {
 
 #[tokio::test]
 async fn success_carries_the_grant_for_a_member_only() {
-    let grants = Arc::new(FakeGrants {
-        grant: grant_wire(),
-        seen: Mutex::new(Vec::new()),
-    });
+    let grants = FakeGrants::new();
     let ca = make_ca(grants.clone());
     let public = [9u8; 32];
 
@@ -159,10 +172,7 @@ async fn success_carries_the_grant_for_a_member_only() {
 
 #[tokio::test]
 async fn a_delivery_key_not_bound_to_the_requester_is_refused() {
-    let grants = Arc::new(FakeGrants {
-        grant: grant_wire(),
-        seen: Mutex::new(Vec::new()),
-    });
+    let grants = FakeGrants::new();
     let ca = make_ca(grants.clone());
     let public = [9u8; 32];
 
@@ -253,10 +263,7 @@ impl ndn_cert::CaExchange for CaWire {
 /// approval poll takes, and `run_session`, the invite path's.
 #[tokio::test]
 async fn the_drivers_send_the_delivery_key_and_return_the_grant() {
-    let grants = Arc::new(FakeGrants {
-        grant: grant_wire(),
-        seen: Mutex::new(Vec::new()),
-    });
+    let grants = FakeGrants::new();
     let ca = make_ca(grants.clone());
     let key = n("/home/bob/member/phone/KEY/k1");
     let signer = Arc::new(Ed25519Signer::from_seed(&[7; 32], key.clone()));
@@ -296,4 +303,125 @@ async fn the_drivers_send_the_delivery_key_and_return_the_grant() {
     .unwrap();
     assert_eq!(session.enc_grant(), Some(&grant_wire()));
     assert_eq!(grants.seen.lock().len(), 2);
+}
+
+/// `GrantSource::device_approved` fires ONLY when a `device-approval` challenge succeeds for an
+/// admin or member with NO `ENC_DELIVERY`: never for non-approval issuance (e.g. renewal/nop),
+/// never for guest or node roles, and never when `ENC_DELIVERY` was supplied.
+#[tokio::test]
+async fn device_approved_fires_only_for_approved_admin_or_member_without_delivery() {
+    use ndn_cert::DeviceApprovalChallenge;
+    use ndn_cert::approval::{ApprovalStore, DEVICE_APPROVAL, Decision, REQUEST_PARAM};
+
+    let grants = FakeGrants::new();
+    let approvals = ApprovalStore::new(
+        n("/home/bob/CA"),
+        Some(n("/home/bob")),
+        Duration::from_secs(3600),
+    );
+
+    let mgr = Arc::new(SecurityManager::new());
+    let ca_key_name = n("/home/bob/CA/KEY/k1");
+    mgr.generate_ed25519(ca_key_name.clone()).unwrap();
+    let ca_pubkey = mgr
+        .get_signer_sync(&ca_key_name)
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let ca_cert = mgr
+        .issue_self_signed(&ca_key_name, ca_pubkey, 365 * 24 * 3600 * 1_000)
+        .unwrap();
+    mgr.add_trust_anchor(ca_cert);
+    let challenges: Vec<Box<dyn ChallengeHandler>> = vec![
+        Box::new(NopChallenge),
+        Box::new(DeviceApprovalChallenge::new(approvals.clone())),
+    ];
+    let config = CaConfig::new(
+        n("/home/bob/CA"),
+        "grant test CA".into(),
+        Duration::from_secs(86_400),
+        Duration::from_secs(7 * 86_400),
+        challenges,
+        Box::new(HierarchicalPolicy),
+    )
+    .with_signing_key(ca_key_name);
+    let ca = CaState::new(config, mgr);
+    ca.set_grant_source(grants.clone());
+
+    // 1. Non-`device-approval` issuance with no `ENC_DELIVERY` (same shape as a renewal):
+    // neither `grant_at_success` nor `device_approved` fires.
+    let _ = enroll(&ca, "/home/bob/member/renewed", None).await;
+    let _ = enroll(&ca, "/home/bob/admin/renewed", None).await;
+    assert!(grants.seen.lock().is_empty());
+    assert!(grants.approved.lock().is_empty());
+
+    // Helper: run a `device-approval` request through approval and completion.
+    let approve_flow = |identity: &str, seed: u8, enc_delivery: Option<Bytes>| {
+        let ca = &ca;
+        let approvals = &approvals;
+        let identity = identity.to_string();
+        async move {
+            let key_name = n(&format!("{identity}/KEY/k1"));
+            let signer = Arc::new(Ed25519Signer::from_seed(&[seed; 32], key_name.clone()));
+            let mut session = EnrollmentSession::new(key_name.clone(), signer, 86_400);
+            if let Some(d) = enc_delivery {
+                session.set_enc_delivery(d);
+            }
+            let new_body = session.new_request_body().await.unwrap();
+            let new_resp = ca.handle_new(&new_body).await.unwrap();
+            session.handle_new_response(&new_resp).unwrap();
+            let req_id = session.request_id().unwrap().to_string();
+            let body = session
+                .challenge_request_body(DEVICE_APPROVAL, serde_json::Map::new())
+                .unwrap();
+            let resp = ca.handle_challenge(&req_id, &body).await.unwrap();
+            session.handle_challenge_response(&resp).unwrap();
+            let approval_id = session
+                .challenge_parameters()
+                .get(REQUEST_PARAM)
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string();
+            approvals
+                .decide_locally(&approval_id, Decision::Approve, "her")
+                .unwrap();
+            let mut params = serde_json::Map::new();
+            params.insert(
+                REQUEST_PARAM.to_string(),
+                serde_json::Value::String(approval_id),
+            );
+            let body = session
+                .challenge_request_body(DEVICE_APPROVAL, params)
+                .unwrap();
+            let resp = ca.handle_challenge(&req_id, &body).await.unwrap();
+            session.handle_challenge_response(&resp).unwrap();
+            assert!(session.is_complete(), "{identity} must issue");
+            key_name
+        }
+    };
+
+    // 2. Approved Member & Admin with NO `ENC_DELIVERY` -> `device_approved` fires.
+    let member_key = approve_flow("/home/bob/member/phone", 11, None).await;
+    let admin_key = approve_flow("/home/bob/admin/laptop", 12, None).await;
+    // 3. Approved Guest & Node with NO `ENC_DELIVERY` -> `device_approved` does NOT fire.
+    let _ = approve_flow("/home/bob/guest/tv", 13, None).await;
+    let _ = approve_flow("/home/bob/node/hub", 14, None).await;
+    assert_eq!(
+        grants.approved.lock().clone(),
+        vec![(member_key, Role::Member), (admin_key, Role::Admin)]
+    );
+    assert!(grants.seen.lock().is_empty());
+
+    // 4. Approved Member WITH `ENC_DELIVERY` -> `grant_at_success` fires, NOT `device_approved`.
+    let with_del_key = n("/home/bob/member/tablet/KEY/k1");
+    let signer = Ed25519Signer::from_seed(&[15; 32], with_del_key.clone());
+    let del_name = n("/home/bob/member/tablet/32=enc/abcd");
+    let _ = approve_flow(
+        "/home/bob/member/tablet",
+        15,
+        Some(delivery(&del_name, [5; 32], &signer)),
+    )
+    .await;
+    assert_eq!(grants.seen.lock().len(), 1);
+    assert_eq!(grants.approved.lock().len(), 2);
 }
