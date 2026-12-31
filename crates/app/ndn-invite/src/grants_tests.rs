@@ -427,8 +427,8 @@ async fn a_grant_follows_a_members_change_not_a_poll() {
     // `change` returns the last entry it signed: the Members entry that removes Bob, and
     // the Epoch entry that follows it in a sealed space.
     let signed = alice.changes(&notebook(), &[], &[], &["/bob"]).await;
-    eventually("the host is told of the end", || {
-        alice.calls.revoked_in().len() == 1
+    eventually("the host is told and the end is durable", || {
+        alice.calls.revoked_in().len() == 1 && alice.laptop().invites.departures().len() == 1
     })
     .await;
     assert_eq!(
@@ -552,7 +552,10 @@ async fn a_restart_reinstalls_live_grants() {
     assert_eq!(alice.calls.granted().len(), 2);
     // Bob is let go of the notebook: a mark, an end; Carol's grant stands.
     alice.changes(&notebook(), &[], &[], &["/bob"]).await;
-    eventually("Bob's grant ends", || alice.calls.revoked_in().len() == 1).await;
+    eventually("Bob's grant ends durably", || {
+        alice.calls.revoked_in().len() == 1 && alice.laptop().invites.departures().len() == 1
+    })
+    .await;
     let live = alice.laptop().invites.grants();
     let marks = alice.laptop().invites.departures();
     assert_eq!(live.len(), 1, "{live:?}");
@@ -1334,8 +1337,8 @@ async fn a_grant_of_a_public_space_ends_when_an_entry_removes_the_person() {
     assert_eq!(grants[0].role, Role::Writer);
 
     alice.changes(&open, &[], &[], &["/bob"]).await;
-    eventually("the writer's grant ends", || {
-        alice.calls.revoked_in().len() == 1
+    eventually("the writer's grant ends durably", || {
+        alice.calls.revoked_in().len() == 1 && alice.laptop().invites.departures().len() == 1
     })
     .await;
     assert_eq!(
