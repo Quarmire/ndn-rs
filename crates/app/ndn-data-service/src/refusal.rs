@@ -168,11 +168,17 @@ pub(crate) fn on_hold() -> Refused {
 }
 
 /// `RetryLater` 128, as the channels' own: no rules of the collection are in force here.
-pub(crate) fn no_rules() -> Refused {
-    let why = "the rules of this collection are not here yet; try again later. If this stays so, \
-               its owner replaced the computer that made it: ask them for a new invitation, or \
-               make it again if it is yours";
-    of(NextStep::RetryLater, 128, why.into())
+pub(crate) fn no_rules(owner: &Name, own: bool) -> Refused {
+    let why = match own {
+        true => "the rules of this collection are not here yet; try again later. If this stays \
+                 so, make it again"
+            .into(),
+        false => format!(
+            "the rules of this collection are not here yet; try again later. If this stays so, \
+             ask {owner} for a new code"
+        ),
+    };
+    of(NextStep::RetryLater, 128, why)
 }
 
 /// `RetryLater` 128, as the channels' own: newer rules fell with a device the owner removed or

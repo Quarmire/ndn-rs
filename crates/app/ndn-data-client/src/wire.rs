@@ -826,6 +826,9 @@ impl Push {
                     } => (8, collections.iter().collect(), Some(*things)),
                     What::NoWay { collection, owner } => (9, vec![collection, owner], None),
                     What::TooOldToGive { collections } => (10, collections.iter().collect(), None),
+                    What::UnknownMember { collection, person } => {
+                        (11, vec![collection, person], None)
+                    }
                     What::Newer { kind } => (*kind, vec![], None),
                 };
                 let b = body(|w| {
@@ -908,6 +911,10 @@ fn alert(b: &Bytes) -> Result<Alert, FieldError> {
             },
             [10] => What::TooOldToGive {
                 collections: f.names(DEVICE)?,
+            },
+            [11] => What::UnknownMember {
+                collection: f.name(DEVICE)?,
+                person: f.name(DEVICE)?,
             },
             [_] => return newer(KIND),
         };

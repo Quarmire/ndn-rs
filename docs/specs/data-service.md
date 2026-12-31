@@ -112,6 +112,7 @@ in words, each thing once in a run:
 | `SharedKept` | all of it stands again | in how many collections; once |
 | `SharedMissing` | something that stood before doesn't; or, on a device no recovery was begun on, things of the own collections didn't open at two rounds, as they lie under lists made for an encryption key it never had | how many things, in which collections; told no more once they stand, or open |
 | `TooOldToGive` | on the device that pairs the others: things of the own collections stand under lists made for an encryption key that is older than those a device paired later is given (trust-context.md §3.3.14, "Older keys": 190) | in which collections, and to save them again here; told no more once nothing does |
+| `UnknownMember` | someone named in the rules in force of an own collection has no trust context on this device yet after a look (W1m) | once per person, naming one collection: turn on another device that knows them, or send a new code; told no more once their identity is here |
 
 **After a device was put back from a backup** it gets back what the person did since from any device
 it had heard in the collection before and that is on: one of theirs, or of anybody in it. If there
@@ -845,6 +846,7 @@ TLV ‖ `ndn-data/index/1`)[..16].
 | `sw6`, `sw7` | P4, P2, P7 |
 | `sw12` | P4: an owner saves at once under a stale list, on two devices, without a network |
 | `sw8` | M1, M2: killed at every write; one too many |
+| `wy17` | W1m: an unknown member named in the rules in force of own collections raises `UnknownMember` once per person and clears when their identity arrives; none when another device of hers has it; Bob waiting for rules is told to ask the owner for a new code |
 | `wy18` | W1n: rules by a removed or recovered device fell over older ones; write and read are `RetryLater` 128 (also after a restart), an open stream waits and resumes when new rules come; someone removed or never named as writer gets `AskOwner` |
 | `sw15` | §7d: a device without its person's key says that something is there, as an answer and in a stream, and not that a path is empty; it reads it once the key comes, with nothing else moving; one that never comes blocks reads for 10 minutes, whatever else can't be opened comes meanwhile and over a restart, and removals for as long; a save over it stands beside it, and the other device sees both |
 | `sw14` | §7e, §7f: asked all along from the start after a recovery: a collection the list names, one made just before the recovery that it doesn't, one there never was; and after a restart |

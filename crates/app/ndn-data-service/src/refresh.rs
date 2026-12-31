@@ -84,6 +84,7 @@ impl Parts {
         self.run(async move {
             let all = futures::stream::iter(&persons);
             all.for_each_concurrent(MEETS_AT_ONCE, |x| me.meet(x)).await;
+            me.tell_unknown_members(&me.own()).await;
         });
     }
 

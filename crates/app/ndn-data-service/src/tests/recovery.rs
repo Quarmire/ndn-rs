@@ -898,15 +898,21 @@ async fn sr9_a_recovery_with_no_other_device_says_what_is_lost() {
     for sharing in [Sharing::Public, Sharing::Shared] {
         let (f, new) = recovered(sharing, true).await;
         let p = f.p.clone();
-        for d in [&f.bob, &new] {
+        let alice = f.w.ns("alice");
+        for (d, want) in [
+            (
+                &f.bob,
+                format!("If this stays so, ask {alice} for a new code"),
+            ),
+            (&new, "If this stays so, make it again".to_owned()),
+        ] {
             assert_eq!(at(d, &p, "/bob").await, None);
             let writes = put(d, &p, "/more", "x").await.unwrap_err();
             let reads = d.service.read(&p, &"/bob".parse().unwrap()).await;
             let undecided = Reason::new(NextStep::RetryLater, 128);
             for e in [writes, reads.err().unwrap()] {
                 assert_eq!(e.reason, undecided, "{}", e.why);
-                assert!(e.why.contains("ask them for a new invitation"), "{}", e.why);
-                assert!(e.why.contains("again if it is yours"), "{}", e.why);
+                assert!(e.why.contains(&want), "{}", e.why);
             }
         }
         let asked = |d: &Dev| {

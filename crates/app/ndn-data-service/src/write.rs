@@ -477,7 +477,7 @@ impl Parts {
         }
         if !members.writers.contains(&self.me.person) {
             return Err(match self.heads(p).await?.is_empty() {
-                true => refusal::no_rules(),
+                true => refusal::no_rules(&p.owner, p.owner == self.me.person),
                 false
                     if !members.removed.contains(&self.me.person)
                         && self.policy.fallen_access(p).await?.writer =>
@@ -502,7 +502,7 @@ impl Parts {
             }
         }
         Err(match heads.is_empty() {
-            true => refusal::no_rules(),
+            true => refusal::no_rules(&p.owner, p.owner == self.me.person),
             false if is_for_few(&p.pid) => refusal::key_not_here(&p.owner),
             false => refusal::on_hold(),
         })

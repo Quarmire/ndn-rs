@@ -803,7 +803,9 @@ async fn sr14_rules_a_removed_device_changed_hold_on() {
         }
         assert_eq!(at(&dev, &made, "/hers").await, hers, "after {n}");
         assert_eq!(at(&dev, &made, "/bobs").await, bobs, "after {n}");
-        let (told, _) = dev.service.parts().alerts.listen();
+        let (mut told, _) = dev.service.parts().alerts.listen();
+        // Carol was added by name in `made` without her trust context ever being held here (W1m).
+        told.retain(|a| !matches!(&a.what, What::UnknownMember { person, .. } if *person == carol));
         assert!(told.is_empty(), "after {n}: {told:?}");
         dev.killed().await;
         if done {

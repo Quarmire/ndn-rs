@@ -190,10 +190,41 @@ impl Parts {
         for person in &whom {
             self.meet(person).await;
         }
+        self.tell_unknown_members(&own).await;
         for p in &own {
             self.wrap(p).await;
         }
         self.rounds.send_modify(|n| *n += 1);
+    }
+
+    /// Tell the person once for each member named in the rules in force of their own collections
+    /// whose trust context is still missing here after a look; clear any that arrived or left.
+    pub(crate) async fn tell_unknown_members(&self, own: &[PolicyId]) {
+        let keyring = self.validator.keyring();
+        let mut missing: BTreeMap<Name, Name> = BTreeMap::new();
+        for p in own {
+            if is_index(p) {
+                continue;
+            }
+            if self
+                .policy
+                .policy_heads(p)
+                .await
+                .is_ok_and(|h| h.is_empty())
+            {
+                continue;
+            }
+            for person in self.listed(p).await {
+                if person != self.me.person && keyring.held(&person).is_none() {
+                    missing.entry(person).or_insert_with(|| p.prefix());
+                }
+            }
+        }
+        for (person, collection) in &missing {
+            self.alerts.unknown_member(collection, person);
+        }
+        self.alerts
+            .clear_unknown_members(|person| missing.contains_key(person));
     }
 
     /// Give the readers of `p` the keys they lack.
@@ -220,6 +251,8 @@ impl Parts {
                 ticks.borrow_and_update();
                 moved.borrow_and_update();
                 duties.see_persons(&me).await;
+                me.alerts
+                    .clear_unknown_members(|p| me.validator.keyring().held(p).is_none());
                 me.tell_shut(false).await;
                 duties.see_lists(&me).await
             };

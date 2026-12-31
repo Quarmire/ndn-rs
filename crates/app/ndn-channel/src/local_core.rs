@@ -105,10 +105,12 @@ impl LocalCore {
     async fn is_sealed(&self, p: &PolicyId) -> Result<bool, Refused> {
         let heads = self.policy.policy_heads(p).await?;
         if heads.is_empty() {
+            let what = match p.owner == self.me.person {
+                true => "If this stays so, make it again".to_owned(),
+                false => format!("If this stays so, ask {} for a new code", p.owner),
+            };
             return Err(refusal::undecided(format_args!(
-                "no version of the policy of {} is in force here yet (if this stays so, its owner \
-                 replaced the computer that made it: ask them for a new invitation, or make it \
-                 again if it is yours)",
+                "no version of the policy of {} is in force here yet. {what}",
                 p.pid
             )));
         }

@@ -142,6 +142,9 @@ pub enum What {
     /// None of the person's devices has a way to those of this collection's owner any more, as far
     /// as this one knows, and nothing came for seven days. It is told no more once something does.
     NoWay { collection: Name, owner: Name },
+    /// Someone named in the rules in force of `collection` has no trust context on this device
+    /// yet, and a look for it brought nothing. Told no more once their identity is here.
+    UnknownMember { collection: Name, person: Name },
     /// Something of a newer ndn-agent, of the kind of this number, that this program doesn't
     /// know. [`Alert::why`] says it for a person all the same: show it.
     Newer { kind: u8 },

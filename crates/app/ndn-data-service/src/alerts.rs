@@ -144,6 +144,38 @@ impl Alerts {
         self.told(Alert::new(what, why));
     }
 
+    /// `person` is in the rules in force of `collection`, and a look for their identity brought
+    /// nothing. Told once per person, across all collections.
+    pub(crate) fn unknown_member(&self, collection: &Name, person: &Name) {
+        {
+            let st = self.st.lock();
+            if st
+                .known
+                .iter()
+                .any(|w| matches!(w, What::UnknownMember { person: p, .. } if p == person))
+            {
+                return;
+            }
+        }
+        let what = What::UnknownMember {
+            collection: collection.clone(),
+            person: person.clone(),
+        };
+        let why = format!(
+            "{person} is in {collection}, but this computer doesn't know their identity yet. Turn \
+             on another device of yours that knows them, or send them a new code"
+        );
+        self.told(Alert::new(what, why));
+    }
+
+    /// Clear every [`What::UnknownMember`] whose person `keep` no longer names as unknown.
+    pub(crate) fn clear_unknown_members(&self, keep: impl Fn(&Name) -> bool) {
+        let mut st = self.st.lock();
+        let drop_it = |w: &What| matches!(w, What::UnknownMember { person, .. } if !keep(person));
+        st.known.retain(|w| !drop_it(w));
+        st.told.retain(|a| !drop_it(&a.what));
+    }
+
     fn over(&self, what: &What) {
         let mut st = self.st.lock();
         st.known.remove(what);

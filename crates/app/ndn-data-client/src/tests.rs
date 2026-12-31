@@ -320,6 +320,10 @@ fn every_request_of_an_app_reads_as_it_was_written() {
             collection: n("/bob/32=pol/x"),
             owner: n("/bob"),
         }),
+        alert(What::UnknownMember {
+            collection: n("/alice/32=pol/x"),
+            person: n("/bob"),
+        }),
     ] {
         let record = push.encode();
         holds(&push, &record.slice(9..), |b| Push::decode(record[4], b));

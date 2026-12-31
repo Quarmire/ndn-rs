@@ -989,3 +989,135 @@ async fn sd6_a_split_is_settled_once() {
     let e = laptop.service.settle(&p, &with(&dora)).await.unwrap_err();
     assert!(is(&e, NextStep::RetryLater, 198), "{e}");
 }
+
+/// wy17 (W1m): on the owner's computer, someone named in the rules in force whose identity isn't
+/// here is alerted once per person when a look brings nothing, and cleared once their identity
+/// arrives; if another device of hers has it, no alert is raised. At Bob's, waiting for rules
+/// tells him to ask the owner for a new code.
+#[tokio::test(start_paused = true)]
+async fn wy17_unknown_member_in_rules_is_alerted_once_and_cleared_when_known() {
+    let w = World::new().await;
+    let (alice, bob) = (w.ns("alice"), w.ns("bob"));
+    let laptop = w.device("alice", "admin/laptop", &["alice", "bob"]).await;
+    let p1 = laptop
+        .create("trip", std::slice::from_ref(&bob))
+        .await
+        .unwrap();
+    let p2 = laptop
+        .create("photos", std::slice::from_ref(&bob))
+        .await
+        .unwrap();
+    let h1 = heads(&laptop, &p1).await;
+    let h2 = heads(&laptop, &p2).await;
+    let w1 = laptop
+        .service
+        .parts()
+        .objects
+        .store()
+        .fetch(&h1[0])
+        .unwrap()
+        .unwrap();
+    let w2 = laptop
+        .service
+        .parts()
+        .objects
+        .store()
+        .fetch(&h2[0])
+        .unwrap()
+        .unwrap();
+    let by = laptop.device();
+    let laptop_cert = crate::agent::Agent::chain(&**laptop.kept.agent())
+        .await
+        .unwrap()[0]
+        .clone();
+    let laptop_cert =
+        ndn_security::Certificate::decode(&ndn_packet::Data::decode(laptop_cert).unwrap()).unwrap();
+    laptop.service.close().await.unwrap();
+
+    // Pad knows only Alice, holds the rules of both collections naming Bob, and nobody else is on.
+    let pad = w.device("alice", "admin/pad", &["alice"]).await;
+    pad.service
+        .parts()
+        .validator
+        .cert_cache()
+        .insert(laptop_cert.clone());
+    pad.service.parts().policy.admit(w1.clone()).await.unwrap();
+    pad.service.parts().policy.admit(w2.clone()).await.unwrap();
+    assert_eq!(heads(&pad, &p1).await, h1);
+    assert_eq!(heads(&pad, &p2).await, h2);
+    pad.service.follow(&p1, &h1, &by).await.unwrap();
+    pad.service.follow(&p2, &h2, &by).await.unwrap();
+
+    let unknown_alerts = |d: &Dev| {
+        let (told, _) = d.service.parts().alerts.listen();
+        told.into_iter()
+            .filter(|a| matches!(a.what, crate::What::UnknownMember { .. }))
+            .collect::<Vec<_>>()
+    };
+    until(700, async || !unknown_alerts(&pad).is_empty()).await;
+    let got = unknown_alerts(&pad);
+    assert_eq!(
+        got.len(),
+        1,
+        "once per person across both collections: {got:?}"
+    );
+    assert!(got[0].why.contains(&bob.to_string()), "{}", got[0].why);
+    assert!(got[0].why.contains("new code"), "{}", got[0].why);
+
+    // Another round passes: still once.
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    assert_eq!(unknown_alerts(&pad).len(), 1);
+
+    // Bob's identity arrives: the alert clears.
+    pad.kept
+        .agent()
+        .contexts
+        .send_replace(w.contexts(&["alice", "bob"]));
+    until(60, async || unknown_alerts(&pad).is_empty()).await;
+    pad.service.close().await.unwrap();
+
+    // When Bob's context is reachable on the network (e.g. another device or Hub), pad2 fetches
+    // it and raises no alert.
+    let _bob_online = w.publishes("bob").await;
+    let pad2 = w.device("alice", "admin/pad2", &["alice"]).await;
+    pad2.service
+        .parts()
+        .validator
+        .cert_cache()
+        .insert(laptop_cert);
+    pad2.service.parts().policy.admit(w1).await.unwrap();
+    pad2.service.follow(&p1, &h1, &by).await.unwrap();
+    until(700, async || {
+        pad2.service
+            .parts()
+            .validator
+            .keyring()
+            .held(&bob)
+            .is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    assert!(
+        unknown_alerts(&pad2).is_empty(),
+        "{:?}",
+        unknown_alerts(&pad2)
+    );
+    pad2.service.close().await.unwrap();
+
+    // At Bob's, waiting for rules that aren't here yet: "If this stays so, ask <owner> for a new code".
+    let bobs = w.device("bob", "member/phone", &["alice", "bob"]).await;
+    bobs.service.follow(&p1, &[], &by).await.unwrap();
+    let path: Name = "/a".parse().unwrap();
+    let val = bytes::Bytes::from_static(b"x");
+    let e_write = bobs
+        .service
+        .put(&p1, &path, &val, &[1; 16], false)
+        .await
+        .unwrap_err();
+    let e_read = bobs.service.read(&p1, &path).await.unwrap_err();
+    let want = format!("If this stays so, ask {alice} for a new code");
+    for e in [e_write, e_read] {
+        assert!(is(&e, NextStep::RetryLater, 128), "{e}");
+        assert!(e.why.contains(&want), "{e}");
+    }
+}
