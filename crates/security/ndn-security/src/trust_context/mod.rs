@@ -95,6 +95,185 @@ pub const FOLLOWED_OCTETS_MAX: usize = 32 * 1024;
 /// list. Bounded to prevent wire bloat and unbounded verification fan-out.
 pub const MAX_DELEGATED_ADMINS: usize = 16;
 
+/// Maximum M-of-N anchor quorum threshold and maximum number of [`CoSignature`]
+/// entries carried in a single trust context ([`tlv::COSIGNATURE`]).
+pub const MAX_COSIGNATURES: usize = 16;
+
+/// Maximum number of [`PeerEndorsement`] entries a single trust context may
+/// carry ([`tlv::PEER_ENDORSEMENT`]).
+pub const MAX_PEER_ENDORSEMENTS: usize = 32;
+
+/// A non-transitive, namespace-scoped endorsement binding one peer namespace
+/// (e.g. `/edu/ucla`) to its expected 32-byte SHA-256 root anchor fingerprint.
+///
+/// Carried in a vouching trust context (e.g. `/edu/memphis`) so members can
+/// adopt the peer anchor without any global root above both organizations.
+/// Strictly depth-1 (non-transitive): endorsing `/edu/ucla` never confers
+/// trust on anything `/edu/ucla` endorses, and never grants `/edu/ucla` any
+/// authority outside its own namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerEndorsement {
+    /// Target peer namespace being vouched for (e.g. `/edu/ucla`).
+    pub namespace: Name,
+    /// Expected 32-byte SHA-256 fingerprint of the target's root anchor.
+    pub fingerprint: [u8; 32],
+    /// Optional Unix timestamp (seconds) after which this endorsement lapses.
+    pub expires_at: Option<u64>,
+}
+
+impl PeerEndorsement {
+    /// Whether this endorsement is still valid at `now_secs` (Unix seconds).
+    pub fn is_valid_at(&self, now_secs: u64) -> bool {
+        self.expires_at.is_none_or(|exp| now_secs < exp)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = TlvWriter::new();
+        w.write_raw(&self.namespace.encode_to_tlv());
+        w.write_tlv(tlv::ENDORSEMENT_FP, &self.fingerprint);
+        if let Some(exp) = self.expires_at {
+            w.write_tlv(tlv::ENDORSEMENT_EXPIRES, &nni(exp));
+        }
+        w.finish().to_vec()
+    }
+
+    fn decode(value: &[u8]) -> Result<Self, SignedTrustContextError> {
+        let mut namespace = None;
+        let mut fingerprint = None;
+        let mut expires_at = None;
+        let mut cur = value;
+        while !cur.is_empty() {
+            let (t, v, rest) = read_tlv(cur)?;
+            cur = rest;
+            match t {
+                ndn_packet::tlv_type::NAME if namespace.is_none() => {
+                    namespace = Some(
+                        Name::decode(Bytes::copy_from_slice(v))
+                            .map_err(|e| SignedTrustContextError::BadName(e.to_string()))?,
+                    );
+                }
+                tlv::ENDORSEMENT_FP if fingerprint.is_none() => {
+                    fingerprint = Some(
+                        <[u8; 32]>::try_from(v)
+                            .map_err(|_| SignedTrustContextError::BadField("EndorsementFp"))?,
+                    );
+                }
+                tlv::ENDORSEMENT_EXPIRES if expires_at.is_none() => {
+                    let exp = ndn_packet::decode_nni(v)
+                        .map_err(|_| SignedTrustContextError::BadField("EndorsementExpires"))?;
+                    expires_at = Some(exp);
+                }
+                ndn_packet::tlv_type::NAME | tlv::ENDORSEMENT_FP | tlv::ENDORSEMENT_EXPIRES => {
+                    return Err(SignedTrustContextError::DuplicateField("PeerEndorsement"));
+                }
+                other if is_critical(other) => {
+                    return Err(SignedTrustContextError::UnknownCritical(other));
+                }
+                _ => {}
+            }
+        }
+        let namespace =
+            namespace.ok_or(SignedTrustContextError::MissingField("PeerEndorsement namespace"))?;
+        if namespace.is_empty() || namespace.is_host_scoped() {
+            return Err(SignedTrustContextError::BadField(
+                "PeerEndorsement namespace",
+            ));
+        }
+        Ok(Self {
+            namespace,
+            fingerprint: fingerprint
+                .ok_or(SignedTrustContextError::MissingField("PeerEndorsement fp"))?,
+            expires_at,
+        })
+    }
+}
+
+/// Maximum length in bytes of a single co-signature value.
+const MAX_COSIG_VALUE_LEN: usize = 512;
+
+/// Domain-separation prefix for [`SignedTrustContext::cosign_payload`].
+const COSIGN_DOMAIN: &[u8] = b"ndn-trust-context-cosig-v1\0";
+
+/// An anchor co-signature over a trust-context update's canonical body
+/// ([`SignedTrustContext::cosign_payload`]), enabling asynchronous, air-gap
+/// friendly explicit M-of-N organizational anchor quorums without interactive
+/// threshold ceremonies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoSignature {
+    /// Signer key or certificate name (matched against held anchors by public key).
+    pub signer: Name,
+    /// NDN SignatureType code (must be an asymmetric public-key signature).
+    pub sig_type: ndn_packet::SignatureType,
+    /// Raw signature octets over [`SignedTrustContext::cosign_payload`].
+    pub signature: Bytes,
+}
+
+impl CoSignature {
+    fn canonical_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            &self.signer,
+            self.sig_type.code(),
+            self.signature.as_ref(),
+        )
+            .cmp(&(
+                &other.signer,
+                other.sig_type.code(),
+                other.signature.as_ref(),
+            ))
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = TlvWriter::new();
+        w.write_raw(&self.signer.encode_to_tlv());
+        w.write_tlv(tlv::COSIG_TYPE, &nni(self.sig_type.code()));
+        w.write_tlv(tlv::COSIG_VALUE, &self.signature);
+        w.finish().to_vec()
+    }
+
+    fn decode(value: &[u8]) -> Result<Self, SignedTrustContextError> {
+        let mut signer = None;
+        let mut sig_type = None;
+        let mut signature = None;
+        let mut cur = value;
+        while !cur.is_empty() {
+            let (t, v, rest) = read_tlv(cur)?;
+            cur = rest;
+            match t {
+                ndn_packet::tlv_type::NAME if signer.is_none() => {
+                    signer = Some(
+                        Name::decode(Bytes::copy_from_slice(v))
+                            .map_err(|e| SignedTrustContextError::BadName(e.to_string()))?,
+                    );
+                }
+                tlv::COSIG_TYPE if sig_type.is_none() => {
+                    let code = ndn_packet::decode_nni(v)
+                        .map_err(|_| SignedTrustContextError::BadField("CoSignature type"))?;
+                    sig_type = Some(ndn_packet::SignatureType::from_code(code));
+                }
+                tlv::COSIG_VALUE if signature.is_none() => {
+                    if v.is_empty() || v.len() > MAX_COSIG_VALUE_LEN {
+                        return Err(SignedTrustContextError::BadField("CoSignature value"));
+                    }
+                    signature = Some(Bytes::copy_from_slice(v));
+                }
+                ndn_packet::tlv_type::NAME | tlv::COSIG_TYPE | tlv::COSIG_VALUE => {
+                    return Err(SignedTrustContextError::DuplicateField("CoSignature"));
+                }
+                other if is_critical(other) => {
+                    return Err(SignedTrustContextError::UnknownCritical(other));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            signer: signer.ok_or(SignedTrustContextError::MissingField("CoSignature signer"))?,
+            sig_type: sig_type.ok_or(SignedTrustContextError::MissingField("CoSignature type"))?,
+            signature: signature
+                .ok_or(SignedTrustContextError::MissingField("CoSignature value"))?,
+        })
+    }
+}
+
 /// Which encoding the schema bytes use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaFormat {
@@ -1422,6 +1601,15 @@ pub struct SignedTrustContext {
     /// revocation-only updates when the root is offline, and never has anchor
     /// authority over anchors, schemas, policies, relays, or delegation.
     delegated_admins: Vec<Certificate>,
+    /// Minimum distinct held anchors required to sign anchor-level updates
+    /// ([`tlv::ANCHOR_QUORUM`]). Defaults to `1` (omitted on wire).
+    anchor_quorum: u8,
+    /// Anchor co-signatures over [`Self::cosign_payload`] ([`tlv::COSIGNATURE`]),
+    /// sorted canonically.
+    cosignatures: Vec<CoSignature>,
+    /// Non-transitive scoped peer anchor endorsements ([`tlv::PEER_ENDORSEMENT`]),
+    /// sorted canonically by target namespace (at most one per target).
+    peer_endorsements: Vec<PeerEndorsement>,
     /// The [`edit_stamp`] of this context's last local edit (a schema set,
     /// an anchor added); 0 while never edited. Local, never on the wire:
     /// the keyring's [`generation`](crate::Keyring::generation) reads it.
@@ -1460,6 +1648,9 @@ impl SignedTrustContext {
             data_requires_cut: Vec::new(),
             stood_before: None,
             delegated_admins: Vec::new(),
+            anchor_quorum: 1,
+            cosignatures: Vec::new(),
+            peer_endorsements: Vec::new(),
             edited: Default::default(),
             kits: Default::default(),
         }
@@ -1698,6 +1889,57 @@ impl SignedTrustContext {
             .retain(|c| c.name.as_ref() != name && c.key_name() != key);
         self
     }
+    /// Set the explicit M-of-N anchor quorum required for future anchor-level
+    /// updates (`1..=MAX_COSIGNATURES`). Values below `1` clamp to `1`; values
+    /// above `MAX_COSIGNATURES` clamp to `MAX_COSIGNATURES`.
+    pub fn with_anchor_quorum(mut self, quorum: u8) -> Self {
+        self.anchor_quorum = quorum.clamp(1, MAX_COSIGNATURES as u8);
+        self
+    }
+    /// Attach an anchor co-signature ([`tlv::COSIGNATURE`]), maintaining
+    /// canonical order and deduplicating exact entries.
+    pub fn with_cosignature(mut self, cosig: CoSignature) -> Self {
+        match self
+            .cosignatures
+            .binary_search_by(|c| c.canonical_cmp(&cosig))
+        {
+            Ok(_) => {}
+            Err(i) => self.cosignatures.insert(i, cosig),
+        }
+        self
+    }
+    /// Drop any carried co-signatures (for example before building version `N+1`
+    /// from version `N`).
+    pub fn clear_cosignatures(mut self) -> Self {
+        self.cosignatures.clear();
+        self
+    }
+    /// Add or replace a non-transitive scoped peer anchor endorsement
+    /// ([`tlv::PEER_ENDORSEMENT`]), keeping the list sorted by target namespace.
+    /// Ignores invalid targets (empty, host-scoped, equal to or ancestor of
+    /// `self.namespace`).
+    pub fn with_peer_endorsement(mut self, endorsement: PeerEndorsement) -> Self {
+        if endorsement.namespace.is_empty()
+            || endorsement.namespace.is_host_scoped()
+            || endorsement.namespace == self.namespace
+            || self.namespace.has_prefix(&endorsement.namespace)
+        {
+            return self;
+        }
+        match self
+            .peer_endorsements
+            .binary_search_by(|e| e.namespace.cmp(&endorsement.namespace))
+        {
+            Ok(i) => self.peer_endorsements[i] = endorsement,
+            Err(i) => self.peer_endorsements.insert(i, endorsement),
+        }
+        self
+    }
+    /// Remove any peer endorsement for `namespace` (local revocation).
+    pub fn without_peer_endorsement(mut self, namespace: &Name) -> Self {
+        self.peer_endorsements.retain(|e| e.namespace != *namespace);
+        self
+    }
 
     // ── accessors ───────────────────────────────────────────────────────────
 
@@ -1868,6 +2110,82 @@ impl SignedTrustContext {
     pub fn delegated_admins(&self) -> &[Certificate] {
         &self.delegated_admins
     }
+
+    /// Minimum number of distinct held anchors required to authorize an
+    /// anchor-level update (`>= 1`).
+    pub fn anchor_quorum(&self) -> u8 {
+        self.anchor_quorum.max(1)
+    }
+
+    /// Anchor co-signatures attached to this version, in canonical order.
+    pub fn cosignatures(&self) -> &[CoSignature] {
+        &self.cosignatures
+    }
+
+    /// Scoped peer anchor endorsements carried by this context, sorted by
+    /// target namespace.
+    pub fn peer_endorsements(&self) -> &[PeerEndorsement] {
+        &self.peer_endorsements
+    }
+
+    /// Look up the endorsed 32-byte root anchor fingerprint for exact `target`
+    /// namespace if this context carries a non-expired [`PeerEndorsement`] for
+    /// it at `now_secs` (Unix seconds). Strictly depth-1 (non-transitive).
+    pub fn endorsed_fingerprint(&self, target: &Name, now_secs: u64) -> Option<[u8; 32]> {
+        if target.is_empty()
+            || target.is_host_scoped()
+            || *target == self.namespace
+            || self.namespace.has_prefix(target)
+        {
+            return None;
+        }
+        self.peer_endorsements
+            .binary_search_by(|e| e.namespace.cmp(target))
+            .ok()
+            .map(|i| &self.peer_endorsements[i])
+            .filter(|e| e.is_valid_at(now_secs))
+            .map(|e| e.fingerprint)
+    }
+
+    /// Deterministic domain-separated byte sequence signed by M-of-N anchor
+    /// co-signers: `COSIGN_DOMAIN || rdr_name_tlv || encode_content_without_cosigs`.
+    /// Adding or reordering [`CoSignature`]s does not change this payload, so
+    /// offline stewards can co-sign asynchronously before the final anchor
+    /// signs the outer NDN Data packet.
+    pub fn cosign_payload(&self) -> Vec<u8> {
+        let name_tlv = self.rdr_name().encode_to_tlv();
+        let body = self.encode_content_inner(false);
+        let mut out = Vec::with_capacity(COSIGN_DOMAIN.len() + name_tlv.len() + body.len());
+        out.extend_from_slice(COSIGN_DOMAIN);
+        out.extend_from_slice(&name_tlv);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Produce an anchor [`CoSignature`] over [`Self::cosign_payload`] using
+    /// `signer`.
+    pub async fn sign_cosignature(
+        &self,
+        signer: &dyn crate::signer::Signer,
+    ) -> Result<CoSignature, SignedTrustContextError> {
+        let payload = self.cosign_payload();
+        let signature = signer
+            .sign(&payload)
+            .await
+            .map_err(|e| SignedTrustContextError::Sign(e.to_string()))?;
+        if signature.is_empty() || signature.len() > MAX_COSIG_VALUE_LEN {
+            return Err(SignedTrustContextError::Sign(format!(
+                "{} produced an invalid co-signature length ({})",
+                signer.key_name(),
+                signature.len()
+            )));
+        }
+        Ok(CoSignature {
+            signer: signer.key_name().clone(),
+            sig_type: signer.sig_type(),
+            signature,
+        })
+    }
     /// Resolve `name` (a certificate name or key name) to a listed delegated
     /// admin certificate: exact certificate name wins, else newest valid cert
     /// of that key. Does not check revocations (callers enforcing trust check
@@ -1951,6 +2269,15 @@ impl SignedTrustContext {
         };
         if da_key(&self.delegated_admins) != da_key(&next.delegated_admins) {
             return Some("delegated_admins");
+        }
+        if self.anchor_quorum() != next.anchor_quorum() {
+            return Some("anchor_quorum");
+        }
+        if !next.cosignatures.is_empty() {
+            return Some("cosignatures");
+        }
+        if self.peer_endorsements != next.peer_endorsements {
+            return Some("peer_endorsements");
         }
 
         if self.enforce_hierarchy != next.enforce_hierarchy
@@ -2275,6 +2602,10 @@ impl SignedTrustContext {
     /// [`RevocationCut`]) are written in canonical NDN name order, so the
     /// same context always encodes to the same bytes.
     pub fn encode_content(&self) -> Bytes {
+        self.encode_content_inner(true)
+    }
+
+    fn encode_content_inner(&self, include_cosigs: bool) -> Bytes {
         let blobs = self.schema_blobs_or_derive();
         let mut anchors: Vec<(Arc<Name>, Bytes)> = self
             .anchors
@@ -2344,6 +2675,17 @@ impl SignedTrustContext {
             for cert in &self.delegated_admins {
                 if let Some(wire) = cert.data_wire() {
                     w.write_tlv(tlv::DELEGATED_ADMIN, &wire);
+                }
+            }
+            if self.anchor_quorum > 1 {
+                w.write_tlv(tlv::ANCHOR_QUORUM, &nni(u64::from(self.anchor_quorum)));
+            }
+            for endorsement in &self.peer_endorsements {
+                w.write_tlv(tlv::PEER_ENDORSEMENT, &endorsement.encode());
+            }
+            if include_cosigs {
+                for cosig in &self.cosignatures {
+                    w.write_tlv(tlv::COSIGNATURE, &cosig.encode());
                 }
             }
         });
@@ -2450,6 +2792,9 @@ impl SignedTrustContext {
         let mut data_requires_cut: Vec<String> = Vec::new();
         let mut stood_before: Option<Name> = None;
         let mut delegated_admins: Vec<Certificate> = Vec::new();
+        let mut anchor_quorum: u8 = 1;
+        let mut cosignatures: Vec<CoSignature> = Vec::new();
+        let mut peer_endorsements: Vec<PeerEndorsement> = Vec::new();
 
         let mut seen: Vec<u64> = Vec::new();
         let mut once = |t: u64, field: &'static str| {
@@ -2626,6 +2971,39 @@ impl SignedTrustContext {
                         Err(i) => delegated_admins.insert(i, cert),
                     }
                 }
+                tlv::ANCHOR_QUORUM => {
+                    once(ft, "AnchorQuorum")?;
+                    let m = ndn_packet::decode_nni(fval)
+                        .ok()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .filter(|&v| v >= 1 && usize::from(v) <= MAX_COSIGNATURES)
+                        .ok_or(SignedTrustContextError::BadField("AnchorQuorum"))?;
+                    anchor_quorum = m;
+                }
+                tlv::COSIGNATURE => {
+                    if cosignatures.len() >= MAX_COSIGNATURES {
+                        return Err(SignedTrustContextError::BadField(
+                            "too many CoSignature entries",
+                        ));
+                    }
+                    let cosig = CoSignature::decode(fval)?;
+                    match cosignatures.binary_search_by(|c| c.canonical_cmp(&cosig)) {
+                        Ok(_) => {}
+                        Err(i) => cosignatures.insert(i, cosig),
+                    }
+                }
+                tlv::PEER_ENDORSEMENT => {
+                    if peer_endorsements.len() >= MAX_PEER_ENDORSEMENTS {
+                        return Err(SignedTrustContextError::BadField(
+                            "too many PeerEndorsement entries",
+                        ));
+                    }
+                    let e = PeerEndorsement::decode(fval)?;
+                    match peer_endorsements.binary_search_by(|x| x.namespace.cmp(&e.namespace)) {
+                        Ok(i) => peer_endorsements[i] = e,
+                        Err(i) => peer_endorsements.insert(i, e),
+                    }
+                }
                 // Unknown critical sub-TLV → reject; unknown non-critical → skip.
                 other if is_critical(other) => {
                     return Err(SignedTrustContextError::UnknownCritical(other));
@@ -2635,6 +3013,9 @@ impl SignedTrustContext {
         }
 
         let namespace = namespace.ok_or(SignedTrustContextError::MissingField("namespace"))?;
+        // Drop any self/ancestor endorsement after namespace is decoded.
+        peer_endorsements
+            .retain(|e| e.namespace != namespace && !namespace.has_prefix(&e.namespace));
         stood_before = stood_before.filter(|list| crate::stood::is_part_of(&namespace, list));
         // A relay outside the namespace is admitted only by its expected
         // fingerprint: an entry without one cannot be used, so it is dropped.
@@ -2671,6 +3052,9 @@ impl SignedTrustContext {
             data_requires_cut,
             stood_before,
             delegated_admins,
+            anchor_quorum,
+            cosignatures,
+            peer_endorsements,
             edited: Default::default(),
             kits: Default::default(),
         })

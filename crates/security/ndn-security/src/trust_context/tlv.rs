@@ -281,6 +281,41 @@ pub const MANIFEST_BOUND: u64 = 0x043E;
 /// closed (accepting updates only from [`ANCHOR_SET`]).
 pub const DELEGATED_ADMIN: u64 = 0x04F4;
 
+/// Minimum number of distinct non-revoked anchors from the held version that
+/// must sign any anchor-level update (M-of-N organizational quorum, per A7).
+/// NonNegativeInteger in `1..=MAX_COSIGNATURES`; omitted on wire when `1` so
+/// single-root personal contexts are byte-identical. Non-critical (even).
+pub const ANCHOR_QUORUM: u64 = 0x04F6;
+
+/// An anchor co-signature ([`CoSignature`](super::CoSignature)), repeatable up
+/// to [`MAX_COSIGNATURES`](super::MAX_COSIGNATURES). Each carries a signer
+/// `Name` (`0x07`), [`COSIG_TYPE`] (`0x04FA`), and [`COSIG_VALUE`] (`0x04FC`)
+/// over [`SignedTrustContext::cosign_payload`](super::SignedTrustContext::cosign_payload).
+/// Non-critical (even).
+pub const COSIGNATURE: u64 = 0x04F8;
+
+/// In [`COSIGNATURE`]: NDN `SignatureType` code as a NonNegativeInteger.
+pub const COSIG_TYPE: u64 = 0x04FA;
+
+/// In [`COSIGNATURE`]: raw signature bytes (at most 512 octets).
+pub const COSIG_VALUE: u64 = 0x04FC;
+
+/// A non-transitive, namespace-scoped peer anchor endorsement
+/// ([`PeerEndorsement`](super::PeerEndorsement)), repeatable up to
+/// [`MAX_PEER_ENDORSEMENTS`](super::MAX_PEER_ENDORSEMENTS), sorted canonically
+/// by target namespace. Lets a local trust anchor (e.g. `/edu/memphis`) vouch
+/// for one specific peer anchor's fingerprint (e.g. `/edu/ucla`) without any
+/// global root, revocable locally in `v=N+1`. Non-critical (even, `0x04E0`).
+pub const PEER_ENDORSEMENT: u64 = 0x04E0;
+
+/// In [`PEER_ENDORSEMENT`]: 32-byte SHA-256 root anchor fingerprint of the
+/// endorsed peer namespace.
+pub const ENDORSEMENT_FP: u64 = 0x04E2;
+
+/// In [`PEER_ENDORSEMENT`]: optional NonNegativeInteger Unix timestamp
+/// (seconds) after which the endorsement no longer applies.
+pub const ENDORSEMENT_EXPIRES: u64 = 0x04E4;
+
 /// `SchemaFormat` value: native ndn-rs text grammar (local authoring).
 pub const SCHEMA_FORMAT_NATIVE: u8 = 1;
 /// `SchemaFormat` value: LightVerSec binary.

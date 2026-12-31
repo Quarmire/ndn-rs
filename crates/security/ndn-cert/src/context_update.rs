@@ -127,13 +127,14 @@ pub fn keys_under_kits_names(ctx: &SignedTrustContext) -> Vec<Name> {
 }
 
 /// The content of `held`, which verified, as version `version`: what the next version is made
-/// from. Without other keys under a kit's name ([`keys_under_kits_names`]).
+/// from. Without other keys under a kit's name ([`keys_under_kits_names`]) and with prior
+/// version co-signatures cleared.
 pub(crate) fn next_of(
     held: &Data,
     version: u64,
 ) -> Result<SignedTrustContext, SignedTrustContextError> {
     let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let next = SignedTrustContext::decode_content(content, version)?;
+    let next = SignedTrustContext::decode_content(content, version)?.clear_cosignatures();
     for name in keys_under_kits_names(&next) {
         tracing::warn!(target: "security", namespace = %next.namespace(), %name, "another key is listed under the name of a recovery kit: whoever had the root put it there, and the next version is made without it");
         next.anchors().remove(&name);
@@ -1007,6 +1008,54 @@ pub async fn bump_context_delegated_admins(
     bump_context_delegated_admins_revoking(signer, held, add, remove, &[]).await
 }
 
+/// Build version `N+1` of `held` adding `add` and removing `remove` scoped
+/// peer anchor endorsements (`tlv::PEER_ENDORSEMENT`), signed by `signer` —
+/// which MUST be an anchor of `held` (delegated admins can never endorse peer
+/// anchors). Returns `Ok(None)` when the resulting endorsement list is
+/// unchanged.
+pub async fn bump_context_endorsements(
+    signer: &dyn Signer,
+    held: &Data,
+    add: &[ndn_security::PeerEndorsement],
+    remove: &[Name],
+) -> Result<Option<ContextBump>, BumpError> {
+    let (ctx, _signed_by) = SignedTrustContext::open_signed(held).await?;
+    ensure_anchor(signer, &ctx)?;
+
+    let mut next = next_of(held, next_version(&ctx)?)?;
+    for name in remove {
+        next = next.without_peer_endorsement(name);
+    }
+    for e in add {
+        if e.namespace.is_empty()
+            || e.namespace.is_host_scoped()
+            || e.namespace == *ctx.namespace()
+            || ctx.namespace().has_prefix(&e.namespace)
+        {
+            return Err(BumpError::DelegatedAdmin(format!(
+                "invalid peer endorsement target {}",
+                e.namespace
+            )));
+        }
+        next = next.with_peer_endorsement(e.clone());
+    }
+    if next.peer_endorsements().len() > ndn_security::MAX_PEER_ENDORSEMENTS {
+        return Err(BumpError::DelegatedAdmin(format!(
+            "cannot list more than {} peer endorsements",
+            ndn_security::MAX_PEER_ENDORSEMENTS
+        )));
+    }
+    if ctx.peer_endorsements() == next.peer_endorsements() {
+        return Ok(None);
+    }
+    let data = next.sign_into_data_async(signer).await?;
+    Ok(Some(ContextBump {
+        context: next,
+        data,
+        added: Vec::new(),
+    }))
+}
+
 /// Like [`bump_context_delegated_admins`], and atomically revokes `revoke`
 /// (e.g., a demoted device's delegated CA key `<ns>/CA/KEY/ca-<device>`) in the
 /// same root-signed version `N+1`.
@@ -1755,6 +1804,15 @@ pub enum UpdateRefusal {
         held: u64,
     },
     #[error(
+        "only {verified} of the {required} distinct held anchors required by v{held} signed \
+         this update"
+    )]
+    QuorumNotMet {
+        required: u8,
+        verified: usize,
+        held: u64,
+    },
+    #[error(
         "it adds or ends a root of the held version v{held}, and {signer}, which signed it, is no \
          recovery kit that counts here: whoever has the root alone can't replace it. If it is the \
          person's own recovery, this device can't tell which kit is theirs: pair it again"
@@ -2085,7 +2143,22 @@ pub async fn open_context_update(
         next.set_kits(held.kits_after(&next, None));
         return Ok((next, signer));
     }
-    if held.changes_roots(&next) && !held.kits().counts(&signer.public_key) {
+    let required = held.anchor_quorum();
+    if required > 1 {
+        let verified = verify_anchor_quorum(held, &next, &signer).await;
+        if verified < usize::from(required) {
+            return Err(UpdateRefusal::QuorumNotMet {
+                required,
+                verified,
+                held: held.version(),
+            });
+        }
+    }
+    // Personal single-root namespaces require a counting recovery kit to rotate
+    // roots. Organizational M-of-N namespaces without recovery kits rotate
+    // anchors via their verified M-of-N steward quorum above.
+    let org_quorum_rotation = required > 1 && held.kits_listed() == 0;
+    if held.changes_roots(&next) && !org_quorum_rotation && !held.kits().counts(&signer.public_key) {
         return Err(UpdateRefusal::RootsWithoutKit {
             signer: signer.name.to_string(),
             held: held.version(),
@@ -2093,6 +2166,57 @@ pub async fn open_context_update(
     }
     next.set_kits(held.kits_after(&next, Some(&signer.public_key)));
     Ok((next, signer))
+}
+
+/// Count distinct non-revoked held anchors (matched strictly by public key)
+/// that signed `next`: `1` for the already-verified primary `signer`, plus
+/// each valid [`ndn_security::CoSignature`] in `next.cosignatures()`.
+async fn verify_anchor_quorum(
+    held: &SignedTrustContext,
+    next: &SignedTrustContext,
+    primary_signer: &Certificate,
+) -> usize {
+    use ndn_packet::SignatureType;
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    seen.insert(ndn_security::public_key_digest(&primary_signer.public_key));
+
+    let payload = next.cosign_payload();
+    for cosig in next.cosignatures() {
+        if !matches!(
+            cosig.sig_type,
+            SignatureType::SignatureEd25519
+                | SignatureType::SignatureSha256WithEcdsa
+                | SignatureType::SignatureSha256WithRsa
+        ) {
+            continue;
+        }
+        let Some(held_anchor) = held.anchor_for(&cosig.signer) else {
+            continue;
+        };
+        if held.is_revoked(&held_anchor.name)
+            || held.is_revoked(&held_anchor.key_name())
+            || !held_anchor.is_valid_now()
+        {
+            continue;
+        }
+        let pk_digest = ndn_security::public_key_digest(&held_anchor.public_key);
+        if seen.contains(&pk_digest) {
+            continue;
+        }
+        if matches!(
+            ndn_security::verify_by_sig_type(
+                cosig.sig_type,
+                &payload,
+                &cosig.signature,
+                &held_anchor.public_key,
+            )
+            .await,
+            Ok(ndn_security::VerifyOutcome::Valid)
+        ) {
+            seen.insert(pk_digest);
+        }
+    }
+    seen.len()
 }
 
 /// [`open_context_update`] for a version the person hands over on this very

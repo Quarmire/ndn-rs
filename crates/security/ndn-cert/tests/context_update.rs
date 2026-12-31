@@ -1406,3 +1406,166 @@ async fn delegated_ca_cert_installs_in_pib_and_certifies_device_under_existing_s
         "revoking delegated CA on demote must immediately invalidate its chain, got {after_revoke:?}"
     );
 }
+
+#[tokio::test]
+async fn t6_explicit_m_of_n_anchor_quorum_enforced_on_org_updates() {
+    use ndn_security::SignedTrustContext;
+
+    let ns = n("/acme");
+    let (s1, c1) = make_device_cert(61, "/acme/KEY/steward-1").await;
+    let (s2, c2) = make_device_cert(62, "/acme/KEY/steward-2").await;
+    let (_s3, c3) = make_device_cert(63, "/acme/KEY/steward-3").await;
+    let (_s4, c4) = make_device_cert(64, "/acme/KEY/steward-4").await;
+
+    let make_ctx = |version: u64, quorum: u8, anchors: &[ndn_security::Certificate]| {
+        let ctx = SignedTrustContext::hierarchical(ns.clone())
+            .with_version(version)
+            .with_anchor_quorum(quorum);
+        for a in anchors {
+            ctx.add_anchor(a.clone());
+        }
+        ctx
+    };
+
+    let held = make_ctx(1, 2, &[c1.clone(), c2.clone(), c3.clone()]);
+
+    // 1. Single steward alone (1-of-3) is refused with QuorumNotMet.
+    let v2_single = make_ctx(2, 2, &[c1.clone(), c2.clone(), c3.clone()])
+        .with_revocation(n("/acme/member/bob/KEY/k1"));
+    let data_single = v2_single.sign_into_data(&s1).unwrap();
+    let res = open_context_update(&held, &data_single).await;
+    assert!(
+        matches!(
+            res,
+            Err(UpdateRefusal::QuorumNotMet {
+                required: 2,
+                verified: 1,
+                held: 1
+            })
+        ),
+        "1-of-3 update must be refused, got {res:?}"
+    );
+
+    // 2. Single steward trying to downgrade anchor_quorum 2 -> 1 is STILL refused
+    //    because held.anchor_quorum() governs the update.
+    let v2_downgrade = make_ctx(2, 1, &[c1.clone(), c2.clone(), c3.clone()]);
+    let data_downgrade = v2_downgrade.sign_into_data(&s1).unwrap();
+    assert!(matches!(
+        open_context_update(&held, &data_downgrade).await,
+        Err(UpdateRefusal::QuorumNotMet {
+            required: 2,
+            verified: 1,
+            held: 1
+        })
+    ));
+
+    // 3. Same steward co-signing AND primary-signing counts only once (distinct public keys).
+    let dup_cosig = v2_single.sign_cosignature(&s1).await.unwrap();
+    let data_dup = v2_single
+        .with_cosignature(dup_cosig)
+        .sign_into_data(&s1)
+        .unwrap();
+    assert!(matches!(
+        open_context_update(&held, &data_dup).await,
+        Err(UpdateRefusal::QuorumNotMet {
+            required: 2,
+            verified: 1,
+            held: 1
+        })
+    ));
+
+    // 4. Async 2-of-3 organizational anchor rotation (steward-1 cosigns offline, steward-2 signs Data)
+    //    adding steward-4 and removing steward-3 succeeds without personal recovery kits!
+    let v2_rotate = make_ctx(2, 2, &[c1.clone(), c2.clone(), c4.clone()]);
+    let cosig1 = v2_rotate.sign_cosignature(&s1).await.unwrap();
+    let data_rotate = v2_rotate
+        .with_cosignature(cosig1.clone())
+        .sign_into_data(&s2)
+        .unwrap();
+    let (adopted, primary) = open_context_update(&held, &data_rotate).await.unwrap();
+    assert_eq!(adopted.version(), 2);
+    assert_eq!(adopted.anchor_quorum(), 2);
+    assert_eq!(adopted.cosignatures().len(), 1);
+    assert_eq!(primary.key_name(), c2.key_name());
+
+    // 5. Tampering with the update after steward-1 cosigned invalidates the cosignature.
+    let v2_tampered = make_ctx(2, 2, &[c1.clone(), c2.clone(), c4.clone()])
+        .with_revocation(n("/acme/member/evil/KEY/k9"))
+        .with_cosignature(cosig1);
+    let data_tampered = v2_tampered.sign_into_data(&s2).unwrap();
+    assert!(matches!(
+        open_context_update(&held, &data_tampered).await,
+        Err(UpdateRefusal::QuorumNotMet {
+            required: 2,
+            verified: 1,
+            held: 1
+        })
+    ));
+}
+
+#[tokio::test]
+async fn t6_scoped_cross_endorsement_bump_expiry_revoke_and_da_forbidden() {
+    use ndn_security::{PeerEndorsement, SignedTrustContext};
+
+    let ns = n("/edu/memphis");
+    let (root_signer, root_cert) = make_device_cert(71, "/edu/memphis/KEY/root").await;
+    let (da_signer, da_cert) = make_device_cert(72, "/edu/memphis/member/dean/KEY/k1").await;
+
+    let v1 = SignedTrustContext::hierarchical(ns.clone())
+        .with_version(1)
+        .with_delegated_admin(da_cert.clone());
+    v1.add_anchor(root_cert.clone());
+    let v1_data = v1.sign_into_data(&root_signer).unwrap();
+
+    // 1. Root adds a scoped endorsement for `/edu/ucla` expiring at t=2000.
+    let ucla_fp = [0x5Au8; 32];
+    let v2 = ndn_cert::bump_context_endorsements(
+        &root_signer,
+        &v1_data,
+        &[PeerEndorsement {
+            namespace: n("/edu/ucla"),
+            fingerprint: ucla_fp,
+            expires_at: Some(2_000),
+        }],
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (v2_adopted, _) = open_context_update(&v1, &v2.data).await.unwrap();
+    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/ucla"), 1_500), Some(ucla_fp));
+    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/ucla"), 2_000), None, "expired");
+    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/mit"), 1_500), None, "unendorsed");
+    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/memphis"), 1_500), None, "self");
+
+    // 2. Delegated admin is forbidden from adding or removing peer endorsements.
+    let da_forged = SignedTrustContext::decode_content(v2.data.content().unwrap(), 3)
+        .unwrap()
+        .with_peer_endorsement(PeerEndorsement {
+            namespace: n("/edu/evil"),
+            fingerprint: [0xEE; 32],
+            expires_at: None,
+        });
+    let da_data = da_forged.sign_into_data(&da_signer).unwrap();
+    assert!(matches!(
+        open_context_update(&v2_adopted, &da_data).await,
+        Err(UpdateRefusal::DelegatedAdminForbidden {
+            field: "peer_endorsements",
+            ..
+        })
+    ));
+
+    // 3. Root locally revokes `/edu/ucla`'s endorsement in v3.
+    let v3 = ndn_cert::bump_context_endorsements(
+        &root_signer,
+        &v2.data,
+        &[],
+        &[n("/edu/ucla")],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (v3_adopted, _) = open_context_update(&v2_adopted, &v3.data).await.unwrap();
+    assert!(v3_adopted.peer_endorsements().is_empty());
+    assert_eq!(v3_adopted.endorsed_fingerprint(&n("/edu/ucla"), 1_500), None);
+}
