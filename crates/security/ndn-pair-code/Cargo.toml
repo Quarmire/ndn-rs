@@ -10,6 +10,7 @@ license.workspace = true
 classification = "spec"
 
 [dependencies]
+base64 = { workspace = true }
 ndn-foundation-types = { workspace = true, features = ["std"] }
 ndn-tlv      = { workspace = true, features = ["std"] }
 # The short code's words and checksum, the secret's and the fingerprint's lengths.

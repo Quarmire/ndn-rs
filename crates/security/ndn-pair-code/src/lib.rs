@@ -10,6 +10,9 @@
 //!   prefixes a stranger's link carries ([`introduction_prefixes`]);
 //! - the inviter's **link hint** ([`LinkHint`]): its key and where to try it.
 //!
+//! Beside it, the code of a server that waits to become a Hub ([`HubCode`]), which the person's
+//! device dials, and what each side proves by it ([`HubProof`]).
+//!
 //! ndn-invite (the offer, the ask and the answer) and ndn-namespace (pairing)
 //! build on it; ndn-link dials by it. The labels `ndn-invite/intro/hint/1` and
 //! `ndn-invite/intro/fp/1`, the keywords `32=hint` and `32=intro` and the TLV
@@ -17,11 +20,14 @@
 
 #![deny(missing_docs)]
 
+mod hub;
 mod link_hint;
 mod names;
 mod proofs;
 mod short;
 
+#[cfg(test)]
+mod hub_tests;
 #[cfg(test)]
 mod link_hint_tests;
 #[cfg(test)]
@@ -29,6 +35,7 @@ mod proofs_tests;
 #[cfg(test)]
 mod short_tests;
 
+pub use crate::hub::{HubCode, HubCodeError, HubContact, HubProof, HubSecret, HubSide};
 pub use crate::link_hint::{
     HintCandidate, HintKind, LINK_HINT_CANDIDATES_MAX, LinkHint, read_candidate, tlv,
     write_link_hint,
