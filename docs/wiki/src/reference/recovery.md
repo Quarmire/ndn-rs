@@ -111,7 +111,7 @@ namespace (directly, or through a relay):
 
 ```sh
 ndn-fwd recover --kit words|yubikey|<kit-file> \
-    [--keep-kit <recovery-key-name>]… [--cut <file>]… [--lost <when>] [--recertify-cuts yes|no] [--namespace <ns>] [--device <name>] \
+    [--keep-kit <recovery-key-name>]… [--in-hand <device>]… [--cut <file>]… [--lost <when>] [--recertify-cuts yes|no] [--namespace <ns>] [--device <name>] \
     [--kit-yubikey-serial <n>] [--kit-yubikey-slot <slot>] \
     [--root-store <store>] [--yubikey-serial <n>] [--yubikey-slot <slot>] [--replace-slot] \
     [-c <config>] [--from-held]
@@ -196,11 +196,16 @@ recovery treats it as stolen:
 | Devices enrolled under the old CA | stop validating once a node holds `N+1`, and data layers that held their entries withdraw them (also after a restart) |
 | Keys revoked with a cut | once you confirm (`[y/N]`, or `--recertify-cuts yes`), the new CA certifies each again from a certificate the PIB holds whose public key matches the cut's key digest, so its in-cut Data keeps a chain (`recertified =`, `not_recertified =`; later: `ndn-fwd recertify`, [after a recovery](./revocation.md#after-a-recovery)) |
 
-An app that has the person's shared data on a device they still had can offer
-their other devices and certify those they have in hand again in the same run;
-others then ask by themselves and show six digits to type on the recovered
-device ([recovery-kit.md §6.7](../../../specs/recovery-kit.md)). `ndn-fwd`
-keeps no record of the devices it verified and offers none.
+**Devices the person still has.** On a device that held the namespace before
+the loss, `recover` asks when the old root device was lost and, of each device
+this one verified before that, whether the person has it in their hand; of a
+Hub, whether it is still theirs and nobody with the lost computer could log in
+to it. No is the default. Without a terminal, `--in-hand <device>` and
+`--lost <when>` say so. The new CA certifies those again for the key they
+have, so they need no invite; a Hub that isn't named is revoked by name. An
+app can also let the others ask by themselves: they show six digits, typed on
+the recovered device
+([recovery-kit.md](https://github.com/Quarmire/ndn-rs/blob/main/docs/specs/recovery-kit.md) §6.7).
 
 **Enrolling again.** Once the new root device runs its CA,
 make invites there (`ndn-fwd-tokens -c <config> new --role member`). They
