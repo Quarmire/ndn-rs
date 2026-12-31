@@ -42,21 +42,15 @@ pub trait RevocationSource: Send + Sync {
 /// D3.9's manifest of `w`: per revoked key (by digest), its exact listed Names.
 pub type Manifest = Vec<([u8; 32], Vec<Name>)>;
 
-/// Whether the context governing `w` revokes `signer` (by key Name, and by digest when its
-/// cut is bound to one), and that context.
+/// The context governing `w`, if it revokes the key of `signer`: by its Name, whatever public key
+/// is certified under it. A revoked key's CA may go on, and a cut can name the wrong key.
 fn context_revokes(
     keyring: &Keyring,
     signer: &Signer,
     w: &Name,
 ) -> Option<Arc<SignedTrustContext>> {
     let ctx = keyring.held_for(w)?;
-    if !ctx.revocations().contains(&signer.key) {
-        return None;
-    }
-    match ctx.revocation_cut(&signer.key).and_then(|c| c.key_digest()) {
-        Some(d) if *d != signer.key_digest => None,
-        _ => Some(ctx),
-    }
+    ctx.revocations().contains(&signer.key).then_some(ctx)
 }
 
 /// K2: stage 1c's suspect marks. A marked key is revoked with cuts built from its records'
@@ -136,7 +130,8 @@ impl RevocationSource for MarkRevocations {
 }
 
 /// K4: the trust context governing `w`, through the validator's keyring: a revoked key's
-/// cut `exact` list (the log-keyed ranges and tips are not read, B12).
+/// cut `exact` list (the log-keyed ranges and tips are not read, B12), for the public key the
+/// cut names, if it names one.
 pub struct ContextRevocations {
     keyring: Arc<Keyring>,
 }
@@ -161,6 +156,7 @@ impl RevocationSource for ContextRevocations {
                 cuts: Vec::new(),
                 exact: ctx
                     .revocation_cut(&signer.key)
+                    .filter(|c| c.key_digest().is_none_or(|d| *d == signer.key_digest))
                     .map(|c| c.exact().to_vec())
                     .unwrap_or_default(),
             },

@@ -357,13 +357,15 @@ the checkpoint Names of its revocation.
 - **K2 `MarkRevocations`**: a marked key is revoked with cuts built from stage 1c's
   `cut_candidates` (held data envelopes grouped by stream; tips = candidates no other names by
   `WPREV`; runs [1, tip]); other non-`OBJECT` candidates go to `exact`; `pol`, `acl`, `key`,
-  `cap` candidates nowhere. No record keeps nothing. If the context already revokes the key's
-  digest for `W`, K2 answers `NotRevoked` and the context's `exact` decides.
+  `cap` candidates nowhere. No record keeps nothing. If the context already revokes the key
+  for `W`, K2 answers `NotRevoked` and the context's `exact` decides.
 - **K3** `revocation_cut(key, bound)` returns K2's cuts for publication at pin 9.
 - **K4 `ContextRevocations`**: a key the context governing `W` revokes is `Revoked { cuts: [],
-  exact }`; the log-keyed `CutRange`/`CutTip` are not read until pin 9 (R3d). `exact`
-  keeps the content of `pol` and `acl` versions (RK6), puts none in force, and names no data
-  version: `check_cut_names` refuses one. `manifest(W)` = the `exact` Names under `/<W>/32=pol/`.
+  exact }`, by its Name, whatever public key is certified under it; `exact` is empty for another
+  public key than the cut names (`CutKeyDigest`); the log-keyed `CutRange`/`CutTip` are not read
+  until pin 9 (R3d). `exact` keeps the content of `pol` and `acl` versions (RK6), puts none in
+  force, and names no data version: `check_cut_names` refuses one. `manifest(W)` = the `exact`
+  Names under `/<W>/32=pol/`.
 - **K5** Policy removals are not a revocation source; they are S2.
 - **K6** Sources are kept apart, and all must pass.
 
