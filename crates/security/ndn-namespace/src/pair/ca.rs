@@ -723,7 +723,21 @@ impl Pairing {
         operator: &str,
         ended: impl Future<Output = bool>,
     ) -> Result<ApprovalRecord, TrustRefusal> {
-        let let_in = self.let_in_by(offer, operator, ended).await;
+        self.let_in_with(offer, operator, ended, |_| Ok(())).await
+    }
+
+    /// [`let_in`](Self::let_in), calling `before_approve` with the matching pending request right
+    /// before approving it (never for a mismatching request, which is denied). If `before_approve`
+    /// returns `Err`, the request is left unapproved, the offer is withdrawn, and that error is
+    /// returned.
+    pub async fn let_in_with(
+        &self,
+        offer: &HubOffer,
+        operator: &str,
+        ended: impl Future<Output = bool>,
+        before_approve: impl FnMut(&ApprovalRecord) -> Result<(), TrustRefusal>,
+    ) -> Result<ApprovalRecord, TrustRefusal> {
+        let let_in = self.let_in_by(offer, operator, ended, before_approve).await;
         // Used already, unless nobody asked by it.
         let _ = self.inner.invites.withdraw(&offer.id);
         let_in
@@ -734,6 +748,7 @@ impl Pairing {
         offer: &HubOffer,
         operator: &str,
         ended: impl Future<Output = bool>,
+        mut before_approve: impl FnMut(&ApprovalRecord) -> Result<(), TrustRefusal>,
     ) -> Result<ApprovalRecord, TrustRefusal> {
         let not_in = || {
             TrustRefusal::new(
@@ -763,7 +778,10 @@ impl Pairing {
             if let Some(asked) = approvals.records().into_iter().find(asked) {
                 let is_it = of_it(&asked);
                 let decision = match is_it {
-                    true => Decision::Approve,
+                    true => {
+                        before_approve(&asked)?;
+                        Decision::Approve
+                    }
                     false => Decision::Deny {
                         reason: "not the server this was offered to".to_owned(),
                     },
@@ -1452,5 +1470,168 @@ mod tests {
         ] {
             assert_eq!(bad.check().unwrap_err().code, code::CA_CONFIG_INVALID.code);
         }
+    }
+
+    /// Build a `Pairing` with one live hub offer and one seeded pending approval record in
+    /// `approvals`, backed by a temporary `FileCaStore`.
+    fn setup_let_in(
+        dir: &std::path::Path,
+        server: [u8; 32],
+        req_key: &str,
+        req_link_fp: [u8; 32],
+    ) -> (Pairing, CaInvites, ApprovalStore, HubOffer, String) {
+        use ndn_cert::challenge::token::TokenStore;
+        use ndn_cert::invites::InviteIssuer;
+        use ndn_cert::store::{CaStore, FileCaStore};
+
+        let ns: Name = "/home/bob".parse().unwrap();
+        let ca_prefix = ns.clone().append("CA");
+        let invites = CaInvites::new(
+            TokenStore::new(),
+            InviteIssuer {
+                ca_prefix: ca_prefix.clone(),
+                namespace: ns.clone(),
+                expected_fingerprint: None,
+            },
+        );
+        let until = now_secs() + 300;
+        let entry = invites
+            .create_pairing(
+                "tok-test",
+                Role::Node,
+                until,
+                Some("hub"),
+                "bob",
+                InvitePairing {
+                    hint: "00".repeat(16),
+                    mode: PairMode::TokenThenApproval.as_str().to_owned(),
+                    link: None,
+                },
+            )
+            .unwrap();
+        let offer = HubOffer {
+            id: entry.id.clone(),
+            code: "code".to_owned(),
+            until,
+            identity: ns.clone().append("node").append("hub"),
+            server,
+        };
+        let store = Arc::new(FileCaStore::open(dir.join("ca")).unwrap());
+        let request_id = "0123456789abcdef".to_owned();
+        let record = ApprovalRecord {
+            request_id: request_id.clone(),
+            ca_prefix: ns.to_string(),
+            key_name: req_key.to_owned(),
+            public_key_sha256: "11".repeat(32),
+            role: Some("node".to_owned()),
+            device: Some("hub".to_owned()),
+            code: "123 456".to_owned(),
+            created_secs: now_secs(),
+            expires_secs: until,
+            code_until: Some(until),
+            link_fingerprint: Some(hex(&req_link_fp)),
+            endpoints: Vec::new(),
+            invite_id: Some(offer.id.clone()),
+            suggested_device: Some("hub".to_owned()),
+            asked_again: None,
+            state: ApprovalState::Pending,
+        };
+        store.record_approval(&record).unwrap();
+        let approvals =
+            ApprovalStore::with_store(ns.clone(), Some(ns), Duration::from_secs(3600), store)
+                .unwrap();
+        let contexts = Arc::new(crate::PibContextStore::new(dir.join("pib")));
+        let pairing = Pairing::new(PairingPolicy::default(), invites.clone(), None, contexts);
+        pairing.hold_approvals(approvals.clone());
+        (pairing, invites, approvals, offer, request_id)
+    }
+
+    /// `before_approve` runs before `decide_locally` for a matching request (`is_it == true`),
+    /// and never runs for a mismatching request that gets denied.
+    #[tokio::test]
+    async fn let_in_with_calls_before_approve_only_for_matching_request_and_before_deciding() {
+        let server = [0xAA; 32];
+        // 1. Matching request: hook runs while the record is still Pending, then it is Approved.
+        let dir = tempfile::tempdir().unwrap();
+        let (pairing, _invites, approvals, offer, req_id) =
+            setup_let_in(dir.path(), server, "/home/bob/node/hub/KEY/k1", server);
+        let mut seen = Vec::new();
+        let mut saw_pending = false;
+        let _ = pairing
+            .let_in_with(&offer, "bob", async { false }, |asked| {
+                seen.push(asked.request_id.clone());
+                saw_pending = approvals
+                    .get(&asked.request_id)
+                    .is_some_and(|r| r.is_pending());
+                Ok(())
+            })
+            .await;
+        assert_eq!(seen, vec![req_id.clone()]);
+        assert!(saw_pending, "before_approve must run before decide_locally");
+        assert!(
+            matches!(
+                approvals.get(&req_id).unwrap().state,
+                ApprovalState::Approved { .. }
+            ),
+            "request should be approved after before_approve returned Ok(())"
+        );
+
+        // 2. Mismatching request (different link fingerprint): hook never runs, request is Denied.
+        let dir = tempfile::tempdir().unwrap();
+        let (pairing, _invites, approvals, offer, req_id) =
+            setup_let_in(dir.path(), server, "/home/bob/node/hub/KEY/k1", [0xBB; 32]);
+        let mut called = 0usize;
+        let err = pairing
+            .let_in_with(&offer, "bob", async { false }, |_| {
+                called += 1;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(called, 0, "before_approve must not run for a mismatch");
+        assert_eq!(err.code, code::PAIR_REQUEST_EXPIRED.code);
+        assert!(
+            matches!(
+                approvals.get(&req_id).unwrap().state,
+                ApprovalState::Denied { .. }
+            ),
+            "mismatching request must still be denied"
+        );
+    }
+
+    /// When `before_approve` returns `Err(e)`, `let_in_with` propagates `Err(e)`, leaves the
+    /// request unapproved (`Pending`), and withdraws the invite cleanly.
+    #[tokio::test]
+    async fn let_in_with_error_from_before_approve_leaves_request_unapproved_and_withdraws_invite()
+    {
+        let server = [0xAA; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let (pairing, invites, approvals, offer, req_id) =
+            setup_let_in(dir.path(), server, "/home/bob/node/hub/KEY/k1", server);
+        let err = pairing
+            .let_in_with(&offer, "bob", async { false }, |_| {
+                Err(TrustRefusal::new(
+                    code::CA_STORE_UNREADABLE,
+                    "durable marker failed",
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::CA_STORE_UNREADABLE.code);
+        assert_eq!(err.reason, "durable marker failed");
+        assert!(
+            approvals.get(&req_id).unwrap().is_pending(),
+            "request must remain unapproved when before_approve fails"
+        );
+        let entry = invites
+            .list()
+            .into_iter()
+            .find(|e| e.id == offer.id)
+            .expect("invite listed");
+        assert_eq!(
+            entry.info.state,
+            InviteState::Withdrawn,
+            "invite must be withdrawn when before_approve fails"
+        );
     }
 }
