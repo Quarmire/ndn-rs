@@ -89,6 +89,9 @@ struct Window {
     from_version: u64,
     /// When the person said the old root device was lost (ms since the Unix epoch), if they did.
     lost_at: Option<u64>,
+    /// When the recovery was made (Unix seconds); one by an older program doesn't say.
+    #[serde(default)]
+    made: Option<u64>,
     /// 0: closed.
     open_until: u64,
     asked: u32,
@@ -97,6 +100,12 @@ struct Window {
 impl Window {
     fn takes(&self, now: u64) -> bool {
         now < self.open_until && self.asked < MAX_ASKED
+    }
+
+    fn lost_by(&mut self, at: u64) {
+        // They may have said nothing: it was no later than the recovery then.
+        let latest = (self.lost_at).or(self.made.map(|made| made.saturating_mul(1_000)));
+        self.lost_at = latest.map(|latest| latest.min(at));
     }
 }
 
@@ -164,10 +173,36 @@ pub fn open_after_recovery(
     let window = Window {
         from_version,
         lost_at,
+        made: Some(now),
         open_until: now.saturating_add(OPEN_SECS),
         asked: 0,
     };
     store(pib_root, namespace, &window)
+}
+
+/// The person finishes the recovery of `namespace` that was cut off once it was taken, and now says
+/// that the old root device was lost at `lost_at`: the earlier of what they said stands, so that no
+/// device is shown as known that this one verified since. If they said nothing before, it is no
+/// later than the recovery. Only where no CA of the namespace runs: it would write the time it has
+/// back, and takes [`AskedAgain::lost_by`]. To be called before they see who asks, and told to them
+/// if it fails. `false`: no recovery was made here.
+pub fn lost_by(pib_root: &Path, namespace: &Name, lost_at: u64) -> Result<bool, CertError> {
+    let Some(mut window) = read_window(pib_root, namespace)? else {
+        return Ok(false);
+    };
+    window.lost_by(lost_at);
+    store(pib_root, namespace, &window)?;
+    Ok(true)
+}
+
+fn read_window(pib_root: &Path, namespace: &Name) -> Result<Option<Window>, CertError> {
+    let path = path(pib_root, namespace);
+    let unreadable = |e: String| CertError::Storage(format!("{}: {e}", path.display()));
+    match std::fs::read(&path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| unreadable(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(e.to_string())),
+    }
 }
 
 /// Take back [`open_after_recovery`], of a recovery that isn't taken.
@@ -190,13 +225,7 @@ impl AskedAgain {
         requests: ApprovalStore,
         seen: Arc<dyn SeenHere>,
     ) -> Result<Self, CertError> {
-        let path = path(pib_root, namespace);
-        let unreadable = |e: String| CertError::Storage(format!("{}: {e}", path.display()));
-        let window = match std::fs::read(&path) {
-            Ok(json) => Some(serde_json::from_slice(&json).map_err(|e| unreadable(e.to_string()))?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(unreadable(e.to_string())),
-        };
+        let window = read_window(pib_root, namespace)?;
         Ok(Self {
             pib_root: pib_root.to_path_buf(),
             namespace: namespace.clone(),
@@ -242,6 +271,11 @@ impl AskedAgain {
         })
     }
 
+    /// [`lost_by`] for the CA that runs: those that wait already are judged by it too.
+    pub fn lost_by(&self, lost_at: u64) -> Result<bool, CertError> {
+        self.change(|w| w.lost_by(lost_at))
+    }
+
     /// Let nobody ask any more, and drop what waits: a code is the way then.
     pub fn close(&self) -> Result<(), CertError> {
         self.change(|w| w.open_until = 0)?;
@@ -254,7 +288,12 @@ impl AskedAgain {
         if !self.stands() {
             return Vec::new();
         }
-        self.requests.asked_again()
+        let lost_at = self.lock().as_ref().and_then(|w| w.lost_at);
+        // Asked before the person said that it was lost earlier.
+        let still_known = |key: &Name, public_key: &[u8; 32]| {
+            lost_at.is_some_and(|at| self.seen.before(key, public_key, at))
+        };
+        self.requests.asked_again(still_known)
     }
 
     /// Who shows `digits`: the one [`accept`](Self::accept) would certify, if any.

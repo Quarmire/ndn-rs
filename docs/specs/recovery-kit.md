@@ -879,7 +879,10 @@ public key only, judged by the version it holds
 on alone, any other device may ask to be certified again with the key it has.
 It shows six digits, and the person types them there. That finds the request:
 the list of who asks shows name, role and whether this device knew the key
-before the loss, but no digits and no yes, and nothing is announced. The
+before the loss, but no digits and no yes, and nothing is announced. If the
+person finishes a recovery that was cut off once `N+1` was taken, and now names
+another time of the loss, the earlier one stands for that, and one named only
+then is no later than the recovery (`asked_again::lost_by`). The
 exchange is [ndncert-extensions.md](ndncert-extensions.md) §6.7. The person
 may close it, which drops what waits, and open it again for another 24 hours.
 

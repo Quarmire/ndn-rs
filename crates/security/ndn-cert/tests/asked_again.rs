@@ -240,6 +240,10 @@ fn key(at: &str, seed: u8) -> Arc<dyn Signer> {
     Arc::new(Ed25519Signer::from_seed(&[seed; 32], key))
 }
 
+fn now_ms() -> u64 {
+    UNIX_EPOCH.elapsed().unwrap().as_millis() as u64
+}
+
 fn nobody(_: Option<&Name>, _: u64) -> bool {
     false
 }
@@ -490,4 +494,66 @@ async fn ok7_a_flood_ends_the_asking_and_drops_nobody() {
     let scene = Scene::since(|_, _| true, 0, None).await;
     scene.device(PHONE, 1).await.unwrap();
     assert!(!scene.again.waiting()[0].known);
+}
+
+/// The recovery was cut off once it was taken, and the person finishes it, now saying that the
+/// computer was lost earlier. A device first verified in between, which a thief may have added, is
+/// no known one then, whether it asked before or asks after; nor at the next start. A later time
+/// changes nothing.
+#[tokio::test]
+async fn the_earlier_time_of_the_loss_stands() {
+    fn since_500(_: Option<&Name>, lost_at: u64) -> bool {
+        500 < lost_at
+    }
+    let known = |again: &AskedAgain| {
+        let waiting = again.waiting();
+        waiting.iter().map(|w| w.known).collect::<Vec<_>>()
+    };
+    for runs in [true, false] {
+        let scene = Scene::new(since_500).await;
+        scene.device(PHONE, 1).await.unwrap();
+        assert_eq!(known(&scene.again), [true]);
+        let requests = ApprovalStore::with_store(
+            ns(),
+            Some(ns()),
+            Duration::from_secs(7 * 86_400),
+            Arc::new(FileCaStore::open(ndn_cert::ca_dir(scene.pib.root(), &ns())).unwrap()),
+        );
+        let requests = requests.unwrap();
+        let load = || {
+            let seen = Arc::new(Seen(since_500));
+            AskedAgain::load(scene.pib.root(), &ns(), requests.clone(), seen).unwrap()
+        };
+        let lost_by = |at| match runs {
+            true => scene.again.lost_by(at),
+            false => asked_again::lost_by(scene.pib.root(), &ns(), at),
+        };
+        assert!(lost_by(2_000).unwrap());
+        assert_eq!(known(&load()), [true]);
+        assert!(lost_by(400).unwrap() && lost_by(2_000).unwrap());
+        assert_eq!(known(&load()), [false]);
+        if runs {
+            assert_eq!(known(&scene.again), [false]);
+            scene.device("member/tablet/KEY/t", 2).await.unwrap();
+            assert_eq!(known(&scene.again), [false, false]);
+            // That wrote the window anew.
+            assert_eq!(known(&load()), [false]);
+        }
+    }
+    // Nothing was said at first, and "just now" long after: a key verified since the recovery isn't
+    // from before the loss. An earlier time is taken as it is.
+    fn since_a_minute_ago(_: Option<&Name>, lost_at: u64) -> bool {
+        now_ms() - 60_000 < lost_at
+    }
+    for (known_by, at, is_known) in [
+        (since_a_minute_ago as Known, now_ms(), false),
+        (since_500, 900, true),
+    ] {
+        let scene = Scene::since(known_by, 3_600, None).await;
+        assert!(scene.again.lost_by(at).unwrap());
+        scene.device(PHONE, 1).await.unwrap();
+        assert_eq!(known(&scene.again), [is_known]);
+    }
+    let nothing = tempfile::tempdir().unwrap();
+    assert!(!asked_again::lost_by(nothing.path(), &ns(), 1).unwrap());
 }

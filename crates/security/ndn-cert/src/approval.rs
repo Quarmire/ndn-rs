@@ -1187,20 +1187,32 @@ impl ApprovalStore {
         Ok(record)
     }
 
-    pub(crate) fn asked_again(&self) -> Vec<AskingAgain> {
+    /// Who asks to be certified again, oldest first: known if they were as they asked and
+    /// `still_known` says so of the key and its public key.
+    pub(crate) fn asked_again(
+        &self,
+        still_known: impl Fn(&Name, &[u8; 32]) -> bool,
+    ) -> Vec<AskingAgain> {
         self.prune();
         let now = self.now();
         let records = self.lock();
         let asking = records
             .values()
             .filter(|r| r.asks_again() && now <= r.expires_secs);
+        let known = |r: &ApprovalRecord| {
+            let still = || {
+                let public_key = crate::offline_mark::unhex(&r.public_key_sha256)?;
+                Some(still_known(&r.key_name.parse().ok()?, &public_key))
+            };
+            r.asked_again.as_ref().is_some_and(|m| m.known) && still() == Some(true)
+        };
         let mut all: Vec<_> = asking
             .map(|r| AskingAgain {
                 request_id: r.request_id.clone(),
                 key: r.key_name.clone(),
                 role: r.role.clone().unwrap_or_default(),
                 device: r.device.clone().unwrap_or_default(),
-                known: r.asked_again.as_ref().is_some_and(|m| m.known),
+                known: known(r),
                 asked_secs: r.created_secs,
             })
             .collect();
