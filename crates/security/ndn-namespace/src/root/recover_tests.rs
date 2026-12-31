@@ -1421,6 +1421,82 @@ async fn a_lost_adoption_answer_keeps_the_recovery_adoption_mark() {
     device.stop().await;
 }
 
+/// What this computer had stored before the loss gives the relays and settings, and the keys it
+/// knew by then stay revoked, whatever the last version was filled with. On an empty one the relays
+/// of the oldest versions are kept.
+#[tokio::test]
+async fn a_recovery_goes_by_the_version_from_before_the_loss() {
+    for empty in [false, true] {
+        let line = Line::new(4).await;
+        let next = |last: &Data| {
+            let ctx = open(last);
+            let version = ctx.version() + 1;
+            ctx.with_version(version)
+        };
+        let mut line = line;
+        let name = |s: &str| -> Name { format!("{}/{s}", line.ns).parse().unwrap() };
+        let relay = |device: Name, address: &str| ndn_security::AdvertisedRelay {
+            device,
+            key: None,
+            endpoints: vec![address.into()],
+            preference: 0,
+        };
+        let (hub, old) = (name("node/hub"), name("member/old/KEY/1"));
+        let hers = next(&line.versions[3])
+            .with_relays(vec![relay(hub.clone(), "10.0.0.1:6363")])
+            .with_revocation(old.clone());
+        let his = (0..900).map(|i| relay(name(&format!("node/a{i}")), "6.6.6.6:1"));
+        let his: Vec<_> = his.chain([relay(hub.clone(), "6.6.6.6:2")]).collect();
+        let hers = hers
+            .sign_into_data_async(line.genesis.as_ref())
+            .await
+            .unwrap();
+        let last = (0..400).fold(next(&hers).with_relays(his), |ctx, i| {
+            ctx.with_revocation(name(&format!("member/his{i:04}/KEY/{i:016x}")))
+        });
+        let last = last
+            .sign_into_data_async(line.genesis.as_ref())
+            .await
+            .unwrap();
+        line.versions.push(hers);
+
+        let b = TempDir::new().unwrap();
+        let device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &ndn_cert::kit_lineage(&line.versions),
+        };
+        session.adopt(&adoption).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let lost = super::enc::now_ms();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        session.take(&last).await.map_err(|_| "taken").unwrap();
+        // All it has came after the loss: as on an empty computer.
+        let lost = if empty { 1 } else { lost };
+        let done = recover(on_held(b.path(), &line, lost), &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+        let version = &done.recovered.version;
+        let now = open(&done.recovered.root_version.data);
+        assert!(done.recovered.root_version.data.raw().len() <= ndn_cert::RECOVERY_VERSION_MAX);
+        let at = now.relays().iter().find(|r| r.device == hub).unwrap();
+        if empty {
+            assert_eq!((version.settings_of, now.relays().len()), (None, 16));
+            assert_eq!(version.left_out.relays.len(), 885);
+        } else {
+            assert_eq!(version.settings_of, Some(5));
+            assert_eq!(
+                (now.relays().len(), at.endpoints[0].as_str()),
+                (1, "10.0.0.1:6363")
+            );
+            assert!(now.is_revoked(&old));
+        }
+        device.stop().await;
+    }
+}
+
 /// That devices may ask again is kept before the version is handed over: whoever stops waiting for
 /// the answer, or is killed, has it once the version is taken. Of one refused nothing is left.
 #[tokio::test]
@@ -1556,7 +1632,38 @@ async fn a_kit_at_the_writers_bound_recovers_alone() {
     device.stop().await;
 
     let over = build(BEFORE + 2048).await;
-    assert_eq!(ndn_cert::kit_lineage(&over.versions).len(), 1);
+    for (line, alone) in [(&line, true), (&over, false)] {
+        let copy = ndn_cert::KitPublic {
+            lineage: ndn_cert::kit_lineage(&line.versions),
+            ..Default::default()
+        };
+        assert_eq!(copy.lineage.len(), if alone { 3 } else { 1 });
+        assert_eq!(copy.recovers_alone(&line.ns), alone);
+    }
+}
+
+/// Recovering from the kit's own copy alone leaves out nothing that it revokes, however large it
+/// is: nothing in there is a thief's.
+#[tokio::test]
+async fn a_large_copy_of_the_kit_loses_no_revocation() {
+    let mut line = Line::new(4).await;
+    let name = |i: u32| format!("{}/member/old-{i}/KEY/1", line.ns).parse::<Name>();
+    let removed: Vec<Name> = (0..470).map(|i| name(i).unwrap()).collect();
+    let last = open(line.versions.last().unwrap()).with_version(5);
+    let last = (removed.iter().cloned()).fold(last, SignedTrustContext::with_revocation);
+    let last = last.sign_into_data_async(line.genesis.as_ref()).await;
+    line.versions.push(last.unwrap());
+    let (kit_dir, b) = dirs();
+    let kit = line.kit_file(kit_dir.path(), 5);
+    let device = Device::new(b.path(), None).await;
+    let asked = request(b.path(), KitSpec::File(kit), None, else_kit(Some(5)));
+    let done = recover(asked, &device, &secrets(&line)).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let version = &done.recovered.version;
+    assert!(version.left_out.still.is_some(), "{:?}", version.left_out);
+    let now = &done.recovered.root_version.context;
+    assert!(removed.iter().all(|key| now.is_revoked(key)));
+    device.stop().await;
 }
 
 /// The old master revoked the laptop key at `V_kit + 3`, then was lost; the

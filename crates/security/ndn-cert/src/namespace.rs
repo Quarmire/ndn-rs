@@ -441,6 +441,17 @@ fn refuse_self_certifying(namespace: &Name) -> Result<(), NamespaceInitError> {
     }
 }
 
+/// A version with nothing but the settings of a new namespace: its schema, and the roles whose Data
+/// needs a cut.
+pub(crate) fn new_settings(namespace: &Name) -> Result<SignedTrustContext, NamespaceInitError> {
+    let schema = namespace_schema(namespace)?;
+    let context = SignedTrustContext::hierarchical(namespace.clone())
+        .with_schema_blobs(schema.blobs())?
+        .schema_authoritative();
+    let roles = Role::DATA_REQUIRES_CUT.into_iter();
+    Ok(roles.fold(context, |c, role| c.with_data_requires_cut(role.as_str())))
+}
+
 /// Build the namespace around the root key `root_key_name(namespace)` already held
 /// by `mgr` (in memory or a hardware signer registered with it). The
 /// `root_device_keys` (the CA and admin keys that will live beside the root)
@@ -479,14 +490,11 @@ async fn build_namespace(
         (anchor, None)
     };
 
-    let schema = namespace_schema(namespace)?;
-    let mut context = SignedTrustContext::hierarchical(namespace.clone())
+    let mut context = new_settings(namespace)?
         .with_version(if genesis.is_some() { 2 } else { 1 })
         .with_enrollment_hint(hint)
         .with_link_policy(link)
-        .with_relays(relays)
-        .with_schema_blobs(schema.blobs())?
-        .schema_authoritative();
+        .with_relays(relays);
     if let Some(ca) = ca_endpoint {
         context = context.with_ca_endpoint(ca);
     }
@@ -495,9 +503,6 @@ async fn build_namespace(
     }
     if let Some(key) = enc_key {
         context = context.with_key_role(KeyRole::PERSON_ENCRYPTION, key.clone());
-    }
-    for role in Role::DATA_REQUIRES_CUT {
-        context = context.with_data_requires_cut(role.as_str());
     }
     context.add_anchor(anchor.clone());
     let context_data = context.sign_into_data_async(signer.as_ref()).await?;

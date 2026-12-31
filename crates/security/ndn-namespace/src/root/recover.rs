@@ -82,9 +82,9 @@ use std::path::{Path, PathBuf};
 
 use ndn_cert::report::code;
 use ndn_cert::{
-    CutFile, CutKeyCertificates, FileKit, GivenCut, KitAloneMark, LostKeys, NewRootStore,
-    RecoveredNamespace, RootStore, anchor_fingerprint, kit_anchor, read_stored_context,
-    recertify_cut_keys_in_pib, recover_namespace_in_pib,
+    BeforeLoss, CutFile, CutKeyCertificates, FileKit, GivenCut, KitAloneMark, LostKeys,
+    NewRootStore, RecoveredNamespace, RootStore, anchor_fingerprint, kit_anchor,
+    read_stored_context, recertify_cut_keys_in_pib, recover_namespace_in_pib,
 };
 use ndn_packet::{Data, Name};
 use ndn_security::{Certificate, FilePib, KeyRole, RevocationCut};
@@ -1233,6 +1233,15 @@ async fn prepare<'a>(
         lost_at,
         done: parking_lot::Mutex::default(),
     };
+    // Not when the recovery jumps: then only the network knows what there was.
+    let before = match at {
+        None => in_hand::before(pib_dir, namespace, held.version(), lost_at)?,
+        Some(_) => None,
+    };
+    let before = before
+        .as_ref()
+        .map(|(version, keys)| BeforeLoss { version, keys });
+    let earlier = in_hand::earlier(pib_dir, namespace, held.version(), file_kit);
     let again: Vec<_> = (ticked.iter())
         .map(|t| (t.key.clone(), t.public_key.clone()))
         .collect();
@@ -1241,6 +1250,8 @@ async fn prepare<'a>(
         lost_at,
         others: &others,
         again: &again,
+        before,
+        earlier: Some(&earlier),
         asked: Some(&asking),
     };
     let recovered = recover_namespace_in_pib(

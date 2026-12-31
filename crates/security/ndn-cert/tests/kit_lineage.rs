@@ -167,6 +167,7 @@ async fn refreshing_a_kit_file_rewrites_what_is_public_and_never_the_sealed_key(
     bob.extend_to(5).await;
 
     let refreshed = refresh_file_kit(file.path(), bob.dir.path()).unwrap();
+    assert!(!refreshed.alone, "the name proves no key");
     assert_eq!(refreshed.namespace, n("/home/bob"));
     assert_eq!(refreshed.v_kit, Some(5));
     let kit = FileKit::read(file.path()).unwrap();
@@ -346,6 +347,8 @@ async fn a_recovery_signs_at_the_version_asked() {
         cuts: &[],
         lost_at: 1,
         stood: ndn_cert::StoodList::Carried,
+        before: None,
+        earlier: None,
         at,
     };
     let kit = bob.seed.signer(&n("/home/bob"));

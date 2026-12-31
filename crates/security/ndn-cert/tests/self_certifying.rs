@@ -601,6 +601,8 @@ async fn the_name_survives_its_root_moving_to_a_p256_key() {
         cuts: &[],
         lost_at: 1,
         stood: ndn_cert::StoodList::Carried,
+        before: None,
+        earlier: None,
         at: None,
     };
     let v4 = recovery_version(&seed.signer(&ns), &v3, &plan, None)

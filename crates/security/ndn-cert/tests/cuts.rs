@@ -226,6 +226,8 @@ fn recovery_plan<'a>(new_root: &'a Certificate, cuts: &'a [RevocationCut]) -> Re
         cuts,
         lost_at: LOST_AT,
         stood: ndn_cert::StoodList::Carried,
+        before: None,
+        earlier: None,
         at: None,
     }
 }

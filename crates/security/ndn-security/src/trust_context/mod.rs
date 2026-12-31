@@ -1513,6 +1513,20 @@ impl SignedTrustContext {
         self.revocations.push(name);
         self
     }
+    /// With the settings of `other`, a version of the same namespace, in place of its own: the CA's
+    /// endpoints and hint, the schema, the link policy, the relays, the roles whose Data needs a
+    /// cut. Not who is trusted: the anchors, roles of keys, revocations and cuts stay.
+    pub fn with_settings_of(self, other: &Self) -> Result<Self, SignedTrustContextError> {
+        let mut next = self.with_schema_blobs(other.schema_blobs_or_derive())?;
+        next.enforce_hierarchy = other.enforce_hierarchy;
+        next.schema_authoritative = other.schema_authoritative;
+        next.ca_endpoints.clone_from(&other.ca_endpoints);
+        next.enrollment_hint.clone_from(&other.enrollment_hint);
+        next.link_policy.clone_from(&other.link_policy);
+        next.data_requires_cut.clone_from(&other.data_requires_cut);
+        next.source_bundle_hash = other.source_bundle_hash;
+        Ok(next.with_relays(other.relays.clone()))
+    }
     /// Without the revocations `drop` selects.
     pub fn without_revocations(mut self, drop: impl Fn(&Name) -> bool) -> Self {
         self.revocations.retain(|name| !drop(name));

@@ -89,7 +89,7 @@ use crate::context_update::{
 use crate::error::CertError;
 use crate::namespace::{
     ANCHOR_CERT_FILE, CA_CERT_FILE, CA_CERT_VALIDITY_MS, DEVICE_CERT_FILE, DEVICE_CERT_VALIDITY_MS,
-    NamespaceInitError, ca_dir, ca_key_name, certify_new_key,
+    NamespaceInitError, ca_dir, ca_key_name, certify_new_key, new_settings,
 };
 use crate::roles::{Role, RoleError, device_identity, validate_namespace};
 use crate::root_device::RootDeviceError;
@@ -668,11 +668,7 @@ impl FileKit {
     /// from the genesis the name hashes (a lineage over the bound carries
     /// the kit's version alone: a floor, nothing to recover from).
     pub fn carries_lineage_from_genesis(&self) -> bool {
-        self.public
-            .lineage
-            .first()
-            .and_then(crate::context_update::version_of)
-            == Some(1)
+        self.public.starts_at_genesis()
     }
 
     /// Whether somebody who has this file's versions and no others finds that
@@ -725,12 +721,29 @@ impl FileKit {
     }
 }
 
+impl KitPublic {
+    fn starts_at_genesis(&self) -> bool {
+        let first = self.lineage.first();
+        first.and_then(crate::context_update::version_of) == Some(1)
+    }
+
+    /// Whether a kit of `namespace` with this recovers it with no network. Else its copy is a floor
+    /// of what a device or a Hub answers: the copy is the newest version alone, the others being too
+    /// large ([`kit_lineage`]), or the name doesn't prove its first key.
+    pub fn recovers_alone(&self, namespace: &Name) -> bool {
+        let personal = ndn_security::self_certifying::personal_namespace_of(namespace);
+        personal.as_ref() == Some(namespace) && self.starts_at_genesis()
+    }
+}
+
 /// What [`refresh_file_kit`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KitRefreshed {
     pub namespace: Name,
     /// The kit's version now (the newest held).
     pub v_kit: Option<u64>,
+    /// As [`KitPublic::recovers_alone`].
+    pub alone: bool,
     /// The Hub endpoints the kit carries now.
     pub endpoints: Vec<SocketAddr>,
 }
@@ -757,6 +770,7 @@ pub fn refresh_file_kit(path: &Path, pib_dir: &Path) -> Result<KitRefreshed, Rec
         }
     })?;
     Ok(KitRefreshed {
+        alone: public.recovers_alone(&namespace),
         namespace,
         v_kit: public
             .lineage
@@ -1281,6 +1295,52 @@ pub async fn reissue_version(
     finish(signer, &ctx, next).await
 }
 
+/// How large (octets, as signed) a recovery lets a version become before it leaves something out
+/// ([`LeftOut`]). Whoever had the lost root may have filled `N`, and a message on a socket holds 64
+/// KiB at most, with what a hand-over adds.
+pub const RECOVERY_VERSION_MAX: usize = 32 * 1024;
+
+/// How many relays such a version keeps where nothing is known from before the loss.
+const RELAYS_KEPT_MAX: usize = 16;
+
+/// The namespace before the loss, as the device that recovers it knew it.
+#[derive(Clone, Copy, Debug)]
+pub struct BeforeLoss<'a> {
+    /// The newest version it had stored by then.
+    pub version: &'a SignedTrustContext,
+    /// The keys it had verified something of by then.
+    pub keys: &'a [Name],
+}
+
+/// What versions older than `N` have, as far as a computer that knew nothing before the loss can
+/// tell. The kit's copy is the person's own; the others only help: whoever has the lost root can sign
+/// a lower number too, and whoever answers an empty computer can give it that.
+#[derive(Clone, Debug, Default)]
+pub struct Earlier {
+    /// The relays of the kit's own copy, then of the other versions, oldest first.
+    pub relays: Vec<Name>,
+    /// What the kit's own copy revokes: never left out.
+    pub revoked_in_kit: Vec<Name>,
+    /// What the other versions revoke, those of the oldest first.
+    pub revoked: Vec<Name>,
+}
+
+/// What a recovery left out of `N+1` for its size ([`RECOVERY_VERSION_MAX`]). No key counts again by
+/// it: those left out were certified by the CA that ends with `N`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Relays not advertised any more.
+    pub relays: Vec<Name>,
+    /// Keys still revoked, but without the cut that says when.
+    pub cuts: Vec<Name>,
+    /// Keys no longer revoked by name.
+    pub revocations: Vec<Name>,
+    /// The settings, the schema among them, are those a new namespace has.
+    pub settings: bool,
+    /// The version has this many octets all the same.
+    pub still: Option<usize>,
+}
+
 /// What a recovery puts in version `N+1`.
 #[derive(Debug)]
 pub struct RecoveryPlan<'a> {
@@ -1314,6 +1374,12 @@ pub struct RecoveryPlan<'a> {
     /// The list of what stood before that `N+1` names. Carried: the one `N`
     /// names isn't, so none.
     pub stood: StoodList,
+    /// What this device knew before the loss: `N+1` has the relays and settings of that version, for
+    /// whoever had the lost root may have changed them since.
+    pub before: Option<BeforeLoss<'a>>,
+    /// What the versions from before `N` have: kept longest where nothing is known from before the
+    /// loss and `N` is too large.
+    pub earlier: Option<&'a Earlier>,
     /// The version signed: `None`, `N+1`; else this one, after `N` — a
     /// recovery that jumps (recovery-kit.md §6.6), so a holder of a version
     /// between whose anchors still list the kit takes it directly.
@@ -1333,6 +1399,10 @@ pub struct LostKeys<'a> {
     /// The keys of devices the person has in their hand, each with its public
     /// key: certified by the new CA and not revoked.
     pub again: &'a [(Name, bytes::Bytes)],
+    /// As [`RecoveryPlan::before`].
+    pub before: Option<BeforeLoss<'a>>,
+    /// As [`RecoveryPlan::earlier`].
+    pub earlier: Option<&'a Earlier>,
     /// Asked before anything is signed for the cuts.
     pub asked: Option<&'a dyn BeforeRecovery>,
 }
@@ -1345,6 +1415,8 @@ impl LostKeys<'_> {
             lost_at,
             others: &[],
             again: &[],
+            before: None,
+            earlier: None,
             asked: None,
         }
     }
@@ -1408,6 +1480,10 @@ pub struct RecoveryVersion {
     /// The revocations of `N` that `N+1` doesn't carry: whoever held the lost root made them, and
     /// they would end what the recovery makes ([`recovered_from`]).
     pub not_carried: Vec<Name>,
+    /// The version from before the loss whose relays and settings `N+1` has, where `N` had others.
+    pub settings_of: Option<u64>,
+    /// What was left out for the version's size.
+    pub left_out: LeftOut,
 }
 
 /// Whether the revocation `name` is one a version made here has: of a key of `namespace`, by the
@@ -1660,9 +1736,37 @@ pub async fn recovery_version(
     let next = next.without_revocation_cuts(|c| {
         dropped_cuts.iter().any(|d| &d.key == c.key()) && !cuts.contains(c)
     });
+    let mut settings_of = None;
+    let next = match plan.before {
+        Some(before) => {
+            let was = next.encode_content();
+            let next = next.with_settings_of(before.version)?;
+            settings_of = (next.encode_content() != was).then_some(before.version.version());
+            next
+        }
+        None => next,
+    };
+    let may_go = |key: &Name| {
+        let known = |b: BeforeLoss<'_>| b.keys.contains(key) || b.version.is_revoked(key);
+        let in_kit = |e: &Earlier| e.revoked_in_kit.contains(key);
+        // What this recovery ends itself, though `N` did so already.
+        let ended = [
+            &old_root_keys[..],
+            &old_root_device_keys,
+            plan.device_keys,
+            &removed_kits,
+        ];
+        ctx.revocations().contains(key)
+            && !ended.iter().any(|keys| keys.contains(key))
+            && !plan.before.is_some_and(known)
+            && !plan.earlier.is_some_and(in_kit)
+    };
+    let (next, left_out) = made_to_fit(next, plan, may_go)?;
     let bump = finish(recovery, &ctx, next).await?;
     Ok(RecoveryVersion {
         bump,
+        settings_of,
+        left_out,
         recovery_key,
         old_root_keys,
         old_root_device_keys,
@@ -1672,6 +1776,77 @@ pub async fn recovery_version(
         dropped_cuts,
         not_carried,
     })
+}
+
+/// `next` brought under [`RECOVERY_VERSION_MAX`], what is needed least first: where nothing is known
+/// from before the loss the relays above [`RELAYS_KEPT_MAX`]; the cuts, then the revocations, of the
+/// keys `may_go` takes, devices' first and what no earlier version revokes first; and, again where
+/// nothing is known, the settings. By their names nothing may go: who made them chose those.
+fn made_to_fit(
+    mut next: SignedTrustContext,
+    plan: &RecoveryPlan<'_>,
+    may_go: impl Fn(&Name) -> bool,
+) -> Result<(SignedTrustContext, LeftOut), RecoveryError> {
+    // The name, the SignatureInfo and the signature come on top.
+    const MAX: usize = RECOVERY_VERSION_MAX - 1024;
+    let over = |next: &SignedTrustContext| next.encode_content().len().saturating_sub(MAX);
+    let namespace = next.namespace().clone();
+    let place = |key: &Name| {
+        let revoked = plan.earlier.map(|e| e.revoked.iter());
+        let at = revoked.and_then(|mut keys| keys.position(|k| k == key));
+        let other = crate::roles::parse_device_key(&namespace, key).is_none();
+        (other, std::cmp::Reverse(at.unwrap_or(usize::MAX)))
+    };
+    // Keys that together take at least `octets` when each takes its name and `more`.
+    let some = |mut keys: Vec<&Name>, more: usize, mut octets: usize| {
+        let mut out = Vec::new();
+        keys.retain(|key| may_go(key));
+        keys.sort_by_cached_key(|key| place(key));
+        for key in keys {
+            if octets == 0 {
+                break;
+            }
+            octets = octets.saturating_sub(key.encode_to_tlv().len() + more);
+            out.push(key.clone());
+        }
+        out
+    };
+    let mut left = LeftOut::default();
+    if over(&next) == 0 {
+        return Ok((next, left));
+    }
+    if plan.before.is_none() && next.relays().len() > RELAYS_KEPT_MAX {
+        let earlier = plan.earlier.map_or(&[][..], |e| &e.relays);
+        let place = |device: &Name| earlier.iter().position(|d| d == device);
+        let mut relays = next.relays().to_vec();
+        relays.sort_by_key(|r| place(&r.device).unwrap_or(usize::MAX));
+        let gone = relays.split_off(RELAYS_KEPT_MAX);
+        left.relays = gone.into_iter().map(|r| r.device).collect();
+        next = next.with_relays(relays);
+    }
+    // A cut says the key's name, its digest and a time.
+    let cut_keys = next.revocation_cuts().iter().map(RevocationCut::key);
+    left.cuts = some(cut_keys.collect(), 40, over(&next));
+    next = next.without_revocation_cuts(|c| left.cuts.contains(c.key()));
+    left.revocations = some(next.revocations().iter().collect(), 0, over(&next));
+    if !left.revocations.is_empty() {
+        let gone = &left.revocations;
+        next = next.without_revocations(|key| gone.contains(key));
+        next = next.without_revocation_cuts(|c| gone.contains(c.key()));
+        left.cuts.retain(|key| !gone.contains(key));
+    }
+    if over(&next) > 0 && plan.before.is_none() {
+        let relays = next.relays().to_vec();
+        let ca = next.namespace().clone().append("CA");
+        let new = new_settings(next.namespace())?.with_ca_endpoint(ca);
+        next = next.with_settings_of(&new)?.with_relays(relays);
+        left.settings = true;
+    }
+    left.still = (over(&next) > 0).then(|| next.encode_content().len());
+    if left != LeftOut::default() {
+        tracing::warn!(target: "security", namespace = %next.namespace(), relays = left.relays.len(), cuts = left.cuts.len(), revocations = left.revocations.len(), settings = left.settings, still = ?left.still, "the version recovered from is too large: the recovery's leaves something out");
+    }
+    Ok((next, left))
 }
 
 /// A cut held in `N` that a recovery does not carry, and why.
@@ -2198,6 +2373,8 @@ pub async fn recover_namespace_in_pib(
                 cuts: &asked.cuts,
                 lost_at: lost.lost_at,
                 stood: asked.stood,
+                before: lost.before,
+                earlier: lost.earlier,
                 at,
             },
             enc,

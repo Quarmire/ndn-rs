@@ -712,6 +712,15 @@ Then:
    `<ns>/32=enc/ESCROW/<id>`), as every removal does: none of the namespace, its CA, a role or a
    device's name. Nor one of the kit that signs or of a kit kept. What isn't carried is told (ndn-rs:
    `not_carried = …`).
+   *Size.* The thief may have filled `N`. A device that had stored a version before the loss takes the
+   relays, the CA's endpoints and hint, the link policy and the schema from the newest of those. If
+   `N+1` would then have more than 32 KiB, it leaves out, until it fits: relays above 16, those of the
+   kit's copy and of the oldest versions kept (only where nothing is known from before the loss); the
+   cuts, then the revocations, of keys that nothing here knew before the loss; and, again only where
+   nothing is known, the settings, for those of a new namespace. Of the keys, those of devices go
+   first, and before all what only `N` revokes, then what the versions before it do, the newest first.
+   What the kit's copy revokes MUST stay. Never by their names, which the thief can choose. No key counts again by it: the CA
+   that certified them ends with `N`. What was left out is told. A recovery is never refused for size.
 9. The cuts carried from `N` were signed by the old root, which a thief may
    have held. The recovery MUST check each of them again — its key revoked
    by `N+1`, its names inside the key's device log — and MUST drop any cut

@@ -266,6 +266,8 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
             cuts: &[],
             lost_at: 1,
             stood: ndn_cert::StoodList::Carried,
+            before: None,
+            earlier: None,
             at: None,
         },
         None,

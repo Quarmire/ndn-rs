@@ -143,6 +143,62 @@ pub(super) async fn hubs(
     hubs
 }
 
+/// The newest version of `namespace` up to `newest` stored at `pib_dir` before `lost_at` (ms since the
+/// Unix epoch), and the keys verified here by then; `None` on a computer that had none.
+pub(super) fn before(
+    pib_dir: &Path,
+    namespace: &Name,
+    newest: u64,
+    lost_at: u64,
+) -> Result<Option<(SignedTrustContext, Vec<Name>)>, RootError> {
+    let stored = ndn_cert::read_stored_versions(pib_dir, namespace)?;
+    let version = (stored.into_iter())
+        .filter(|(path, _)| super::stood::written_ms(path).is_some_and(|at| at < lost_at))
+        .filter_map(|(_, read)| Some(read.ok()?.0))
+        .filter(|ctx| ctx.version() <= newest)
+        .max_by_key(SignedTrustContext::version);
+    let mut records = PibSuspectStore::new(pib_dir).records();
+    records.retain(|(_, rec)| rec.at_ms < lost_at);
+    let keys = records.into_iter().map(|(key, _)| key).collect();
+    Ok(version.map(|version| (version, keys)))
+}
+
+/// What the kit's own copy and the versions of `namespace` stored at `pib_dir` before `newest` have.
+pub(super) fn earlier(
+    pib_dir: &Path,
+    namespace: &Name,
+    newest: u64,
+    kit: Option<&ndn_cert::FileKit>,
+) -> ndn_cert::Earlier {
+    let copy = kit.and_then(|kit| kit.public.lineage.last());
+    let copy = copy.and_then(|data| Some(ndn_cert::open_signed_context(data).ok()?.0));
+    // It is the version recovered from, where nothing else answered.
+    let copy = copy.filter(|ctx| ctx.version() <= newest);
+    let stored = ndn_cert::read_stored_versions(pib_dir, namespace).unwrap_or_default();
+    let stored = stored
+        .into_iter()
+        .filter_map(|(_, read)| Some(read.ok()?.0));
+    let mut stored: Vec<_> = stored.filter(|ctx| ctx.version() < newest).collect();
+    stored.sort_by_key(SignedTrustContext::version);
+    let mut earlier = ndn_cert::Earlier::default();
+    if let Some(copy) = &copy {
+        earlier.revoked_in_kit = copy.revocations().to_vec();
+    }
+    for version in copy.iter().chain(&stored) {
+        for relay in version.relays() {
+            if !earlier.relays.contains(&relay.device) {
+                earlier.relays.push(relay.device.clone());
+            }
+        }
+        for key in version.revocations() {
+            if !earlier.revoked.contains(key) {
+                earlier.revoked.push(key.clone());
+            }
+        }
+    }
+    earlier
+}
+
 /// The devices of `namespace` that a recovery on this device (the PIB at `pib_dir`, used by
 /// `device`) may certify again when the old root device was lost at `lost_at` (ms since the Unix
 /// epoch), in the order of their names. None on a computer that has no record of its own, such as

@@ -214,6 +214,8 @@ pub struct KitCreated {
     /// A word kit's seed: [`RecoverySeed::to_words`] gives the 24 words to
     /// show once (zeroed on drop).
     pub words: Option<RecoverySeed>,
+    /// A file kit's [`ndn_cert::KitPublic::recovers_alone`]; false for the others, which carry no copy.
+    pub alone: bool,
     pub held_version: u64,
     /// The new version listing the kit (`held_version + 1`).
     pub version: u64,
@@ -265,6 +267,7 @@ pub struct MadeKit {
     pub fingerprint: [u8; 32],
     pub kit: KitLocation,
     pub words: Option<RecoverySeed>,
+    pub alone: bool,
     pub escrow: Option<Name>,
 }
 
@@ -328,6 +331,7 @@ pub async fn create(
         fingerprint: kit.fingerprint,
         kit: kit.kit,
         words: kit.words,
+        alone: kit.alone,
         held_version: made.held_version,
         version: made.version,
         root_key: made.signer,
@@ -546,7 +550,8 @@ pub async fn create_several(
     }
     .await;
     let (bump, signer, of_the_root, stood) = signed.map_err(not_added)?;
-    for (new, passphrase) in fresh.iter().zip(&passphrases) {
+    let mut alone = vec![false; fresh.len()];
+    for ((new, passphrase), alone) in fresh.iter().zip(&passphrases).zip(&mut alone) {
         let (KitLocation::File(out), Some(seed), Some(passphrase)) =
             (&new.kit, &new.seed, passphrase)
         else {
@@ -560,7 +565,10 @@ pub async fn create_several(
             &anchor.key_name(),
             &anchor.public_key,
         )
-        .and_then(|public| seal_file_kit(seed, anchor, &namespace, &public, passphrase))
+        .and_then(|public| {
+            *alone = public.recovers_alone(&namespace);
+            seal_file_kit(seed, anchor, &namespace, &public, passphrase)
+        })
         .map_err(RootError::from)
         .and_then(|uri| {
             ndn_security::secure_fs::write_private(out, format!("{uri}\n")).map_err(|e| {
@@ -616,7 +624,8 @@ pub async fn create_several(
         }
     }
     let mut escrow = escrowed.map(|e| e.listing.key);
-    let kits = fresh.into_iter().map(|new| MadeKit {
+    let kits = fresh.into_iter().zip(alone).map(|(new, alone)| MadeKit {
+        alone,
         format: new.format,
         key: new.anchor.key_name(),
         fingerprint: anchor_fingerprint(&new.anchor),
