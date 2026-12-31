@@ -420,6 +420,12 @@ impl From<RecoveryError> for RootError {
                 "this device holds a CA identity: recover on a device that runs no CA",
             )
             .with("path", path.display()),
+            E::NotAsMade { name, .. } => RootError::new(
+                code::REVOKE_REFUSED,
+                "the version of the recovery isn't what it was to be; nothing was signed",
+            )
+            .with("name", name)
+            .with("error", &e),
             E::CoversAnchor { name, .. } => RootError::new(
                 code::REVOKE_REFUSED,
                 "the key covers an anchor of the new version",

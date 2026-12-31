@@ -643,8 +643,10 @@ pub async fn create_several(
 /// at `pib_dir` holds) once more, where a recovery kit signed it: the version it signed; `None`
 /// when the newest is the root's, and then no secret is asked for. [`create_several`] and a
 /// recovery end with such a version, so this has work only where one was stopped between its two
-/// versions, or the second wasn't taken. Until then no code, invite or link works: they name the
-/// root as who signs the newest version. For a host to call at its start, or before it makes one.
+/// versions, or the second wasn't taken; and once where the newest lists another key under a kit's
+/// name ([`ndn_cert::keys_under_kits_names`]), which ends it. Until then no code, invite or link
+/// works: they name the root as who signs the newest version. For a host to call at its start, or
+/// before it makes one.
 pub async fn root_signs_newest(
     pib_dir: &std::path::Path,
     keeper: Option<Arc<dyn ndn_security::SecretKeeper>>,
@@ -667,7 +669,10 @@ pub async fn root_signs_newest(
         .with("version", context.version())
         .caused_by(e)
     })?;
-    if !context.has_key_role(&by.key_name(), KeyRole::RECOVERY_ANCHOR) {
+    // Or where it lists another key under a kit's name: what the root signs is without it.
+    if !context.has_key_role(&by.key_name(), KeyRole::RECOVERY_ANCHOR)
+        && ndn_cert::keys_under_kits_names(&context).is_empty()
+    {
         return Ok(None);
     }
     let change = VersionChange::AddKit {

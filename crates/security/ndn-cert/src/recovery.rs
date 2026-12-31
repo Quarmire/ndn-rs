@@ -201,7 +201,10 @@ pub enum RecoveryError {
     },
     #[error("{key} is not the key of a device of {namespace}; nothing was signed")]
     NotADeviceKey { key: String, namespace: String },
-    #[error("{0} would be revoked, so it can't be certified again; nothing was signed")]
+    #[error(
+        "{0} would be revoked, so it can't be certified again; nothing was signed. Recover without \
+         it, then let it in from there"
+    )]
     CertifiedAndRevoked(String),
     /// What was asked before signing ([`LostKeys::asked`]) refused.
     #[error("{0}; nothing was signed")]
@@ -239,6 +242,12 @@ pub enum RecoveryError {
     CaPresent { path: PathBuf },
     #[error("refusing to revoke {name}: it covers the anchor {anchor} of the new version")]
     CoversAnchor { name: String, anchor: String },
+    #[error(
+        "the version of the recovery isn't what it was to be: {name} {why}. Nothing was signed. \
+         Whoever had the lost root wrote something into the version recovered from that this \
+         program doesn't know: recover with a newer one"
+    )]
+    NotAsMade { name: String, why: &'static str },
     #[error("context version {0} cannot be bumped")]
     VersionExhausted(u64),
     #[error(
@@ -1022,11 +1031,19 @@ fn is_anchor_key(ctx: &SignedTrustContext, public_key: &[u8]) -> bool {
 /// (anyone can certify a public key; only the kit names itself). Returns
 /// the anchor's key name.
 pub fn kit_anchor(ctx: &SignedTrustContext, public_key: &[u8]) -> Result<Name, RecoveryError> {
+    // Whoever has the root can list her public key under other names too, or certify it himself:
+    // the one that meets all is it, whatever lies beside it.
     let anchor = ctx
         .anchors()
         .iter()
-        .find(|a| same_public_key(&a.value().public_key, public_key))
-        .map(|a| (key_name_of(a.key()), self_signed(a.value())));
+        .filter(|a| same_public_key(&a.value().public_key, public_key))
+        .map(|a| (key_name_of(a.key()), self_signed(a.value())))
+        .max_by_key(|(key, own)| {
+            (
+                *own && ctx.has_key_role(key, KeyRole::RECOVERY_ANCHOR),
+                *own,
+            )
+        });
     let refuse = |key: &Name, hint: &str| RecoveryError::NotARecoveryAnchor {
         key: key.to_string(),
         namespace: ctx.namespace().to_string(),
@@ -1079,9 +1096,7 @@ async fn open_next(
             .checked_add(1)
             .ok_or(RecoveryError::VersionExhausted(ctx.version()))?,
     };
-    // `held` verified above, so its Content is present and decodes.
-    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let next = SignedTrustContext::decode_content(content, version)?;
+    let next = crate::context_update::next_of(held, version)?;
     Ok((ctx, next))
 }
 
@@ -1408,6 +1423,11 @@ pub struct RecoveryVersion {
     /// The revocations of `N` that `N+1` doesn't carry: whoever held the lost root made them, and
     /// they would end what the recovery makes ([`recovered_from`]).
     pub not_carried: Vec<Name>,
+    /// What else of `N` no honest root signs: other keys under the name of a kit (by their
+    /// certificates' names), and names in the roles of the root device's keys and of the person's
+    /// encryption keys that are none. Gone with `N`; whoever had the lost root made them. Tell the
+    /// person.
+    pub made_up: Vec<Name>,
 }
 
 /// Whether the revocation `name` is one a version made here has: of a key of `namespace`, by the
@@ -1418,15 +1438,59 @@ pub fn revokes_a_key(namespace: &Name, name: &Name) -> bool {
     name.has_prefix(namespace) && (ndn_security::is_escrow_key_name(namespace, name) || a_key())
 }
 
-/// `ctx`, a version recovered from, without what the recovery doesn't carry, and that
-/// ([`RecoveryVersion::not_carried`]): each revocation that isn't of a key ([`revokes_a_key`]), and
-/// of the kits the recovery counts on, `kits`.
+/// `ctx`, a version recovered from, without what no honest root signs: whoever has the lost root
+/// may have put it there to stay in, or to keep the person from recovering. And the revocations of
+/// that ([`RecoveryVersion::not_carried`]): each that isn't of a key ([`revokes_a_key`]), and of
+/// the kits the recovery counts on, `kits`.
 pub fn recovered_from(ctx: SignedTrustContext, kits: &[&Name]) -> (SignedTrustContext, Vec<Name>) {
+    let (ctx, not_carried, _) = without_made_up(ctx, kits);
+    (ctx, not_carried)
+}
+
+/// [`recovered_from`], and the rest that goes ([`RecoveryVersion::made_up`]).
+fn without_made_up(
+    ctx: SignedTrustContext,
+    kits: &[&Name],
+) -> (SignedTrustContext, Vec<Name>, Vec<Name>) {
     let namespace = ctx.namespace().clone();
     let ends = |name: &Name| !revokes_a_key(&namespace, name) || kits.contains(&name);
     let ended = ctx.revocations().iter().filter(|name| ends(name));
     let ended: Vec<Name> = ended.cloned().collect();
-    (ctx.without_revocations(ends), ended)
+    let mut made_up: Vec<Name> = Vec::new();
+    // A kit is told by its key's name, which is no more than 8 octets of a digest and can be
+    // written on any certificate: a kit that stays is the key its name is made of, by its own
+    // signature.
+    ctx.anchors().retain(|name, cert| {
+        let key = key_name_of(name);
+        let its = !kits.contains(&&key)
+            || (recovery_key_name(&namespace, &cert.public_key) == key && self_signed(cert));
+        if !its {
+            made_up.push(Name::clone(name));
+        }
+        its
+    });
+    let real = |role: KeyRole, key: &Name| match role {
+        KeyRole::ROOT_DEVICE => !ends(key),
+        KeyRole::PERSON_ENCRYPTION => ndn_security::is_enc_key_name(&namespace, key),
+        KeyRole::ESCROW => ndn_security::is_escrow_key_name(&namespace, key),
+        _ => true,
+    };
+    let false_ones = ctx
+        .key_roles()
+        .iter()
+        .filter(|(role, key)| !real(*role, key));
+    made_up.extend(false_ones.map(|(_, key)| key.clone()));
+    // A version lists one encryption key. The recovery ends each there is, and goes by the first.
+    let first = (ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION))
+        .find(|key| real(KeyRole::PERSON_ENCRYPTION, key))
+        .cloned();
+    let ctx = ctx
+        .without_revocations(ends)
+        .without_key_roles(|role, key| {
+            let another = role == KeyRole::PERSON_ENCRYPTION && first.as_ref() != Some(key);
+            another || !real(role, key)
+        });
+    (ctx, ended, made_up)
 }
 
 /// The anchors of `N` a recovery sorts: the old root's, the recovery
@@ -1507,6 +1571,8 @@ fn new_revocations(
 ) -> (Vec<Name>, Vec<Name>, bool) {
     let mut device_keys: Vec<Name> = ctx.keys_with_role(KeyRole::ROOT_DEVICE).cloned().collect();
     let unrecorded = device_keys.is_empty();
+    // An anchor goes whatever its name is; one that isn't a key's would end more than itself.
+    let a_key = |key: &&Name| revokes_a_key(ctx.namespace(), key);
     if unrecorded {
         device_keys.push(ca_key_name(ctx.namespace()));
     }
@@ -1517,6 +1583,7 @@ fn new_revocations(
         .chain(&device_keys)
         .chain(others)
         .chain(&split.removed_kits)
+        .filter(a_key)
     {
         if !ctx.is_revoked(key) && !newly.contains(key) {
             newly.push(key.clone());
@@ -1577,8 +1644,16 @@ pub async fn recovery_version(
     let recovery_key = kit_anchor(&ctx, &recovery_pk)?;
     let (ctx, next) = open_next(recovery, held, plan.at).await?;
     let kits: Vec<&Name> = plan.kept_kits.iter().chain([&recovery_key]).collect();
-    let (ctx, not_carried) = recovered_from(ctx, &kits);
-    let next = next.without_revocations(|name| not_carried.contains(name));
+    // Every key of the person's encryption that `N` names ends, also one beside the first.
+    let encryption: Vec<Name> = (ctx.keys_with_role(KeyRole::PERSON_ENCRYPTION))
+        .filter(|key| ndn_security::is_enc_key_name(ctx.namespace(), key))
+        .cloned()
+        .collect();
+    let (ctx, not_carried, made_up) = without_made_up(ctx, &kits);
+    let (next, _, _) = without_made_up(next, &kits);
+    for name in &made_up {
+        tracing::warn!(target: "security", namespace = %ctx.namespace(), version = ctx.version(), %name, "this version names something no honest root signs: whoever had the lost root put it there, and the recovery drops it");
+    }
 
     let split = split_anchors(&ctx, &recovery_key, plan.kept_kits)?;
     let (newly, old_root_device_keys, root_device_keys_unrecorded) =
@@ -1593,7 +1668,7 @@ pub async fn recovery_version(
 
     let mut next = next.without_key_roles(|role, key| {
         role == KeyRole::ROOT_DEVICE
-            || (role == KeyRole::RECOVERY_ANCHOR && removed_kits.contains(key))
+            || (role == KeyRole::RECOVERY_ANCHOR && !kept_kits.contains(key))
     });
     for key in plan.new_root_device_keys {
         next = next.with_key_role(KeyRole::ROOT_DEVICE, key.clone());
@@ -1613,6 +1688,7 @@ pub async fn recovery_version(
         .chain(&old_root_device_keys)
         .chain(plan.device_keys)
         .chain(&removed_kits)
+        .filter(|key| revokes_a_key(ctx.namespace(), key))
     {
         if let Some(anchor) = next.anchors().iter().find(|a| a.key().has_prefix(key)) {
             return Err(RecoveryError::CoversAnchor {
@@ -1624,16 +1700,16 @@ pub async fn recovery_version(
             next = next.with_revocation(key.clone());
         }
     }
-    // Escrow ends with its kit (stage 1d rule 10); its code-4 entry
-    // goes in `with_enc_rotation`.
-    if ctx
-        .escrow_kit()
-        .is_some_and(|kit| removed_kits.contains(&kit))
-    {
-        for key in ctx.keys_with_role(KeyRole::ESCROW) {
-            if !next.is_revoked(key) {
-                next = next.with_revocation(key.clone());
-            }
+    // Escrow ends with its kit (stage 1d rule 10), and so does an escrow key that is of no kit
+    // that stays; its code-4 entry goes in `with_enc_rotation`.
+    let escrow_kept: Vec<Name> = (next.anchors().iter())
+        .filter(|a| kept_kits.contains(&key_name_of(a.key())))
+        .filter_map(|a| ndn_security::escrow_key_name(ctx.namespace(), &a.value().public_key))
+        .collect();
+    let escrow = (ctx.keys_with_role(KeyRole::ESCROW)).filter(|key| !escrow_kept.contains(key));
+    for key in escrow.chain(&encryption) {
+        if !next.is_revoked(key) {
+            next = next.with_revocation(key.clone());
         }
     }
     // Nor did anybody but its thief sign a time after the loss into `N`: all that the key signed
@@ -1660,6 +1736,8 @@ pub async fn recovery_version(
     let next = next.without_revocation_cuts(|c| {
         dropped_cuts.iter().any(|d| &d.key == c.key()) && !cuts.contains(c)
     });
+    let new_keys = plan.new_root_device_keys;
+    check_recovered(&next, plan.new_root, &kept_kits, &recovery_pk, new_keys)?;
     let bump = finish(recovery, &ctx, next).await?;
     Ok(RecoveryVersion {
         bump,
@@ -1671,7 +1749,47 @@ pub async fn recovery_version(
         removed_kits,
         dropped_cuts,
         not_carried,
+        made_up,
     })
+}
+
+/// The last look before the kit signs `next`: its anchors are the new root and the kits kept, by
+/// their public keys, the one that signs among them, and it revokes none of them nor a key of the
+/// new root device. All it is made of was chosen so; this is for what was forgotten there.
+fn check_recovered(
+    next: &SignedTrustContext,
+    new_root: &Certificate,
+    kept_kits: &[Name],
+    recovery_pk: &[u8],
+    new_keys: &[Name],
+) -> Result<(), RecoveryError> {
+    let refuse = |name: &Name, why| RecoveryError::NotAsMade {
+        name: name.to_string(),
+        why,
+    };
+    let mut signs = false;
+    for anchor in next.anchors().iter() {
+        let (name, cert) = (anchor.key(), anchor.value());
+        let key = recovery_key_name(next.namespace(), &cert.public_key);
+        let kit = key == key_name_of(name) && kept_kits.contains(&key);
+        if !kit && !same_public_key(&cert.public_key, &new_root.public_key) {
+            return Err(refuse(
+                name,
+                "is an anchor that is neither the new root nor a kit kept",
+            ));
+        }
+        if next.is_revoked(name) {
+            return Err(refuse(name, "is an anchor and revoked"));
+        }
+        signs |= kit && same_public_key(&cert.public_key, recovery_pk);
+    }
+    if !signs || next.anchor_for(&new_root.name).is_none() {
+        return Err(refuse(&new_root.name, "or the kit that signs is no anchor"));
+    }
+    match new_keys.iter().find(|key| next.is_revoked(key)) {
+        Some(key) => Err(refuse(key, "is the new root device's and revoked")),
+        None => Ok(()),
+    }
 }
 
 /// A cut held in `N` that a recovery does not carry, and why.

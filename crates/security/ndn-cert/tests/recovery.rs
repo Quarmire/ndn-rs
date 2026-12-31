@@ -282,6 +282,216 @@ async fn a_kit_that_is_not_a_recovery_anchor_cannot_recover() {
     assert!(!replacement.path().join("ca").exists());
 }
 
+/// `held` once more, signed by `by` as version `version` and with `more` among its kits: the
+/// thief's work.
+async fn with_kits(held: &Data, version: u64, more: &[Certificate], by: &dyn Signer) -> Data {
+    let mut ctx = SignedTrustContext::decode_content(held.content().unwrap(), version).unwrap();
+    for cert in more {
+        ctx = ctx.with_key_role(KeyRole::RECOVERY_ANCHOR, cert.key_name());
+        assert!(ctx.add_anchor(cert.clone()));
+    }
+    ctx.sign_into_data_async(by).await.unwrap()
+}
+
+/// Whoever has the root lists his own key under the name of her recovery kit, by any name under
+/// it, older or newer than hers. After her recovery it is no anchor.
+#[tokio::test]
+async fn a_key_under_the_name_of_her_kit_is_no_kit() {
+    let ns = n("/home/bob");
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let (seed, with_kit) = add_word_kit(&root_dev, &root_dev.held().1).await;
+    let hers = seed.signer(&ns);
+    let kit = hers.key_name().clone();
+    let real = recovery_anchor(Arc::new(seed.signer(&ns))).await.unwrap();
+    for name in [
+        kit.clone().append("self").append_version(7),
+        kit.clone().append("self").append_version(u64::MAX >> 1),
+        // The very name of hers.
+        Name::clone(&open(&with_kit).anchor_for(&kit).unwrap().name),
+        kit.clone(),
+        kit.clone().append("x"),
+        kit.clone().append("a").append("b").append("c"),
+        kit.clone().append("a").append("KEY").append("d"),
+    ] {
+        let his = Ed25519Signer::from_seed(&[66; 32], kit.clone());
+        let his_key = his.public_key_bytes();
+        let cert = ndn_security::encode_cert_data(&name, &his_key, &his, 0, u64::MAX).await;
+        let cert = Certificate::decode(&Data::decode(cert.unwrap()).unwrap()).unwrap();
+        // `real` is under another version of hers: both of her certificates stay hers.
+        let more = [real.clone(), cert.clone()];
+        let n3 = with_kits(&with_kit, 3, &more, root.as_ref()).await;
+        let is_anchor = |ctx: &SignedTrustContext, key: &[u8]| {
+            (ctx.anchors().iter()).any(|a| a.value().public_key[..] == *key)
+        };
+        assert!(is_anchor(&open(&n3), &his_key), "{name}: held");
+        let after = recovers(&with_kit, &n3, &hers, None, &name.to_string()).await;
+
+        // What he certifies counts nowhere, and what he signs isn't taken.
+        let phone = n("/home/bob/member/his/KEY/k");
+        let mgr = SecurityManager::new();
+        let signer = Ed25519Signer::from_seed(&[66; 32], kit.clone());
+        mgr.register_signer(kit.clone(), Arc::new(signer));
+        let key = Bytes::from_static(&[1; 32]);
+        let issued = mgr.certify_as(&phone, key, &kit, 86_400_000, "x", None);
+        let (content, version) = (after.encode_content(), after.version());
+        let copy = SignedTrustContext::decode_content(&content, version).unwrap();
+        assert!(!validates(copy, &issued.await.unwrap(), &[]).await);
+        let copy = SignedTrustContext::decode_content(&content, version + 1).unwrap();
+        assert!(copy.add_anchor(cert));
+        let his_next = copy.sign_into_data_async(&his).await.unwrap();
+        let taken = open_context_update(&after, &his_next).await;
+        assert!(taken.is_err(), "{name}: he signs on");
+    }
+}
+
+/// She recovers from `n3` with the kit `hers`, and who held `with_kit` and took `n3` follows:
+/// `N+2` as they have it. It has exactly the new root and her kit for anchors, and the new CA and
+/// device count.
+async fn recovers(
+    with_kit: &Data,
+    n3: &Data,
+    hers: &Ed25519Signer,
+    enc: Option<&ndn_cert::EncRotation>,
+    case: &str,
+) -> SignedTrustContext {
+    let (held, _) = open_context_update(&open(with_kit), n3).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pib = FilePib::create(dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    let (lost, new_root) = (LostKeys::at(1), NewRootStore::File);
+    let done = recover_namespace_in_pib(&pib, n3, hers, "phone", &[], lost, &new_root, None, enc);
+    let done = done.await.unwrap_or_else(|e| panic!("{case}: {e}"));
+    let first = open_context_update(&held, &done.version.bump.data).await;
+    let first = first.unwrap_or_else(|e| panic!("{case}: {e}")).0;
+    let after = open_context_update(&first, &done.root_version.data).await;
+    let after = after.unwrap().0;
+    for ctx in [&first, &after] {
+        let mut keys: Vec<_> = (ctx.anchors().iter())
+            .map(|a| a.value().public_key.clone())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let her_key = Bytes::copy_from_slice(&hers.public_key_bytes());
+        let mut expected = [done.anchor.public_key.clone(), her_key];
+        expected.sort();
+        assert_eq!(keys, expected, "{case}");
+        for anchor in ctx.anchors().iter() {
+            assert!(!ctx.is_revoked(anchor.key()), "{case}: {}", anchor.key());
+        }
+        assert!(!ctx.is_revoked(&done.ca_key), "{case}: the new CA");
+        let device = done.device_cert.key_name();
+        assert!(!ctx.is_revoked(&device), "{case}: the new device");
+    }
+    let copy = SignedTrustContext::decode_content(&after.encode_content(), after.version());
+    let counts = validates(copy.unwrap(), &done.device_cert, &[&done.ca_cert]).await;
+    assert!(counts, "{case}: the new device's certificate");
+    after
+}
+
+/// What the root alone can write into a version so that she can't recover, or so that her own
+/// recovery ends what it makes: all of it is dropped, and she recovers.
+#[tokio::test]
+async fn nothing_the_root_wrote_keeps_her_from_recovering() {
+    use KeyRole as R;
+    let ns = n("/home/bob");
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let (seed, with_kit) = add_word_kit(&root_dev, &root_dev.held().1).await;
+    let hers = seed.signer(&ns);
+    let kit = hers.key_name().to_string();
+    let (all, ca, admins) = ("/home/bob", "/home/bob/CA", "/home/bob/admin");
+    let his_escrow = "/home/bob/32=enc/ESCROW/0000000000000001";
+    let enc_1 = "/home/bob/32=enc/KEY/0000000000000001";
+    let enc_2 = "/home/bob/32=enc/KEY/0000000000000002";
+    let cases: [&[(KeyRole, &str)]; 14] = [
+        &[],
+        &[(R::ROOT_DEVICE, &kit)],
+        &[(R::ROOT_DEVICE, all)],
+        &[(R::ROOT_DEVICE, "/")],
+        &[(R::ROOT_DEVICE, ca)],
+        &[(R::ROOT_DEVICE, admins)],
+        &[(R::PERSON_ENCRYPTION, enc_1)],
+        &[(R::PERSON_ENCRYPTION, enc_1), (R::PERSON_ENCRYPTION, enc_2)],
+        &[(R::PERSON_ENCRYPTION, all)],
+        &[(R::PERSON_ENCRYPTION, all), (R::PERSON_ENCRYPTION, enc_1)],
+        &[(R::ESCROW, all)],
+        &[(R::ESCROW, his_escrow), (R::ESCROW, all)],
+        &[(R::ESCROW, &kit)],
+        &[(R::RECOVERY_ANCHOR, ca)],
+    ];
+    for roles in cases {
+        let case = format!("{roles:?}");
+        let content = with_kit.content().unwrap();
+        let mut ctx = SignedTrustContext::decode_content(content, 3).unwrap();
+        for (role, key) in roles {
+            ctx = ctx.with_key_role(*role, n(key));
+        }
+        let n3 = ctx.sign_into_data_async(root.as_ref()).await.unwrap();
+        let mut listed = Vec::new();
+        for (_, key) in roles.iter().filter(|(_, key)| [enc_1, enc_2].contains(key)) {
+            listed.push(n(key));
+        }
+        let new_key = n("/home/bob/32=enc/KEY/0000000000000009");
+        let set = n("/home/bob/32=enc/32=grant/0000000000000009/32=set").append_version(1);
+        let rotation = ndn_cert::EncRotation {
+            new_key: new_key.clone(),
+            retire: listed.first().cloned(),
+            revoke: true,
+            grant_set: set,
+        };
+        let encrypts = (roles.iter()).any(|(role, _)| *role == R::PERSON_ENCRYPTION);
+        let after = recovers(&with_kit, &n3, &hers, encrypts.then_some(&rotation), &case).await;
+        for key in listed {
+            assert!(after.is_revoked(&key), "{case}: {key}");
+        }
+        let now: Vec<&Name> = after.keys_with_role(R::PERSON_ENCRYPTION).collect();
+        assert_eq!(now, Vec::from_iter(encrypts.then_some(&new_key)), "{case}");
+        let of = |role| after.keys_with_role(role).count();
+        let counts = (of(R::ESCROW), of(R::RECOVERY_ANCHOR), of(R::ROOT_DEVICE));
+        assert_eq!(counts, (0, 1, 2), "{case}");
+    }
+}
+
+/// Her kit's public key under other names and with others' signatures, kits and roots with names
+/// that are no key's: she recovers all the same, however often it is tried.
+#[tokio::test]
+async fn her_key_under_other_names_and_anchors_of_any_name() {
+    let ns = n("/home/bob");
+    let root_dev = RootDevice::new().await;
+    let root = root_dev.root().await;
+    let (seed, with_kit) = add_word_kit(&root_dev, &root_dev.held().1).await;
+    let hers = seed.signer(&ns);
+    let his = Ed25519Signer::from_seed(&[66; 32], n("/home/bob/KEY/his"));
+    let certify = async |name: Name, key: [u8; 32]| {
+        let cert = ndn_security::encode_cert_data(&name, &key, &his, 0, u64::MAX).await;
+        Certificate::decode(&Data::decode(cert.unwrap()).unwrap()).unwrap()
+    };
+    let content = with_kit.content().unwrap();
+    let her_key = hers.public_key_bytes();
+    let mut others = SignedTrustContext::decode_content(content, 3).unwrap();
+    for i in 0..5 {
+        let key = ns.clone().append("KEY").append(format!("other{i}"));
+        let cert = certify(key.clone().append("self").append_version(1), her_key).await;
+        others = others.with_key_role(KeyRole::RECOVERY_ANCHOR, key);
+        assert!(others.add_anchor(cert));
+    }
+    // One under her kit's own name, but by him.
+    let own = hers.key_name().clone().append("him").append_version(9);
+    assert!(others.add_anchor(certify(own, her_key).await));
+    let n3 = others.sign_into_data_async(root.as_ref()).await.unwrap();
+    for _ in 0..4 {
+        recovers(&with_kit, &n3, &hers, None, "her key, other names").await;
+    }
+
+    for name in ["/home/bob/CA", "/home/bob", "/home", "/home/bob/admin"] {
+        let mut kit = SignedTrustContext::decode_content(content, 3).unwrap();
+        kit = kit.with_key_role(KeyRole::RECOVERY_ANCHOR, n(name));
+        assert!(kit.add_anchor(certify(n(name), his.public_key_bytes()).await));
+        let n3 = kit.sign_into_data_async(root.as_ref()).await.unwrap();
+        recovers(&with_kit, &n3, &hers, None, name).await;
+    }
+}
+
 /// BIP39 test vector: 32 bytes of 0x7f.
 const VECTOR: &str = "legal winner thank year wave sausage worth useful legal winner thank \
                       year wave sausage worth useful legal winner thank year wave sausage \

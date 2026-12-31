@@ -1324,6 +1324,82 @@ async fn hk_a_recovery_lets_the_collections_make_ready() {
     }
 }
 
+/// What the root alone wrote into the version recovered from, through the whole recovery: names of
+/// encryption keys that end everything or stop it, and a kit of his that she is made to keep.
+#[tokio::test]
+async fn a_recovery_drops_what_the_root_made_up() {
+    use ndn_security::KeyRole;
+    let enc = |line: &Line, id: &str| {
+        format!("{}/32=enc/KEY/{id}", line.ns)
+            .parse::<Name>()
+            .unwrap()
+    };
+    for case in ["all", "two", "his kit"] {
+        let mut line = Line::new(3).await;
+        let his = Arc::new(RecoverySeed::generate().unwrap().signer(&line.ns));
+        let his_kit = ndn_cert::recovery_anchor(his).await.unwrap();
+        let held = open(line.versions.last().unwrap()).with_version(4);
+        let next = match case {
+            "all" => held.with_key_role(KeyRole::PERSON_ENCRYPTION, line.ns.clone()),
+            "two" => held
+                .with_key_role(KeyRole::PERSON_ENCRYPTION, enc(&line, "0000000000000001"))
+                .with_key_role(KeyRole::PERSON_ENCRYPTION, enc(&line, "0000000000000002")),
+            _ => {
+                assert!(held.add_anchor(his_kit.clone()));
+                held.with_key_role(KeyRole::RECOVERY_ANCHOR, his_kit.key_name())
+            }
+        };
+        let next = next.sign_into_data_async(line.genesis.as_ref()).await;
+        line.versions.push(next.unwrap());
+
+        let (_other, b) = dirs();
+        let device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let lineage = ndn_cert::kit_lineage(&line.versions[..3]);
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &lineage,
+        };
+        session.adopt(&adoption).await.unwrap();
+        let taken = session.take(&line.versions[3]).await;
+        assert!(
+            taken.is_ok(),
+            "{case}: the device takes the thief's version"
+        );
+        let asked = || {
+            let mut asked = request(
+                b.path(),
+                KitSpec::Words,
+                Some(line.ns.clone()),
+                RecoverFrom::Held,
+            );
+            asked.from_held = true;
+            asked
+        };
+        if case == "his kit" {
+            let mut keeping = asked();
+            keeping.kept_kits = vec![his_kit.key_name()];
+            let refused = recover(keeping, &device, &secrets(&line)).await;
+            assert_code(&refused.err().unwrap(), code::KIT_NOT_AN_ANCHOR);
+        }
+        let done = recover(asked(), &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{case}: {:?}", e.refusal));
+        let now = &done.recovered.root_version.context;
+        assert!(!now.is_revoked(&line.ns), "{case}");
+        assert_eq!(now.anchors().len(), 2, "{case}");
+        let encrypts = now.keys_with_role(KeyRole::PERSON_ENCRYPTION).count();
+        assert_eq!(encrypts, usize::from(case != "his kit"), "{case}");
+        if case == "two" {
+            for id in ["0000000000000001", "0000000000000002"] {
+                assert!(now.is_revoked(&enc(&line, id)));
+            }
+        }
+        device.stop().await;
+    }
+}
+
 /// lt1: a recovery refuses a loss that is still to come, before it asks anybody for anything.
 #[tokio::test]
 async fn lt1_a_recovery_refuses_a_loss_to_come() {
