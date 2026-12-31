@@ -4344,3 +4344,104 @@ async fn a_false_earlier_key_keeps_no_true_one_out() {
     assert_eq!(ids(&desk.keys), [real], "the certified one alone");
     root.stop().await;
 }
+
+/// A device let in by mistake gave false bits for an earlier key first, and no certificate names
+/// the true ones: a kit made then, with escrow, is given both once the true ones come, and a
+/// recovery with it alone, on an empty computer, holds both.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_escrow_kit_brings_every_secret_held_for_an_earlier_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = init(dir.path()).await;
+    let root = Root::start(dir.path()).await;
+    let first = current(&root.held());
+    let lost = Device::new(&root.engine, "/home/bob/member/lost", true).await;
+    lost.enroll(root.invite("member")).await;
+    revoke(&root, &lost.identity, &root.running()).await;
+    let laptop = Device::new(&root.engine, "/home/bob/admin/laptop", true).await;
+    laptop.enroll_admin(&root).await;
+    looks(&laptop).await;
+    let ids = |keys: &EncKeys| -> Vec<ndn_security::KeyId> {
+        let of = keys.person_keys(&ns()).unwrap().into_iter();
+        of.filter(|(k, _)| *k == first).map(|(_, id)| id).collect()
+    };
+    let real = ids(&laptop.keys);
+    assert_eq!(real.len(), 1);
+    root.stop().await;
+
+    let store = PibContextStore::new(dir.path());
+    for wire in store.stored_enc_packets(&ns()).unwrap() {
+        let name = (*Data::decode(wire).unwrap().name).clone();
+        if name.has_prefix(&first) {
+            store.forget_enc_packet(&ns(), &name).unwrap();
+        }
+    }
+    let pib = FilePib::open(dir.path(), None).unwrap();
+    pib.store_secret(&first, &[9; 32]).unwrap();
+    let root_keys = EncKeys::open(Arc::new(pib));
+
+    let root = Root::start(dir.path()).await;
+    rejoin(laptop.p.engine(), &root.engine, &laptop.identity);
+    let made_kit = ndn_namespace::root::kit::create(
+        kit(dir.path(), KitFormat::Words, true),
+        Ending::none(),
+        &root.running(),
+        &Secrets::default(),
+    )
+    .await
+    .expect("an escrow kit");
+    let signer = laptop.vault.signer(&device_key(&laptop)).unwrap();
+    laptop.p.hand_up_older(&ns(), signer).await.unwrap();
+    root.enc.pass().await;
+    let both = ids(&root_keys);
+    assert!(both.len() == 2 && both.contains(&real[0]), "{both:?}");
+    let served = kept_enc_names(dir.path());
+    root.enc.pass().await;
+    assert_eq!(
+        kept_enc_names(dir.path()),
+        served,
+        "nothing is granted twice"
+    );
+
+    let new = tempfile::tempdir().unwrap();
+    let (running, _) = replacement(new.path(), Some(&root.engine)).await;
+    let link = ndn_cert::AnchorLink::from_envelope(&made.fingerprint_link).unwrap();
+    ndn_namespace::keep::adopt_link(running.p.as_ref().unwrap(), &link)
+        .await
+        .expect("adopts");
+    // The grants of the first key and the set that lists them.
+    let of_first: Vec<Name> = kept_enc_names(dir.path())
+        .into_iter()
+        .filter(|n| n.components().contains(first.components().last().unwrap()))
+        .collect();
+    until("the new computer keeps what the first key has", || {
+        let kept = kept_enc_names(new.path());
+        of_first.iter().all(|n| kept.contains(n))
+    })
+    .await;
+    assert!(
+        !kept_enc_names(new.path())
+            .iter()
+            .any(|n| n.has_prefix(&first)),
+        "no certificate names its bits"
+    );
+    root.stop().await;
+
+    let secrets = Secrets::default();
+    *secrets.words.lock() = Some(made_kit.words.as_ref().unwrap().to_words().to_string());
+    let request = recover_request(new.path(), &made.fingerprint_link);
+    ndn_namespace::root::recover::recover(request, &running, &secrets)
+        .await
+        .expect("recovered");
+    let keys = EncKeys::open(Arc::new(FilePib::open(new.path(), None).unwrap()));
+    let mut brought = ids(&keys);
+    let mut want = both;
+    brought.sort_by_key(|id| id.0);
+    want.sort_by_key(|id| id.0);
+    assert_eq!(brought, want);
+    // Neither passes for the new root device's own in what the next kit gets.
+    let notes = new.path().join("enc/older");
+    let notes = std::fs::read_dir(notes).unwrap().next().unwrap().unwrap();
+    let handed = std::fs::read_to_string(notes.path().join("handed")).unwrap();
+    let escrow = made_kit.escrow.unwrap().to_string();
+    assert_eq!(handed.lines().filter(|l| l.ends_with(&escrow)).count(), 2);
+}

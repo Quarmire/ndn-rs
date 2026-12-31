@@ -45,6 +45,7 @@ use ndn_engine::ForwarderEngine;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Name, NameComponent};
 use ndn_security::cert_name::key_name_of;
+use ndn_security::person_enc::EscrowGrant;
 use ndn_security::{
     Certificate, EncKeys, FilePib, KeyId, KeyRole, Keyring, SignedTrustContext, Signer,
 };
@@ -499,8 +500,26 @@ pub(crate) struct Sealed {
     wire: Bytes,
     r: [u8; 16],
     recipient: Name,
+    /// Which secret of the key it wraps, where several may be held: to an
+    /// escrow key. Else the one under the key's name.
+    bits: Option<KeyId>,
 }
 
+/// Grants of a key to put into its set.
+struct Grants {
+    sealed: Vec<Sealed>,
+    /// Which secrets sealed to an escrow key before stay listed beside them.
+    stay: Vec<KeyId>,
+}
+
+impl From<Vec<Sealed>> for Grants {
+    fn from(sealed: Vec<Sealed>) -> Self {
+        let stay = Vec::new();
+        Self { sealed, stay }
+    }
+}
+
+/// Seal the secret of `key` under its name to each of `targets`.
 async fn seal(
     keys: &EncKeys,
     device: &Arc<dyn Signer>,
@@ -510,25 +529,52 @@ async fn seal(
 ) -> Result<Vec<Sealed>, RootError> {
     let mut out = Vec::with_capacity(targets.len());
     for target in targets {
-        let mut r = [0u8; 16];
-        getrandom::getrandom(&mut r).map_err(|e| local("the system random generator failed", e))?;
-        let name = grant_name(ns, key, &r);
-        let grant = keys.grant(key, &target.public, &name).map_err(refused)?;
-        let wire = sign_packet(device, DataBuilder::new(name, &grant.encode())).await?;
-        out.push(Sealed {
-            wire,
-            r,
-            recipient: target.recipient.clone(),
-        });
+        out.push(seal_one(keys, device, ns, key, None, target).await?);
     }
     Ok(out)
+}
+
+async fn seal_one(
+    keys: &EncKeys,
+    device: &Arc<dyn Signer>,
+    ns: &Name,
+    key: &Name,
+    bits: Option<KeyId>,
+    target: &Target,
+) -> Result<Sealed, RootError> {
+    let mut r = [0u8; 16];
+    getrandom::getrandom(&mut r).map_err(|e| local("the system random generator failed", e))?;
+    let name = grant_name(ns, key, &r);
+    let grant = match bits {
+        Some(bits) => keys.grant_bits(key, bits, &target.public, &name),
+        None => keys.grant(key, &target.public, &name),
+    };
+    let wire = sign_packet(
+        device,
+        DataBuilder::new(name, &grant.map_err(refused)?.encode()),
+    )
+    .await?;
+    Ok(Sealed {
+        wire,
+        r,
+        recipient: target.recipient.clone(),
+        bits,
+    })
 }
 
 /// Which grants a key's set lists, kept at `grants/<ns>/<kid>`.
 #[derive(Default)]
 struct SetState {
     version: u64,
-    entries: Vec<([u8; 16], Name)>,
+    entries: Vec<Listed>,
+}
+
+/// A grant a set lists: its `<r>`, to whom, and which secret ([`Sealed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Listed {
+    r: [u8; 16],
+    recipient: Name,
+    bits: Option<KeyId>,
 }
 
 impl SetState {
@@ -548,17 +594,28 @@ impl SetState {
         let version = lines.next().and_then(|l| l.parse().ok()).ok_or_else(bad)?;
         let mut entries = Vec::new();
         for line in lines {
-            let (r, recipient) = line.split_once(' ').ok_or_else(bad)?;
-            let r = unhex(r).ok_or_else(bad)?;
-            entries.push((r, recipient.parse().map_err(|_| bad())?));
+            let mut parts = line.split(' ');
+            let mut part = || parts.next().ok_or_else(bad);
+            entries.push(Listed {
+                r: unhex(part()?).ok_or_else(bad)?,
+                recipient: part()?.parse().map_err(|_| bad())?,
+                bits: match parts.next() {
+                    Some(id) => Some(KeyId(unhex(id).ok_or_else(bad)?)),
+                    None => None,
+                },
+            });
         }
         Ok(Self { version, entries })
     }
 
     fn encode(&self) -> String {
         let mut text = format!("{}\n", self.version);
-        for (r, recipient) in &self.entries {
-            text.push_str(&format!("{} {recipient}\n", crate::hex(r)));
+        for of in &self.entries {
+            text.push_str(&format!("{} {}", crate::hex(&of.r), of.recipient));
+            if let Some(id) = &of.bits {
+                text.push_str(&format!(" {}", crate::hex(&id.0)));
+            }
+            text.push('\n');
         }
         text
     }
@@ -579,15 +636,10 @@ fn set_path(pib_dir: &Path, ns: &Name, key: &Name) -> PathBuf {
     packets::ns_dir(pib_dir, GRANTS, ns).join(key_id(key))
 }
 
-/// The recipients `key`'s grant set lists.
-fn granted(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Vec<Name>, RootError> {
+/// The grants `key`'s grant set lists.
+fn granted(pib_dir: &Path, ns: &Name, key: &Name) -> Result<Vec<Listed>, RootError> {
     SetState::read(&set_path(pib_dir, ns, key))
-        .map(|s| {
-            s.entries
-                .into_iter()
-                .map(|(_, recipient)| recipient)
-                .collect()
-        })
+        .map(|s| s.entries)
         .map_err(|e| local("a grant set cannot be read", e))
 }
 
@@ -626,7 +678,8 @@ fn set_version_now(ctx: &SignedTrustContext, key: &Name) -> u64 {
 
 /// Put `sealed` (grants of `key`) in the outbox, then a new version of
 /// `key`'s grant set listing them beside every grant listed before, one
-/// per device (a device's earlier entry is replaced) — read, changed,
+/// per device (a device's earlier entry is replaced; of those to an escrow
+/// key, the ones of a secret that stays are not) — read, changed,
 /// signed and written under `<kid>.lock`, so no concurrent change
 /// (another task, or a root operation in another process) drops an `<r>`.
 /// `missing_only` (a catch-up pass, which sealed what it found missing
@@ -647,15 +700,15 @@ async fn list_grants(
     pib_dir: &Path,
     ns: &Name,
     key: &Name,
-    sealed: Vec<Sealed>,
+    grants: impl Into<Grants>,
     device: &Arc<dyn Signer>,
     at: u64,
     missing_only: bool,
 ) -> Result<usize, RootError> {
+    let Grants { mut sealed, stay } = grants.into();
     if sealed.is_empty() {
         return Ok(0);
     }
-    let mut sealed = sealed;
     let (pib_dir, ns, key, device) = (
         pib_dir.to_path_buf(),
         ns.clone(),
@@ -693,7 +746,7 @@ async fn list_grants(
                     .map(|(_, data)| (*data.name).clone()),
             );
             sealed.retain(|s| {
-                !state.entries.iter().any(|(_, l)| *l == s.recipient)
+                !(state.entries.iter()).any(|l| l.recipient == s.recipient && l.bits == s.bits)
                     && (fresh.contains(&s.recipient)
                         || (newest.has_key_role(&s.recipient, KeyRole::ESCROW)
                             && !newest.is_revoked(&s.recipient)))
@@ -704,11 +757,14 @@ async fn list_grants(
         }
         // One entry per device: a device paired again (another SUCCESS,
         // with a fresh delivery key or the same) replaces its earlier one.
-        state.entries.retain(|(_, listed)| {
-            fresh.contains(listed)
-                || !sealed
-                    .iter()
-                    .any(|s| identity_of(&s.recipient) == identity_of(listed))
+        state.entries.retain(|listed| {
+            let again = |s: &Sealed| {
+                let stays = s.recipient == listed.recipient
+                    && listed.bits != s.bits
+                    && listed.bits.is_some_and(|id| stay.contains(&id));
+                identity_of(&s.recipient) == identity_of(&listed.recipient) && !stays
+            };
+            fresh.contains(&listed.recipient) || !sealed.iter().any(again)
         });
         if state.entries.len() + sealed.len() > packets::MAX_SET_GRANTS {
             return Err(local(
@@ -725,10 +781,14 @@ async fn list_grants(
         let mut wires: Vec<Bytes> = Vec::with_capacity(added + 1);
         for s in sealed {
             wires.push(s.wire);
-            state.entries.push((s.r, s.recipient));
+            state.entries.push(Listed {
+                r: s.r,
+                recipient: s.recipient,
+                bits: s.bits,
+            });
         }
         state.version = at.max(state.version + 1);
-        let content: Vec<u8> = state.entries.iter().flat_map(|(r, _)| *r).collect();
+        let content: Vec<u8> = state.entries.iter().flat_map(|l| l.r).collect();
         let set = runtime.block_on(sign_packet(
             &device,
             DataBuilder::new(set_prefix(&ns, &key).append_version(state.version), &content)
@@ -1016,7 +1076,7 @@ async fn grant_missing(
     let granted = granted(pib_dir, ns, key)?;
     let missing: Vec<Target> = targets(pib, ctx, &[])?
         .into_iter()
-        .filter(|t| !granted.contains(&t.recipient))
+        .filter(|t| !granted.iter().any(|l| l.recipient == t.recipient))
         .collect();
     if missing.is_empty() {
         return Ok(0);
@@ -1029,7 +1089,9 @@ async fn grant_missing(
 
 /// Grant every key the root device holds of `ns` (current, retired and
 /// revoked) whose grant set does not list the escrow key `escrow` (public
-/// `public`) to it; a key that fails stops no other. A key no version names
+/// `public`) to it; a key that fails stops no other. Of one that devices
+/// gave several secrets for, each is granted ([`crate::older::for_escrow`]):
+/// nothing here tells which is the true one. A key no version names
 /// yet is never granted. `signed`: the version just signed that lists the
 /// escrow key, not stored yet, with the person key and the version of its
 /// grant set it names; that key goes first, its set at that version.
@@ -1046,19 +1108,16 @@ pub(crate) async fn grant_to_escrow(
     let keys = enc_keys(pib);
     let versions = stored_versions(pib.root(), ns)?;
     let device = device_signer(pib, ns)?;
-    let target = [Target {
+    let target = Target {
         recipient: escrow.clone(),
         public: *public,
-    }];
-    let mut held: Vec<Name> = keys
-        .held()
-        .map_err(refused)?
+    };
+    let Some(newest) = signed.map(|(ctx, ..)| ctx).or(versions.last()) else {
+        return Ok(0);
+    };
+    let mut held: Vec<(Name, Vec<KeyId>)> = crate::older::for_escrow(pib, newest)?
         .into_iter()
-        .map(|(key, _)| key)
-        .filter(|key| {
-            if !ndn_security::is_enc_key_name(ns, key) {
-                return false;
-            }
+        .filter(|(key, _)| {
             let named = names_key(versions.iter().chain(signed.map(|(ctx, ..)| ctx)), key);
             if !named {
                 skipped_unnamed(key);
@@ -1066,18 +1125,25 @@ pub(crate) async fn grant_to_escrow(
             named
         })
         .collect();
-    held.sort_by_key(|key| signed.is_none_or(|(_, k, _)| k != key));
+    held.sort_by_key(|(key, _)| signed.is_none_or(|(_, k, _)| k != key));
     let (mut total, mut first) = (0, None);
-    for key in held {
+    for (key, bits) in held {
         let at = signed
             .filter(|(_, k, _)| **k == key)
             .map_or_else(now_ms, |(.., at)| at);
         let made = async {
-            if granted(pib.root(), ns, &key)?.contains(escrow) {
-                return Ok(0);
+            let mut listed = granted(pib.root(), ns, &key)?;
+            listed.retain(|l| l.recipient == *escrow);
+            // An earlier build noted no bits: it granted the one it held under the name.
+            let mut sealed = Vec::new();
+            for id in &bits {
+                let has = |l: &Listed| l.bits.map_or(bits.len() == 1, |of| of == *id);
+                if !listed.iter().any(has) {
+                    sealed.push(seal_one(&keys, &device, ns, &key, Some(*id), &target).await?);
+                }
             }
-            let sealed = seal(&keys, &device, ns, &key, &target).await?;
-            list_grants(pib.root(), ns, &key, sealed, &device, at, signed.is_none()).await
+            let grants = Grants { sealed, stay: bits };
+            list_grants(pib.root(), ns, &key, grants, &device, at, signed.is_none()).await
         };
         match made.await {
             Ok(n) => total += n,
@@ -1181,22 +1247,23 @@ pub(crate) async fn first_key(pib: &FilePib, ctx: &SignedTrustContext, cert: &Da
 pub(crate) struct EscrowOpening {
     namespace: Name,
     escrow: Name,
-    grants: Vec<(Data, ndn_security::PersonEncKey)>,
+    grants: Vec<EscrowGrant>,
     cert: Option<Bytes>,
 }
 
 /// A recovery with a kit made with escrow (`seed`, its recovery key
 /// `kit_public`), before the recovery version is signed: when the escrow
 /// key `held` lists is this kit's, the grants sealed to it among the
-/// packets this device keeps of the namespace, each with its key's
-/// certificate, and the escrow key's certificate; `None` when the kit is
+/// packets this device keeps of the namespace, each with what its key's
+/// certificate says, and the escrow key's certificate; `None` when the kit is
 /// not the escrow kit. Nothing is stored here.
 ///
 /// Nothing kept is trusted for being kept: the certificate of each code-3
 /// key a held version lists is the one [`ndn_security::resolve`] accepts
 /// under that version (never the highest `v=`), and a grant is opened only
 /// when it validates under `held` (schema rule G), both offline, through
-/// the issuer certificates kept with the packets.
+/// the issuer certificates kept with the packets. An earlier key may have no
+/// certificate left, and grants of several secrets: each is opened.
 pub(crate) async fn escrow_opening(
     pib: &FilePib,
     held: &SignedTrustContext,
@@ -1249,11 +1316,15 @@ pub(crate) async fn escrow_opening(
         }
     }
     let keys: Vec<Name> = named.iter().map(|(k, _)| k.clone()).collect();
-    let mut grants: Vec<(Data, ndn_security::PersonEncKey)> = Vec::new();
+    let current = listed(held);
+    let mut grants: Vec<EscrowGrant> = Vec::new();
     for (key, listing) in named {
-        let Some(person) = resolve_kept(&key, listing, &kept, &validator).await else {
+        let person = resolve_kept(&key, listing, &kept, &validator).await;
+        let public = person.map(|p| p.public);
+        let earlier = current.as_ref() != Some(&key);
+        if public.is_none() && !earlier {
             continue;
-        };
+        }
         for grant in kept.iter().filter(|d| is_grant_of(ns, &key, &d.name)) {
             if !packets::root_device_signed(ns, versions.iter().map(|v| v.as_ref()), grant) {
                 tracing::warn!(target: "security", grant = %grant.name, "a kept grant not signed by the root device's key (KeyRole::ROOT_DEVICE) of a held version is not opened: only the root device signs grants; revoke the admin device that signed it");
@@ -1262,7 +1333,12 @@ pub(crate) async fn escrow_opening(
             match validator.validate_chain(grant).await {
                 ndn_security::ValidationResult::Valid(_) => {
                     if let Ok(grant) = Data::decode(grant.raw().clone()) {
-                        grants.push((grant, person.clone()));
+                        grants.push(EscrowGrant {
+                            grant,
+                            key: key.clone(),
+                            public,
+                            earlier,
+                        });
                     }
                 }
                 other => {
@@ -1299,8 +1375,10 @@ pub(crate) async fn escrow_opening(
     // must be at hand (every later rotation grants to it): else nothing is
     // signed, and the refusal names what is missing.
     let opens = seed.escrow_opens(escrow, &grants).map_err(refused)?;
-    let missing: Vec<&Name> = keys.iter().filter(|k| !opens.contains(k)).collect();
-    let current_missing = listed(held).is_some_and(|current| !opens.contains(&current));
+    let missing: Vec<&Name> = (keys.iter())
+        .filter(|k| !opens.iter().any(|(of, ..)| of == *k))
+        .collect();
+    let current_missing = listed(held).is_some_and(|current| missing.contains(&&current));
     if current_missing || cert.is_none() {
         let mut what: Vec<String> = missing
             .iter()
@@ -1356,6 +1434,11 @@ impl EscrowOpening {
         seed: &ndn_cert::RecoverySeed,
     ) -> Result<Vec<Name>, RootError> {
         let ns = &self.namespace;
+        // Before they are held, so that none is ever taken for this device's own.
+        let opens = seed
+            .escrow_opens(&self.escrow, &self.grants)
+            .map_err(refused)?;
+        crate::older::note_escrowed(pib, ns, &self.escrow, opens)?;
         let opened = seed
             .open_escrowed(&enc_keys(pib), &self.escrow, &self.grants)
             .map_err(refused)?;
@@ -2002,6 +2085,7 @@ mod tests {
             wire: DataBuilder::new(name, b"g").build(),
             r,
             recipient: n(recipient),
+            bits: None,
         }
     }
 
@@ -2035,10 +2119,40 @@ mod tests {
             .await
             .unwrap();
         }
-        let listed = granted(dir.path(), &ns, &key).unwrap();
-        assert_eq!(listed.len(), 2, "{listed:?}");
-        assert!(listed.contains(&n("/home/bob/member/phone/32=enc/cc")));
-        assert!(listed.contains(&n("/home/bob/member/tv/32=enc/bb")));
+        let to = || -> Vec<(Name, Option<KeyId>)> {
+            let listed = granted(dir.path(), &ns, &key).unwrap();
+            listed.into_iter().map(|l| (l.recipient, l.bits)).collect()
+        };
+        let tv = (n("/home/bob/member/tv/32=enc/bb"), None);
+        let phone = (n("/home/bob/member/phone/32=enc/cc"), None);
+        assert_eq!(to(), [tv.clone(), phone.clone()]);
+
+        // An escrow key has one of each secret that stays, across a restart of the file.
+        let escrow = ndn_security::escrow_key_name(&ns, &[5; 32]).unwrap();
+        let id = |i: u8| KeyId([i; 8]);
+        let grant = |r: u8, bits: u8| Sealed {
+            bits: Some(id(bits)),
+            ..sealed(r, &escrow.to_string())
+        };
+        for (of, stay) in [
+            (vec![grant(5, 1), grant(6, 2)], vec![id(1), id(2)]),
+            (vec![grant(7, 3)], vec![id(2), id(3)]),
+        ] {
+            list_grants(
+                dir.path(),
+                &ns,
+                &key,
+                Grants { sealed: of, stay },
+                &device,
+                now_ms(),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let both = [2, 3].map(|i| (escrow.clone(), Some(id(i))));
+        let want = [vec![tv, phone], both.to_vec()].concat();
+        assert_eq!(to(), want);
     }
 
     struct Passphrase;
@@ -2133,9 +2247,10 @@ mod tests {
             packets::read_packets(&outbox).unwrap().len()
         };
         let phones = || -> Vec<Name> {
-            let mut listed = granted(dir.path(), &ns, &key).unwrap();
-            listed.retain(|l| l.has_prefix(&n("/home/bob/member/phone")));
-            listed
+            let listed = granted(dir.path(), &ns, &key).unwrap().into_iter();
+            let mut to: Vec<Name> = listed.map(|l| l.recipient).collect();
+            to.retain(|l| l.has_prefix(&n("/home/bob/member/phone")));
+            to
         };
         keep(&new).await;
         assert_eq!(list(1, &new, false).await, 1);

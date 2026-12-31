@@ -979,7 +979,8 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
     assert_eq!(public, x25519_public(okm));
     assert_eq!(ESCROW_LABEL, b"ndn/enc-escrow");
     // The root grants two keys to escrow; a third grant's certificate
-    // carries another public key, so it is not stored.
+    // carries another public key, so it is not stored: it is of the current
+    // key. Of an earlier one, both are held.
     let root_dir = tempfile::tempdir().unwrap();
     let root = EncKeys::open(file_pib(&root_dir));
     let k1 = alice_enc();
@@ -994,10 +995,16 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
             &root.grant(k, &public, &grant_name(k, r)).unwrap(),
         )
     };
+    let of = |k: &Name, r: u8, public: [u8; 32], earlier: bool| EscrowGrant {
+        grant: g(k, r),
+        key: k.clone(),
+        public: Some(public),
+        earlier,
+    };
     let grants = vec![
-        (g(&k1, 4), person_key(&k1, p1)),
-        (g(&k2, 5), person_key(&k2, p2)),
-        (g(&k3, 6), person_key(&k3, p1)),
+        of(&k1, 4, p1, true),
+        of(&k2, 5, p2, true),
+        of(&k3, 6, p1, false),
     ];
     let mut opened = keys
         .open_escrowed(&RecoverySeedRef(&seed), &esc, &grants)
@@ -1022,6 +1029,29 @@ fn open_escrowed_derives_the_escrow_key_and_never_stores_it() {
         NextStep::AskOwner,
         3,
     );
+
+    // No certificate at hand, or one of other bits: whatever opens is held.
+    let other = tempfile::tempdir().unwrap();
+    let other = EncKeys::open(file_pib(&other));
+    let p2_other = other.generate(&k2).unwrap();
+    let id = KeyId::of(&p2_other);
+    let name = grant_name(&k2, 7);
+    let sealed = other.grant_bits(&k2, id, &public, &name).unwrap();
+    let two = [
+        EscrowGrant {
+            grant: grant_data(&name, &sealed),
+            key: k2.clone(),
+            public: None,
+            earlier: true,
+        },
+        of(&k2, 5, p2_other, true),
+    ];
+    let new = tempfile::tempdir().unwrap();
+    let new = EncKeys::open(file_pib(&new));
+    let opened = new.open_escrowed(&RecoverySeedRef(&seed), &esc, &two);
+    assert_eq!(opened.unwrap(), std::slice::from_ref(&k2));
+    let all = new.person_keys(&n("/alice")).unwrap();
+    assert_eq!(all, [(k2.clone(), id), (k2, KeyId::of(&p2))]);
 }
 
 // ── u1–u5: the reader tag and EncKeys::unwrap (§13.4) ───────────────────
@@ -1156,7 +1186,7 @@ fn bits_given_for_a_held_key_stand_beside_it() {
 }
 
 use crate::confidentiality::{ContentKey, X25519_KEK_LABEL};
-use crate::person_enc::TAG_LABEL;
+use crate::person_enc::{EscrowGrant, TAG_LABEL};
 use crate::{WRAPPED_LEN, reader_tag_for, wrap_key_packet, x25519_point_ok};
 
 const OLD_ID: &str = "8899aabbccddeeff";

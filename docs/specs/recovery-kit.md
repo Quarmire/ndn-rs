@@ -443,8 +443,10 @@ recovery that does not keep it, drops code 4, revokes the escrow
 key without a cut and rotates the person encryption key. A recovery with the
 escrow kit derives the escrow secret for that call only, never storing it on
 any device (`RecoverySeed::open_escrowed`), opens every verified grant
-addressed to the escrow key whose secret matches its key's certificate, and
-keeps those keys as retired. The grants and certificates it opens with are
+addressed to the escrow key, and keeps those keys as retired. The current key's
+secret must match its certificate. An earlier key may have no certificate left,
+and several secrets (trust-context.md §3.3.14, "Older keys"): each is kept, the
+one a certificate names under the key's own name. The grants and certificates it opens with are
 those the recovering device keeps: a device that adopts the namespace by
 link (`keep::adopt_link`, which a recovery's adoption from the network goes
 through) fetches, validates and keeps the namespace's encryption packets

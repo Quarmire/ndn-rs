@@ -1078,7 +1078,12 @@ targets; a delivery key under their names is refused (`enc-delivery-role`).
 At each root-device start and after each rotation, a catch-up pass fetches
 the delivery keys of the devices it knows and grants the current key to
 any that lack one, and grants every person key it holds (retired and
-revoked too) to the listed escrow key where it lacks one. It grants only
+revoked too) to the listed escrow key where it lacks one. Of an earlier key
+that devices gave several secrets for ("Older keys", *Side by side*) it grants
+each, at most 16: its own, then one of each giver before a second of any,
+those only removed devices gave last. A giver is a device that handed keys up,
+or the escrow key a recovery opened them with when no certificate says their
+bits: a thief who had the root device could seal any number to it. It grants only
 keys a stored version lists or revokes, and only to an escrow key the
 newest stored version lists: a root operation keeps the new key before its
 version is signed, while the running device still holds the version before.
@@ -1128,7 +1133,8 @@ answer through `<ns>`, where a link to the CA's device stands behind every
 upstream path too, never in a longer entry of its own):
 a packet it does not keep is fetched from upstream, never Nacked here
 while an upstream route stands. A grant set lists one `<r>`
-per device (a device paired again replaces its earlier entry), at most
+per device (a device paired again replaces its earlier entry) and one per
+secret granted to the escrow key, at most
 512 `<r>` (8192 octets of content, so it fits one Data packet); a
 larger one is refused, and the root device rotates the key before its set
 would grow past that.

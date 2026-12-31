@@ -492,16 +492,14 @@ fn open_escrowed_holds_the_opened_key_not_the_escrow_key() {
         ndn_packet::encode::DataBuilder::new(gname, &grant.encode()).build(),
     )
     .unwrap();
-    let cert = ndn_security::PersonEncKey {
+    let grant = ndn_security::person_enc::EscrowGrant {
+        grant,
         key: key.clone(),
-        cert: key.clone().append("NDNCERT").append_version(1),
-        public,
-        id: ndn_security::KeyId::of(&public),
-        not_after_ms: u64::MAX,
+        public: Some(public),
+        earlier: false,
     };
     assert_eq!(
-        seed.open_escrowed(&keys, &escrow, &[(grant, cert)])
-            .unwrap(),
+        seed.open_escrowed(&keys, &escrow, &[grant]).unwrap(),
         vec![key.clone()]
     );
     let held: Vec<Name> = keys.held().unwrap().into_iter().map(|(k, _)| k).collect();

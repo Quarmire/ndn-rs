@@ -263,7 +263,8 @@ fn handed_path(pib_dir: &Path, ns: &Name) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Handed {
     key: Name,
-    /// The id of its bits and the device key that signed it; an earlier build noted neither.
+    /// The id of its bits, and the device key that signed it or the escrow key it was sealed to;
+    /// an earlier build noted neither.
     bits: Option<(KeyId, Name)>,
 }
 
@@ -297,6 +298,59 @@ fn handed(pib_dir: &Path, ns: &Name) -> io::Result<Vec<Handed>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+/// Note `given`, each with the id of its bits and whether it is new here, as given `by`. One that
+/// this device had by itself needs nobody's word. How many are noted anew.
+fn note_given(
+    pib_dir: &Path,
+    ns: &Name,
+    by: &Name,
+    given: impl IntoIterator<Item = (Name, KeyId, bool)>,
+) -> io::Result<usize> {
+    let mut all = handed(pib_dir, ns)?;
+    let before = all.len();
+    for (key, id, new) in given {
+        let known: Vec<&Handed> = all.iter().filter(|h| h.is(&key, &id)).collect();
+        let says = |h: &&Handed| h.bits.as_ref().is_none_or(|(_, of)| of == by);
+        if (new || !known.is_empty()) && !known.iter().any(says) {
+            let bits = Some((id, by.clone()));
+            all.push(Handed { key, bits });
+        }
+    }
+    let more = all.len() - before;
+    if more > 0 {
+        let text: String = all.iter().map(Handed::encode).collect();
+        secure_fs::create_private_dir_all(&ns_dir(pib_dir, OLDER, ns))?;
+        secure_fs::write_private(&handed_path(pib_dir, ns), text)?;
+    }
+    Ok(more)
+}
+
+/// Note what a recovery `opens` with the escrow key `escrow` and no certificate vouches for, as
+/// given by that key: a thief who had the root device could seal any number to it.
+pub(crate) fn note_escrowed(
+    pib: &FilePib,
+    ns: &Name,
+    escrow: &Name,
+    opens: Vec<(Name, KeyId, bool)>,
+) -> Result<(), RootError> {
+    let held = enc::enc_keys(pib).person_keys(ns).map_err(enc::refused)?;
+    let given = (opens.into_iter())
+        .filter(|(.., certified)| !certified)
+        .map(|(key, id, _)| {
+            let new = !held.iter().any(|(k, of)| *k == key && *of == id);
+            (key, id, new)
+        });
+    note_given(pib.root(), ns, escrow, given)
+        .map(|_| ())
+        .map_err(|e| enc::local("which keys the kit brought was not written down", e))
+}
+
+/// Whether `by`, which gave a key, is a device that `ctx` removed. An escrow key ends with its
+/// kit; that says nothing against what it brought.
+fn is_removed(ctx: &SignedTrustContext, by: &Name) -> bool {
+    ctx.is_revoked(by) && !ndn_security::is_escrow_key_name(ctx.namespace(), by)
 }
 
 /// An earlier key held, by the id of its bits.
@@ -350,11 +404,58 @@ fn older_keys(pib: &FilePib, ctx: &SignedTrustContext) -> Result<(Vec<Older>, us
         let by: Vec<&Handed> = handed.iter().filter(|h| h.is(&key, &id)).collect();
         let earlier =
             Some(&key) != current.as_ref() && (enc::names_key(&versions, &key) || !by.is_empty());
-        let removed = |h: &&Handed| (h.bits.as_ref()).is_some_and(|(_, by)| ctx.is_revoked(by));
+        let removed = |h: &&Handed| (h.bits.as_ref()).is_some_and(|(_, by)| is_removed(ctx, by));
         let doubted = !by.is_empty() && by.iter().all(removed);
         earlier.then_some(Older { key, id, doubted })
     });
     Ok(newest_first(keys, &versions))
+}
+
+/// How many secrets of one earlier key are granted to an escrow key: a kit's packets are kept by
+/// every node of the person, and fetched one by one at a recovery.
+const ESCROWED_MAX: usize = 16;
+
+/// The person keys held at `pib`, each with the ids of its bits that go to an escrow key: what
+/// this device had by itself, then one that each giver gave before a second of any; what only
+/// devices gave that `newest` removed goes last. So whoever gave many keeps no other's out.
+pub(crate) fn for_escrow(
+    pib: &FilePib,
+    newest: &SignedTrustContext,
+) -> Result<Vec<(Name, Vec<KeyId>)>, RootError> {
+    let ns = newest.namespace();
+    let handed = handed(pib.root(), ns)
+        .map_err(|e| enc::local("the keys that were handed up cannot be read", e))?;
+    let held = enc::enc_keys(pib).person_keys(ns).map_err(enc::refused)?;
+    let mut out: Vec<(Name, Vec<KeyId>)> = Vec::new();
+    for (key, id) in held {
+        match out.last_mut().filter(|(k, _)| *k == key) {
+            Some((_, ids)) => ids.push(id),
+            None => out.push((key, vec![id])),
+        }
+    }
+    for (key, ids) in &mut out {
+        fair(key, ids, &handed, |by| is_removed(newest, by));
+        if ids.len() > ESCROWED_MAX {
+            tracing::warn!(target: "security", %key, given = ids.len(), most = ESCROWED_MAX, "devices gave more secrets for one earlier encryption key than a kit with escrow gets; the rest are held on this device alone: remove the device that gave them if you don't know it");
+            ids.truncate(ESCROWED_MAX);
+        }
+    }
+    Ok(out)
+}
+
+/// `ids`, the secrets held for `key`, in the order [`for_escrow`] says.
+fn fair(key: &Name, ids: &mut [KeyId], handed: &[Handed], removed: impl Fn(&Name) -> bool) {
+    let mut given: HashMap<&Name, usize> = HashMap::new();
+    let mut place: HashMap<KeyId, (bool, usize)> = HashMap::new();
+    for h in handed.iter().filter(|h| h.key == *key) {
+        let Some((id, by)) = &h.bits else { continue };
+        let nth = given.entry(by).or_default();
+        *nth += 1;
+        let of_it = (removed(by), *nth);
+        let at = place.entry(*id).or_insert(of_it);
+        *at = (*at).min(of_it);
+    }
+    ids.sort_by_key(|id| place.get(id).copied().unwrap_or_default());
 }
 
 /// `keys` as [`EncKeys::older`] takes them.
@@ -434,8 +535,7 @@ pub(crate) async fn take_handed_up(
     });
     let current = listed(ctx);
     for (device, packet) in futures::future::join_all(asked).await.into_iter().flatten() {
-        let mut all = handed(pib_dir, ns).map_err(failed)?;
-        let before = all.len();
+        let all = handed(pib_dir, ns).map_err(failed)?;
         let by_it = |h: &&Handed| h.bits.as_ref().is_some_and(|(_, by)| *by == device);
         let room = Room::of(HANDED_MAX, all.iter().filter(by_it).count());
         let may = |key: &Name, _: &[u8; 32]| current.as_ref() != Some(key) && room.takes();
@@ -450,19 +550,9 @@ pub(crate) async fn take_handed_up(
         if room.full.get() {
             tracing::warn!(target: "security", %device, most = HANDED_MAX, "a device hands up more earlier encryption keys than one may; the rest of its keys are not taken: remove it if you don't know it, or pair another device with this one");
         }
-        for (key, id, new) in given {
-            // One that this device had by itself needs nobody's word.
-            let known: Vec<&Handed> = all.iter().filter(|h| h.is(&key, &id)).collect();
-            let says = |h: &&Handed| h.bits.as_ref().is_none_or(|(_, by)| *by == device);
-            if (new || !known.is_empty()) && !known.iter().any(says) {
-                let bits = Some((id, device.clone()));
-                all.push(Handed { key, bits });
-            }
-        }
-        if all.len() > before {
-            let text: String = all.iter().map(Handed::encode).collect();
-            secure_fs::write_private(&handed_path(pib_dir, ns), text).map_err(failed)?;
-            tracing::info!(target: "security", %device, keys = all.len() - before, "took the earlier encryption keys a device handed up");
+        let more = note_given(pib_dir, ns, &device, given).map_err(failed)?;
+        if more > 0 {
+            tracing::info!(target: "security", %device, keys = more, "took the earlier encryption keys a device handed up");
         }
     }
     Ok(())
@@ -951,6 +1041,35 @@ mod tests {
         let (keys, fit) = newest_first(all, &versions);
         assert_eq!(keys[..2], [older(1, 1, false), older(1, 2, false)]);
         assert_eq!((fit, keys.len()), (OLDER_KEYS_MAX, OLDER_KEYS_MAX + 2));
+
+        // What goes to escrow: one of each device first, a removed one's last.
+        let by = |id: u8, by: &str| Handed {
+            key: key(1),
+            bits: Some((KeyId([id; 8]), by.parse().unwrap())),
+        };
+        let handed = [
+            by(1, "/a"),
+            by(2, "/a"),
+            by(3, "/a"),
+            by(4, "/b"),
+            by(5, "/c"),
+        ];
+        let mut ids = [1, 2, 3, 4, 5, 6].map(|i| KeyId([i; 8]));
+        let gone: Name = "/a".parse().unwrap();
+        fair(&key(1), &mut ids, &handed, |_| false);
+        assert_eq!(ids.map(|i| i.0[0]), [6, 1, 4, 5, 2, 3]);
+        fair(&key(1), &mut ids, &handed, |by| *by == gone);
+        assert_eq!(ids.map(|i| i.0[0]), [6, 4, 5, 1, 2, 3]);
+        // An escrow key is one giver, however many it brought, and none that was removed.
+        let ns: Name = "/home/bob".parse().unwrap();
+        let escrow = ndn_security::escrow_key_name(&ns, &[5; 32]).unwrap();
+        let mut handed: Vec<Handed> = (10..40).map(|i| by(i, &escrow.to_string())).collect();
+        handed.push(by(1, "/b"));
+        let mut ids: Vec<KeyId> = (10..40).chain([1]).map(|i| KeyId([i; 8])).collect();
+        let ended = SignedTrustContext::hierarchical(ns).with_revocation(escrow.clone());
+        assert!(ended.is_revoked(&escrow) && !is_removed(&ended, &escrow));
+        fair(&key(1), &mut ids, &handed, |by| is_removed(&ended, by));
+        assert_eq!(ids[1], KeyId([1; 8]));
         let room = Room::of(3, 1);
         assert!(room.takes() && room.takes() && !room.full.get());
         assert!(!room.takes() && room.full.get());

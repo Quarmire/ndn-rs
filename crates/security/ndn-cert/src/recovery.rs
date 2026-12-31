@@ -358,8 +358,8 @@ impl RecoverySeed {
         ndn_security::RecoverySeedRef(&self.0).escrow_public()
     }
 
-    /// Open the escrow `grants` (each verified by the caller under rule G,
-    /// with its key's resolved certificate) with this seed's escrow key
+    /// Open the escrow `grants` (each verified by the caller under rule G)
+    /// with this seed's escrow key
     /// `escrow_key`, keeping the person keys opened in `keys`; answers their
     /// names. The escrow secret is never stored and the seed never leaves
     /// ([`ndn_security::EncKeys::open_escrowed`]).
@@ -367,18 +367,18 @@ impl RecoverySeed {
         &self,
         keys: &ndn_security::EncKeys,
         escrow_key: &Name,
-        grants: &[(Data, ndn_security::PersonEncKey)],
+        grants: &[ndn_security::person_enc::EscrowGrant],
     ) -> Result<Vec<Name>, ndn_refusal::Refused> {
         keys.open_escrowed(&ndn_security::RecoverySeedRef(&self.0), escrow_key, grants)
     }
 
-    /// The person keys [`Self::open_escrowed`] would keep from `grants`,
-    /// keeping nothing ([`ndn_security::EncKeys::escrow_opens`]).
+    /// What [`Self::open_escrowed`] would keep from `grants`, keeping
+    /// nothing ([`ndn_security::EncKeys::escrow_opens`]).
     pub fn escrow_opens(
         &self,
         escrow_key: &Name,
-        grants: &[(Data, ndn_security::PersonEncKey)],
-    ) -> Result<Vec<Name>, ndn_refusal::Refused> {
+        grants: &[ndn_security::person_enc::EscrowGrant],
+    ) -> Result<Vec<(Name, ndn_security::KeyId, bool)>, ndn_refusal::Refused> {
         ndn_security::EncKeys::escrow_opens(
             &ndn_security::RecoverySeedRef(&self.0),
             escrow_key,
