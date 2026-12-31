@@ -49,14 +49,21 @@ pub struct StoodAsk<'a> {
 }
 
 impl StoodAsk<'_> {
+    /// The digests of `key` with this public key in the list the version
+    /// starts from: none for a key it doesn't have. `None`: they aren't
+    /// whole here, so none can be added either.
+    pub fn listed(&self, key: &Name, public_key: &[u8]) -> Option<&[[u8; 32]]> {
+        match self.base.of(key, public_key) {
+            Some(listed) => listed.real.as_deref(),
+            None => Some(&[]),
+        }
+    }
+
     /// How many more digests of `key` with this public key fit the list, if
     /// nothing else is added.
     pub fn room(&self, key: &Name, public_key: &[u8]) -> usize {
-        let has = self
-            .base
-            .of(key, public_key)
-            .map_or(Some(0), |k| k.real.as_ref().map(Vec::len));
-        has.map_or(0, |has| room(has, self.base.left()))
+        let has = self.listed(key, public_key);
+        has.map_or(0, |has| room(has.len(), self.base.left()))
     }
 }
 

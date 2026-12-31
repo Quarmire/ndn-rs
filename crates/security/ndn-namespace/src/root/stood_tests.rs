@@ -77,6 +77,8 @@ struct Says {
     fails: bool,
     /// Of each ask: the keys newly revoked, and the room for the phone's.
     asked: Mutex<Vec<(Vec<Name>, usize)>>,
+    /// The digests of [`PHONE`] the list has, each time.
+    listed: Mutex<Vec<Option<Vec<[u8; 32]>>>>,
 }
 
 impl Says {
@@ -110,6 +112,8 @@ impl RunningDevice for Says {
         let lost = ask.lost.iter().map(|l| l.key.clone()).collect();
         let room = ask.room(&n(PHONE), &public(PHONE));
         self.asked.lock().push((lost, room));
+        let listed = ask.listed(&n(PHONE), &public(PHONE));
+        self.listed.lock().push(listed.map(<[_]>::to_vec));
         if self.fails {
             return Err(RootError::new(code::DEVICE_FAILED, "the record is gone"));
         }
@@ -263,6 +267,38 @@ async fn a_removal_lists_what_stood_and_keeps_the_earlier_lists() {
         assert!(w.counts(&data).await, "{}", data.name);
     }
     assert!(!w.counts(&thing(TABLET, 1)).await);
+}
+
+/// A device asked for more hears what the list has of a key: nothing yet, its
+/// digests, or that they aren't whole here, and then there is no room either.
+#[tokio::test]
+async fn a_device_hears_what_is_listed_already() {
+    let w = World::new().await;
+    let given = things(PHONE, 0..300);
+    let mut digests = given.digests.clone();
+    digests.sort();
+    let first = Says::these(vec![given]);
+    let stood = w.revoke(PHONE, &first).await;
+    assert_eq!(*first.listed.lock(), [Some(Vec::new())]);
+
+    let hears = async || {
+        let says = Says::default();
+        let _ = stood::add(&w.pib, None, None, None, &says, &Passphrase).await;
+        let mut listed = says.listed.lock().pop().unwrap();
+        listed.iter_mut().for_each(|digests| digests.sort());
+        let room = says.asked.lock().pop().unwrap().1;
+        (listed, room > 0)
+    };
+    assert_eq!(hears().await, (Some(digests), true));
+
+    let list = stood.list.unwrap();
+    let stored = ndn_cert::read_cut_manifest_packets(&w.pib, &n("/home/bob")).unwrap();
+    let part = stored.into_iter().find(|(_, wire)| {
+        let data = Data::decode(wire.as_ref().unwrap().clone()).unwrap();
+        list.components().last().unwrap().value.as_ref() != data.implicit_digest()
+    });
+    std::fs::remove_file(part.unwrap().0).unwrap();
+    assert_eq!(hears().await, (None, false));
 }
 
 /// A removal the root's secret is refused for leaves the contexts' directory
