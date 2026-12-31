@@ -747,7 +747,8 @@ async fn what_is_shown_is_enough_for_another_reader() {
     let nothing = here.shown(&ctx, &[one(&things[3]), living]);
     let root = ctx.stood_before().unwrap().clone();
     let missing = ShownDigest::Missing(root.clone());
-    assert_eq!(nothing.answers, [missing, ShownDigest::NotListed]);
+    let index_says = ShownDigest::NotListed(vec![]);
+    assert_eq!(nothing.answers, [missing, index_says.clone()]);
     assert!(nothing.index.is_empty());
     for wire in &list.packets {
         here.insert(&Data::decode(wire.clone()).unwrap()).unwrap();
@@ -755,9 +756,8 @@ async fn what_is_shown_is_enough_for_another_reader() {
     let asked = [one(&things[3]), one(&things[599])];
     let shown = here.shown(&ctx, &asked);
     assert_eq!(shown.index[0].name, root);
-    assert_eq!(shown.answers[1], ShownDigest::NotListed);
-    let ShownDigest::Listed(parts) = &shown.answers[0] else {
-        panic!("{:?}", shown.answers[0]);
+    let [ShownDigest::Listed(parts), ShownDigest::NotListed(lacking)] = &shown.answers[..] else {
+        panic!("{:?}", shown.answers);
     };
     assert!(parts.len() < list.packets.len() - shown.index.len());
 
@@ -768,16 +768,25 @@ async fn what_is_shown_is_enough_for_another_reader() {
         there.v.cert_cache().stood().insert(&data).unwrap();
     }
     assert!(stands(&there.judge(&things[3]).await));
+    // Nor is more needed to see that one isn't listed.
+    let there = StoodLists::default();
+    for packet in shown.index.iter().chain(lacking) {
+        assert_eq!(full_name(&packet.wire), packet.name);
+        there
+            .insert(&Data::decode(packet.wire.clone()).unwrap())
+            .unwrap();
+    }
+    assert_eq!(there.shown(&ctx, &asked[1..]).answers, shown.answers[1..]);
 
     // A key that isn't ended by the listed public key is listed for nobody.
     let (mut another, mut thiefs) = (one(&things[3]), one(&things[3]));
     another.key = n("/home/bob/member/tablet/KEY/t");
     thiefs.public_key = [9; 32];
     let answers = here.shown(&ctx, &[another, thiefs]).answers;
-    assert_eq!(answers, [ShownDigest::NotListed, ShownDigest::NotListed]);
+    assert_eq!(answers, [index_says.clone(), index_says.clone()]);
     let living = with_list(context(9), &list);
     let answers = here.shown(&living, &asked[..1]).answers;
-    assert_eq!(answers, [ShownDigest::NotListed]);
+    assert_eq!(answers, [index_says]);
     // A leaf that isn't here is named.
     let less = StoodLists::default();
     let leaf = &parts.last().unwrap().name;

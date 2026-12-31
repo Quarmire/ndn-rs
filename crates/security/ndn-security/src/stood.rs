@@ -737,7 +737,7 @@ impl StoodLists {
         let not_here = |missing: Name| {
             let answer = |asked: &AskedDigest| match ended(asked) {
                 true => ShownDigest::Missing(missing.clone()),
-                false => ShownDigest::NotListed,
+                false => ShownDigest::NotListed(Vec::new()),
             };
             Shown {
                 index: Vec::new(),
@@ -747,7 +747,7 @@ impl StoodLists {
         let Some(root) = ctx.stood_before().filter(|_| asked.iter().any(ended)) else {
             return Shown {
                 index: Vec::new(),
-                answers: vec![ShownDigest::NotListed; asked.len()],
+                answers: vec![ShownDigest::NotListed(Vec::new()); asked.len()],
             };
         };
         let ns = ctx.namespace();
@@ -771,7 +771,7 @@ impl StoodLists {
             let entry = (index.get(&asked.key).into_iter().flatten())
                 .find(|k| public_key_digest(&k.public_key) == asked.public_key);
             let Some(listed) = entry.filter(|_| ended(asked)) else {
-                return ShownDigest::NotListed;
+                return ShownDigest::NotListed(Vec::new());
             };
             let mut parts = Vec::with_capacity(MAX_DEPTH);
             let passed = |segment, at, wire: &Bytes| {
@@ -782,7 +782,7 @@ impl StoodLists {
             };
             match self.descend(ns, listed, &asked.digest, passed) {
                 Found::Yes => ShownDigest::Listed(parts),
-                Found::No => ShownDigest::NotListed,
+                Found::No => ShownDigest::NotListed(parts),
                 Found::Missing(name) => ShownDigest::Missing(name),
             }
         };
@@ -882,9 +882,11 @@ pub enum ShownDigest {
     /// With its tree's packets from the root down to the leaf: several asked
     /// share the upper ones.
     Listed(Vec<ListPacket>),
-    /// Or the context doesn't revoke the key with a cut naming that public
-    /// key.
-    NotListed,
+    /// With its tree's packets from the root down to where it would stand, so
+    /// that a reader can tell it from a part that is missing. None: the index
+    /// shows it, or the context doesn't revoke the key with a cut naming that
+    /// public key.
+    NotListed(Vec<ListPacket>),
     /// That can't be told before this packet is here.
     Missing(Name),
 }

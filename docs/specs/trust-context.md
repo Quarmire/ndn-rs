@@ -575,7 +575,9 @@ most one entry per key.
   that key material: the walk excuses the key only through a certificate
   whose public key has this digest (§6.3), so a certificate issued later
   under the same key name for another public key admits nothing through the
-  cut. At most one.
+  cut. At most one. A cut without a CutKeyDigest never gets one later
+  (rule 2): nothing that key signed can be listed (§3.3.15), and readers
+  believe no time for it.
 - **CutManifest** (`0x0432`): a complete `0x07` TLV, the full name of the
   root packet of the cut's manifest, ending in its ImplicitSha256DigestComponent
   (TLV-TYPE `0x01`, 32 octets). The manifest lists the digest of every
@@ -590,11 +592,16 @@ most one entry per key.
   carries this time (with the CutKeyDigest when the root knows the key's
   certificate; such a cut needs none). The data layer counts from it what the key
   wrote that is suspect (policy.md RK3). Written after CutManifest, before the ranges.
-  No rule of this spec reads it: what a cut accepts rests on its
+  What a cut accepts doesn't rest on it, but on its
   key, key digest, manifest, ranges, exact entries and tips alone, and
-  continuity (§3.3.12 rules) does not compare it. It is in the context's
+  continuity (§3.3.12 rules) does not compare it. A reader without an agent
+  that remembers by digest what it judged good goes by it: once the key no
+  longer holds, what it judged before this time stays good, and what it judged
+  later counts only by the list (§3.3.15). It is in the context's
   Content, so the context signature covers it like every field. A later
-  version carries it with the cut, verbatim. A cut without it (every cut
+  version carries it with the cut, verbatim; a recovery lowers one that is
+  later than the loss it names
+  ([recovery-kit.md](recovery-kit.md)). A cut without it (every cut
   made before R29) reads as having no stated loss time. At most one. Only
   the root writes it: a cut file that carries one is refused when it is
   read (`ndn_cert::CutFileError::LossTimeInFile`), so whoever wrote the

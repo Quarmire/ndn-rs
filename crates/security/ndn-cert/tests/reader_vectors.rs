@@ -141,6 +141,10 @@ struct Memory {
     /// The kits that count there: SHA-256 of their public keys, as a
     /// certificate carries them.
     kits_that_count: Vec<String>,
+    /// Whether that is all there is to know. If not, the context lists a kit
+    /// that isn't known to count, whatever the reason: a version is missing,
+    /// or somebody made one up.
+    kits_known: bool,
     /// Whether a kit was listed there or before.
     ever_a_kit: bool,
     /// The number of the last recovery on its line; 0: none.
@@ -151,8 +155,17 @@ fn memory(context: &'static str, kits: &[Key], ever: bool, last_recovery: u64) -
     Memory {
         context,
         kits_that_count: kits.iter().map(|k| k.digest()).collect(),
+        kits_known: true,
         ever_a_kit: ever,
         last_recovery,
+    }
+}
+
+/// Of `context`, which lists a kit, none of which is known to count.
+fn begun_with(context: &'static str) -> Memory {
+    Memory {
+        kits_known: false,
+        ..memory(context, &[], true, 0)
     }
 }
 
@@ -203,6 +216,17 @@ struct ContextCase {
     expected: Verdict,
     /// What is remembered afterwards; `null`: nothing.
     remembered_then: Option<Memory>,
+    /// What the reader kept from the looks before; it is judged with what
+    /// lies there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kept_before: Vec<&'static str>,
+    /// What it must keep for the next look: an undecided recovery, and the
+    /// version right before it. More is allowed. Empty: none is undecided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep: Option<Vec<&'static str>>,
+    /// What it must not keep as an undecided recovery.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_to_keep: Vec<&'static str>,
     /// Of a reader that can't check a P-256 signature, where that differs.
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_without_p256: Option<Verdict>,
@@ -233,7 +257,12 @@ fn contexts() -> Vec<(&'static str, Data)> {
     *forged.last_mut().unwrap() ^= 1;
     let forged = Data::decode(Bytes::from(forged)).unwrap();
     assert!(futures::executor::block_on(SignedTrustContext::open_signed(&forged)).is_err());
-    vec![
+    let his = (0..HIS_RECOVERIES).map(|i| {
+        let (version, root) = (5 + u64::from(i), Key::Ed(100 + i));
+        let data = context(version, &[root], &[THIEFS_KIT], THIEFS_KIT, "");
+        (his_recovery(i), data)
+    });
+    let mut all = vec![
         // Her line: a kit, a device removed, a recovery, and on.
         ("v1", context(1, &[FIRST], &[], FIRST, "")),
         ("v2-kit", context(2, &[FIRST], &[KIT], FIRST, "")),
@@ -257,6 +286,27 @@ fn contexts() -> Vec<(&'static str, Data)> {
         (
             "thief-v5-own-recovery",
             context(5, &[THIEF], &[THIEFS_KIT], THIEFS_KIT, ""),
+        ),
+        // His, as if she had had no kit when he brought his.
+        (
+            "thief-v2-no-kit",
+            context(2, &[FIRST], &[], FIRST, "tablet"),
+        ),
+        (
+            "thief-v3-own-kit",
+            context(3, &[FIRST], &[KIT, THIEFS_KIT], FIRST, "tablet"),
+        ),
+        (
+            "thief-v3-his-kit-alone",
+            context(3, &[FIRST], &[THIEFS_KIT], FIRST, "tablet"),
+        ),
+        (
+            "thief-v4-own-recovery",
+            context(4, &[THIEF], &[THIEFS_KIT], THIEFS_KIT, ""),
+        ),
+        (
+            "thief-v1000-both-kits",
+            context(1000, &[FIRST], &[KIT, THIEFS_KIT], FIRST, ""),
         ),
         // Whose is it?
         (
@@ -314,7 +364,26 @@ fn contexts() -> Vec<(&'static str, Data)> {
         ),
         ("forged-v90-by-p256", forged),
         ("stranger", context(2, &[THIEF], &[THIEFS_KIT], THIEF, "")),
-    ]
+        // A history in which v=3 brought her kit, and his made-up one.
+        ("v2-no-kit", context(2, &[FIRST], &[], FIRST, "")),
+        // One in which v=4 brought it, and the same with his beside it.
+        ("v4-kit", context(4, &[FIRST], &[KIT], FIRST, "phone")),
+        (
+            "v4-both-kits",
+            context(4, &[FIRST], &[KIT, THIEFS_KIT], FIRST, "phone"),
+        ),
+        ("v5-recovery", context(5, &[NEW], &[KIT], KIT, "desk")),
+        (
+            "thief-v2-his-kit",
+            context(2, &[FIRST], &[THIEFS_KIT], FIRST, "tablet"),
+        ),
+        (
+            "v4-recovery-by-an-unlisted-kit",
+            context(4, &[THIEF], &[SECOND_KIT], SECOND_KIT, ""),
+        ),
+    ];
+    all.extend(his);
+    all
 }
 
 fn case(
@@ -333,11 +402,30 @@ fn case(
         remembered,
         expected,
         remembered_then: then,
+        kept_before: vec![],
+        keep: None,
+        not_to_keep: vec![],
         expected_without_p256: None,
     }
 }
 
+/// `case` with what was kept before it and what must be kept after it.
+fn keeping(before: &[&'static str], case: ContextCase, keep: &[&'static str]) -> ContextCase {
+    ContextCase {
+        kept_before: before.to_vec(),
+        keep: Some(keep.to_vec()),
+        ..case
+    }
+}
+
 const HERS: [&str; 5] = ["v1", "v2-kit", "v3", "v4-recovery", "v5"];
+
+/// Recoveries by the thief's kit, each to a root of its own: from v=5 on.
+const HIS_RECOVERIES: u8 = 20;
+
+fn his_recovery(i: u8) -> &'static str {
+    format!("thief-v{}-recovery", 5 + u32::from(i)).leak()
+}
 
 fn context_cases() -> Vec<ContextCase> {
     let hers =
@@ -345,7 +433,7 @@ fn context_cases() -> Vec<ContextCase> {
     let v5 = || Some(memory("v5", &[KIT], true, 4));
     let v80 = |last| Some(memory("v80", &[KIT], true, last));
     let far = || Some(memory("thief-v1000", &[KIT], true, 0));
-    let far_unknown = || Some(memory("thief-v1000", &[], true, 0));
+    let far_unknown = || Some(begun_with("thief-v1000"));
     let v3_no_kit = || Some(memory("v3-no-kit", &[], false, 0));
     let p256 = || Some(memory("v80-p256-kit", &[YUBI_KIT], true, 3));
     let mut cases = vec![
@@ -557,8 +645,314 @@ fn context_cases() -> Vec<ContextCase> {
             None,
         ),
     ];
+    // The version right before the one that brought her kit is missing, so
+    // whether it counts isn't known, and a recovery by it is undecided.
+    let hers_undecided = ["v4-recovery", "v3"];
+    let v4 = || Some(memory("v4-recovery", &[KIT], true, 4));
+    let mut his: Vec<&'static str> = (0..HIS_RECOVERIES).map(his_recovery).collect();
+    his.extend(["v1", "v3", "thief-v4-own-kit"]);
+    cases.extend([
+        keeping(
+            &[],
+            case(
+                "kept-recovery-1-before-it",
+                "The first look, before she recovered. The version right before the one that \
+                 brought her kit is missing: whether her kit counts isn't known.",
+                &["v1", "v3"],
+                None,
+                counts("v3"),
+                Some(begun_with("v3")),
+            ),
+            &[],
+        ),
+        keeping(
+            &[],
+            case(
+                "kept-recovery-2-it-comes",
+                "Then her recovery. It can't be decided, so it is kept with the version right \
+                 before it: whoever comes next may not bring it.",
+                &["v1", "v3", "v4-recovery"],
+                Some(begun_with("v3")),
+                nothing_counts(),
+                Some(begun_with("v3")),
+            ),
+            &hers_undecided,
+        ),
+        keeping(
+            &hers_undecided,
+            case(
+                "kept-recovery-3-the-lost-computer-comes",
+                "Then the lost computer, with its own contexts alone. A reader that forgot her \
+                 recovery would let it in.",
+                &["v1", "v3"],
+                Some(begun_with("v3")),
+                nothing_counts(),
+                Some(begun_with("v3")),
+            ),
+            &hers_undecided,
+        ),
+        keeping(
+            &hers_undecided,
+            case(
+                "kept-recovery-4-the-missing-version-comes",
+                "Then the version that was missing: her kit counts, and what was kept decides. \
+                 Nothing is undecided any more.",
+                &["v1", "v2-no-kit", "v3"],
+                Some(begun_with("v3")),
+                counts("v4-recovery"),
+                v4(),
+            ),
+            &[],
+        ),
+        keeping(
+            &[],
+            case(
+                "kept-recovery-at-the-very-first-look",
+                "Her recovery is there at the first look, over a gap: it is kept though nothing \
+                 is remembered.",
+                &["v1", "v3", "v4-recovery"],
+                None,
+                cant_be_told(),
+                None,
+            ),
+            &hers_undecided,
+        ),
+        keeping(
+            &his,
+            case(
+                "kept-recovery-after-many-of-his",
+                "Twenty recoveries by a kit of his, which his v=4 lists beside hers, were kept or \
+                 not, as there was room. Hers comes after them, and must be kept all the same.",
+                &["v1", "v3", "v4-recovery"],
+                Some(begun_with("v3")),
+                nothing_counts(),
+                Some(begun_with("v3")),
+            ),
+            &hers_undecided,
+        ),
+        keeping(
+            &hers_undecided,
+            case(
+                "kept-recovery-and-a-made-up-history",
+                "While hers is kept he brings a history in which his kit was there first, so that \
+                 hers wouldn't count. While a recovery is undecided that is not remembered: \
+                 kits_known stays false.",
+                &["v1", "thief-v2-his-kit", "v3"],
+                Some(begun_with("v3")),
+                nothing_counts(),
+                Some(begun_with("v3")),
+            ),
+            &hers_undecided,
+        ),
+        keeping(
+            &hers_undecided,
+            case(
+                "kept-recovery-after-a-made-up-history",
+                "Then she brings the true one.",
+                &["v1", "v2-no-kit", "v3"],
+                Some(begun_with("v3")),
+                counts("v4-recovery"),
+                v4(),
+            ),
+            &[],
+        ),
+        ContextCase {
+            not_to_keep: vec!["v4-recovery-by-an-unlisted-kit"],
+            ..keeping(
+                &[],
+                case(
+                    "recovery-by-an-unlisted-kit",
+                    "Anybody can make one. No version on the line lists its kit: it locks nobody \
+                     out, and isn't kept.",
+                    &["v1", "v2-kit", "v3", "v4-recovery-by-an-unlisted-kit"],
+                    Some(memory("v3", &[KIT], true, 0)),
+                    counts("v3"),
+                    Some(memory("v3", &[KIT], true, 0)),
+                ),
+                &[],
+            )
+        },
+    ]);
     let dropped = || Some(memory("thief-v1000-drops-kit", &[], true, 0));
     let v3 = || Some(memory("v3", &[KIT], true, 0));
+    // Made without v=1: from the newest context alone.
+    let v3_alone = || Some(begun_with("v3"));
+    let v5_alone = || Some(begun_with("v5"));
+    let v4_open = || Some(begun_with("v4-kit"));
+    let his_v3 = || Some(memory("thief-v3-own-kit", &[KIT], true, 0));
+    cases.extend([
+        case(
+            "memory-of-the-newest-alone",
+            "Remembered without v=1, so no kit is known to count. The remembered context lies on \
+             a line proven from v=1, which says that her kit counts there: it is added, and her \
+             recovery is followed.",
+            &HERS,
+            v3_alone(),
+            counts("v5"),
+            v5(),
+        ),
+        case(
+            "memory-of-the-newest-alone-beside-v1000",
+            "The same with the old root's v=1000 there too: still hers.",
+            &hers(&["thief-v1000"]),
+            v3_alone(),
+            counts("v5"),
+            v5(),
+        ),
+        case(
+            "memory-of-the-newest-alone-not-on-the-line",
+            "The remembered context doesn't lie on the line that is there, whose end is missing: \
+             nothing is added.",
+            &["v1", "v2-kit", "v3"],
+            v5_alone(),
+            counts("v5"),
+            v5_alone(),
+        ),
+        case(
+            "memory-of-the-newest-alone-kit-over-a-gap",
+            "The version that brought her kit is missing. Over a gap a new kit doesn't count, so \
+             nothing is added.",
+            &["v1", "v3", "v4-recovery", "v5"],
+            v3_alone(),
+            nothing_counts(),
+            v3_alone(),
+        ),
+        case(
+            "memory-that-counts-a-kit-takes-no-other",
+            "The version that brought her kit is held back, and one without a kit lies in its \
+             place: on that line his kit would be a first one too. A memory in which a kit counts \
+             stays as it is, so his \"recovery\" isn't followed.",
+            &[
+                "v1",
+                "thief-v2-no-kit",
+                "thief-v3-own-kit",
+                "thief-v4-own-recovery",
+            ],
+            his_v3(),
+            nothing_counts(),
+            his_v3(),
+        ),
+        case(
+            "memory-of-v1000-with-both-kits",
+            "Remembered is the old root's v=1000, which lists her kit and his. By the true line \
+             only hers counts there.",
+            &hers(&["thief-v1000-both-kits"]),
+            Some(begun_with("thief-v1000-both-kits")),
+            counts("v5"),
+            v5(),
+        ),
+        case(
+            "memory-of-his-kit-alone-and-a-made-up-history",
+            "A known limit, no mistake: he dropped her kit for his own, and this reader followed \
+             him. The memory stays open, since the context lists a kit; a history made up without \
+             hers makes his count, and his recovery is followed. Were it closed, he could close \
+             hers before any recovery (memory-beside-a-made-up-version-1).",
+            &[
+                "v1",
+                "thief-v2-no-kit",
+                "thief-v3-his-kit-alone",
+                "thief-v4-own-recovery",
+            ],
+            Some(begun_with("thief-v3-his-kit-alone")),
+            counts("thief-v4-own-recovery"),
+            Some(memory("thief-v4-own-recovery", &[THIEFS_KIT], true, 4)),
+        ),
+        case(
+            "memory-beside-a-made-up-version-1",
+            "Before any recovery. His made-up v=3 with a kit of his lies in the place of hers, \
+             so that the kit her v=4 brings isn't the first. It isn't known to count, and it \
+             isn't known not to.",
+            &["v1", "v2-no-kit", "thief-v3-his-kit-alone", "v4-kit"],
+            None,
+            counts("v4-kit"),
+            v4_open(),
+        ),
+        case(
+            "memory-beside-a-made-up-version-2",
+            "Then her v=3 and her recovery, his v=3 still there. The remembered context lists \
+             exactly one kit: that counts as soon as one complete line from v=1 says so.",
+            &[
+                "v1",
+                "v2-no-kit",
+                "thief-v3-his-kit-alone",
+                "v3-no-kit",
+                "v4-kit",
+                "v5-recovery",
+            ],
+            v4_open(),
+            counts("v5-recovery"),
+            Some(memory("v5-recovery", &[KIT], true, 5)),
+        ),
+        keeping(
+            &[],
+            case(
+                "memory-with-two-kits-beside-a-made-up-version",
+                "The same where the remembered v=4 lists his kit too. Each counts only if it does \
+                 by every way it can have come, and neither does: her recovery is undecided.",
+                &[
+                    "v1",
+                    "v2-no-kit",
+                    "thief-v3-his-kit-alone",
+                    "v3-no-kit",
+                    "v4-both-kits",
+                    "v5-recovery",
+                ],
+                Some(begun_with("v4-both-kits")),
+                nothing_counts(),
+                Some(begun_with("v4-both-kits")),
+            ),
+            &["v5-recovery", "v4-both-kits"],
+        ),
+        case(
+            "memory-without-a-kit-then-hers-comes",
+            "Remembered from before she had a kit, which is known. Hers comes with v=4, and only \
+             his made-up v=3 says that there was one before.",
+            &["v1", "v2-no-kit", "thief-v3-his-kit-alone", "v4-kit"],
+            Some(memory("v2-no-kit", &[], false, 0)),
+            counts("v4-kit"),
+            v4_open(),
+        ),
+        case(
+            "memory-without-a-kit-then-the-true-line",
+            "Then her v=3: by a complete line her kit was the first.",
+            &[
+                "v1",
+                "v2-no-kit",
+                "thief-v3-his-kit-alone",
+                "v3-no-kit",
+                "v4-kit",
+            ],
+            v4_open(),
+            counts("v4-kit"),
+            Some(memory("v4-kit", &[KIT], true, 0)),
+        ),
+        case(
+            "memory-from-an-agent-and-a-line-with-gaps",
+            "An agent said that her kit counts. By the line, where the version that brought it is \
+             missing, it wouldn't: the memory stays as it is, and her recovery is followed.",
+            &["v1", "v3", "v4-recovery", "v5"],
+            Some(memory("v3", &[KIT], true, 3)),
+            counts("v5"),
+            v5(),
+        ),
+        case(
+            "memory-of-the-newest-alone-then-the-line",
+            "Before any recovery. What the line says is remembered at once, since the older \
+             versions may be gone when she recovers.",
+            &["v1", "v2-kit", "v3"],
+            v3_alone(),
+            counts("v3"),
+            v3(),
+        ),
+        case(
+            "then-her-recovery-alone",
+            "What the case before left, and then her recovery without the older versions.",
+            &["v4-recovery", "v5"],
+            v3(),
+            counts("v5"),
+            v5(),
+        ),
+    ]);
     cases.extend([
         case(
             "ordinary-fork-remembered",
@@ -673,7 +1067,20 @@ fn which_context_counts() {
     for case in &cases {
         let known = |name: &&str| contexts.iter().any(|(n, _)| n == name);
         let remembered = case.remembered.iter().map(|m| m.context);
-        for name in case.there.iter().copied().chain(remembered) {
+        let kept = [&case.kept_before, &case.not_to_keep].into_iter().flatten();
+        let kept = kept.chain(case.keep.iter().flatten()).copied();
+        for memory in case.remembered.iter().chain(&case.remembered_then) {
+            let (_, data) = (contexts.iter().find(|(n, _)| *n == memory.context)).unwrap();
+            let opened = futures::executor::block_on(SignedTrustContext::open_signed(data));
+            let ctx = opened.unwrap().0;
+            let lists_one = ctx
+                .keys_with_role(KeyRole::RECOVERY_ANCHOR)
+                .next()
+                .is_some();
+            let open = memory.kits_that_count.is_empty() && lists_one;
+            assert_eq!(memory.kits_known, !open, "{}", case.name);
+        }
+        for name in case.there.iter().copied().chain(remembered).chain(kept) {
             assert!(known(&name), "{name}");
         }
     }
@@ -689,6 +1096,13 @@ fn which_context_counts() {
                  time), what counts then, and what is to be remembered afterwards.",
                 "outcome: counts (that context), cant-be-told (nothing counts, first time), \
                  nothing-counts-memory-kept (nothing counts, and the memory stays as it was).",
+                "kits_known: false where kits_that_count is empty though the context lists a \
+                 kit: none is known to count, which a later look may still change. True and \
+                 empty: the context lists no kit.",
+                "kept_before: what the reader kept from earlier looks; judge it with what lies \
+                 there. keep: what it must keep for the next look, at least: undecided recoveries \
+                 and the version right before each. not_to_keep: what it must not keep so. A \
+                 case without keep doesn't ask about it.",
                 "expected_without_p256: the outcome for a reader that can't check a P-256 \
                  signature, where it is another; it then remembers what it did before.",
             ],
