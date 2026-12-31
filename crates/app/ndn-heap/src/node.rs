@@ -213,7 +213,7 @@ pub(crate) struct NodeInner {
     /// The network half; `None` once stopped (the cycle through its host
     /// ends there).
     net: RwLock<Option<Arc<Net>>>,
-    spaces: RwLock<BTreeMap<Name, Arc<SpaceInner>>>,
+    pub(crate) spaces: RwLock<BTreeMap<Name, Arc<SpaceInner>>>,
     /// Creating, opening, following and leaving one at a time.
     opening: tokio::sync::Mutex<()>,
     seal_packet: Bytes,
@@ -919,6 +919,7 @@ impl NodeInner {
             follower,
         ));
         self.spaces.write().insert(space, Arc::clone(&inner));
+        self.chan.wake();
         if !follower {
             // Peers known (an admitted entry of another device is held): wait
             // for their vector, and for the entries it shows of this device,

@@ -845,15 +845,20 @@ impl NodeInner {
         }
     }
 
-    /// The task that runs [`Self::chan_tick`] every [`TICK`] and when woken, until the node stops.
+    /// The task that runs [`Self::chan_tick`] every [`TICK`] while at least one space is open,
+    /// sleeping without a timer when no space is open (T5 idle power).
     pub(crate) async fn chan_task(node: Weak<NodeInner>) {
         loop {
-            let wake = {
+            let (wake, empty) = {
                 let Some(inner) = node.upgrade() else { return };
                 inner.chan_tick(Instant::now()).await;
-                Arc::clone(&inner.chan.wake)
+                (Arc::clone(&inner.chan.wake), inner.spaces.read().is_empty())
             };
-            let _ = rt::timeout(TICK, wake.notified()).await;
+            if empty {
+                wake.notified().await;
+            } else {
+                let _ = rt::timeout(TICK, wake.notified()).await;
+            }
         }
     }
 
