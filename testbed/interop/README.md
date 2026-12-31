@@ -16,9 +16,9 @@ interop pcaps).
 
 | Class | Scripts | Needs |
 |---|---|---|
-| External interop | `g03_psync_interop`, `g04_nlsr_interop`, `g05_dv_interop`, `c13_ndncert_live_interop`, `c12_mgmt_*`, `nfdc_interop_face_list`, `wt02_ndnd_interop`, `c09_safebag_ndnsec_interop`, `acme_dns01`, `x07_reliability_udp_loss`, `d01`/`d02`/`e04`/`e05`/`n12` docker legs | Docker (reference NFD / ndnd / NDNCERT CA / C++ PSync images) |
-| Sibling-binary e2e | `quic01_interfwd_roundtrip`, `e01_signed_mgmt_ndn_fwd`, `mgmt_*`, `obs_phase*`, `ndnctl_*`, `sec_safebag_cli_roundtrip`, `custodian_signed_mgmt_live`, `d_localhop_signed_register`, `dashboard_next_*` | a full `ndn-workspace` checkout — the `ndn-fwd`, `ndn-dashboard` binaries these spawn live in sibling repos |
-| Reference-library interop | `c07_certv2_ndncxx_interop` | `cargo` and ndn-cxx 0.9 — from the environment or via `nix-shell` ([`ndncxx/shell.nix`](ndncxx/shell.nix)); no Docker |
+| External interop (`testbed/interop/`) | `g03_psync_interop`, `g04_nlsr_interop`, `g05_dv_interop`, `c13_ndncert_live_interop`, `c12_mgmt_*`, `nfdc_interop_face_list`, `wt02_ndnd_interop`, `c09_safebag_ndnsec_interop`, `acme_dns01`, `x07_reliability_udp_loss`, `d01`/`d02`/`e04`/`e05`/`n12` docker legs | Docker (reference NFD / ndnd / NDNCERT CA / C++ PSync images) |
+| Reference-library interop (`testbed/interop/`) | `c07_certv2_ndncxx_interop` | `cargo` and ndn-cxx 0.9 — from the environment or via `nix-shell` ([`ndncxx/shell.nix`](ndncxx/shell.nix)); no Docker |
+| Sibling-binary self-e2e (`testbed/self-e2e/`) | `quic01_interfwd_roundtrip`, `e01_signed_mgmt_ndn_fwd`, `mgmt_*`, `obs_phase*`, `ndnctl_*`, `sec_safebag_cli_roundtrip`, `custodian_signed_mgmt_live`, `d_localhop_signed_register`, `dashboard_next_*` | Moved out of `interop/` so `run_all.sh` covers genuine external peers only; requires a full `ndn-workspace` checkout |
 
 ## Status caveat
 
@@ -33,8 +33,9 @@ vacuously.
 ## Running
 
 ```sh
-./run_all.sh                # everything
-./run_all.sh psync ndncert  # name-filtered subset
+./run_all.sh                      # all external-peer interop scripts
+./run_all.sh --strict-skip certv2 # fail if any selected script skips (CI mode)
+./run_all.sh psync ndncert        # name-filtered subset
 ```
 
 ## `c07_certv2_ndncxx_interop` — Certificate Format v2 against ndn-cxx

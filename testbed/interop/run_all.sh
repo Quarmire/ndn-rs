@@ -10,13 +10,22 @@
 # Per-script exit codes: 0 PASS / 1 FAIL / 2 SKIP (missing prerequisite).
 #
 # Usage:
-#   ./run_all.sh              # run everything
-#   ./run_all.sh quic mgmt    # run scripts whose name matches any filter
+#   ./run_all.sh                      # run all external-peer interop scripts
+#   ./run_all.sh --strict-skip certv2 # fail if any selected script skips (CI mode)
+#   ./run_all.sh psync ndncert        # run scripts whose name matches any filter
 
 set -uo pipefail
 cd "$(dirname "$0")"
 
-filters=("$@")
+strict_skip="${STRICT_SKIP:-0}"
+filters=()
+for arg in "$@"; do
+    case "$arg" in
+        --strict-skip) strict_skip=1 ;;
+        *) filters+=("$arg") ;;
+    esac
+done
+
 pass=0 fail=0 skip=0 total=0
 failed=()
 
@@ -29,7 +38,8 @@ for script in *.sh; do
     fi
     total=$((total + 1))
     printf '── %-50s ' "$script"
-    if out=$(bash "$script" 2>&1); rc=$?; then rc=0; fi
+    rc=0
+    out=$(bash "$script" 2>&1) || rc=$?
     case $rc in
         0) echo "PASS"; pass=$((pass + 1)) ;;
         2) echo "SKIP"; skip=$((skip + 1)) ;;
@@ -40,4 +50,10 @@ done
 
 echo
 echo "interop: $pass pass, $fail fail, $skip skip ($total run)"
-((fail == 0))
+if ((fail > 0)); then
+    exit 1
+fi
+if [[ "$strict_skip" != "0" ]] && ((skip > 0 || pass == 0)); then
+    echo "ERROR: STRICT_SKIP=1 requires all selected interop scripts to run and pass ($pass pass, $skip skip)." >&2
+    exit 1
+fi

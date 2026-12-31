@@ -14,7 +14,8 @@ pub enum DiscoveryScope {
 }
 
 macro_rules! cached_name {
-    ($vis:vis fn $fn:ident() -> $s:literal) => {
+    ($(#[$meta:meta])* $vis:vis fn $fn:ident() -> $s:literal) => {
+        $(#[$meta])*
         $vis fn $fn() -> &'static Name {
             static CELL: OnceLock<Name> = OnceLock::new();
             CELL.get_or_init(|| {
@@ -51,10 +52,8 @@ pub fn sd_updates_under(root: &Name) -> Name {
     Name::from_str(&format!("{root}/updates")).expect("invalid discovery root")
 }
 
-#[doc(hidden)]
-cached_name!(pub fn sd_services() -> "/ndn/local/sd/services");
-#[doc(hidden)]
-cached_name!(pub fn sd_updates()  -> "/ndn/local/sd/updates");
+cached_name!(#[doc(hidden)] pub fn sd_services() -> "/ndn/local/sd/services");
+cached_name!(#[doc(hidden)] pub fn sd_updates()  -> "/ndn/local/sd/updates");
 
 cached_name!(pub fn routing_lsa()    -> "/ndn/local/routing/lsa");
 cached_name!(pub fn routing_prefix() -> "/ndn/local/routing/prefix");

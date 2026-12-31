@@ -107,7 +107,7 @@ pub struct PcapSocket {
     iface: String,
     local_mac: MacAddr,
     rx: Mutex<mpsc::Receiver<(Bytes, MacAddr)>>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl PcapSocket {
@@ -146,7 +146,7 @@ impl PcapSocket {
             .spawn(move || recv_loop(cap_rx, recv_tx))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
-        let (send_tx, send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (send_tx, send_rx) = mpsc::channel::<Vec<u8>>(256);
         std::thread::Builder::new()
             .name(format!("pcap-send-{iface}"))
             .spawn(move || send_loop(cap_tx, send_rx))
@@ -184,7 +184,7 @@ impl PcapSocket {
         frame.extend_from_slice(&et);
         frame.extend_from_slice(payload);
 
-        self.tx.send(frame).map_err(|_| {
+        self.tx.send(frame).await.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pcap send thread exited")
         })
     }
@@ -214,7 +214,7 @@ fn recv_loop(mut cap: Capture<pcap::Active>, tx: mpsc::Sender<(Bytes, MacAddr)>)
     }
 }
 
-fn send_loop(mut cap: Capture<pcap::Active>, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
+fn send_loop(mut cap: Capture<pcap::Active>, mut rx: mpsc::Receiver<Vec<u8>>) {
     while let Some(frame) = rx.blocking_recv() {
         let _ = cap.sendpacket(frame.as_slice());
     }
