@@ -763,7 +763,7 @@ impl ApprovalStore {
         self.changed();
     }
 
-    /// Wake every held status Interest to look at its record again.
+    /// Wake whoever waits for a change: every held status Interest looks at its record again.
     fn changed(&self) {
         self.inner.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -819,6 +819,11 @@ impl ApprovalStore {
                 key_name,
             },
         }
+    }
+
+    /// Told of every change of the records from now on: a value more, whatever it was.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.changed.subscribe()
     }
 
     /// Every record, oldest first; not the devices that ask again
@@ -1099,6 +1104,7 @@ impl ApprovalStore {
         }
         records.insert(request_id, record.clone());
         drop(records);
+        self.changed();
         self.observed(&record);
         tracing::info!(
             request = %record.request_id,

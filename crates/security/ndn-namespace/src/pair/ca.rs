@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ndn_cert::approval::IssueClaim;
+use ndn_cert::approval::{ApprovalRecord, Decision, IssueClaim};
 use ndn_cert::asked_again::AskedAgain;
 use ndn_cert::challenge::{ChallengeOutcome, ChallengeState};
 use ndn_cert::protocol::CertRequest;
@@ -38,7 +38,7 @@ use ndn_cert::{
     ChallengeHandler, InviteEntry, InvitePairing, InviteState, Role,
 };
 use ndn_packet::{Name, NameComponent};
-use ndn_pair_code::{Contact, HintKind, LinkHint, SECRET_LEN};
+use ndn_pair_code::{Contact, HintKind, LinkHint, SECRET_LEN, ShortCode};
 use ndn_security::{SignedTrustContext, Signer};
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
@@ -46,7 +46,9 @@ use zeroize::Zeroizing;
 use super::wire::{
     PairGone, PairGoneReason, PairHint, PairMode, PairRecord, PairRole, sign_record,
 };
-use super::{DEFAULT_TTL, TTL_MAX, TTL_MIN, enrolment_token, hint_token, pairing_code};
+use super::{
+    DEFAULT_TTL, TTL_MAX, TTL_MIN, code_fingerprint, enrolment_token, hint_token, pairing_code,
+};
 use crate::ca_host::newest_context;
 use crate::{ContextStore, TrustRefusal, code};
 
@@ -207,6 +209,49 @@ impl std::fmt::Debug for MadeCode {
             .field("warnings", &self.warnings)
             .finish()
     }
+}
+
+/// How long past its offer's end a server that was let in may take to get its certificate.
+const CERTIFIED_WITHIN: Duration = Duration::from_secs(15);
+
+/// A code given to a server over the link both proved its code on ([`Pairing::offer`]). Its
+/// `Debug` prints the code redacted.
+#[derive(Clone)]
+pub struct HubOffer {
+    /// The invite's id.
+    pub id: String,
+    /// What the server is told: the code, for [`join_offered`](super::join::join_offered).
+    pub code: String,
+    /// Its expiry, Unix seconds.
+    pub until: u64,
+    /// The node it enrols, `/<ns>/node/<device>`.
+    pub identity: Name,
+    /// The fingerprint of the server's link key.
+    server: [u8; 32],
+}
+
+impl std::fmt::Debug for HubOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubOffer")
+            .field("id", &self.id)
+            .field("code", &"<secret>")
+            .field("until", &self.until)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A code between [`Pairing::begin`] and [`Pairing::record`]: nothing of it is kept yet.
+struct Making<'a> {
+    ca: &'a CaSide,
+    ctx: SignedTrustContext,
+    role: Role,
+    pair_role: PairRole,
+    mode: PairMode,
+    ttl: Duration,
+    secret: Zeroizing<[u8; SECRET_LEN]>,
+    /// One at a time, so the bound on open codes holds.
+    _alone: tokio::sync::MutexGuard<'a, ()>,
 }
 
 /// What a request a pairing code made lets its requester's enrolment link reach at the CA's
@@ -591,6 +636,176 @@ impl Pairing {
         request: &PairRequest,
         resolver: &dyn Resolver,
     ) -> Result<MadeCode, TrustRefusal> {
+        let making = self.begin(request).await?;
+        let (own, secret) = (request.own.as_ref(), &making.secret);
+        let reached = self
+            .contact(making.ca, &making.ctx, own, secret, resolver)
+            .await?;
+        let (contact, code, warnings) = reached;
+        let (role, mode) = (making.role, making.mode);
+        let (entry, until, hint_name) = self.record(&making, request)?;
+        Ok(MadeCode {
+            id: entry.id.clone(),
+            code,
+            contact,
+            until,
+            role,
+            mode,
+            hint_name,
+            entry,
+            warnings,
+        })
+    }
+
+    /// An ordinary code for the node `device`, for a server whose link proved the key of
+    /// fingerprint `server` and is given the code over that link (`HUB-ON-A-SERVER.md`): it names
+    /// no first contact, and its record names this device by `own`, the key its links prove.
+    /// Lives as long as [`PairingPolicy::ttl`] says; [`withdraw`](Self::withdraw) it when the
+    /// server isn't reached, [`let_in`](Self::let_in) the server by it when it is.
+    pub async fn offer(
+        &self,
+        device: &str,
+        server: [u8; 32],
+        own: [u8; 32],
+        created_by: &str,
+    ) -> Result<HubOffer, TrustRefusal> {
+        let request = PairRequest {
+            role: Some(Role::Node),
+            device: Some(device.to_owned()),
+            ttl: None,
+            created_by: created_by.to_owned(),
+            own: Some(LinkHint {
+                key: own,
+                candidates: Vec::new(),
+            }),
+        };
+        let making = self.begin(&request).await?;
+        let ca = making.ca;
+        let code = ShortCode {
+            device: ca.ca_prefix.clone(),
+            contact: None,
+            secret: *making.secret,
+            fingerprint: code_fingerprint(&ca.ca_prefix, &making.secret, &ca.anchor),
+        };
+        let text = code.encode().map_err(|e| {
+            TrustRefusal::new(
+                code::INVITE_NOT_MADE,
+                format!("the server's code could not be written ({e}); none was made"),
+            )
+            .with("error", e)
+        })?;
+        let (entry, until, _) = self.record(&making, &request)?;
+        Ok(HubOffer {
+            id: entry.id,
+            code: text,
+            until,
+            identity: ca
+                .namespace
+                .clone()
+                .append(Role::Node.as_str())
+                .append(device),
+            server,
+        })
+    }
+
+    /// Let in the server `offer` was made for, for `operator`, who wanted it before it was asked:
+    /// wait for the request that redeems the offer, and approve it when it is of the node the
+    /// offer is for and names the link key the server proved, else deny it. `ended` lasts until
+    /// the link to the server ends, and says whether the server closed it because it has its
+    /// certificate. Ok only then, with the request it was certified by: this one, or that of a
+    /// former try, of which the server kept the key and only the certificate was missing. An
+    /// error says that it isn't this person's node, and both begin anew by another code. A server
+    /// that holds the link open and goes no further is waited for until the offer's end, and
+    /// [`CERTIFIED_WITHIN`] longer once it is approved. The offer is over in every case.
+    pub async fn let_in(
+        &self,
+        offer: &HubOffer,
+        operator: &str,
+        ended: impl Future<Output = bool>,
+    ) -> Result<ApprovalRecord, TrustRefusal> {
+        let let_in = self.let_in_by(offer, operator, ended).await;
+        // Used already, unless nobody asked by it.
+        let _ = self.inner.invites.withdraw(&offer.id);
+        let_in
+    }
+
+    async fn let_in_by(
+        &self,
+        offer: &HubOffer,
+        operator: &str,
+        ended: impl Future<Output = bool>,
+    ) -> Result<ApprovalRecord, TrustRefusal> {
+        let not_in = || {
+            TrustRefusal::new(
+                code::PAIR_UNREACHABLE,
+                format!(
+                    "the link to the server ended before it was {}: make a new code on the server",
+                    offer.identity
+                ),
+            )
+            .with("identity", &offer.identity)
+        };
+        let approvals = self.inner.approvals.get().ok_or_else(not_in)?;
+        let its_keys = offer.identity.clone().append("KEY");
+        // Its name alone would be that of an older node too.
+        let server = hex(&offer.server);
+        let of_it = |r: &ApprovalRecord| {
+            let key: Option<Name> = r.key_name.parse().ok();
+            key.is_some_and(|key| key.has_prefix(&its_keys))
+                && r.link_fingerprint.as_ref() == Some(&server)
+        };
+        let left = Duration::from_secs(offer.until.saturating_sub(now_secs()));
+        let until = tokio::time::Instant::now() + left;
+        tokio::pin!(ended);
+        let mut changes = approvals.changes();
+        let asked = |r: &ApprovalRecord| r.invite_id.as_ref() == Some(&offer.id);
+        let has_it = loop {
+            if let Some(asked) = approvals.records().into_iter().find(asked) {
+                let is_it = of_it(&asked);
+                let decision = match is_it {
+                    true => Decision::Approve,
+                    false => Decision::Deny {
+                        reason: "not the server this was offered to".to_owned(),
+                    },
+                };
+                approvals.decide_locally(&asked.request_id, decision, operator)?;
+                if !is_it {
+                    return Err(TrustRefusal::new(
+                        code::PAIR_REQUEST_EXPIRED,
+                        format!(
+                            "another than the server asked to be let in as {} and was denied: \
+                             make a new code on the server",
+                            offer.identity
+                        ),
+                    )
+                    .with("identity", &offer.identity)
+                    .with("key", asked.key_name));
+                }
+                let ended = tokio::time::timeout_at(until + CERTIFIED_WITHIN, ended);
+                break ended.await.unwrap_or(false);
+            }
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() { return Err(not_in()) },
+                has_it = &mut ended => break has_it,
+                () = tokio::time::sleep_until(until) => break false,
+            }
+        };
+        let certified = |r: &ApprovalRecord| {
+            let issued = matches!(
+                r.state,
+                ApprovalState::Approved {
+                    issued: Some(_),
+                    ..
+                }
+            );
+            issued && of_it(r)
+        };
+        let certified = approvals.records().into_iter().rfind(certified);
+        certified.filter(|_| has_it).ok_or_else(not_in)
+    }
+
+    /// What every code begins with: what it is for is judged, and its secret drawn.
+    async fn begin(&self, request: &PairRequest) -> Result<Making<'_>, TrustRefusal> {
         let ca = self.ca()?;
         let namespace = &ca.namespace;
         let role = request.role.unwrap_or(Role::Member);
@@ -632,7 +847,7 @@ impl Pairing {
         let lineage = self.lineage(namespace, &newest, ctx.version())?;
         lineage_within_bounds(namespace, &lineage)?;
 
-        let _making = self.inner.making.lock().await;
+        let alone = self.inner.making.lock().await;
         let open = self
             .inner
             .invites
@@ -661,17 +876,33 @@ impl Pairing {
             )
             .with("error", &e)
         })?;
-        let (contact, code_text, warnings) = self
-            .contact(ca, &ctx, request.own.as_ref(), &secret, resolver)
-            .await?;
+        Ok(Making {
+            ca,
+            ctx,
+            role,
+            pair_role,
+            mode,
+            ttl,
+            secret,
+            _alone: alone,
+        })
+    }
 
-        let until = now_secs().saturating_add(ttl.as_secs());
-        let token = Zeroizing::new(enrolment_token(&secret, pair_role, until));
-        let t = hint_token(&secret);
+    /// Record the invite `making` is for: it is open from now on, until the `U` returned with it
+    /// and with the name of its record.
+    fn record(
+        &self,
+        making: &Making<'_>,
+        request: &PairRequest,
+    ) -> Result<(InviteEntry, u64, Name), TrustRefusal> {
+        let (secret, mode) = (&making.secret, making.mode);
+        let until = now_secs().saturating_add(making.ttl.as_secs());
+        let token = Zeroizing::new(enrolment_token(secret, making.pair_role, until));
+        let t = hint_token(secret);
         let hint = hex(&t);
         let entry = self.inner.invites.create_pairing(
             &token,
-            role,
+            making.role,
             until,
             request.device.as_deref(),
             &request.created_by,
@@ -683,17 +914,8 @@ impl Pairing {
         )?;
         self.inner.codes.lock().insert(hint, entry.id.clone());
         self.inner.open.lock().insert(entry.id.clone(), until);
-        Ok(MadeCode {
-            id: entry.id.clone(),
-            code: code_text,
-            contact,
-            until,
-            role,
-            mode,
-            hint_name: ndn_pair_code::hint_name(&ca.ca_prefix, &t),
-            entry,
-            warnings,
-        })
+        let hint_name = ndn_pair_code::hint_name(&making.ca.ca_prefix, &t);
+        Ok((entry, until, hint_name))
     }
 
     /// The first contact (§2.6) and the code's text with it: each advertised relay's endpoints

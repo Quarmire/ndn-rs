@@ -134,6 +134,34 @@ pub struct PairCode {
 /// before anything is verified, and that would be asked of this host's own management), or names
 /// no address to dial first.
 pub fn read_code(text: &str) -> Result<PairCode, TrustRefusal> {
+    let (code, namespace) = read_offer(text)?;
+    let contact = match &code.contact {
+        Some(Contact::Address(addr)) => *addr,
+        other => {
+            let error = match other {
+                Some(Contact::Relay(name)) => format!("its first contact is the name {name}"),
+                _ => "it names no first contact".to_owned(),
+            };
+            return Err(TrustRefusal::new(
+                code::PAIR_CODE_UNREADABLE,
+                format!(
+                    "a pairing code's first contact is an address, and {error}: make a new code \
+                     on the CA's device"
+                ),
+            )
+            .with("error", error));
+        }
+    };
+    Ok(PairCode {
+        code,
+        namespace,
+        contact,
+    })
+}
+
+/// Read what a server was offered over its link ([`HubOffer`](super::ca::HubOffer)): a code of a
+/// namespace's CA, and the namespace. Refused as in [`read_code`], which wants a first contact too.
+pub fn read_offer(text: &str) -> Result<(ShortCode, Name), TrustRefusal> {
     let code = ShortCode::parse(text, true).map_err(|e| {
         TrustRefusal::new(
             code::PAIR_CODE_UNREADABLE,
@@ -167,28 +195,7 @@ pub fn read_code(text: &str) -> Result<PairCode, TrustRefusal> {
         )
         .with("device", &code.device));
     };
-    let contact = match &code.contact {
-        Some(Contact::Address(addr)) => *addr,
-        other => {
-            let error = match other {
-                Some(Contact::Relay(name)) => format!("its first contact is the name {name}"),
-                _ => "it names no first contact".to_owned(),
-            };
-            return Err(TrustRefusal::new(
-                code::PAIR_CODE_UNREADABLE,
-                format!(
-                    "a pairing code's first contact is an address, and {error}: make a new code \
-                     on the CA's device"
-                ),
-            )
-            .with("error", error));
-        }
-    };
-    Ok(PairCode {
-        code,
-        namespace,
-        contact,
-    })
+    Ok((code, namespace))
 }
 
 /// What check 7 judges against: the namespaces this device holds, each with the fingerprint of
@@ -333,6 +340,31 @@ pub async fn verify(
     resolver: &dyn Resolver,
     now: u64,
 ) -> Result<Verified, Refused> {
+    verify_from(code, data, held, None, resolver, now).await
+}
+
+/// [`verify`] of what a server was offered over a link whose other end proved the key of
+/// fingerprint `linked`: check 6 is that the record names just that device as the CA's.
+pub async fn verify_offered(
+    code: &ShortCode,
+    data: &Data,
+    held: &Held,
+    linked: [u8; 32],
+    now: u64,
+) -> Result<Verified, Refused> {
+    verify_from(code, data, held, Some(linked), &NoNames, now).await
+}
+
+/// [`verify`]; with `linked`, the code came over a link whose other end proved the key of that
+/// fingerprint, and the record has to name just that device as the CA's (check 6).
+async fn verify_from(
+    code: &ShortCode,
+    data: &Data,
+    held: &Held,
+    linked: Option<[u8; 32]>,
+    resolver: &dyn Resolver,
+    now: u64,
+) -> Result<Verified, Refused> {
     let ca_prefix = &code.device;
     let Some(namespace) = pairing_namespace(ca_prefix) else {
         return Err(damaged(1, "name", format!("{ca_prefix} is no CA prefix")));
@@ -464,9 +496,18 @@ pub async fn verify(
         Some(Contact::Address(addr)) => Some(*addr),
         _ => None,
     };
-    let relay = match contact {
-        Some(contact) => relay_for(&namespace, &ctx, hint, contact, resolver).await,
-        None => None,
+    let relay = match (contact, linked) {
+        (_, Some(key)) => {
+            let is_it = hint.link.as_ref().is_some_and(|link| link.key == key);
+            is_it.then(|| RelayDial {
+                namespace: namespace.clone(),
+                device: None,
+                key,
+                addrs: Vec::new(),
+            })
+        }
+        (Some(contact), None) => relay_for(&namespace, &ctx, hint, contact, resolver).await,
+        (None, None) => None,
     };
     let Some(relay) = relay else {
         let contact = contact.map(|c| c.to_string()).unwrap_or_default();
@@ -735,6 +776,128 @@ pub async fn join(
         namespace,
         contact,
     } = read_code(&request.code)?;
+    let (links, device) = (Reached::Dialled(links, contact), request.device.clone());
+    join_reached(
+        p,
+        vault,
+        links,
+        resolver,
+        (code, namespace),
+        device,
+        on_code,
+        cancel,
+    )
+    .await
+}
+
+/// What a server's links are asked while it joins by what it was offered ([`join_offered`]).
+pub trait HubLinks: Send + Sync {
+    /// The fingerprint of the key this device's links prove, as [`PairLinks::link_fingerprint`].
+    fn link_fingerprint(&self) -> Option<[u8; 32]>;
+
+    /// The server holds its certificate: its links show it from now on.
+    fn enrolled(&self);
+
+    /// Lasts until the link to the CA's device ends.
+    fn ended<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Pair this server as a node of `namespace` by `code`, the text a [`HubOffer`](super::ca::HubOffer) gave it over its link
+/// to the CA's device, whose key of fingerprint `linked` that link proved and which said
+/// `namespace` there: an offer of another's, or for another role, is refused. As [`join`], but
+/// nothing is dialled: all of it goes over that link, which routes the namespace, and the record
+/// has to name that very key. The node says no addresses of its own; whoever dialled it knows
+/// where it is. When the link ends before the server holds its certificate, nothing brings the
+/// request on any more: that is an error, and both begin anew by another code.
+pub async fn join_offered(
+    p: &Participant,
+    vault: &dyn KeyVault,
+    links: &dyn HubLinks,
+    namespace: &Name,
+    code: &str,
+    linked: [u8; 32],
+    cancel: &CancellationToken,
+) -> Result<Joined, TrustRefusal> {
+    let read = read_offer(code)?;
+    if read.1 != *namespace {
+        return Err(TrustRefusal::new(
+            code::PAIR_CODE_UNREADABLE,
+            format!(
+                "the device that has this server's code offers it {}, over a link for {namespace}: \
+                 make a new code",
+                read.1
+            ),
+        )
+        .with("namespace", namespace)
+        .with("offered", &read.1));
+    }
+    let reached = Reached::Linked(links, linked);
+    let joining = join_reached(p, vault, reached, &NoNames, read, None, &|_| (), cancel);
+    tokio::pin!(joining);
+    let joined = tokio::select! {
+        biased;
+        joined = &mut joining => Some(joined),
+        // Its links may have ended it for the certificate that was just stored.
+        () = links.ended() => tokio::time::timeout(LINK_ENDED_WITHIN, joining).await.ok(),
+    };
+    match joined {
+        Some(Ok(Joined::Pending(_))) | None => Err(TrustRefusal::new(
+            code::PAIR_UNREACHABLE,
+            "the link to the CA's device ended before this server was let in: make a new code",
+        )),
+        Some(joined) => joined,
+    }
+}
+
+/// How long a server's join goes on after its link ended.
+const LINK_ENDED_WITHIN: Duration = Duration::from_secs(3);
+
+/// Resolves nothing: a server is offered no name to look up.
+struct NoNames;
+
+impl Resolver for NoNames {
+    fn resolve<'a>(&'a self, endpoint: &'a str) -> super::ca::ResolveFuture<'a> {
+        Box::pin(async move { Err(format!("{endpoint} is not looked up here")) })
+    }
+}
+
+/// How a joining device has the CA's device: dialled at its code's first contact, or already
+/// linked, by a proven key.
+#[derive(Clone, Copy)]
+enum Reached<'a> {
+    Dialled(&'a dyn PairLinks, SocketAddr),
+    Linked(&'a dyn HubLinks, [u8; 32]),
+}
+
+impl Reached<'_> {
+    /// Where the CA's device is, as a refusal says it.
+    fn place(&self) -> String {
+        match self {
+            Self::Dialled(_, contact) => contact.to_string(),
+            Self::Linked(..) => "this link".to_owned(),
+        }
+    }
+
+    fn undial(&self, relay: &RelayDial) {
+        if let Self::Dialled(links, _) = self {
+            links.undial_enrollment(relay);
+        }
+    }
+}
+
+/// [`join`] from where the code is read, to the CA's device `links` has.
+#[allow(clippy::too_many_arguments)]
+async fn join_reached(
+    p: &Participant,
+    vault: &dyn KeyVault,
+    links: Reached<'_>,
+    resolver: &dyn Resolver,
+    (code, namespace): (ShortCode, Name),
+    device: Option<String>,
+    on_code: &(dyn Fn(&PendingEnrollInfo) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<Joined, TrustRefusal> {
+    let contact = links.place();
     let lock = p.enroll_lock(&namespace);
     let Ok(turn) = lock.try_lock() else {
         return Err(TrustRefusal::new(
@@ -750,9 +913,15 @@ pub async fn join(
     let asking = Asking::default();
 
     // 2–4: the first contact, the record, its checks.
-    let first = dialled(&asking, || {
-        links.dial_first(&ca_prefix, contact, FIRST_CONTACT_WITHIN)
-    });
+    let first = async {
+        let Reached::Dialled(links, contact) = links else {
+            return Ok(None);
+        };
+        let first = dialled(&asking, || {
+            links.dial_first(&ca_prefix, contact, FIRST_CONTACT_WITHIN)
+        });
+        first.await.map(|key| Some((links, key)))
+    };
     let first = first.await.map_err(|e| {
         TrustRefusal::new(
             code::PAIR_UNREACHABLE,
@@ -761,7 +930,7 @@ pub async fn join(
                  online? Try again"
             ),
         )
-        .with("contact", contact)
+        .with("contact", &contact)
         .with("error", e)
     })?;
     let asked = hint_record_name(&ca_prefix, &code.secret);
@@ -773,12 +942,16 @@ pub async fn join(
                  device on and online? Try again"
             ),
         )
-        .with("contact", contact)
+        .with("contact", &contact)
         .with("tries", tries)),
-        Ok(data) => verify(
+        Ok(data) => verify_from(
             &code,
             &data,
             &Held::of(p, vault),
+            match links {
+                Reached::Linked(_, key) => Some(key),
+                Reached::Dialled(..) => None,
+            },
             resolver,
             crate::now_secs(),
         )
@@ -786,13 +959,20 @@ pub async fn join(
         .map_err(|r| r.refusal),
     };
     // The first contact proved nothing: it goes whatever the record said.
-    links.undial_first(&ca_prefix, first);
+    if let Some((links, key)) = first {
+        links.undial_first(&ca_prefix, key);
+    }
     let verified = verified?;
 
     let role = verified.hint.role.role();
-    let device = request
-        .device
-        .clone()
+    if matches!(links, Reached::Linked(..)) && role != Role::Node {
+        return Err(TrustRefusal::new(
+            code::INVITE_FOR_ANOTHER_ROLE,
+            format!("a server that waits to be a Hub is let in as a node, not as {role}"),
+        )
+        .with("role", role));
+    }
+    let device = device
         .or_else(|| {
             verified
                 .hint
@@ -814,10 +994,9 @@ pub async fn join(
     }
     // A node says where it takes links, signed with its request key: never a wildcard, which no
     // other device can dial. Refused before anything is adopted, dialled or asked.
-    let endpoints = if role == Role::Node {
-        links.endpoints()
-    } else {
-        Vec::new()
+    let endpoints = match links {
+        Reached::Dialled(links, _) if role == Role::Node => links.endpoints(),
+        _ => Vec::new(),
     };
     if !endpoints.is_empty()
         && let Err(why) = ndn_cert::node_endpoints::check(&endpoints)
@@ -847,7 +1026,14 @@ pub async fn join(
         ..
     } = verified;
     let adopted_context = adopt(p, &namespace, anchor, context, &hint.lineage).await?;
-    let linked = dialled(&asking, || links.dial_enrollment(&relay, RELAY_WITHIN));
+    let linked = async {
+        match links {
+            Reached::Dialled(links, _) => {
+                dialled(&asking, || links.dial_enrollment(&relay, RELAY_WITHIN)).await
+            }
+            Reached::Linked(..) => Ok(()),
+        }
+    };
     linked.await.map_err(|e| {
         TrustRefusal::new(
             code::PAIR_UNREACHABLE,
@@ -856,11 +1042,15 @@ pub async fn join(
                  try again"
             ),
         )
-        .with("contact", contact)
+        .with("contact", &contact)
         .with("error", e)
     })?;
-    let Some(link_fingerprint) = links.link_fingerprint() else {
-        links.undial_enrollment(&relay);
+    let link_fingerprint = match links {
+        Reached::Dialled(links, _) => links.link_fingerprint(),
+        Reached::Linked(links, _) => links.link_fingerprint(),
+    };
+    let Some(link_fingerprint) = link_fingerprint else {
+        links.undial(&relay);
         return Err(TrustRefusal::new(
             code::PAIR_UNREACHABLE,
             "this device's links have no key yet, so the CA's device could not tell its \
@@ -877,6 +1067,7 @@ pub async fn join(
             ca_cert,
             hint,
             link_fingerprint,
+            anew: matches!(links, Reached::Linked(..)),
             endpoints,
         },
         adopted_context,
@@ -889,9 +1080,12 @@ pub async fn join(
     )
     .await;
     match &enrolled {
-        Ok(Joined::Enrolled { .. }) => links.relink(&relay),
+        Ok(Joined::Enrolled { .. }) => match links {
+            Reached::Dialled(links, _) => links.relink(&relay),
+            Reached::Linked(links, _) => links.enrolled(),
+        },
         Ok(Joined::Pending(_)) => {}
-        Err(_) => links.undial_enrollment(&relay),
+        Err(_) => links.undial(&relay),
     }
     enrolled
 }
@@ -936,6 +1130,9 @@ struct Granted {
     ca_cert: Certificate,
     hint: PairHint,
     link_fingerprint: [u8; 32],
+    /// A request that already waits is made anew by this code, with the same key: who gave the
+    /// code waits for it to be used.
+    anew: bool,
     /// Where this device takes links, when it joins as a node ([`PairLinks::endpoints`],
     /// checked); empty for any other role.
     endpoints: Vec<SocketAddr>,
@@ -962,6 +1159,7 @@ async fn enrol(
         ca_cert,
         hint,
         link_fingerprint,
+        anew,
         endpoints,
     } = granted;
     // The CA's certificate, verified under the anchor: its answers validate without a fetch.
@@ -1012,6 +1210,7 @@ async fn enrol(
                 }),
                 enrolling,
                 Some(turn),
+                anew,
                 asking,
             )
             .await

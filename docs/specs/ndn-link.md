@@ -181,20 +181,22 @@ All TLV-TYPEs are in the application range (types above 252, written as 3-byte V
 | 0x044A | KeyDigest | PresentDevice | 32 bytes: a key fingerprint (§3.3) |
 | 0x044C | Departure | control stream, after the verdict, inviter → the person it let go | Name (the folder), Name (the members record's log entry) (§5.9) |
 | 0x044E | ChannelCaps | LinkHello | 1 byte, a bit set: bit 0 = channel frames, version 1 (§5.2, §9 item 7); bit 1 = as a relay, it routes 256 followed groups (§5.10) |
-| 0x0450 | LinkHello | control stream, message 1 | LinkVersion, Data*, Membership*, Follows?, DirectPath?, ChannelCaps |
+| 0x0450 | LinkHello | control stream, message 1 | LinkVersion, Data*, Membership*, Follows?, DirectPath?, HubProof?, ChannelCaps |
 | 0x0451 | LinkVersion | LinkHello | 1 byte: the protocol version, `0x01` |
-| 0x0452 | LinkVerdict | control stream, message 2 | EnrollmentLink? |
-| 0x0453 | (unassigned) | — | — |
+| 0x0452 | LinkVerdict | control stream, message 2 | EnrollmentLink?, HubOffer?, HubProof? |
+| 0x0453 | HubOffer | LinkVerdict | octets: what a server that proved its code enrolls by (§8.12) |
 | 0x0454 | EnrollmentLink | LinkVerdict | Name* |
 | 0x0456 | Follows | LinkHello | Name+: the space groups the sender follows, each `<owner>/32=sync/<space>` (§5.10) |
 | 0x0458 | ObservedAddress | control stream, after the verdict | a UDP address (§5.5) |
 | 0x045A | DirectPath | LinkHello | 8 bytes: the session of the punch whose direct path this connection is (§14.6) |
 | 0x045C | Membership | LinkHello, PunchMessage | Data+, MembershipBinding (§5.8) |
 | 0x045E | MembershipBinding | Membership | the signature of the membership certificate's key over the binding transcript (§5.8) |
+| 0x046E | HubProof | LinkHello, LinkVerdict | 32 octets: the sender's proof of a server's code, for this connection ([hub-code.md](hub-code.md) §3) |
+| 0x0900 | (reserved) | LinkHello | the proof of who looks for a person's trust context that it knows an earlier version of it; not built yet. 0x0900–0x090F are this document's second block |
 | 0x06 | Data | LinkHello, Membership | a certificate Data packet, whole |
 | 0x07 | Name | EnrollmentLink, Presence, PresentDevice, Departure, Follows | a Name: a namespace (EnrollmentLink, Presence), a device (PresentDevice), a folder and a log entry (Departure) or a space's sync group (Follows) |
 
-The other numbers of 0x0440–0x045F are unassigned. **Gap note:** 0x044C was unassigned until round 7, when the `Departure` message took it (§5.9); 0x044E was unassigned until the channel carrier, when the hello's `ChannelCaps` took it (§5.2); 0x0453 stays unassigned beside the verdict's number; 0x0456 was unassigned until the re-founding's relay fix, when the hello's `Follows` took it (§5.10, [Decision 42](#20-decisions)). A message or field added so needs no new LinkVersion (it stays 1): it is an even type above 31, so a receiver that predates it skips it (§4.1 rule 3). The punch messages of §14 use 0x0460–0x046C ([§14.3](#143-the-punch-interest-and-its-answer)).
+The other numbers of 0x0440–0x045F are unassigned. **Gap note:** 0x044C was unassigned until round 7, when the `Departure` message took it (§5.9); 0x044E was unassigned until the channel carrier, when the hello's `ChannelCaps` took it (§5.2); 0x0456 was unassigned until the re-founding's relay fix, when the hello's `Follows` took it (§5.10, [Decision 42](#20-decisions)). A message or field added so needs no new LinkVersion (it stays 1): it is an even type above 31, so a receiver that predates it skips it (§4.1 rule 3). The punch messages of §14 use 0x0460–0x046C ([§14.3](#143-the-punch-interest-and-its-answer)).
 
 ### 5.2 LinkHello (0x0450)
 
@@ -205,6 +207,7 @@ LinkHello      = LINK-HELLO-TYPE TLV-LENGTH
                  *Membership       ; §5.8
                  [Follows]         ; §5.10
                  [DirectPath]
+                 [HubProof]        ; §8.12
                  ChannelCaps
 LinkVersion    = LINK-VERSION-TYPE TLV-LENGTH(=1) %x01
 Certificate    = Data              ; NDN Certificate Format v2 Data packet
@@ -246,6 +249,8 @@ Follows        = FOLLOWS-TYPE TLV-LENGTH 1*Name   ; each a space's sync group, �
 ```
 LinkVerdict    = LINK-VERDICT-TYPE TLV-LENGTH
                  [EnrollmentLink]
+                 [HubOffer]        ; §8.12
+                 [HubProof]        ; §8.12
 EnrollmentLink = ENROLLMENT-LINK-TYPE TLV-LENGTH
                  *Name             ; each a namespace, e.g. /home
 ```
@@ -258,6 +263,7 @@ EnrollmentLink = ENROLLMENT-LINK-TYPE TLV-LENGTH
   - Inside EnrollmentLink, every element MUST be a Name (0x07). Any other type makes the message malformed.
   - Each Name value is decoded as an NDN Name.
   - If EnrollmentLink appears more than once, the last one wins.
+  - A HubProof is skippable (even), and a HubOffer is critical: only a side that proved a server's code sends one, to the server that did (§8.12).
   - Other elements of LinkVerdict follow the even/odd rule of §5.
 - **What the verdict changes.** The peer's verdict changes how the receiver explains the link and when it relinks (§8.5). It does not change what the receiver forwards: the scope is enforced by the side that set it, on its own face, in both directions (§8.3).
 
@@ -546,7 +552,7 @@ A configured peer has an optional expected fingerprint (`key`) and an optional e
 
 ### 7.3 Decision
 
-Rules are evaluated in order. The first that applies decides. *Identified* means the peer has at least one identity (§7.1); each rule that speaks of "the identity" applies to each of them, as said.
+A link that a server's code admits (§8.12) is decided there, before these rules. Rules are evaluated in order. The first that applies decides. *Identified* means the peer has at least one identity (§7.1); each rule that speaks of "the identity" applies to each of them, as said.
 
 1. If a peer entry exists and has a `key` that ≠ the fingerprint: refuse **0x14**.
 2. If a peer entry exists and has a `device`:
@@ -938,6 +944,24 @@ After a recovery the devices of a person hold two versions of their trust contex
 What crosses is public and carries its own signature: a version counts only by the continuity rule ([trust-context.md](trust-context.md)), whoever gave it. Which version is the newest is signed by nobody, and anybody can show a certificate that gets such a link. So what a peer says about that isn't taken: with it a stranger could make a held version count as looked up just now, and a removed device's key would go on counting. News comes by the sync group, and by the exact names of the versions after the held one (trust-context.md §5.4). An announcement of a version that isn't there costs a bounded walk and changes nothing.
 
 **Made again.** When this side adopts a version of `ns`, whoever gave it, it closes each of its links for the news of `ns` with **0x03** (Enrolled), and whoever dialed one dials again; the two then judge each other by that version. It does the same when its own certificates change (it was paired again), as §8.5 does. A link for the news alone is no link to somebody who dials the same device by a code: the code's link takes its place.
+
+### 8.12 A server that waits to be a Hub
+
+A server on the Internet takes links, and the device with the person's CA often can't be dialed. So this enrollment link is made the other way round: **the CA's side dials, and the side that enrolls takes the link.** What stands in the place of the names that decide otherwise is a code the server made ([hub-code.md](hub-code.md)): both sides prove its secret for this one connection.
+
+- **The dial** (`Links::dial_hub`) goes to the code's addresses at once, each expecting the code's key (§3.4). Its hello shows no certificate, membership or followed group, but only the HubProof, which leaves after the handshake proved that key. While no address answers it is tried again within the caller's time.
+- **The server** (`Links::wait_as_hub`) keeps one code, in memory, until somebody proved it, its time is over, or another takes its place. Its hello doesn't depend on whether it has one. It judges a HubProof on a link it took, and never on one it dialed. A good one ends the code, whatever becomes of the link. The server then sends its verdict first, with its own HubProof, and waits for the peer's.
+- **Without a good proof** the server decides as if the field weren't there. It answers with the same octets, close code and words whether or not it has a code, and gives no reason for having refused a proof. With no code it checks one all the same, against a random secret. A verdict of the peer's that names no namespace, or one under `/localhost` or `/localhop`, ends the link with 0x15: it would be a route.
+- **The dialing side** takes the server's verdict before it sends its own. Without the server's good HubProof in it, it closes with 0x10, having told nothing but its proof: this holds also where the proof it gets is its own. Its status says `hub-code-refused`, as it does when the server closes with 0x10.
+- **Then the dialing side's verdict** has the EnrollmentLink with one namespace, `ns`, and the HubOffer. To `ndn-link` the offer is opaque; it is the text of a code of `ns`'s CA ([pairing.md](pairing.md) §6.4). Without both, or with more than one namespace, the server closes with 0x15. The server's host refuses an offer of another namespace than the link's.
+- **The scopes** are those of an enrollment link that ends at the CA: the dialing side has §8.1's, judged at every packet by whether a code of `ns` is open or a request of the server's is kept, whatever role its device has; the server has §8.2's, with the route to `ns`. A device's enrollment link carries its Interests for a code's record, `/<ns>/CA/32=hint/<T>`, too: the server doesn't hold the namespace yet when it asks for it.
+- **A revoked key.** The dialing side refuses to dial a key of which it knows a certificate that a held trust context revokes (§7.1): the server's command makes a new key.
+- **It ends** when the server is enrolled (§8.5): the server closes it with 0x03 (Enrolled), or with 0x01 when its host doesn't go on with the pairing, and the dialing side keeps it until then. When it ends sooner, by a crash on either side or the path's, the code and the offer are of no use any more, and both begin anew. It is then an ordinary Hub, and is dialed as a relay with full hellos.
+- **Never** on a direct path (§14).
+
+Strangers can't use up the server's places: §13.2 holds as for any listener. An address that was refused often waits its minute there, also when it is the person's own. The dialing side can tell this from a server that can't be reached, since it is answered (§13.2): it tells its host so at once, goes on for 75 s, and then says `hub-holds-off`. The server doesn't let anybody in sooner for having a code, which would tell a stranger that it has one.
+
+Cases (`ndn-link` `hub.rs`, `tests/pairing.rs`): both prove the code, once, and the server hears the namespace and the offer; a stranger with no proof, a wrong one, a short one, or the other side's sees the same of a server that waits as of one that doesn't, and the code works afterwards; a proof recorded on one connection is none on another; a server that gives back the dialing side's own proof, or none, is told nothing; a code that is over, or replaced, is none; forty strangers from forty addresses dial again and again, some keeping the server waiting, and the person's device gets in; one held off with strangers of its own address is told so and gets in after the minute; either side killed after each step, and then the server is the Hub or becomes it by a new code; over real links a server becomes a node of the namespace, and who asks by the offer with another link key is denied.
 
 ## 9. NDN packets: datagram framing
 

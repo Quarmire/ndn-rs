@@ -608,6 +608,7 @@ pub async fn enroll(
                 None,
                 enrolling,
                 Some(turn),
+                false,
                 &asking,
             )
             .await
@@ -765,12 +766,14 @@ pub async fn enroll_by_approval(
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let asking = Asking::default();
     ask_for_approval(
-        p, vault, ca_prefix, role, token, join, enrolling, None, &asking,
+        p, vault, ca_prefix, role, token, join, enrolling, None, false, &asking,
     )
     .await
 }
 
-/// [`enroll_by_approval`], the CA asked again as long as `asking` lasts.
+/// [`enroll_by_approval`], the CA asked again as long as `asking` lasts. `anew`: a request that
+/// waits is made again, by `token` and with its own key. The CA may have certified that key
+/// already, and certifies no other in this name then.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_for_approval(
     p: &Participant,
@@ -781,6 +784,7 @@ pub(crate) async fn ask_for_approval(
     join: Option<PairJoin>,
     enrolling: Enrolling,
     turn: Option<EnrollTurn<'_>>,
+    anew: bool,
     asking: &Asking,
 ) -> Result<EnrollOutcome, TrustRefusal> {
     let requests = request_store(vault)?;
@@ -794,13 +798,22 @@ pub(crate) async fn ask_for_approval(
             .with("error", e)
         })
     })?;
+    let mut kept = None;
     if let Some(outstanding) = outstanding {
-        return Ok(EnrollOutcome::Pending(pending_info(
-            &outstanding,
-            enrolling.adopted_context,
-        )));
+        if !anew {
+            return Ok(EnrollOutcome::Pending(pending_info(
+                &outstanding,
+                enrolling.adopted_context,
+            )));
+        }
+        let key: Option<Name> = outstanding.key_name.parse().ok();
+        kept = key.and_then(|key| vault.signer(&key).ok().map(|signer| (key, signer)));
     }
-    let (key, signer) = generate_key(vault, &enrolling.identity)?;
+    let made_now = kept.is_none();
+    let (key, signer) = match kept {
+        Some(kept) => kept,
+        None => generate_key(vault, &enrolling.identity)?,
+    };
     let delivery = p
         .enrolment_delivery(&enrolling.namespace, &enrolling.identity, &signer)
         .await;
@@ -884,12 +897,14 @@ pub(crate) async fn ask_for_approval(
             Ok(EnrollOutcome::Enrolled(enrolled))
         }
         Err(e) => {
-            discard(vault, &key);
+            if made_now {
+                discard(vault, &key);
+            }
             tracing::warn!(
                 target: "security",
                 identity = %enrolling.identity,
                 error = %e,
-                "request for an admin's approval refused; nothing was kept for the new key"
+                "request for an admin's approval refused; a key made for it was deleted"
             );
             Err(approval_refusal(&e))
         }

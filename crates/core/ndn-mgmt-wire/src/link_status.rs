@@ -216,6 +216,10 @@ pub mod link_code {
     pub const DOWN_ON_DEMAND: &str = "down-on-demand";
     pub const DOWN_DIALLING: &str = "down-dialling";
     pub const DIAL_FAILED: &str = "dial-failed";
+    /// A server dialled by its code took this device for a stranger, or didn't prove the code.
+    pub const HUB_CODE_REFUSED: &str = "hub-code-refused";
+    /// A server dialled by its code takes no links from this device's address for a while.
+    pub const HUB_HOLDS_OFF: &str = "hub-holds-off";
     pub const PEER_SHUTTING_DOWN: &str = "peer-shutting-down";
     /// This device is offline (`Links::set_online(false)`): it makes no link and no attempt.
     pub const OFFLINE: &str = "offline";
@@ -366,6 +370,8 @@ pub mod link_code {
         DOWN_ON_DEMAND,
         DOWN_DIALLING,
         DIAL_FAILED,
+        HUB_CODE_REFUSED,
+        HUB_HOLDS_OFF,
         PEER_SHUTTING_DOWN,
         OFFLINE,
         NO_PATH,

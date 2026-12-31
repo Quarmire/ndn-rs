@@ -188,7 +188,8 @@ PairGone = PAIR_GONE { PairGoneReason PairContext PairCaCert }
 
 The numbers are ndn-namespace's block 0x0840–0x085F ([README.md](README.md));
 0x0858 is `NodeEndpoints` (§4, the value of a node's CHALLENGE parameter, not a record field);
-0x0840, 0x0853, 0x0855–0x0857 and 0x0859–0x085F are free. Odd types are critical, even ones
+0x0840, 0x0853, 0x0856 and 0x0859–0x085F are free; 0x0855 and 0x0857 are
+[hub-code.md](hub-code.md)'s. Odd types are critical, even ones
 skippable.
 A reader MUST refuse:
 
@@ -405,6 +406,33 @@ failure after it is a refusal the CA signed.
    check 10.
 
 A conforming reader stops at the same check as conformance case c49.
+
+### 6.4 A server that is given a code over its link
+
+A server that waits to become a Hub is dialed by the CA's device, and both prove the
+server's own code ([hub-code.md](hub-code.md), ndn-link §8.12). What it enrols by is
+then an ordinary code of this document, given to it over that link:
+
+- **Made** by `Pairing::offer`: role `node`, the device name the person chose, a
+  secret of its own (nothing of it follows from the server's code), and **no first
+  contact**. Its record's `LinkHint` has the key of the CA's device and no address.
+  It counts among the open codes (§2.5) and is withdrawn when the server isn't reached.
+- **Joined** by `pair::join::join_offered`: §6.1 without its dials. All of it goes over
+  the link the server has, for the namespace that link was said to be for and the role
+  `node` alone. In the place of the first contact, check 6 (§6.2) takes the
+  key that link proved: the record's `LinkHint` has to name it, else
+  `pair-contact-unknown`. A request that a former try
+  left waiting is made anew by this offer, with the key it has: the CA may have certified
+  that key already, and certifies no other in this name then. The server says no endpoints (§4); the address that was
+  dialed is the one the person's devices are told.
+- **Let in** by `Pairing::let_in`, without a comparison of six digits: the person said
+  yes to this server before it was dialed, and both proved the code since. It approves
+  the one request that redeems this offer, if its key is of exactly the node offered and
+  it names the link key the server proved, and denies any other. It then waits for the end of the link. The
+  server closes it with 0x03 once it has its certificate, and with another code or none
+  when it won't get one; only the first is a pairing, and only if a request of that name and of the link key
+  the server proved was certified. It waits until the offer's `U`, and 15 s longer for a
+  server that was let in. A server therefore keeps its link key when it starts again. The offer is withdrawn in every case.
 
 ## 7. Refusals
 
