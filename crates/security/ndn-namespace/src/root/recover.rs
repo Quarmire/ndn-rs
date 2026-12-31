@@ -1160,7 +1160,27 @@ async fn prepare<'a>(
     let kit_public = kit_public_key(&opened)?;
     let kit_key = kit_anchor(&held, &kit_public)?;
     let kits: Vec<&Name> = kept_kits.iter().chain([&kit_key]).collect();
+    let encrypts = super::enc::listed(&held).is_some();
+    if !kept_kits.is_empty() {
+        ndn_cert::judge_kits(pib_dir, &held, &held_data)?;
+    }
     let (held, _) = ndn_cert::recovered_from(held, &kits);
+    // A kit named to stay is one that counts: whoever had the root may have listed his.
+    let counting = held.kits();
+    let counts = |kit: &&Name| {
+        let mut anchors = held.anchors().iter();
+        anchors.any(|a| a.value().key_name() == **kit && counting.counts(&a.value().public_key))
+    };
+    if let Some(kit) = kept_kits.iter().find(|kit| !counts(kit)) {
+        return Err(RootError::new(
+            code::KIT_NOT_AN_ANCHOR,
+            "a kit named to stay is none that counts here: whoever had the lost root may have \
+             listed it. Recover without it, then make a new one",
+        )
+        .with("key", kit)
+        .with("namespace", namespace)
+        .with("version", version));
+    }
     // A kit made with escrow opens every key sealed to its escrow key from
     // the grants this device keeps: checked now, opened and stored only
     // once the recovery version is signed, so a refused recovery keeps
@@ -1176,21 +1196,21 @@ async fn prepare<'a>(
     };
     // The recovery version rotates the person key whenever one is listed
     // (rule 5, schema rule G or not) and revokes the old one.
-    let rotation = match super::enc::listed(&held) {
-        Some(current) => {
+    let rotation = match encrypts {
+        true => {
             let (key, public) = super::enc::new_key(pib, namespace)?;
             let grant_set = super::enc::next_set(pib.root(), namespace, &key, 0)?;
             Some((
                 ndn_cert::EncRotation {
                     new_key: key,
-                    retire: Some(current),
+                    retire: super::enc::listed(&held),
                     revoke: true,
                     grant_set,
                 },
                 public,
             ))
         }
-        None => None,
+        false => None,
     };
     // 3. The new root device: never on the kit's token, which must sign
     //    N+1 after the new root exists.

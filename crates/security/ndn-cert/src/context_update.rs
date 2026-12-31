@@ -101,6 +101,46 @@ pub fn key_name_of(name: &Name) -> Option<Name> {
     Some(Name::from_components(comps[..at + 2].iter().cloned()))
 }
 
+/// The certificates `ctx` lists for other keys under the name of a recovery kit it has, by their
+/// names. A kit's name is made of its public key, so whoever had the root put them there: tell the
+/// person. Each can sign versions and certify devices like a kit until the next version, which is
+/// made without them.
+pub fn keys_under_kits_names(ctx: &SignedTrustContext) -> Vec<Name> {
+    let ns = ctx.namespace();
+    let of_its_key = |cert: &Certificate| crate::recovery_key_name(ns, &cert.public_key);
+    let a_kit = |key: &Name| ctx.has_key_role(key, ndn_security::KeyRole::RECOVERY_ANCHOR);
+    let kits: Vec<Name> = (ctx.anchors().iter())
+        .map(|a| (a.value().key_name(), of_its_key(a.value())))
+        .filter(|(key, own)| key == own && a_kit(key))
+        .map(|(key, _)| key)
+        .collect();
+    let mut others: Vec<Name> = (ctx.anchors().iter())
+        .filter(|a| a_kit(&a.value().key_name()))
+        .filter(|a| {
+            let mut above = kits.iter().filter(|kit| a.key().has_prefix(kit));
+            above.any(|kit| of_its_key(a.value()) != *kit)
+        })
+        .map(|a| Name::clone(a.key()))
+        .collect();
+    others.sort();
+    others
+}
+
+/// The content of `held`, which verified, as version `version`: what the next version is made
+/// from. Without other keys under a kit's name ([`keys_under_kits_names`]).
+pub(crate) fn next_of(
+    held: &Data,
+    version: u64,
+) -> Result<SignedTrustContext, SignedTrustContextError> {
+    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
+    let next = SignedTrustContext::decode_content(content, version)?;
+    for name in keys_under_kits_names(&next) {
+        tracing::warn!(target: "security", namespace = %next.namespace(), %name, "another key is listed under the name of a recovery kit: whoever had the root put it there, and the next version is made without it");
+        next.anchors().remove(&name);
+    }
+    Ok(next)
+}
+
 /// The data-layer log of the device the key `key` (`<device>/KEY/<k>`)
 /// belongs to: `<device>/32=log`. Every packet a revocation cut or a
 /// re-admission names is under it (log entries `<device>/32=log/<C>/seq=<n>`
@@ -633,11 +673,7 @@ pub async fn bump_context_naming_keys(
     if (digests.iter()).all(|(key, digest)| ctx.key_digest(key) == Some(*digest)) {
         return Ok(None);
     }
-    let version = next_version(&ctx)?;
-    // `held` verified above, so its Content is present and decodes.
-    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let next = SignedTrustContext::decode_content(content, version)?;
-    let next = with_digests(next, digests);
+    let next = with_digests(next_of(held, next_version(&ctx)?)?, digests);
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
         context: next,
@@ -908,10 +944,7 @@ pub async fn bump_context_ending(
         return Ok(None);
     }
 
-    let version = next_version(&ctx)?;
-    // `held` verified above, so its Content is present and decodes.
-    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let next = SignedTrustContext::decode_content(content, version)?;
+    let next = next_of(held, next_version(&ctx)?)?;
     let next = ending.apply(&ctx, next, &added, enc)?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
@@ -1043,10 +1076,7 @@ pub async fn bump_context_readmitting(
     }
     let ended = ending.to_add(&ctx)?;
 
-    let version = next_version(&ctx)?;
-    // `held` verified above, so its Content is present and decodes.
-    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let next = SignedTrustContext::decode_content(content, version)?.with_revocation_cut(cut);
+    let next = next_of(held, next_version(&ctx)?)?.with_revocation_cut(cut);
     let next = ending.apply(&ctx, next, &ended, enc)?;
     let data = next.sign_into_data_async(signer).await?;
     Ok(Some(ContextBump {
@@ -1081,10 +1111,7 @@ pub async fn bump_context_data_requires_cut(
         return Ok(None);
     }
     let ended = ending.to_add(&ctx)?;
-    let version = next_version(&ctx)?;
-    // `held` verified above, so its Content is present and decodes.
-    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let mut next = SignedTrustContext::decode_content(content, version)?;
+    let mut next = next_of(held, next_version(&ctx)?)?;
     for role in ctx.data_requires_cut() {
         next = next.without_data_requires_cut(role);
     }
@@ -1493,10 +1520,7 @@ pub async fn bump_context_schema(
     }
     let ended = ending.to_add(&ctx)?;
 
-    let version = next_version(&ctx)?;
-    // `held` verified above, so its Content is present and decodes.
-    let content = held.content().map(|c| c.as_ref()).unwrap_or_default();
-    let mut next = SignedTrustContext::decode_content(content, version)?
+    let mut next = next_of(held, next_version(&ctx)?)?
         .with_schema_blobs(schema.to_vec())
         .map_err(|e| BumpError::Schema(e.to_string()))?
         .with_enrollment_hint(hint.clone())

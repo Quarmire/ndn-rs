@@ -295,11 +295,12 @@ impl SignedTrustContext {
         let escrow = self.keys_with_role(KeyRole::ESCROW).next()?;
         self.keys_with_role(KeyRole::RECOVERY_ANCHOR)
             .find(|kit| {
-                self.anchors()
-                    .iter()
-                    .find(|a| a.value().key_name() == **kit)
-                    .and_then(|a| escrow_key_name(self.namespace(), &a.value().public_key))
-                    .is_some_and(|name| &name == escrow)
+                let its = |cert: &Certificate| {
+                    cert.key_name() == **kit
+                        && escrow_key_name(self.namespace(), &cert.public_key).as_ref()
+                            == Some(escrow)
+                };
+                self.anchors().iter().any(|a| its(a.value()))
             })
             .cloned()
     }

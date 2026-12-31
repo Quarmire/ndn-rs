@@ -168,6 +168,11 @@ pub(super) fn before(
 /// the kit's own copy says: nobody else writes that. Then what this device verified before
 /// `lost_at`, where that was one public key: it may have met only the thief's. Then the oldest
 /// version on the line that leads to `held`, unless one stored beside that line says another.
+///
+/// Of [`LOST_KEYS_MAX`] keys at most, those first that the kit's copy or a version stored before
+/// the loss names as the root device's, then those the oldest version names: whoever had the root
+/// can name as many as he likes in `held`, in any order and with digests, and a cut with one is
+/// never left out for size.
 pub(super) async fn root_device_digests(
     pib_dir: &Path,
     held: &SignedTrustContext,
@@ -181,8 +186,29 @@ pub(super) async fn root_device_digests(
     copy.sort_by_key(SignedTrustContext::version);
     let records = PibSuspectStore::new(pib_dir).records();
     let stored = ndn_cert::read_stored_versions(pib_dir, held.namespace()).unwrap_or_default();
-    let stored = stored.into_iter().filter_map(|(_, read)| read.ok());
+    let mut from_before: BTreeSet<Name> = BTreeSet::new();
+    let mut names = |ctx: &SignedTrustContext| {
+        from_before.extend(ctx.keys_with_role(KeyRole::ROOT_DEVICE).cloned());
+    };
+    copy.iter().for_each(&mut names);
+    let stored = stored.into_iter().filter_map(|(path, read)| {
+        let (ctx, data) = read.ok()?;
+        if super::stood::written_ms(&path).is_some_and(|at| at < lost_at) {
+            names(&ctx);
+        }
+        Some((ctx, data))
+    });
     let stored: Vec<_> = stored.collect();
+    let first_named = |key: &Name| {
+        let mut stored = stored.iter();
+        stored.position(|(ctx, _)| ctx.has_key_role(key, KeyRole::ROOT_DEVICE))
+    };
+    let mut keys: Vec<&Name> = keys.iter().collect();
+    keys.sort_by_cached_key(|key| {
+        let oldest = first_named(key).unwrap_or(usize::MAX);
+        (!from_before.contains(*key), oldest)
+    });
+    keys.truncate(LOST_KEYS_MAX);
     // Backwards from `held`: each the one the next follows.
     let (mut line, mut beside) = (vec![held], Vec::new());
     let mut after = (stored.iter())
@@ -227,6 +253,10 @@ pub(super) async fn root_device_digests(
     known
 }
 
+/// How many keys of the lost root device a recovery looks for the public key of: an honest version
+/// names two.
+const LOST_KEYS_MAX: usize = 16;
+
 /// [`root_device_digests`] as far as they are known.
 #[derive(Default)]
 pub(super) struct RootDeviceKeys {
@@ -234,6 +264,7 @@ pub(super) struct RootDeviceKeys {
     /// The keys the kit and this device know another public key of.
     pub(super) otherwise: Vec<Name>,
 }
+
 /// What the kit's own copy and the versions of `namespace` stored at `pib_dir` before `newest` have.
 pub(super) fn earlier(
     pib_dir: &Path,

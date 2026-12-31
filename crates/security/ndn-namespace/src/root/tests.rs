@@ -1157,6 +1157,45 @@ async fn kits_made_together_or_by_an_old_one_count() {
     assert_eq!(catch_up().await.unwrap(), Some(ctx.version() + 2));
     assert_eq!(catch_up().await.unwrap(), None);
 
+    // Whoever had the root lists his key under the kit's name, newer than hers: the root signs one
+    // without it, and so does her kit when it makes another.
+    let hers = third.kits[0].key.clone();
+    for with_her_kit in [false, true] {
+        let (ctx, held) = ndn_cert::read_stored_context(&pib, &n("/c"))
+            .unwrap()
+            .unwrap();
+        let his = ndn_security::Ed25519Signer::from_seed(&[66; 32], hers.clone());
+        let name = hers.clone().append("self").append_version(u64::MAX >> 1);
+        let cert =
+            ndn_security::encode_cert_data(&name, &his.public_key_bytes(), &his, 0, u64::MAX).await;
+        let cert = ndn_packet::Data::decode(cert.unwrap()).unwrap();
+        let listed = ctx.with_version(0);
+        assert!(listed.add_anchor(ndn_security::Certificate::decode(&cert).unwrap()));
+        let version = ndn_cert::open_signed_context(&held).unwrap().0.version() + 1;
+        let listed = listed.with_version(version);
+        let store = FilePib::open(&pib, None).unwrap();
+        let root = ndn_cert::root_device(&store, Some(&n("/c")), "a test").unwrap();
+        let root = root.store.signer(None).await.unwrap();
+        let data = listed.sign_into_data_async(root.as_ref()).await.unwrap();
+        ndn_cert::persist_context(&pib, &listed, &data).unwrap();
+        assert_eq!(ndn_cert::keys_under_kits_names(&listed), [name]);
+        if with_her_kit {
+            let words = third.kits[0].words.as_ref().unwrap().to_words().to_string();
+            *secrets.words.lock() = Some(words);
+            make(vec![new(None)], Some(KitSpec::Words)).await.unwrap();
+        } else {
+            assert_eq!(catch_up().await.unwrap(), Some(version + 1));
+        }
+        let (now, _) = ndn_cert::read_stored_context(&pib, &n("/c"))
+            .unwrap()
+            .unwrap();
+        assert!(ndn_cert::keys_under_kits_names(&now).is_empty());
+        let mut anchors = now.anchors().iter();
+        assert!(anchors.all(|a| a.value().public_key[..] != his.public_key_bytes()));
+        drop(anchors);
+        assert!(now.anchor_for(&hers).is_some() && catch_up().await.unwrap().is_none());
+    }
+
     // A kit that isn't one of the namespace signs nothing, and none is made.
     *secrets.words.lock() = Some(both.kits[0].words.as_ref().unwrap().to_words().to_string());
     let gone = make(vec![new(Some("other"))], Some(KitSpec::Words)).await;

@@ -1387,6 +1387,58 @@ async fn a_recovery_ends_the_public_key_the_versions_say() {
         device.stop().await;
     }
 }
+/// Whoever had the root names hundreds of keys as the root device's, each with a digest, and hers
+/// last: her key's cut says the public key all the same, and the version stays small enough.
+#[tokio::test]
+async fn hundreds_of_named_root_device_keys_hide_none_and_fill_nothing() {
+    use ndn_security::KeyRole;
+    let mut line = Line::new(3).await;
+    let desk = line.record_root_device().await;
+    line.say(&desk, [1; 32]).await;
+    let held = open(line.versions.last().unwrap());
+    let mut his = held
+        .with_version(6)
+        .without_key_roles(|role, _| [KeyRole::ROOT_DEVICE, KeyRole::KEY_DIGEST].contains(&role));
+    for i in 0..400 {
+        let key: Name = format!("{}/admin/his-{i}/KEY/{i:016x}", line.ns)
+            .parse()
+            .unwrap();
+        his = his
+            .with_key_role(KeyRole::ROOT_DEVICE, key.clone())
+            .with_key_digest(&key, [2; 32]);
+    }
+    his = his
+        .with_key_role(KeyRole::ROOT_DEVICE, desk.clone())
+        .with_key_digest(&desk, [2; 32]);
+    let his = his.sign_into_data_async(line.genesis.as_ref()).await;
+    line.versions.push(his.unwrap());
+
+    let (_other, b) = dirs();
+    let device = Device::new(b.path(), None).await;
+    let Reach::Running(session) = device.reach().await.unwrap() else {
+        panic!("the device runs");
+    };
+    let adoption = Adoption::Lineage {
+        namespace: &line.ns,
+        lineage: &ndn_cert::kit_lineage(&line.versions[..5]),
+    };
+    session.adopt(&adoption).await.unwrap();
+    let taken = session.take(&line.versions[5]).await;
+    assert!(taken.is_ok(), "the device takes the thief's version");
+    let asked = on_held(b.path(), &line, 1_234);
+    let done = recover(asked, &device, &secrets(&line)).await;
+    let done = done.unwrap_or_else(|e| panic!("{:?}", e.refusal));
+    let made = &done.recovered.version;
+    assert!(made.left_out.still.is_none());
+    for bump in [&made.bump, &done.recovered.root_version] {
+        assert!(bump.data.raw().len() <= ndn_cert::RECOVERY_VERSION_MAX);
+        let cut = bump.context.revocation_cut(&desk).unwrap();
+        let said = (cut.key_digest(), cut.lost_at());
+        assert_eq!(said, (Some(&[1; 32]), Some(1_234)));
+    }
+    device.stop().await;
+}
+
 /// hk1, hk2: a recovery tells the collections of the old root device's key before the kit signs,
 /// and signs what they keep into its cut. Their refusal undoes it.
 #[tokio::test]
@@ -1441,6 +1493,82 @@ async fn hk_a_recovery_lets_the_collections_make_ready() {
                 assert_eq!(told, ["1 lost", "done true"]);
                 let n1 = &done.recovered.version.bump.context;
                 assert_eq!(n1.revocation_cut(&desk).unwrap().exact(), [kept]);
+            }
+        }
+        device.stop().await;
+    }
+}
+
+/// What the root alone wrote into the version recovered from, through the whole recovery: names of
+/// encryption keys that end everything or stop it, and a kit of his that she is made to keep.
+#[tokio::test]
+async fn a_recovery_drops_what_the_root_made_up() {
+    use ndn_security::KeyRole;
+    let enc = |line: &Line, id: &str| {
+        format!("{}/32=enc/KEY/{id}", line.ns)
+            .parse::<Name>()
+            .unwrap()
+    };
+    for case in ["all", "two", "his kit"] {
+        let mut line = Line::new(3).await;
+        let his = Arc::new(RecoverySeed::generate().unwrap().signer(&line.ns));
+        let his_kit = ndn_cert::recovery_anchor(his).await.unwrap();
+        let held = open(line.versions.last().unwrap()).with_version(4);
+        let next = match case {
+            "all" => held.with_key_role(KeyRole::PERSON_ENCRYPTION, line.ns.clone()),
+            "two" => held
+                .with_key_role(KeyRole::PERSON_ENCRYPTION, enc(&line, "0000000000000001"))
+                .with_key_role(KeyRole::PERSON_ENCRYPTION, enc(&line, "0000000000000002")),
+            _ => {
+                assert!(held.add_anchor(his_kit.clone()));
+                held.with_key_role(KeyRole::RECOVERY_ANCHOR, his_kit.key_name())
+            }
+        };
+        let next = next.sign_into_data_async(line.genesis.as_ref()).await;
+        line.versions.push(next.unwrap());
+
+        let (_other, b) = dirs();
+        let device = Device::new(b.path(), None).await;
+        let Reach::Running(session) = device.reach().await.unwrap() else {
+            panic!("the device runs");
+        };
+        let lineage = ndn_cert::kit_lineage(&line.versions[..3]);
+        let adoption = Adoption::Lineage {
+            namespace: &line.ns,
+            lineage: &lineage,
+        };
+        session.adopt(&adoption).await.unwrap();
+        let taken = session.take(&line.versions[3]).await;
+        assert!(
+            taken.is_ok(),
+            "{case}: the device takes the thief's version"
+        );
+        let asked = || {
+            let mut asked = request(
+                b.path(),
+                KitSpec::Words,
+                Some(line.ns.clone()),
+                RecoverFrom::Held,
+            );
+            asked.from_held = true;
+            asked
+        };
+        if case == "his kit" {
+            let mut keeping = asked();
+            keeping.kept_kits = vec![his_kit.key_name()];
+            let refused = recover(keeping, &device, &secrets(&line)).await;
+            assert_code(&refused.err().unwrap(), code::KIT_NOT_AN_ANCHOR);
+        }
+        let done = recover(asked(), &device, &secrets(&line)).await;
+        let done = done.unwrap_or_else(|e| panic!("{case}: {:?}", e.refusal));
+        let now = &done.recovered.root_version.context;
+        assert!(!now.is_revoked(&line.ns), "{case}");
+        assert_eq!(now.anchors().len(), 2, "{case}");
+        let encrypts = now.keys_with_role(KeyRole::PERSON_ENCRYPTION).count();
+        assert_eq!(encrypts, usize::from(case != "his kit"), "{case}");
+        if case == "two" {
+            for id in ["0000000000000001", "0000000000000002"] {
+                assert!(now.is_revoked(&enc(&line, id)));
             }
         }
         device.stop().await;

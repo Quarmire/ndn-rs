@@ -230,6 +230,43 @@ async fn his_kits_are_all_revoked() {
     assert_eq!(made.left_out, LeftOut::default());
 }
 
+/// Too large, and with what would end the new keys or stop the recovery: both at once, and the
+/// roles filled as well. What is signed is what was looked at last.
+#[tokio::test]
+async fn a_filled_version_with_false_names_in_its_roles() {
+    let hers = Hers::new().await;
+    let ns = n("/home/ann");
+    let kit = hers.seed.signer(&ns).key_name().clone();
+    let his = many("admin/his", 700).collect::<Vec<_>>();
+    for empty in [true, false] {
+        let made = hers.recovered(empty, None, |mut ctx| {
+            for name in [&ns, &kit, &n("/home/ann/CA"), &n("/home/ann/admin")] {
+                ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, name.clone());
+            }
+            for key in &his {
+                ctx = ctx.with_key_role(KeyRole::ROOT_DEVICE, key.clone());
+            }
+            ctx = ctx.with_key_role(KeyRole::ESCROW, ns.clone());
+            many("member/his", 500).fold(ctx, removed)
+        });
+        let made = made.await;
+        assert_eq!(made.version.made_up.len(), 5);
+        assert!(made.version.left_out.still.is_none());
+        for ctx in [&made.version.bump.context, &made.root_version.context] {
+            assert!(!ctx.is_revoked(&ns) && !ctx.is_revoked(&kit));
+            assert!(!ctx.is_revoked(&made.ca_key));
+            assert!(!ctx.is_revoked(&made.device_cert.key_name()));
+            assert_eq!(ctx.anchors().len(), 2);
+            for key in made.version.old_root_device_keys.iter().take(2) {
+                assert!(ctx.is_revoked(key), "{key}");
+            }
+            if !empty {
+                assert!(OLD.iter().all(|key| ctx.is_revoked(&n(key))));
+            }
+        }
+    }
+}
+
 /// Below the limit nothing is left out, by a computer that knows nothing either.
 #[tokio::test]
 async fn of_a_version_of_ordinary_size_nothing_is_left_out() {

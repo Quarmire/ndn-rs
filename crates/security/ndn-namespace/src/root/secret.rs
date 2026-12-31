@@ -76,6 +76,9 @@ pub enum VersionChange {
     /// a recovery kit can end them for good
     /// ([`root_names_its_keys`](super::kit::root_names_its_keys)).
     NameKeys { namespace: Name },
+    /// Ending a key somebody else had put under the name of a recovery kit of
+    /// `namespace` ([`ndn_cert::keys_under_kits_names`]).
+    EndKeyUnderKit { namespace: Name },
 }
 
 /// What a secret is asked for.

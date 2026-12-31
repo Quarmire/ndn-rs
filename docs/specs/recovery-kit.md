@@ -427,7 +427,12 @@ a kit's. A device stopped between the two signs the second when it starts again
 or before it makes a code (`root::kit::root_signs_newest`); so after a recovery.
 
 Several kits may coexist. Every later version MUST carry over every
-`KeyRole` entry it does not deliberately change.
+`KeyRole` entry it does not deliberately change. It MUST NOT carry over a
+certificate under a kit's name that isn't of the public key this name is made
+of (§3.2), where the kit is listed too: whoever had the root put it there, and
+an earlier recovery may have kept it. A root device whose newest version has
+one SHOULD sign the next at once and tell the person
+(`ndn_cert::keys_under_kits_names`, `root::kit::root_signs_newest`).
 
 **Escrow (opt-in).** `create` takes `escrow` (off by default). A `yubikey`
 kit with escrow is refused `escrow-unsupported-kit` before anything is
@@ -656,7 +661,9 @@ public key; an Ed25519 SPKI is unwrapped before comparing. That anchor's
 key name MUST carry KeyRole `recovery-anchor`. If no anchor matches, the
 kit was never added, has since been revoked, or belongs to another
 namespace. An anchor that matches but is not marked `recovery-anchor`
-(e.g. the root) is refused too.
+(e.g. the root) is refused too. Whoever had the root may have listed that public
+key several times: one listing with the key's own name (§3.2), its own signature
+and the role is enough, whatever lies beside it.
 
 ### 6.4 Version `N+1` (signed by the recovery key)
 
@@ -714,6 +721,20 @@ Then:
    `<ns>/32=enc/ESCROW/<id>`), as every removal does: none of the namespace, its CA, a role or a
    device's name. Nor one of the kit that signs or of a kit kept. What isn't carried is told (ndn-rs:
    `not_carried = …`).
+   *Nothing else of his either.* The thief can write into `N` what keeps him in, stops the recovery
+   or makes it end its own keys. Before `N+1` is made of `N`, the recovery MUST drop these, and it
+   MUST NOT fail for any of them. It tells the person (ndn-rs: `RecoveryVersion::made_up`):
+   - each certificate under the name of a kit kept that isn't of the public key that name is made of
+     (§3.2), or isn't signed by that key. A name alone never says which key a kit is;
+   - `root-device` entries that name no key, or a kit kept;
+   - `person-encryption` entries that name no `<ns>/32=enc/KEY/<id>`, and `escrow` entries that name
+     no `<ns>/32=enc/ESCROW/<id>`. Of several true encryption keys every one is revoked, and so is
+     an escrow key that isn't of a kit kept.
+   An anchor that isn't kept goes whatever its name is, but only a key's name is revoked. A kit the
+   operator names is kept only if it counts by the versions held here ([trust-context.md](trust-context.md)
+   §5.2). As the last step before the kit signs, the recovery MUST check what it made: its anchors
+   are the new root and the kits kept, by public key, and it revokes none of them nor a key of the
+   new root device; else it signs nothing.
    *The lost root device's public key.* A cut without a CutKeyDigest says no time that readers believe,
    and nothing its key signed can ever be listed (trust-context.md §3.3.12). So the cut of the lost
    root device's key has one where a word can be gone by, the first of these: what the oldest version
@@ -733,7 +754,9 @@ Then:
    cuts, then the revocations, of keys that nothing here knew before the loss; and, again only where
    nothing is known, the settings, for those of a new namespace. Of the keys, those of devices go
    first, and before all what only `N` revokes, then what the versions before it do, the newest first.
-   What the kit's copy revokes MUST stay. Never by their names, which the thief can choose. No key counts again by it: the CA
+   What the kit's copy revokes MUST stay, and of the keys that `N`'s roles name (root device,
+   encryption, escrow) the first 16 each; a thief can enter more, and those may go. Never by their
+   names, which the thief can choose. No key counts again by it: the CA
    that certified them ends with `N`. What was left out is told. A recovery is never refused for size.
 9. The cuts carried from `N` were signed by the old root, which a thief may
    have held. The recovery MUST check each of them again — its key revoked
