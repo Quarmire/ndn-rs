@@ -262,3 +262,146 @@ async fn rv6_a_foreign_context_naming_a_victim_s_digest_has_no_effect() {
     assert!(valid(&d.judge(&a).await));
     let _ = KIND_DATA_MIN;
 }
+
+/// W1n security (LinkSec):
+/// (a) an already-revoked `pol` arriving post-revocation (both over the in-force head and over a
+///     fallen removal) never yields `writer` or `reader` and never hides the removal;
+/// (b) a pre-patch tombstone lacking field 16 with `acl: Some(..)` yields `{ false, false }`;
+/// (c) a fallen removal beneath another fallen head still yields `{ false, false }`.
+#[tokio::test]
+async fn w1n_fallen_access_rejects_post_revocation_old_tombs_and_hidden_removals() {
+    use crate::Removal;
+    use ndn_sync::DataStore as _;
+    let pp = people();
+    let owner = Device::new(&pp, &pp.k2).await;
+    let k1 = Pen::new(&pp.k1);
+    let pol_oid = oid(&n("/o"), "shared");
+    let acl_name = n("/o")
+        .append_component(ndn_packet::NameComponent::keyword(
+            bytes::Bytes::from_static(b"acl"),
+        ))
+        .append([1u8; 16])
+        .append_component(ndn_packet::NameComponent::new(
+            ndn_packet::tlv_type::VERSION_DIGEST,
+            bytes::Bytes::from_static(&[2u8; 32]),
+        ));
+    let mut b1 = body(&[]);
+    b1.acl = Some(acl_name.clone());
+    let (p, v1) = owner.create(&pol_oid, b1).await;
+    let v1w = owner.wire(v1.name());
+
+    // (a1) Already-revoked pol arriving post-revocation over the in-force head: must not grant
+    // writer or reader in fallen_access.
+    {
+        let bob = Device::new(&pp, &pp.bob).await;
+        bob.take(std::slice::from_ref(&v1w)).await;
+        bob.adopt(revoking(&pp.o_root, 2, &pp.k1, &[]));
+        let mut b_thief = body(&[&pp.bob]);
+        b_thief.acl = Some(acl_name.clone());
+        let (_, tw) = k1.pol(&pol_oid, vec![v1.clone()], &b_thief).await;
+        bob.take(&[tw]).await;
+        let fa = bob.policy.fallen_access(&p).await.unwrap();
+        assert_eq!(
+            fa,
+            crate::FallenAccess::default(),
+            "post-revocation pol over head: {fa:?}"
+        );
+    }
+
+    // (a2) Already-revoked pol arriving post-revocation over a fallen removal: must not hide the
+    // removal or grant writer/reader.
+    {
+        let bob = Device::new(&pp, &pp.bob).await;
+        bob.take(std::slice::from_ref(&v1w)).await;
+        let mut b_rem = body(&[]);
+        b_rem.acl = Some(acl_name.clone());
+        b_rem.removes.push(Removal {
+            person: pp.bob.person(),
+            rid: [1; 16],
+            cuts: Vec::new(),
+        });
+        let (v_rem, v_rem_w) = k1.pol(&pol_oid, vec![v1.clone()], &b_rem).await;
+        bob.take(&[v_rem_w]).await;
+        bob.adopt(revoking(&pp.o_root, 2, &pp.k1, &[]));
+        // Trigger conversion of v_rem to Tomb with removed=true.
+        assert_eq!(bob.policy.policy_heads(&p).await.unwrap(), vec![v1.clone()]);
+        let mut b_thief = body(&[&pp.bob]);
+        b_thief.acl = Some(acl_name.clone());
+        let (_, tw) = k1.pol(&pol_oid, vec![v_rem.clone()], &b_thief).await;
+        bob.take(&[tw]).await;
+        let fa = bob.policy.fallen_access(&p).await.unwrap();
+        assert_eq!(
+            fa,
+            crate::FallenAccess::default(),
+            "post-revocation pol over fallen removal: {fa:?}"
+        );
+    }
+
+    // (b) Pre-patch tombstone lacking field 16 with `acl: Some(..)`: returns { false, false }.
+    {
+        let bob = Device::new(&pp, &pp.bob).await;
+        bob.take(std::slice::from_ref(&v1w)).await;
+        let mut b2 = body(&[&pp.bob]);
+        b2.acl = Some(acl_name.clone());
+        let (v2, v2w) = k1.pol(&pol_oid, vec![v1.clone()], &b2).await;
+        bob.take(&[v2w]).await;
+        bob.adopt(revoking(&pp.o_root, 2, &pp.k1, &[]));
+        assert_eq!(bob.policy.policy_heads(&p).await.unwrap(), vec![v1.clone()]);
+        // Strip field 16 from the stored tombstone record (as a pre-patch store would have) and
+        // reload the policy.
+        let idx_key = n("/localhost/ndn-policy/idx").append_component(
+            ndn_packet::NameComponent::generic(v2.name().encode_to_tlv()),
+        );
+        let raw_rec = bob.records.get(&idx_key).expect("tombstone record stored");
+        let mut r = ndn_tlv::TlvReader::new(raw_rec);
+        let mut w = ndn_tlv::TlvWriter::new();
+        let mut stripped = false;
+        while !r.is_empty() {
+            let (typ, val) = r.read_tlv().unwrap();
+            if typ == 16 {
+                stripped = true;
+            } else {
+                w.write_tlv(typ, &val);
+            }
+        }
+        assert!(stripped, "expected field 16 in tombstone record");
+        bob.records.insert(idx_key, w.finish());
+        let certs = Arc::clone(&bob.certs);
+        let reopened = bob.restart(certs).await;
+        let fa = reopened.policy.fallen_access(&p).await.unwrap();
+        assert_eq!(
+            fa,
+            crate::FallenAccess::default(),
+            "pre-patch tombstone without field 16: {fa:?}"
+        );
+    }
+
+    // (c) A fallen removal beneath another fallen head (both held before revocation) still keeps
+    // AskOwner ({ false, false }).
+    {
+        let bob = Device::new(&pp, &pp.bob).await;
+        bob.take(std::slice::from_ref(&v1w)).await;
+        let mut b_rem = body(&[]);
+        b_rem.acl = Some(acl_name.clone());
+        b_rem.removes.push(Removal {
+            person: pp.bob.person(),
+            rid: [1; 16],
+            cuts: Vec::new(),
+        });
+        let (v_rem, v_rem_w) = k1.pol(&pol_oid, vec![v1.clone()], &b_rem).await;
+        // Another fallen pol built over v_rem that lifts nothing (drops the removal — D3.4 would
+        // refuse it while unrevoked, or a second version lifting it):
+        let mut b_over = body(&[&pp.bob]);
+        b_over.acl = Some(acl_name.clone());
+        let (_, v_over_w) = k1.pol(&pol_oid, vec![v_rem.clone()], &b_over).await;
+        bob.take(&[v_rem_w, v_over_w]).await;
+        bob.adopt(revoking(&pp.o_root, 2, &pp.k1, &[]));
+        assert_eq!(bob.policy.policy_heads(&p).await.unwrap(), vec![v1.clone()]);
+        let fa = bob.policy.fallen_access(&p).await.unwrap();
+        assert_eq!(
+            fa,
+            crate::FallenAccess::default(),
+            "fallen removal beneath another fallen head: {fa:?}"
+        );
+    }
+}

@@ -301,7 +301,7 @@ too.
 
 | Reason | When |
 |---|---|
-| `RetryLater` 128 | it is not decided who may take part: on hold, no policy version in force here, or the list does not open here |
+| `RetryLater` 128 | it is not decided who may take part: on hold, no policy version in force here, the list does not open here, or newer rules with a readers' list fell with a removed or lost device |
 | `RetryLater` 129 | the sender is busy, or 256 MiB of large messages wait |
 | `RetryLater` 130 | the sender did not answer, or this device does not know it yet |
 | `RetryLater` 131 | nothing of the sender's stream came over the path within 2 s of the session |

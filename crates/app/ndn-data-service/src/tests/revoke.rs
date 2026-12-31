@@ -157,6 +157,357 @@ pub(super) fn alerts(d: &Dev) -> Vec<What> {
     told.into_iter().map(|a| a.what).collect()
 }
 
+/// wy18 (W1n): v1 by the laptop without Bob, v2 by the tablet with him; the tablet is removed (and
+/// in the second part lost in a recovery) with no other device of hers on. Bob writes and reads:
+/// `RetryLater` 128, also after a restart, and his open stream waits. When the laptop comes back
+/// and signs v3, all goes on by itself. A writer the fallen rules had removed, or someone they
+/// never named as a writer, still gets `AskOwner`.
+#[tokio::test(start_paused = true)]
+async fn wy18_rules_that_fell_with_a_device_wait_instead_of_refusing() {
+    use futures::StreamExt;
+    use ndn_channel::{Got, Select};
+    use ndn_data_client::Options;
+
+    let is_fell = |e: &Refused| {
+        is(e, NextStep::RetryLater, 128)
+            && e.why.contains("changed their devices")
+            && e.why.contains("for a new code")
+    };
+
+    for sharing in [Sharing::Shared, Sharing::Public] {
+        let mut f = four(sharing).await;
+        let q = f.laptop.service.create([9; 16], sharing).await.unwrap();
+        put(&f.laptop, &q, "/first", "laptop's").await.unwrap();
+        let want = heads(&f.laptop, &q).await;
+        let by = f.laptop.device();
+        f.tablet.service.follow(&q, &want, &by).await.unwrap();
+        until(300, async || heads(&f.tablet, &q).await == want).await;
+        let offer = Offer {
+            role: ndn_join::Role::Write,
+            ..Offer::default()
+        };
+        let code = f.tablet.service.invite(&q, offer).await.unwrap();
+        f.bob.service.join(&code.text).await.unwrap();
+        until(900, async || at(&f.bob, &q, "/first").await.is_some()).await;
+        until(900, async || put(&f.bob, &q, "/bob", "b").await.is_ok()).await;
+        // The laptop hears v2 before the tablet is removed, so it can confirm it once back on.
+        let v2 = heads(&f.tablet, &q).await;
+        until(300, async || heads(&f.laptop, &q).await == v2).await;
+
+        // Carol never got a key or writer right in q, yet holds its packets.
+        let carol =
+            f.w.device("carol", "member/phone", &["alice", "bob", "carol"])
+                .await;
+        carol
+            .service
+            .follow(&q, &v2, &f.tablet.device())
+            .await
+            .unwrap();
+        until(300, async || heads(&carol, &q).await == v2).await;
+
+        let data = f.bob.service.data(Options::default()).await.unwrap();
+        let c = data.open_collection(&q.prefix()).await.unwrap();
+        let mut items = Box::pin(c.get(Select::Prefix(Name::root())).await.unwrap());
+        // Drain what stands before the revocation.
+        while tokio::time::timeout(Duration::from_secs(2), items.next())
+            .await
+            .is_ok()
+        {}
+
+        hours_pass(1);
+        let gone = lost(&f.tablet, clock());
+        hours_pass(1);
+        let laptop_kept = f.laptop.kept.clone();
+        for d in [&f.laptop, &f.phone, &f.tablet] {
+            d.service.close().await.unwrap();
+        }
+        f.revokes(&[&gone], &[]);
+        let version = f.w.people["alice"].contexts.len();
+        f.told(&[&f.bob]);
+        carol
+            .kept
+            .agent()
+            .contexts
+            .send_replace(f.w.contexts(&["alice", "bob", "carol"]));
+        until(900, async || holds(&f.bob, &f.w, version)).await;
+        until(900, async || holds(&carol, &f.w, version)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        // Bob writes: RetryLater 128, not AskOwner.
+        let e = put(&f.bob, &q, "/while", "x").await.unwrap_err();
+        assert!(is_fell(&e), "{sharing:?}: {e}");
+        // Carol, never a writer in v2: AskOwner 128.
+        let ce = put(&carol, &q, "/while", "x").await.unwrap_err();
+        assert!(is(&ce, NextStep::AskOwner, 128), "{sharing:?}: {ce}");
+        if sharing == Sharing::Shared {
+            let path = "/first".parse().unwrap();
+            let e = f.bob.service.read(&q, &path).await.unwrap_err();
+            assert!(is_fell(&e), "{e}");
+            // Stream waits; does not end with KeptEnded.
+            let got = tokio::time::timeout(Duration::from_secs(10), items.next()).await;
+            assert!(got.is_err(), "stream ended or gave something: {got:?}");
+        }
+
+        // Survives a restart of Bob's service (the tombstone keeps the two facts on disk).
+        let bob_kept = f.bob.kept.clone();
+        drop(items);
+        drop(c);
+        data.close().await.unwrap();
+        f.bob.service.close().await.unwrap();
+        let bob = bob_kept.open().await.unwrap();
+        f.told(&[&bob]);
+        let e = put(&bob, &q, "/while", "x").await.unwrap_err();
+        assert!(is_fell(&e), "after restart ({sharing:?}): {e}");
+        if sharing == Sharing::Shared {
+            let path = "/first".parse().unwrap();
+            let e = bob.service.read(&q, &path).await.unwrap_err();
+            assert!(is_fell(&e), "after restart: {e}");
+        }
+
+        // Open a fresh stream on Bob once laptop is back (and also test an open stream resuming):
+        // First open laptop, tell it the revocation, let it confirm v3.
+        let data = bob.service.data(Options::default()).await.unwrap();
+        let c = data.open_collection(&q.prefix()).await.unwrap();
+        let mut items = if sharing == Sharing::Shared {
+            // Opening a new stream while fallen is RetryLater 128.
+            let e = c.get(Select::Prefix(Name::root())).await.unwrap_err();
+            assert!(is_fell(&e), "new stream while fallen: {e}");
+            None
+        } else {
+            Some(Box::pin(c.get(Select::Prefix(Name::root())).await.unwrap()))
+        };
+
+        let laptop = laptop_kept.open().await.unwrap();
+        f.told(&[&laptop]);
+        until(900, async || holds(&laptop, &f.w, version)).await;
+        until(900, async || {
+            put(&laptop, &q, "/after", "back").await.is_ok()
+        })
+        .await;
+        until(900, async || put(&bob, &q, "/bob2", "ok").await.is_ok()).await;
+        until(900, async || {
+            at(&bob, &q, "/after").await.map(|v| v.0) == Some("back".into())
+        })
+        .await;
+        if let Some(items) = items.as_mut() {
+            let mut saw = false;
+            while let Ok(Some(next)) =
+                tokio::time::timeout(Duration::from_secs(10), items.next()).await
+            {
+                if let Ok(Got::Kept(k)) = next
+                    && k.path == "/after".parse().unwrap()
+                {
+                    saw = true;
+                    break;
+                }
+            }
+            assert!(saw, "stream did not resume");
+        }
+        // Once v3 is in force, fallen_access is empty and Carol gets AskOwner (no fallen rules).
+        if sharing == Sharing::Shared {
+            until(900, async || {
+                heads(&carol, &q).await == heads(&laptop, &q).await
+            })
+            .await;
+            let fa = carol
+                .service
+                .parts()
+                .policy
+                .fallen_access(&q)
+                .await
+                .unwrap();
+            assert_eq!(fa, ndn_policy::FallenAccess::default());
+            let ce = put(&carol, &q, "/after", "x").await.unwrap_err();
+            assert!(is(&ce, NextStep::AskOwner, 128), "carol after v3: {ce}");
+        }
+        drop(items);
+        drop(c);
+        data.close().await.unwrap();
+        bob.service.close().await.unwrap();
+        laptop.service.close().await.unwrap();
+        carol.service.close().await.unwrap();
+    }
+
+    // Open stream on Shared waits through the revocation and resumes by itself when v3 arrives.
+    {
+        let mut f = four(Sharing::Shared).await;
+        let q = f
+            .laptop
+            .service
+            .create([10; 16], Sharing::Shared)
+            .await
+            .unwrap();
+        put(&f.laptop, &q, "/first", "laptop's").await.unwrap();
+        let want = heads(&f.laptop, &q).await;
+        f.tablet
+            .service
+            .follow(&q, &want, &f.laptop.device())
+            .await
+            .unwrap();
+        until(300, async || heads(&f.tablet, &q).await == want).await;
+        let offer = Offer {
+            role: ndn_join::Role::Write,
+            ..Offer::default()
+        };
+        let code = f.tablet.service.invite(&q, offer).await.unwrap();
+        f.bob.service.join(&code.text).await.unwrap();
+        until(900, async || at(&f.bob, &q, "/first").await.is_some()).await;
+        let v2 = heads(&f.tablet, &q).await;
+        until(300, async || heads(&f.laptop, &q).await == v2).await;
+
+        let data = f.bob.service.data(Options::default()).await.unwrap();
+        let c = data.open_collection(&q.prefix()).await.unwrap();
+        let mut items = Box::pin(c.get(Select::Prefix(Name::root())).await.unwrap());
+        while tokio::time::timeout(Duration::from_secs(2), items.next())
+            .await
+            .is_ok()
+        {}
+
+        hours_pass(1);
+        let gone = lost(&f.tablet, clock());
+        hours_pass(1);
+        let laptop_kept = f.laptop.kept.clone();
+        for d in [&f.laptop, &f.phone, &f.tablet] {
+            d.service.close().await.unwrap();
+        }
+        f.revokes(&[&gone], &[]);
+        let version = f.w.people["alice"].contexts.len();
+        f.told(&[&f.bob]);
+        until(900, async || holds(&f.bob, &f.w, version)).await;
+        let got = tokio::time::timeout(Duration::from_secs(10), items.next()).await;
+        assert!(got.is_err(), "shared stream ended while fallen: {got:?}");
+
+        let laptop = laptop_kept.open().await.unwrap();
+        f.told(&[&laptop]);
+        until(900, async || holds(&laptop, &f.w, version)).await;
+        until(900, async || {
+            put(&laptop, &q, "/resumed", "yes").await.is_ok()
+        })
+        .await;
+        let mut saw = false;
+        while let Ok(Some(next)) = tokio::time::timeout(Duration::from_secs(30), items.next()).await
+        {
+            if let Ok(Got::Kept(k)) = next
+                && k.path == "/resumed".parse().unwrap()
+            {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "shared stream did not resume after v3");
+        drop(items);
+        drop(c);
+        data.close().await.unwrap();
+        laptop.service.close().await.unwrap();
+    }
+
+    // Bob removed in v2 (v2a added him, v2b let him go, both by tablet; tablet removed): AskOwner.
+    {
+        let mut f = four(Sharing::Shared).await;
+        let q = f
+            .laptop
+            .service
+            .create([11; 16], Sharing::Shared)
+            .await
+            .unwrap();
+        put(&f.laptop, &q, "/first", "laptop's").await.unwrap();
+        let want = heads(&f.laptop, &q).await;
+        f.tablet
+            .service
+            .follow(&q, &want, &f.laptop.device())
+            .await
+            .unwrap();
+        until(300, async || heads(&f.tablet, &q).await == want).await;
+        let offer = Offer {
+            role: ndn_join::Role::Write,
+            ..Offer::default()
+        };
+        let code = f.tablet.service.invite(&q, offer).await.unwrap();
+        f.bob.service.join(&code.text).await.unwrap();
+        until(900, async || at(&f.bob, &q, "/first").await.is_some()).await;
+        f.tablet.lets_go(&q, &f.w.ns("bob")).await;
+        let v2b = heads(&f.tablet, &q).await;
+        until(300, async || heads(&f.bob, &q).await == v2b).await;
+
+        hours_pass(1);
+        let gone = lost(&f.tablet, clock());
+        hours_pass(1);
+        for d in [&f.laptop, &f.phone, &f.tablet] {
+            d.service.close().await.unwrap();
+        }
+        f.revokes(&[&gone], &[]);
+        let version = f.w.people["alice"].contexts.len();
+        f.told(&[&f.bob]);
+        until(900, async || holds(&f.bob, &f.w, version)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let e = put(&f.bob, &q, "/x", "x").await.unwrap_err();
+        assert!(is(&e, NextStep::AskOwner, 128), "removed in v2 write: {e}");
+        let path = "/first".parse().unwrap();
+        let e = f.bob.service.read(&q, &path).await.unwrap_err();
+        assert!(is(&e, NextStep::AskOwner, 129), "removed in v2 read: {e}");
+    }
+
+    // Recovery: Alice's old root is revoked; laptop is re-certified under the new root so v1 is
+    // in force again, while tablet's v2 (with Bob) fell because its CA is gone.
+    {
+        let mut f = four(Sharing::Shared).await;
+        let q = f
+            .laptop
+            .service
+            .create([12; 16], Sharing::Shared)
+            .await
+            .unwrap();
+        put(&f.laptop, &q, "/first", "laptop's").await.unwrap();
+        let want = heads(&f.laptop, &q).await;
+        f.tablet
+            .service
+            .follow(&q, &want, &f.laptop.device())
+            .await
+            .unwrap();
+        until(300, async || heads(&f.tablet, &q).await == want).await;
+        let offer = Offer {
+            role: ndn_join::Role::Write,
+            ..Offer::default()
+        };
+        let code = f.tablet.service.invite(&q, offer).await.unwrap();
+        f.bob.service.join(&code.text).await.unwrap();
+        until(900, async || at(&f.bob, &q, "/first").await.is_some()).await;
+        let laptop_agent = Arc::clone(f.laptop.kept.agent());
+        for d in [&f.laptop, &f.phone, &f.tablet] {
+            d.service.close().await.unwrap();
+        }
+        hours_pass(1);
+        let alice = f.w.people.get_mut("alice").unwrap();
+        let main = alice
+            .ns
+            .clone()
+            .append("admin")
+            .append("new")
+            .append("KEY")
+            .append("1");
+        alice.recovers(&main, Vec::new()).await;
+        // Laptop gets certified under the new root so v1 is in force again at Bob's.
+        laptop_agent.events.lock().take();
+        laptop_agent.gets_certificate(&f.w.people["alice"]).await;
+        let laptop_cert = crate::agent::Agent::chain(&*laptop_agent).await.unwrap()[0].clone();
+        let cert =
+            ndn_security::Certificate::decode(&ndn_packet::Data::decode(laptop_cert).unwrap())
+                .unwrap();
+        f.bob.service.parts().validator.cert_cache().insert(cert);
+        let version = f.w.people["alice"].contexts.len();
+        f.told(&[&f.bob]);
+        until(900, async || holds(&f.bob, &f.w, version)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        let e = put(&f.bob, &q, "/x", "x").await.unwrap_err();
+        assert!(is_fell(&e), "recovery write: {e}");
+        let path = "/first".parse().unwrap();
+        let e = f.bob.service.read(&q, &path).await.unwrap_err();
+        assert!(is_fell(&e), "recovery read: {e}");
+    }
+}
+
 /// SB9: who owns a collection, writes in it or reads it is named with it, on every device that
 /// keeps it; nobody else is.
 #[tokio::test(start_paused = true)]

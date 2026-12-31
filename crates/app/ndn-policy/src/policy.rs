@@ -125,6 +125,50 @@ pub struct Members {
     pub removed: Vec<Name>,
 }
 
+/// What the newest rules of a policy that fell with a removed or lost device say of this device's
+/// own person, when they lie over the rules currently in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FallenAccess {
+    /// They did not remove this person, and named them as a writer.
+    pub writer: bool,
+    /// They did not remove this person, and named a readers' list.
+    pub reader: bool,
+}
+
+/// What a fallen `pol` version said of this device's own person before its body went: kept in its
+/// tombstone so a member isn't told "ask the owner" while an older version is in force again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Fallen {
+    pub writer: bool,
+    pub removed: bool,
+    pub reader: bool,
+}
+
+impl Fallen {
+    fn of(b: &PolicyBody, me: &Name) -> Fallen {
+        let removed = b.removes.iter().any(|e| e.person == *me && !b.lifts(e));
+        let writer = !removed && b.writers.iter().any(|w| w == me);
+        let reader = !removed && b.acl.is_some();
+        Fallen {
+            writer,
+            removed,
+            reader,
+        }
+    }
+
+    fn bits(self) -> u64 {
+        u64::from(self.writer) | (u64::from(self.removed) << 1) | (u64::from(self.reader) << 2)
+    }
+
+    fn from_bits(bits: u64) -> Fallen {
+        Fallen {
+            writer: bits & 1 != 0,
+            removed: bits & 2 != 0,
+            reader: bits & 4 != 0,
+        }
+    }
+}
+
 /// [`Policy::may_announce`]'s answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MayAnnounce {
@@ -218,6 +262,8 @@ pub(crate) struct Ver {
     /// A data-kind version's `ACL_REF` (sealed; `None`: plain), or a `pol` version's
     /// `P_ACL`, kept in its tombstone (J1 reads it).
     pub acl: Option<Name>,
+    /// What a tombstoned `pol` version said of this device's own person.
+    pub fallen: Fallen,
     /// SHA-256 of its value when that is in pieces, which their names carry.
     pub payload: Option<[u8; 32]>,
     /// Step 2 as last re-run, and the trust generation it ran at.
@@ -287,6 +333,7 @@ impl Ver {
             at,
             body,
             acl,
+            fallen: Fallen::default(),
             payload: env.blob.map(|(_, digest)| digest),
             auth: Authentic::Passed,
             auth_gen: 0,
@@ -335,6 +382,9 @@ impl Ver {
             Body::Tomb => w.bytes(10, &[2]),
             Body::Unread => w.bytes(10, &[3]),
         };
+        if self.fallen.bits() != 0 {
+            w = w.u64(16, self.fallen.bits());
+        }
         match self.auth {
             Authentic::Named => w.u64(15, 1),
             _ => w,
@@ -379,6 +429,7 @@ impl Ver {
                 .collect(),
             body,
             acl: r.name(12),
+            fallen: r.u64(16).map_or_else(Fallen::default, Fallen::from_bits),
             payload: r.d32(13),
             v: vn,
             auth: match r.one(15) {
@@ -3053,12 +3104,21 @@ impl Policy {
             {
                 st.unnamed.extend(parents);
             }
+            let fallen = match st.vers.get(&n).map(|v| &v.body) {
+                Some(Body::Full(b)) if kind == KIND_POL => {
+                    Fallen::of(b, self.inner.objects.writer())
+                }
+                _ => Fallen::default(),
+            };
             if listed || cnt < st.caps.tombs_per_key {
                 if !listed {
                     ops.push(count_tomb(&mut st, &n, &p.owner, k, kind));
                 }
                 set_body(&mut st, &n, Body::Tomb);
-                if let Some(v) = st.vers.get(&n) {
+                if let Some(v) = st.vers.get_mut(&n) {
+                    if kind == KIND_POL {
+                        v.fallen = fallen;
+                    }
                     ops.push(StoreOp::Insert(key("idx", Some(&n)), v.record()));
                 }
             } else if let Some(v) = st.vers.get(&n).cloned() {
@@ -3410,6 +3470,92 @@ impl Policy {
     pub async fn removed(&self, p: &PolicyId) -> Result<BTreeSet<Name>, Refused> {
         self.ensure_auth(p).await?;
         Ok(removed_in(&self.head_bodies(p)))
+    }
+
+    /// What the newest rules of `p` that fell with a removed or lost device say of this device's
+    /// own person, when they lie over the rules currently in force.
+    pub async fn fallen_access(&self, p: &PolicyId) -> Result<FallenAccess, Refused> {
+        let heads = self.policy_heads(p).await?;
+        if heads.is_empty() {
+            return Ok(FallenAccess::default());
+        }
+        let heads: HashSet<Name> = heads.into_iter().map(|v| v.name().clone()).collect();
+        let st = self.st();
+        let Some(a) = st.auth.get(p).filter(|a| a.hold.is_none()) else {
+            return Ok(FallenAccess::default());
+        };
+        let parents = |n: &Name| st.vers.get(n).map_or(&[][..], |v| &v.parents);
+        // Any version beneath an in-force version has been superseded, not fallen over it.
+        let mut below_inforce: HashSet<&Name> = HashSet::new();
+        let mut walk: Vec<&Name> = a.inforce.iter().flat_map(&parents).collect();
+        while let Some(n) = walk.pop() {
+            if below_inforce.insert(n) {
+                walk.extend(parents(n));
+            }
+        }
+        let revoked_38 = ndn_refusal::Reason::new(ndn_refusal::NextStep::AskOwner, 38);
+        let is_fallen = |n: &Name| {
+            !a.inforce.contains(n)
+                && !below_inforce.contains(n)
+                && matches!(
+                    a.st7.get(n),
+                    Some(Err(Unmet::Refused(e))) if e.reason == revoked_38
+                )
+        };
+        let mut over: Vec<&Name> = Vec::new();
+        for n in st.pols.get(p).into_iter().flatten() {
+            if !is_fallen(n) {
+                continue;
+            }
+            let mut seen: HashSet<&Name> = HashSet::new();
+            let mut stack: Vec<&Name> = parents(n).iter().collect();
+            let mut reaches = false;
+            while let Some(q) = stack.pop() {
+                if heads.contains(q) {
+                    reaches = true;
+                    break;
+                }
+                if seen.insert(q) {
+                    stack.extend(parents(q));
+                }
+            }
+            if reaches {
+                over.push(n);
+            }
+        }
+        if over.is_empty() {
+            return Ok(FallenAccess::default());
+        }
+        let me = self.inner.objects.writer();
+        let fallen_of = |v: &Ver| match &v.body {
+            Body::Full(b) => Fallen::of(b, me),
+            Body::Tomb => v.fallen,
+            Body::Plain | Body::Unread => Fallen::default(),
+        };
+        // Any fallen version over the in-force heads that removed this person keeps AskOwner,
+        // even beneath another fallen version (`st7` skips D3.4 carries on fallen versions).
+        if over
+            .iter()
+            .filter_map(|n| st.vers.get(*n))
+            .any(|v| fallen_of(v).removed)
+        {
+            return Ok(FallenAccess::default());
+        }
+        let mut below_fallen: HashSet<&Name> = HashSet::new();
+        let mut walk: Vec<&Name> = over.iter().copied().flat_map(&parents).collect();
+        while let Some(n) = walk.pop() {
+            if below_fallen.insert(n) {
+                walk.extend(parents(n));
+            }
+        }
+        let mut out = FallenAccess::default();
+        for n in over.into_iter().filter(|n| !below_fallen.contains(n)) {
+            let Some(v) = st.vers.get(n) else { continue };
+            let f = fallen_of(v);
+            out.writer |= f.writer;
+            out.reader |= f.reader;
+        }
+        Ok(out)
     }
 
     /// Whether an in-force version carrying `P_CHECKPOINT(key)`, signed by a key outside its

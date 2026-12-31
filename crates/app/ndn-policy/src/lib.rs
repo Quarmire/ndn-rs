@@ -25,7 +25,8 @@ pub use cut::{CutBound, RemovalCut};
 pub use heads::Heads;
 pub use judge::Verdict;
 pub use policy::{
-    Admitted, Fetching, MayAnnounce, Members, NotAdopted, Policy, PolicyAlert, Ratified, Tainted,
+    Admitted, FallenAccess, Fetching, MayAnnounce, Members, NotAdopted, Policy, PolicyAlert,
+    Ratified, Tainted,
 };
 pub use revocation::{ContextRevocations, Manifest, MarkRevocations, Revocation, RevocationSource};
 pub use said_again::{Anew, Torn};

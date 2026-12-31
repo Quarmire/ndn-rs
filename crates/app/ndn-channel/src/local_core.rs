@@ -182,6 +182,9 @@ impl LocalCore {
             // The list is there and no key to it. While something is still being fetched that may be
             // on its way.
             Err(why) if why.reason.next() == NextStep::AskOwner => {
+                if self.policy.fallen_access(p).await?.reader {
+                    return Err(refusal::rules_fell(&p.owner));
+                }
                 if self.notices.status(p).owed > 0 {
                     return Err(refusal::undecided(format_args!(
                         "the key to the list of readers is not here yet ({})",

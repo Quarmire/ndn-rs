@@ -175,6 +175,17 @@ pub(crate) fn no_rules() -> Refused {
     of(NextStep::RetryLater, 128, why.into())
 }
 
+/// `RetryLater` 128, as the channels' own: newer rules fell with a device the owner removed or
+/// lost.
+pub(crate) fn rules_fell(owner: &Name) -> Refused {
+    let why = format!(
+        "{owner} changed their devices. One of them has to confirm this collection's rules before \
+         you can go on; that happens by itself once it is connected. If this stays so, ask \
+         {owner} for a new code"
+    );
+    of(NextStep::RetryLater, 128, why)
+}
+
 /// `AskOwner` 128, as the channels' own: this person writes nowhere in it.
 pub(crate) fn may_not_write() -> Refused {
     let why = "you may read this collection and not write in it; ask its owner to let you write";

@@ -242,8 +242,12 @@ change a verdict, or now while something waits for no Name.
   written under it. It goes with the last of these. If the revocation came before them, the packet
   is asked for (`wanted`) once they are here, if held data was written by it, and kept. It is never
   in force. One that nobody vouches for, a thief's perhaps, is kept for nobody, whatever was
-  written by it: a device that hasn't heard of the revocation would take it. A `pol` tombstone keeps its `P_ACL`
-  (J1). A `pol` or `acl` envelope keeps its body
+  written by it: a device that hasn't heard of the revocation would take it.   A `pol` tombstone keeps its `P_ACL`
+  (J1), and — only when converted from a body held before revocation, never for a version arriving
+  already revoked — three facts about this device's own person: whether it named them as a writer,
+  whether it had removed them, and whether it named a readers' list (`Policy::fallen_access`: what
+  the newest rules that fell with a removed or lost device, lying over those in force, say of them;
+  any removal among those fallen rules keeps `AskOwner`). A `pol` or `acl` envelope keeps its body
   when the key's revocation cut lists that copy's full Name in its exact list
   (SHAPES-DATA-CORE §13.4 RK6), at conversion and on admit; it stays out of force (K4) and
   step 4 resolves such a `pol` version as any held version of a revoked key. An `acl` envelope

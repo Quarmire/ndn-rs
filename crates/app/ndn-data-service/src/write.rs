@@ -471,13 +471,19 @@ impl Parts {
         p: &PolicyId,
     ) -> Result<(VersionName, Vec<VersionName>), Refused> {
         // Of the rules alone: somebody let go can't open the list any more, and is to hear why.
-        let writers = self.policy.members(p).await?.writers;
-        if writers.is_empty() {
+        let members = self.policy.members(p).await?;
+        if members.writers.is_empty() {
             return Err(refusal::on_hold());
         }
-        if !writers.contains(&self.me.person) {
+        if !members.writers.contains(&self.me.person) {
             return Err(match self.heads(p).await?.is_empty() {
                 true => refusal::no_rules(),
+                false
+                    if !members.removed.contains(&self.me.person)
+                        && self.policy.fallen_access(p).await?.writer =>
+                {
+                    refusal::rules_fell(&p.owner)
+                }
                 false => refusal::may_not_write(),
             });
         }

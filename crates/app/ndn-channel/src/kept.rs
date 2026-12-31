@@ -339,7 +339,7 @@ impl Shelf {
                     }
                     return false;
                 }
-                Err(_) => again = true,
+                Err(_) => return true,
             }
         }
         // Nothing owed still asks whether the collection is on hold.

@@ -25,6 +25,19 @@ pub(crate) fn undecided(why: impl std::fmt::Display) -> Refused {
     )
 }
 
+/// `RetryLater` 128: newer rules fell with a device the owner removed or lost.
+pub(crate) fn rules_fell(owner: &Name) -> Refused {
+    refused(
+        NextStep::RetryLater,
+        128,
+        format!(
+            "{owner} changed their devices. One of them has to confirm this collection's rules \
+             before you can go on; that happens by itself once it is connected. If this stays so, \
+             ask {owner} for a new code"
+        ),
+    )
+}
+
 /// `RetryLater` 129: this process queues as many octets of large messages as it may.
 pub(crate) fn large_wait(queued: usize, retry: Duration) -> Refused {
     Refused {
