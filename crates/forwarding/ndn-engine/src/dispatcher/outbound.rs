@@ -385,11 +385,7 @@ impl PacketDispatcher {
                 .is_some();
         // Validated incoming PrefixAnnouncement to propagate hop-by-hop.
         let validated_pa = (!ctx.cs_hit)
-            .then(|| {
-                ctx.tags
-                    .get::<ValidatedPrefixAnnouncement>()
-                    .map(|t| t.0.clone())
-            })
+            .then(|| ctx.tags.get::<ValidatedPrefixAnnouncement>().cloned())
             .flatten();
         let is_host_scoped = ctx.name.as_ref().is_some_and(|n| n.is_host_scoped());
         for (i, face_id) in ctx.out_faces.iter().enumerate() {
@@ -468,15 +464,24 @@ impl PacketDispatcher {
                     .as_deref()
                     .and_then(ndn_transport::AnswerToken::parse)
                     .is_some();
-            // Attach a PrefixAnnouncement on NonLocal egress: propagate a
-            // validated incoming PA hop-by-hop, or attach a locally registered
-            // PA covering this Data's name (subject to per-face cooldown).
-            let prefix_announcement = if is_non_local && !is_host_scoped {
-                validated_pa.clone().or_else(|| {
-                    name_for_rl.and_then(|n| {
-                        self.prefix_announcements
-                            .take_for_egress(n, *face_id, self.runtime.now())
-                    })
+            // Attach a PrefixAnnouncement on LP-framed NonLocal egress:
+            // propagate a validated incoming PA hop-by-hop (throttled by the
+            // same per-face cooldown), or attach a locally registered PA
+            // covering this Data's name (never attaching our local PA onto an
+            // ad-hoc echo back out the arrival face).
+            let prefix_announcement = if is_non_local && uses_lp && !is_host_scoped {
+                let now = self.runtime.now();
+                let relayed = validated_pa.as_ref().and_then(|vpa| {
+                    self.prefix_announcements
+                        .allow_egress(*face_id, &vpa.announced_prefix, now)
+                        .then(|| vpa.raw.clone())
+                });
+                relayed.or_else(|| {
+                    if !ctx.cs_hit && *face_id == ctx.face_id {
+                        return None;
+                    }
+                    name_for_rl
+                        .and_then(|n| self.prefix_announcements.take_for_egress(n, *face_id, now))
                 })
             } else {
                 None

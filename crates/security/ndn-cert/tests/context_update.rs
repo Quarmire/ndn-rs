@@ -140,10 +140,15 @@ fn an_earlier_releases_lvs_keeps_its_verdicts_and_updates() {
     let change =
         ndn_cert::schema_change(&held, &current.blobs(), &hint, None, None, false).unwrap();
     assert!(change.removed.is_empty(), "{:?}", change.removed);
-    // T7 added the additive `#service` role rule to the default namespace schema.
+    // T7 added `#service`, and 32=PA self-learning added `#pa` for admin/member/node.
     assert_eq!(
         change.added,
-        vec![r#"#service: /"home"/"bob"/"service"/_/"KEY"/_/"NDNCERT"/_ <= #ca"#]
+        vec![
+            r#"#service: /"home"/"bob"/"service"/_/"KEY"/_/"NDNCERT"/_ <= #ca"#,
+            r#"#pa: /"home"/"bob"/"keyword=PA"/_ <= #admin"#,
+            r#"#pa: /"home"/"bob"/"keyword=PA"/_ <= #member"#,
+            r#"#pa: /"home"/"bob"/"keyword=PA"/_ <= #node"#,
+        ]
     );
 }
 
@@ -1271,7 +1276,11 @@ async fn demoted_or_revoked_delegated_admin_loses_authority_immediately() {
     .await
     .unwrap()
     .unwrap();
-    assert!(!v3_revoked.context.is_delegated_admin(&phone_cert.key_name()));
+    assert!(
+        !v3_revoked
+            .context
+            .is_delegated_admin(&phone_cert.key_name())
+    );
     let forged_after_revoke = ndn_security::SignedTrustContext::decode_content(
         v3_revoked.data.content().unwrap().as_ref(),
         4,
@@ -1298,7 +1307,8 @@ async fn delegated_ca_cert_installs_in_pib_and_certifies_device_under_existing_s
 
     // 1. Promoted phone generates its own delegated CA key locally (private key never leaves phone).
     let phone_dir = tempfile::tempdir().unwrap();
-    let phone_pib = FilePib::create(phone_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
+    let phone_pib =
+        FilePib::create(phone_dir.path(), None, ndn_security::keeper::KeyStore::File).unwrap();
     let phone_ca_key = ndn_cert::delegated_ca_key_name(&ns, "phone").unwrap();
     let phone_ca_signer = phone_pib.generate_ed25519(&phone_ca_key).unwrap();
     let phone_ca_pk = phone_ca_signer.public_key_bytes();
@@ -1316,16 +1326,18 @@ async fn delegated_ca_cert_installs_in_pib_and_certifies_device_under_existing_s
     assert_eq!(ca_cert.key_name(), phone_ca_key);
 
     // 3. Phone verifies and installs the root-signed delegated CA cert into its PIB.
-    let installed_path = ndn_cert::install_delegated_ca_in_pib(
-        &phone_pib,
-        &ns,
-        &ca_cert,
-        &root.init.context,
-    )
-    .await
-    .unwrap();
+    let installed_path =
+        ndn_cert::install_delegated_ca_in_pib(&phone_pib, &ns, &ca_cert, &root.init.context)
+            .await
+            .unwrap();
     assert!(installed_path.is_file());
-    assert!(installed_path.parent().unwrap().join(ndn_cert::namespace::ANCHOR_CERT_FILE).is_file());
+    assert!(
+        installed_path
+            .parent()
+            .unwrap()
+            .join(ndn_cert::namespace::ANCHOR_CERT_FILE)
+            .is_file()
+    );
 
     // Wrong-signer (untrusted) delegated CA cert must be refused on install.
     let (rogue_signer, _) = make_device_cert(77, "/home/bob/KEY/rogue").await;
@@ -1358,19 +1370,23 @@ async fn delegated_ca_cert_installs_in_pib_and_certifies_device_under_existing_s
     )
     .await
     .unwrap();
-    let laptop2_cert = ndn_security::Certificate::decode(&Data::decode(laptop2_cert_wire).unwrap()).unwrap();
+    let laptop2_cert =
+        ndn_security::Certificate::decode(&Data::decode(laptop2_cert_wire).unwrap()).unwrap();
 
     let certs = Arc::new(CertCache::new());
     certs.insert_unverified(ca_cert.clone());
     certs.insert_unverified(laptop2_cert);
     let keyring = Arc::new(Keyring::new());
     keyring.adopt(Arc::clone(&root.init.context)).unwrap();
-    let validator = Validator::with_keyring(Arc::clone(&keyring), certs, None, 8).refuse_without_anchors();
+    let validator =
+        Validator::with_keyring(Arc::clone(&keyring), certs, None, 8).refuse_without_anchors();
 
     let data_wire = DataBuilder::new(n("/home/bob/member/laptop2/note"), b"hello-offline")
-        .sign_sync(laptop2_signer.sig_type(), Some(laptop2_signer.key_name()), |r| {
-            laptop2_signer.sign_sync(r).unwrap()
-        });
+        .sign_sync(
+            laptop2_signer.sig_type(),
+            Some(laptop2_signer.key_name()),
+            |r| laptop2_signer.sign_sync(r).unwrap(),
+        );
     let data = Data::decode(data_wire).unwrap();
     assert!(
         matches!(validator.validate(&data).await, ValidationResult::Valid(_)),
@@ -1537,10 +1553,25 @@ async fn t6_scoped_cross_endorsement_bump_expiry_revoke_and_da_forbidden() {
     .unwrap()
     .unwrap();
     let (v2_adopted, _) = open_context_update(&v1, &v2.data).await.unwrap();
-    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/ucla"), 1_500), Some(ucla_fp));
-    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/ucla"), 2_000), None, "expired");
-    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/mit"), 1_500), None, "unendorsed");
-    assert_eq!(v2_adopted.endorsed_fingerprint(&n("/edu/memphis"), 1_500), None, "self");
+    assert_eq!(
+        v2_adopted.endorsed_fingerprint(&n("/edu/ucla"), 1_500),
+        Some(ucla_fp)
+    );
+    assert_eq!(
+        v2_adopted.endorsed_fingerprint(&n("/edu/ucla"), 2_000),
+        None,
+        "expired"
+    );
+    assert_eq!(
+        v2_adopted.endorsed_fingerprint(&n("/edu/mit"), 1_500),
+        None,
+        "unendorsed"
+    );
+    assert_eq!(
+        v2_adopted.endorsed_fingerprint(&n("/edu/memphis"), 1_500),
+        None,
+        "self"
+    );
 
     // 2. Delegated admin is forbidden from adding or removing peer endorsements.
     let da_forged = SignedTrustContext::decode_content(v2.data.content().unwrap(), 3)
@@ -1560,16 +1591,14 @@ async fn t6_scoped_cross_endorsement_bump_expiry_revoke_and_da_forbidden() {
     ));
 
     // 3. Root locally revokes `/edu/ucla`'s endorsement in v3.
-    let v3 = ndn_cert::bump_context_endorsements(
-        &root_signer,
-        &v2.data,
-        &[],
-        &[n("/edu/ucla")],
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let v3 = ndn_cert::bump_context_endorsements(&root_signer, &v2.data, &[], &[n("/edu/ucla")])
+        .await
+        .unwrap()
+        .unwrap();
     let (v3_adopted, _) = open_context_update(&v2_adopted, &v3.data).await.unwrap();
     assert!(v3_adopted.peer_endorsements().is_empty());
-    assert_eq!(v3_adopted.endorsed_fingerprint(&n("/edu/ucla"), 1_500), None);
+    assert_eq!(
+        v3_adopted.endorsed_fingerprint(&n("/edu/ucla"), 1_500),
+        None
+    );
 }

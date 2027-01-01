@@ -15,8 +15,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face_local::{InProcFace, InProcHandle};
+use ndn_packet::Name;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
-use ndn_packet::{Name, NameComponent};
 use ndn_tlv::TlvWriter;
 use ndn_transport::FaceId;
 
@@ -61,10 +61,7 @@ fn announcer(prefix: &Name) -> ndn_security::Ed25519Signer {
 
 fn pa_builder(prefix: &str) -> DataBuilder {
     let name: Name = prefix.parse().unwrap();
-    let pa_name = name
-        .append_component(NameComponent::keyword(Bytes::from_static(b"PA")))
-        .append_version(1);
-    DataBuilder::new(pa_name, b"")
+    ndn_packet::PrefixAnnouncement::data_builder(&name, 1, Duration::from_secs(600))
 }
 
 /// An announcement of `prefix` signed by its trusted [`announcer`].
@@ -186,12 +183,9 @@ fn learned_route_present(engine: &ndn_engine::ForwarderEngine) -> bool {
 async fn untrusted_ed25519_pa(prefix: &str) -> Bytes {
     use ndn_security::Signer;
     let name: Name = prefix.parse().unwrap();
-    let pa_name = name
-        .append_component(NameComponent::keyword(Bytes::from_static(b"PA")))
-        .append_version(1);
     let key_name: Name = "/untrusted/KEY/k1".parse().unwrap();
     let signer = ndn_security::Ed25519Signer::from_seed(&[7u8; 32], key_name.clone());
-    DataBuilder::new(pa_name, b"")
+    ndn_packet::PrefixAnnouncement::data_builder(&name, 1, Duration::from_secs(600))
         .sign(
             ndn_packet::SignatureType::SignatureEd25519,
             Some(&key_name),
@@ -490,16 +484,201 @@ async fn local_pa_attaches_and_propagates_across_hops() {
         Some(&pa_wire),
         "relay must propagate validated PA hop-by-hop to NonLocal downstream"
     );
+    let entry = relay
+        .fib()
+        .get(&learned)
+        .expect("relay must install validated PA route in FIB");
     assert!(
-        relay
-            .fib()
-            .get(&learned)
-            .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == FaceId(20))),
-        "relay must install validated PA route in FIB"
+        entry
+            .nexthops
+            .iter()
+            .any(|h| h.face_id == FaceId(20) && h.cost == 2048),
+        "learned PA route must use NFD cost 2048 (not 0), got {:?}",
+        entry.nexthops
+    );
+
+    // Second immediate Data carrying the same PA through the relay is throttled
+    // by the per-face egress cooldown (finding #4).
+    let ic2 = InterestBuilder::new(ndn_packet::name!("/learned/item2")).build();
+    h_client.send(ic2).await.unwrap();
+    let _ = recv_timeout(&h_up).await.expect("relay forwards item2");
+    let d2_relayed = DataBuilder::new(ndn_packet::name!("/learned/item2"), b"two")
+        .sign_with_sync(&signer)
+        .unwrap();
+    h_up.send(data_with_prefix_announcement(&d2_relayed, &pa_wire))
+        .await
+        .unwrap();
+    let forwarded2 = recv_timeout(&h_client)
+        .await
+        .expect("client receives item2 from relay");
+    let forwarded2_lp = LpPacket::decode(forwarded2).expect("relay LP frame");
+    assert!(
+        forwarded2_lp.prefix_announcement.is_none(),
+        "relay must throttle repeated validated_pa propagation within cooldown"
     );
 
     relay_shutdown.shutdown().await;
     origin_shutdown.shutdown().await;
+}
+
+/// Security (#1a): a PrefixAnnouncement whose absolute ValidityPeriod has
+/// expired must never install a route even if its signer cert is still valid.
+#[tokio::test]
+async fn expired_validity_period_pa_installs_no_route() {
+    use ndn_security::SignWith;
+    let learned: Name = "/learned".parse().unwrap();
+    let pa = ndn_packet::PrefixAnnouncement::data_builder_with_validity(
+        &learned,
+        1,
+        Duration::from_secs(3600),
+        1_500_000_000, // 2017
+        1_500_003_600,
+    )
+    .sign_with_sync(&announcer(&learned))
+    .unwrap();
+    let (engine, shutdown, _hc, _hnb) = run_announcement_flow(true, pa).await;
+    assert!(
+        !learned_route_present(&engine),
+        "expired ValidityPeriod PA must install no route"
+    );
+    shutdown.shutdown().await;
+}
+
+/// Security (#1b): Data arriving from an UNASKED face (never sent the Interest)
+/// carrying a validly signed PA must NOT install a route.
+#[tokio::test]
+async fn unasked_face_pa_installs_no_route() {
+    let (fc, hc) = InProcFace::new(FaceId(CONSUMER), 128);
+    let (fnb, hnb) = InProcFace::new(FaceId(NEIGHBOR), 128);
+    let (fevil, hevil) = InProcFace::new(FaceId(OTHER), 128);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(fc)
+        .face(fnb)
+        .face(fevil)
+        .build()
+        .await
+        .expect("engine build");
+    trust_announcers(&engine);
+    engine.fib().add_nexthop(&Name::root(), FaceId(NEIGHBOR), 0);
+
+    let interest = InterestBuilder::new(ndn_packet::name!("/learned/d"))
+        .lifetime(Duration::from_secs(2))
+        .build();
+    hc.send(interest).await.unwrap();
+    let _ = recv_timeout(&hnb).await.expect("neighbor asked");
+
+    // Unasked face OTHER injects Data + valid PA while PIT entry is pending.
+    let data = DataBuilder::new(ndn_packet::name!("/learned/d"), b"x").sign_digest_sha256();
+    hevil
+        .send(data_with_prefix_announcement(&data, &pa_for("/learned")))
+        .await
+        .unwrap();
+    let _ = recv_timeout(&hc).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        engine.fib().get(&"/learned".parse().unwrap()).is_none(),
+        "PA from unasked face must NEVER install a route"
+    );
+    shutdown.shutdown().await;
+}
+
+/// Security (#5): a suspect-marked signer's previously-seen PA must be rejected
+/// immediately by command-gated validation (`validate_command_data_cached`),
+/// even if the same PA was validated before the key was marked suspected.
+#[tokio::test]
+async fn suspect_marked_key_pa_is_rejected_immediately() {
+    use ndn_security::{MemorySuspectStore, SignWith, Signer, SuspectMarks};
+    use std::sync::Arc;
+
+    let learned: Name = "/learned".parse().unwrap();
+    let signer = announcer(&learned);
+    let pa_wire =
+        ndn_packet::PrefixAnnouncement::data_builder(&learned, 1, Duration::from_secs(600))
+            .sign_with_sync(&signer)
+            .unwrap();
+    let pa_data = ndn_packet::Data::decode(pa_wire).unwrap();
+
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .build()
+        .await
+        .unwrap();
+    trust_announcers(&engine);
+    let validator = engine.validator().unwrap();
+    let marks = SuspectMarks::open(
+        Arc::new(MemorySuspectStore::default()),
+        vec![learned.clone()],
+        || 1_000_000,
+    )
+    .unwrap();
+    validator.attach_suspect_marks(Arc::clone(&marks)).unwrap();
+
+    // Validate once before marking suspected (must NOT poison SuspectMarks data pool).
+    let (res1, _) = validator.validate_command_data_cached(&pa_data).await;
+    assert!(matches!(res1, ndn_security::ValidationResult::Valid(_)));
+
+    // Mark the signer suspected: a command-gated PA MUST be refused immediately
+    // even though it was validated before the mark.
+    let digest = ndn_security::public_key_digest(&signer.public_key_bytes());
+    marks
+        .suspect(signer.key_name(), 1_000_000, vec![digest])
+        .unwrap();
+
+    let (res2, _) = validator.validate_command_data_cached(&pa_data).await;
+    assert!(
+        matches!(res2, ndn_security::ValidationResult::Invalid(_)),
+        "suspect-marked signer's previously-seen PA must be refused as a command"
+    );
+    shutdown.shutdown().await;
+}
+
+/// Wire parity (#9): a bare-TLV `NonLocal` face (`FaceKind::Ndr`,
+/// `uses_lp_framing() == false`) must NEVER receive an `0x64` LP frame when a
+/// local PA is installed.
+#[tokio::test]
+async fn bare_tlv_non_local_face_does_not_receive_forced_lp_pa() {
+    use ndn_security::SignWith;
+    use ndn_transport::FaceKind;
+
+    let learned: Name = "/learned".parse().unwrap();
+    let signer = announcer(&learned);
+    let pa_wire =
+        ndn_packet::PrefixAnnouncement::data_builder(&learned, 1, Duration::from_secs(600))
+            .sign_with_sync(&signer)
+            .unwrap();
+
+    let (f_ndr, h_ndr) = InProcFace::new_kind(FaceId(10), 128, FaceKind::Ndr);
+    let (f_app, h_app) = InProcFace::new(FaceId(11), 128);
+    let (origin, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(f_ndr)
+        .face(f_app)
+        .build()
+        .await
+        .unwrap();
+    origin.fib().add_nexthop(&learned, FaceId(11), 0);
+    origin.set_prefix_announcement(pa_wire).unwrap();
+
+    h_ndr
+        .send(
+            InterestBuilder::new(ndn_packet::name!("/learned/item1"))
+                .hop_limit(1)
+                .build(),
+        )
+        .await
+        .unwrap();
+    let _ = recv_timeout(&h_app)
+        .await
+        .expect("producer receives Interest");
+    let d = DataBuilder::new(ndn_packet::name!("/learned/item1"), b"bare")
+        .sign_with_sync(&signer)
+        .unwrap();
+    h_app.send(d).await.unwrap();
+    let out = recv_timeout(&h_ndr).await.expect("NDR face receives Data");
+    assert_eq!(
+        out.first(),
+        Some(&0x06),
+        "bare-TLV FaceKind::Ndr must receive bare Data (0x06), never forced LP (0x64)"
+    );
+    shutdown.shutdown().await;
 }
 
 /// Self-learning floods an Interest with no route to all other faces.

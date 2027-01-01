@@ -473,9 +473,12 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
     ));
     // The person encryption key and the escrow key (R47 B2): certificates
     // only, issued by the CA. Neither key signs, so no rule names either.
+    // Namespace-level PrefixAnnouncements (`/<ns>/32=PA/<v>`): admin, member,
+    // and node (gateway/relay) devices only (never guest/service).
     lvs.push_str(&format!(
         "#enc: {lvs_ns}/\"32=enc\"/\"KEY\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n\
-         #escrow: {lvs_ns}/\"32=enc\"/\"ESCROW\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n"
+         #escrow: {lvs_ns}/\"32=enc\"/\"ESCROW\"/_/\"{NDNCERT_ISSUER}\"/_ <= #ca\n\
+         #pa: {lvs_ns}/\"32=PA\"/_ <= #admin, #member, #node\n"
     ));
 
     // Signers by key name; the validator also accepts a signer named by one
@@ -814,6 +817,40 @@ mod tests {
             ),
         ] {
             assert!(lvs.authorizes(&n(data), &n(key)), "LVS: {data} by {key}");
+        }
+        // LVS-only readers also enforce the namespace-level 32=PA rule.
+        for (data, cert, expect) in [
+            (
+                "/home/bob/32=PA/v=1",
+                "/home/bob/admin/laptop/KEY/k1/NDNCERT/v=1",
+                true,
+            ),
+            (
+                "/home/bob/32=PA/v=1",
+                "/home/bob/member/phone/KEY/k1/NDNCERT/v=1",
+                true,
+            ),
+            (
+                "/home/bob/32=PA/v=1",
+                "/home/bob/node/relay/KEY/k1/NDNCERT/v=1",
+                true,
+            ),
+            (
+                "/home/bob/32=PA/v=1",
+                "/home/bob/guest/friend/KEY/k1/NDNCERT/v=1",
+                false,
+            ),
+            (
+                "/home/bob/32=PA/v=1",
+                "/home/bob/service/sensor/KEY/k1/NDNCERT/v=1",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                lvs.authorizes(&n(data), &n(cert)),
+                expect,
+                "LVS 32=PA: {data} by {cert}"
+            );
         }
     }
 

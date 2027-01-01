@@ -26,6 +26,12 @@ const MAX_CHAIN: usize = 8;
 pub(crate) enum Rule {
     /// Every certificate valid now ([`Validator::validate_chain`](super::Validator::validate_chain)).
     Live,
+    /// Live validation for signed routing/control Data objects (e.g.
+    /// `PrefixAnnouncement`): enforces live cert validity & hard revocation AND
+    /// applies command-level `SuspectMarks` (`Gated::Interest`) so a suspected
+    /// key's previously-seen announcement cannot install routes or pollute
+    /// durable data-cut records.
+    LiveCommand,
     /// The durable rule ([`Validator::validate_durable`](super::Validator::validate_durable)).
     Durable,
     /// The durable rule without the revocation of the packet's own signer

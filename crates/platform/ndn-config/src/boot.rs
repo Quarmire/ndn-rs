@@ -322,6 +322,11 @@ pub fn install_routes(
         };
         engine.rib().add(&name, route_entry);
         engine.rib().apply_to_fib(&name, &engine.fib());
+        // Readvertise static routes pointing at local-scope faces (never remote
+        // peer routes, which would advertise upstream routes as locally originated).
+        if !engine.face_reaches_off_host(face_id) {
+            engine.rib().readvertise_announce(&name, origin::STATIC);
+        }
         tracing::info!(target: "engine", prefix = %route.prefix, face_index = route.face, face = face_id.0, cost = route.cost, "route added");
         installed += 1;
     }

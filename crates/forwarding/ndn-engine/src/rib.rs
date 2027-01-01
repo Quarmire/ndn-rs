@@ -167,6 +167,26 @@ impl Rib {
         }
     }
 
+    /// Whether `prefix` already carries a route for `(face_id, origin)` whose
+    /// expiry is strictly beyond `min_deadline` (or non-expiring). Used by
+    /// `try_self_learn` to avoid redundant RIB/FIB recomputes on every packet
+    /// of a stream carrying a repeated `PrefixAnnouncement`.
+    pub(crate) fn has_fresh_route(
+        &self,
+        prefix: &Name,
+        face_id: FaceId,
+        origin: u64,
+        min_deadline: web_time::Instant,
+    ) -> bool {
+        self.routes.get(prefix).is_some_and(|rs| {
+            rs.iter().any(|r| {
+                r.face_id == face_id
+                    && r.origin == origin
+                    && r.expires_at.is_none_or(|exp| exp > min_deadline)
+            })
+        })
+    }
+
     fn has_local_route(&self, prefix: &Name) -> bool {
         self.routes
             .get(prefix)

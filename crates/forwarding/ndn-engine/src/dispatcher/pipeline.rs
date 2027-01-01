@@ -970,9 +970,16 @@ impl PacketDispatcher {
             }
         };
 
-        // Record observed RTT for solicited, validated Data under its matched
-        // FIB prefix so `MeasuredStrategy` / `AutoStrategy` adapts across
-        // segments and versions without untrusted Data poisoning measurements.
+        self.post_validated_data(&mut ctx).await;
+
+        let action = self.cs_insert.process(ctx).await;
+        self.dispatch_action(action).await;
+    }
+
+    /// Post-validation bookkeeping for Data about to be cached and satisfied
+    /// (invoked from both the fast path in `data_pipeline` and the async
+    /// certificate-arrival path in `run_validation_drain`).
+    async fn post_validated_data(&self, ctx: &mut PacketContext) {
         if !ctx.unsolicited
             && let DecodedPacket::Data(data) = &ctx.packet
         {
@@ -997,11 +1004,8 @@ impl PacketDispatcher {
         // from it (validated) before caching/satisfying. Unsolicited Data is
         // cache-only and never drives route installation.
         if !ctx.unsolicited {
-            self.try_self_learn(&mut ctx).await;
+            self.try_self_learn(ctx).await;
         }
-
-        let action = self.cs_insert.process(ctx).await;
-        self.dispatch_action(action).await;
     }
 
     fn consumer_validates(&self, face: FaceId) -> bool {
@@ -1067,6 +1071,20 @@ impl PacketDispatcher {
     /// of a name of this host's own scope installs nothing.
     async fn try_self_learn(&self, ctx: &mut PacketContext) {
         use crate::stages::decode::{PrefixAnnouncement as PaTag, ValidatedPrefixAnnouncement};
+        use crate::stages::pit::DataFromUnaskedFace;
+
+        /// Ceiling on any self-learned route lifetime (1 hour).
+        const MAX_PA_LIFETIME: Duration = Duration::from_secs(3600);
+        /// NFD self-learning route cost (2048) so learned routes never
+        /// override configured static, NLSR, or DV routes.
+        const PREFIX_ANN_ROUTE_COST: u32 = 2048;
+
+        // Refuse learning from an unasked face (a face the forwarder never sent
+        // the Interest out of): blocks unsolicited/off-path PA injection.
+        if ctx.tags.get::<DataFromUnaskedFace>().is_some() {
+            debug!(target: t::SECURITY, face=%ctx.face_id, "self-learning: refusing PrefixAnnouncement from unasked face");
+            return;
+        }
         let Some(pa_raw) = ctx.tags.get::<PaTag>().map(|t| t.0.clone()) else {
             return;
         };
@@ -1089,10 +1107,6 @@ impl PacketDispatcher {
             debug!(target: t::SECURITY, prefix=%pa.announced_prefix, data=?ctx.name, face=%ctx.face_id, "self-learning: PrefixAnnouncement does not cover Data name, no route installed");
             return;
         }
-        if pa.expiration == Some(std::time::Duration::ZERO) {
-            debug!(target: t::SECURITY, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: zero-expiration PrefixAnnouncement ignored");
-            return;
-        }
         // Gate: learn from validated PrefixAnnouncements under `self-learning`
         // or `auto` (the default strategy). Explicit non-learning strategies
         // (such as `best-route` or `multicast`) ignore announcements.
@@ -1109,54 +1123,117 @@ impl PacketDispatcher {
         if !learns_announcements {
             return;
         }
-        // Validate the announcement against trust anchors. No validator → no
-        // install (an unverified announcement must never install a route).
-        // The whole chain is walked, through the certificates held, and a key
-        // must have signed: a digest is anyone's, and so is a key the
-        // announcement itself carries (under `accept-signed`, which asks for no
-        // anchor, any signer's is taken, that one included). Live, not
-        // durable: the announcement is a
-        // routing command acted on now — it installs a route, it is not Data
-        // kept for later — so, as signed Interests and commands, it needs its
-        // signer's certificate (and anchor) valid now and its key unrevoked,
-        // whatever a revocation cut admits.
+
+        // Enforce absolute ValidityPeriod (TLV 0xFD) when present, and clamp
+        // effective TTL to `min(expiration, MAX_PA_LIFETIME, not_after - now)`.
+        let mut effective_ttl = pa.expiration.min(MAX_PA_LIFETIME);
+        if let Some((not_before, not_after)) = pa.validity {
+            let now_secs = self.runtime.unix_nanos() / 1_000_000_000;
+            if now_secs < not_before || now_secs >= not_after {
+                debug!(target: t::SECURITY, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: PrefixAnnouncement outside ValidityPeriod");
+                return;
+            }
+            let remaining = Duration::from_secs(not_after - now_secs);
+            effective_ttl = effective_ttl.min(remaining);
+        }
+        if effective_ttl.is_zero() {
+            return;
+        }
+
+        // Validate the announcement against trust anchors using command-gated
+        // live validation (`Rule::LiveCommand`): requires live, unrevoked certs
+        // AND rejects suspect-marked keys immediately via `Gated::Interest`
+        // without recording routing PAs into `SuspectMarks`'s durable data pool.
         let Some(validator) = self.validation.validator.as_ref() else {
             debug!(target: t::SECURITY, "self-learning: no validator, ignoring PrefixAnnouncement");
             return;
         };
-        match validator.validate_chain_cached(&pa.data).await.0 {
-            ndn_security::ValidationResult::Valid(safe) if safe.is_authenticated() => {
-                // Origin prefix-ann (NFD ROUTE_ORIGIN_PREFIXANN = 129). Monotonic deadline
-                // via the runtime (deterministic under a virtual runtime). (ndn-lab slice 0c.)
-                let expires_at = pa.expiration.map(|d| self.runtime.now() + d);
-                let route = crate::rib::RibRoute {
-                    face_id: ctx.face_id,
-                    origin: ndn_mgmt_wire::control_parameters::origin::PREFIX_ANN,
-                    cost: 0,
-                    flags: 0,
-                    expires_at,
-                };
-                // A restricted face learns no route its rights do not allow.
-                let face = self.face_table.get(ctx.face_id);
-                let learned =
-                    self.rib
-                        .add_checked(&pa.announced_prefix, route, &self.strategy.fib, |p| {
-                            face.as_ref()
-                                .is_some_and(|f| f.rights().is_none_or(|r| r.may_register(p)))
-                        });
-                if !learned {
-                    debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: announcement beyond the face's rights, no route installed");
+
+        let now = self.runtime.now();
+        let validated = match self
+            .prefix_announcements
+            .cached_validation(ctx.face_id, &pa_raw, now)
+        {
+            Some(v) => v,
+            None => match validator.validate_command_data_cached(&pa.data).await {
+                (ndn_security::ValidationResult::Valid(safe), _) if safe.is_authenticated() => {
+                    self.prefix_announcements.record_validation(
+                        ctx.face_id,
+                        pa_raw.clone(),
+                        true,
+                        now,
+                    );
+                    true
+                }
+                (ndn_security::ValidationResult::Pending, Some(missing_cert)) => {
+                    // Cold cert cache (e.g. gateway Node-signed PA on Member Data):
+                    // trigger async background fetch so subsequent PAs validate.
+                    let _ = self
+                        .validation
+                        .request_cert(validator, &missing_cert, ctx.face_id);
+                    debug!(target: t::SECURITY, prefix=%pa.announced_prefix, cert=%missing_cert, "self-learning: PA signer certificate not cached; fetch started");
                     return;
                 }
-                // Mark as validated so `satisfy()` propagates this PA hop-by-hop
-                // to downstream NonLocal faces (never forwarding unvalidated PAs).
-                ctx.tags.insert(ValidatedPrefixAnnouncement(pa_raw));
-                debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: route installed from PrefixAnnouncement");
-            }
-            _ => {
-                debug!(target: t::SECURITY, prefix=%pa.announced_prefix, "self-learning: PrefixAnnouncement failed validation, no route installed");
-            }
+                _ => {
+                    self.prefix_announcements.record_validation(
+                        ctx.face_id,
+                        pa_raw.clone(),
+                        false,
+                        now,
+                    );
+                    false
+                }
+            },
+        };
+
+        if !validated {
+            debug!(target: t::SECURITY, prefix=%pa.announced_prefix, "self-learning: PrefixAnnouncement failed validation, no route installed");
+            return;
         }
+
+        let Some(expires_at) = now.checked_add(effective_ttl) else {
+            return;
+        };
+        let half_deadline = now.checked_add(effective_ttl / 2).unwrap_or(expires_at);
+
+        // Fast path: if an identical fresh PREFIX_ANN route already exists
+        // (>50% TTL left), avoid per-packet RIB/FIB recomputation while still
+        // allowing hop-by-hop propagation (throttled by egress cooldown).
+        let fresh = self.rib.has_fresh_route(
+            &pa.announced_prefix,
+            ctx.face_id,
+            ndn_mgmt_wire::control_parameters::origin::PREFIX_ANN,
+            half_deadline,
+        );
+        if !fresh {
+            let route = crate::rib::RibRoute {
+                face_id: ctx.face_id,
+                origin: ndn_mgmt_wire::control_parameters::origin::PREFIX_ANN,
+                cost: PREFIX_ANN_ROUTE_COST,
+                flags: 0,
+                expires_at: Some(expires_at),
+            };
+            // A restricted face learns no route its rights do not allow.
+            let face = self.face_table.get(ctx.face_id);
+            let learned =
+                self.rib
+                    .add_checked(&pa.announced_prefix, route, &self.strategy.fib, |p| {
+                        face.as_ref()
+                            .is_some_and(|f| f.rights().is_none_or(|r| r.may_register(p)))
+                    });
+            if !learned {
+                debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: announcement beyond the face's rights, no route installed");
+                return;
+            }
+            debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, cost=PREFIX_ANN_ROUTE_COST, "self-learning: route installed from PrefixAnnouncement");
+        }
+
+        // Mark as validated so `satisfy()` propagates this PA hop-by-hop
+        // to downstream LP-framed NonLocal faces (throttled by egress cooldown).
+        ctx.tags.insert(ValidatedPrefixAnnouncement {
+            announced_prefix: pa.announced_prefix,
+            raw: pa_raw,
+        });
     }
 
     pub(super) async fn run_validation_drain(&self, cancel: CancellationToken) {
@@ -1182,7 +1259,8 @@ impl PacketDispatcher {
                     let actions = self.validation.drain_pending().await;
                     for action in actions {
                         match action {
-                            Action::Satisfy(ctx) => {
+                            Action::Satisfy(mut ctx) => {
+                                self.post_validated_data(&mut ctx).await;
                                 let action = self.cs_insert.process(ctx).await;
                                 self.dispatch_action(action).await;
                             }

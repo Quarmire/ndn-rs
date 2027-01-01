@@ -4,7 +4,7 @@ use tracing::trace;
 
 use crate::observability::targets as t;
 use crate::pipeline::{Action, DecodedPacket, DownstreamInterest, DropReason, PacketContext};
-use crate::stages::decode::{PrivateAnswerTag, SideRouteTag};
+use crate::stages::decode::PrivateAnswerTag;
 use ndn_store::{
     DeadNonceList, InRecord, NameHashes, NonceFingerprint, PersistentState, Pit, PitEntry,
     PitKeyDiscriminator, PitToken, deadline_after_ms,
@@ -889,7 +889,7 @@ impl PitMatchStage {
                 ctx.tags
                     .insert(MeasuredRttTag(arrival.saturating_sub(sent_at)));
             }
-            if !asked.asked && ctx.tags.get::<SideRouteTag>().is_some() {
+            if !asked.asked {
                 ctx.tags.insert(DataFromUnaskedFace);
             }
             ctx.out_faces = faces;

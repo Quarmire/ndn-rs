@@ -332,7 +332,7 @@ impl ValidationStage {
     /// says why the fetcher never asks for that name
     /// ([`check_fetchable`](ndn_security::check_fetchable)), so nothing is
     /// gained by waiting.
-    fn request_cert(
+    pub(crate) fn request_cert(
         &self,
         validator: &Validator,
         cert_name: &Arc<Name>,

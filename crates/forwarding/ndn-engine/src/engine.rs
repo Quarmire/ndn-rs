@@ -231,21 +231,28 @@ pub fn frame_with_intent(payload: &[u8], intent: &EgressIntent, uses_lp: bool) -
     }
 }
 
-/// Minimum interval between attaching the same local `PrefixAnnouncement` onto
-/// the same outbound `NonLocal` face: packet 1 always attaches immediately,
-/// while high-rate Data streams avoid per-packet LP PA overhead.
+/// Minimum interval between attaching a `PrefixAnnouncement` for the same
+/// `(out_face, announced_prefix)`: packet 1 always attaches immediately, while
+/// high-rate Data streams and relay hops avoid per-packet LP PA amplification.
 const PA_ATTACH_COOLDOWN: Duration = Duration::from_secs(1);
+/// Maximum cached PA wire size eligible for validation-result caching.
+const MAX_CACHED_PA_BYTES: usize = 2048;
+/// Maximum entries retained in the per-face PA validation cache.
+const MAX_PA_VALIDATION_CACHE: usize = 1024;
+/// Positive PA validation cache TTL (short so revocations/suspect marks take effect quickly).
+const PA_POS_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Negative PA validation cache TTL (absorbs forged-PA verification floods).
+const PA_NEG_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Local signed `PrefixAnnouncement` table owned by a [`ForwarderEngine`].
-///
-/// Entries are attached onto matching outbound Data leaving for `NonLocal`
-/// faces (subject to [`PA_ATTACH_COOLDOWN`] per `(face, announced_prefix)`),
-/// enabling zero-config verified self-learning on shared media without
-/// requiring apps to manually frame NDNLPv2 headers.
+/// Local signed `PrefixAnnouncement` table, egress cooldowns, and inbound PA
+/// validation cache owned by a [`ForwarderEngine`].
 #[derive(Default)]
 pub struct PrefixAnnouncementTable {
     entries: DashMap<Name, bytes::Bytes>,
     last_sent: DashMap<(FaceId, Name), web_time::Instant>,
+    /// Bounded `(in_face, raw_pa_bytes) -> (valid, expires_at)` cache to defeat
+    /// per-packet Ed25519 verification DoS on repeated valid or forged PAs.
+    validation_cache: DashMap<(FaceId, bytes::Bytes), (bool, web_time::Instant)>,
 }
 
 impl PrefixAnnouncementTable {
@@ -255,17 +262,12 @@ impl PrefixAnnouncementTable {
 
     /// Store a signed `PrefixAnnouncement` Data wire packet keyed by its
     /// `announced_prefix`. Refuses malformed, host-scoped (`/localhost`,
-    /// `/localhop`), root (`/`), or zero-expiration announcements.
+    /// `/localhop`), or root (`/`) announcements.
     pub fn set(&self, pa_wire: bytes::Bytes) -> Result<Name, ndn_packet::PacketError> {
         let pa = ndn_packet::PrefixAnnouncement::decode(pa_wire.clone())?;
         if pa.announced_prefix.is_empty() || pa.announced_prefix.is_host_scoped() {
             return Err(ndn_packet::PacketError::MalformedPacket(
                 "PrefixAnnouncement: announced prefix must be non-root and not host-scoped".into(),
-            ));
-        }
-        if pa.expiration == Some(Duration::ZERO) {
-            return Err(ndn_packet::PacketError::MalformedPacket(
-                "PrefixAnnouncement: zero expiration".into(),
             ));
         }
         let prefix = pa.announced_prefix;
@@ -280,13 +282,45 @@ impl PrefixAnnouncementTable {
         self.last_sent.retain(|(_, p), _| p != prefix);
     }
 
+    /// Prune cooldown and validation-cache entries owned by a removed face.
+    pub(crate) fn remove_face(&self, face_id: FaceId) {
+        self.last_sent.retain(|(f, _), _| *f != face_id);
+        self.validation_cache.retain(|(f, _), _| *f != face_id);
+    }
+
     /// Currently registered announced prefixes (introspection / tests).
     pub fn prefixes(&self) -> Vec<Name> {
         self.entries.iter().map(|e| e.key().clone()).collect()
     }
 
-    /// Longest-prefix lookup of a local PA covering `data_name`, returning the
-    /// PA wire bytes if the `(out_face, announced_prefix)` cooldown has elapsed.
+    /// Check and record the per-`(out_face, announced_prefix)` egress cooldown
+    /// (shared by both local PAs and hop-by-hop propagated `validated_pa`).
+    pub(crate) fn allow_egress(
+        &self,
+        out_face: FaceId,
+        prefix: &Name,
+        now: web_time::Instant,
+    ) -> bool {
+        let key = (out_face, prefix.clone());
+        if let Some(prev) = self.last_sent.get(&key)
+            && now.saturating_duration_since(*prev) < PA_ATTACH_COOLDOWN
+        {
+            return false;
+        }
+        if self.last_sent.len() >= 4096 {
+            self.last_sent
+                .retain(|_, ts| now.saturating_duration_since(*ts) < PA_ATTACH_COOLDOWN);
+            if self.last_sent.len() >= 4096 {
+                return false;
+            }
+        }
+        self.last_sent.insert(key, now);
+        true
+    }
+
+    /// Zero-allocation longest-prefix lookup of a local PA covering `data_name`,
+    /// returning the PA wire bytes if the `(out_face, announced_prefix)`
+    /// cooldown has elapsed.
     pub(crate) fn take_for_egress(
         &self,
         data_name: &Name,
@@ -296,27 +330,69 @@ impl PrefixAnnouncementTable {
         if self.entries.is_empty() || data_name.is_empty() || data_name.is_host_scoped() {
             return None;
         }
-        let comps = data_name.components();
-        let mut matched: Option<(Name, bytes::Bytes)> = None;
-        for len in (1..=comps.len()).rev() {
-            let candidate = Name::from_components(comps[..len].iter().cloned());
-            if let Some(entry) = self.entries.get(&candidate) {
-                matched = Some((candidate, entry.value().clone()));
-                break;
+        let mut best_len = 0usize;
+        let mut best: Option<(Name, bytes::Bytes)> = None;
+        for entry in self.entries.iter() {
+            let p = entry.key();
+            if p.len() > best_len && data_name.has_prefix(p) {
+                best_len = p.len();
+                best = Some((p.clone(), entry.value().clone()));
             }
         }
-        let (prefix, wire) = matched?;
-        let key = (out_face, prefix);
-        if let Some(prev) = self.last_sent.get(&key)
-            && now.saturating_duration_since(*prev) < PA_ATTACH_COOLDOWN
-        {
+        let (prefix, wire) = best?;
+        self.allow_egress(out_face, &prefix, now).then_some(wire)
+    }
+
+    /// Look up a recent `(in_face, pa_raw)` validation outcome (`Some(true)` =
+    /// recently validated, `Some(false)` = recently rejected).
+    pub(crate) fn cached_validation(
+        &self,
+        in_face: FaceId,
+        pa_raw: &bytes::Bytes,
+        now: web_time::Instant,
+    ) -> Option<bool> {
+        if pa_raw.len() > MAX_CACHED_PA_BYTES {
             return None;
         }
-        if self.last_sent.len() > 4096 {
-            self.last_sent.clear();
+        let key = (in_face, pa_raw.clone());
+        let entry = self.validation_cache.get(&key)?;
+        if now < entry.1 {
+            Some(entry.0)
+        } else {
+            drop(entry);
+            self.validation_cache.remove(&key);
+            None
         }
-        self.last_sent.insert(key, now);
-        Some(wire)
+    }
+
+    /// Record a `(in_face, pa_raw)` validation verdict (`valid`: 2s TTL,
+    /// `invalid`: 5s TTL) with bounded eviction.
+    pub(crate) fn record_validation(
+        &self,
+        in_face: FaceId,
+        pa_raw: bytes::Bytes,
+        valid: bool,
+        now: web_time::Instant,
+    ) {
+        if pa_raw.len() > MAX_CACHED_PA_BYTES {
+            return;
+        }
+        let ttl = if valid {
+            PA_POS_CACHE_TTL
+        } else {
+            PA_NEG_CACHE_TTL
+        };
+        let Some(until) = now.checked_add(ttl) else {
+            return;
+        };
+        if self.validation_cache.len() >= MAX_PA_VALIDATION_CACHE {
+            self.validation_cache.retain(|_, (_, exp)| now < *exp);
+            if self.validation_cache.len() >= MAX_PA_VALIDATION_CACHE {
+                return;
+            }
+        }
+        self.validation_cache
+            .insert((in_face, pa_raw), (valid, until));
     }
 }
 
@@ -867,6 +943,7 @@ impl ForwarderEngine {
         // or has its sink removed by the call below.
         self.inner.face_table.remove(face_id);
         self.inner.side.remove_face(face_id);
+        self.inner.prefix_announcements.remove_face(face_id);
         self.inner.ask_again_after(face_id);
     }
 

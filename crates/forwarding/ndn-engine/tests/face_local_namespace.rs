@@ -240,7 +240,7 @@ async fn a_restricted_face_captures_no_prefix_by_a_reflexive_name() {
 /// rights do not allow, under the self-learning strategy.
 #[tokio::test]
 async fn a_restricted_face_learns_no_route_beyond_its_rights() {
-    use ndn_packet::{NameComponent, SignatureType};
+    use ndn_packet::SignatureType;
     use ndn_security::{Ed25519Signer, Signer};
     let net = net().await;
     // Trusted, so that only the face's rights stand in the way of the route.
@@ -258,17 +258,13 @@ async fn a_restricted_face_learns_no_route_beyond_its_rights() {
     }));
     let sl = ndn_strategy::registry::create_by_name(b"self-learning").expect("self-learning");
     net.engine.strategy_table().insert(&n("/"), sl);
-    let pa = DataBuilder::new(
-        n("/learned")
-            .append_component(NameComponent::keyword(Bytes::from_static(b"PA")))
-            .append_version(1),
-        b"",
-    )
-    .sign_sync(
-        SignatureType::SignatureEd25519,
-        Some(signer.key_name()),
-        |region| signer.sign_sync(region).unwrap(),
-    );
+    let pa =
+        ndn_packet::PrefixAnnouncement::data_builder(&n("/learned"), 1, Duration::from_secs(600))
+            .sign_sync(
+                SignatureType::SignatureEd25519,
+                Some(signer.key_name()),
+                |region| signer.sign_sync(region).unwrap(),
+            );
     net.reader.send(interest("/person/d")).await.unwrap();
     assert!(recv(&net.producer).await.is_some());
     let data = data("/person/d");

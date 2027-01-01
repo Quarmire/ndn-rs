@@ -178,6 +178,19 @@ impl Validator {
         (result, missing)
     }
 
+    /// Cache-only live chain validation for signed control/routing Data
+    /// objects (such as NDNLPv2 `PrefixAnnouncement`): requires live,
+    /// unrevoked certificates AND rejects suspect-marked keys immediately via
+    /// the command suspect gate (`Gated::Interest`), without recording the
+    /// packet into `SuspectMarks`'s durable data pool or bumping Data stats.
+    pub async fn validate_command_data_cached(
+        &self,
+        data: &Data,
+    ) -> (ValidationResult, Option<Arc<Name>>) {
+        self.validate_chain_inner(data, false, Rule::LiveCommand)
+            .await
+    }
+
     /// Validate Data by the **durable** rule (`docs/specs/trust-context.md`
     /// §6.3): its verdict depends on a clock only to refuse a lapsed key
     /// whose role needs a cut. The same walk as [`Self::validate_chain`] —
@@ -425,11 +438,21 @@ impl Validator {
         {
             WalkOutcome::Trusted(walked) => {
                 // The suspect gate; a walk that reached an anchor records.
-                // An authentication leaves the marks to its caller.
-                if rule != Rule::Authentic
-                    && let Err(refused) = self.gate_data(data, &walked.keys, walked.anchored)
-                {
-                    return result(ValidationResult::Invalid(refused));
+                // LiveCommand uses command semantics (`Gated::Interest`) so a
+                // suspect-marked signer is rejected immediately and never
+                // recorded into durable data-cut pools.
+                match rule {
+                    Rule::Authentic => {}
+                    Rule::LiveCommand => {
+                        if let Err(refused) = self.gate_interest(&walked.keys) {
+                            return result(ValidationResult::Invalid(refused));
+                        }
+                    }
+                    Rule::Live | Rule::Durable => {
+                        if let Err(refused) = self.gate_data(data, &walked.keys, walked.anchored) {
+                            return result(ValidationResult::Invalid(refused));
+                        }
+                    }
                 }
                 let Ok(inner) = Data::decode(data.raw().clone()) else {
                     return result(ValidationResult::Invalid(TrustError::InvalidSignature));
@@ -751,7 +774,7 @@ impl Validator {
     ) -> WalkOutcome {
         let ctx = self.keyring.context_for(context_name);
         // Durable walks are for Data; a walk without a packet is live.
-        let durable = rule != Rule::Live && packet.is_some();
+        let durable = !matches!(rule, Rule::Live | Rule::LiveCommand) && packet.is_some();
         // Whether the packet's own signer's revocation is judged here.
         let own_revocation = rule != Rule::Authentic;
         let require_anchor = self.anchor_required(context_name);
