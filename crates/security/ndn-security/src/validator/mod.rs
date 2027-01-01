@@ -965,6 +965,14 @@ impl Validator {
                     .await
                     .0;
             }
+            Some((cert, true))
+                if cert.issuer.as_ref().is_some_and(|iss| ctx.is_revoked(iss)) =>
+            {
+                return self
+                    .validate_chain_inner(data, false, durable::Rule::Live)
+                    .await
+                    .0;
+            }
             Some((cert, true)) => Some(cert),
             None => own_certificate(data, &key_name),
         };

@@ -391,14 +391,52 @@ async fn verify_from(
     // 2.
     let record = PairRecord::decode(data.content().cloned().unwrap_or_default())
         .map_err(|e| damaged(2, "parse", e))?;
-    let (context_wire, ca_cert_wire) = match &record {
-        PairRecord::Hint(hint) => (&hint.context, &hint.ca_cert),
-        PairRecord::Gone(gone) => (&gone.context, &gone.ca_cert),
+    let (context_wire, ca_cert_wire, lineage_wires) = match &record {
+        PairRecord::Hint(hint) => (&hint.context, &hint.ca_cert, hint.lineage.as_slice()),
+        PairRecord::Gone(gone) => (&gone.context, &gone.ca_cert, &[][..]),
     };
     let context = Data::decode(context_wire.clone()).map_err(|e| damaged(2, "context", e))?;
-    let (ctx, anchor) = SignedTrustContext::open_received(&context)
+    let (ctx, signer_cert) = SignedTrustContext::open_received(&context)
         .await
         .map_err(|e| damaged(2, "context", e))?;
+    // If the newest context version was signed by a delegated admin (e.g. after an offline
+    // revocation) rather than directly by a root anchor, verify continuity from the newest
+    // root-signed ancestor in `lineage_wires` up to `context` via `open_context_update` before
+    // trusting `ctx` or its root anchor for checks 3–7.
+    let anchor = if ctx.anchors().iter().any(|a| a.name == signer_cert.name) {
+        signer_cert
+    } else {
+        let mut decoded = Vec::with_capacity(lineage_wires.len());
+        for wire in lineage_wires {
+            decoded.push(Data::decode(wire.clone()).map_err(|e| damaged(2, "lineage", e))?);
+        }
+        let mut base: Option<(usize, SignedTrustContext, Certificate)> = None;
+        for (idx, item) in decoded.iter().enumerate().rev() {
+            if let Ok((c, s)) = SignedTrustContext::open_received(item).await
+                && c.anchors().iter().any(|a| a.name == s.name)
+            {
+                base = Some((idx, c, s));
+                break;
+            }
+        }
+        let Some((base_idx, mut cur, root_anchor)) = base else {
+            return Err(damaged(
+                2,
+                "context",
+                "delegated-admin context lacks a root-signed ancestor in pairing lineage",
+            ));
+        };
+        for step in decoded[base_idx + 1..]
+            .iter()
+            .chain(std::iter::once(&context))
+        {
+            cur = ndn_cert::open_context_update(&cur, step)
+                .await
+                .map_err(|e| damaged(2, "lineage", e))?
+                .0;
+        }
+        root_anchor
+    };
     // 3.
     let anchor_fp = anchor_fingerprint(&anchor);
     let matches = match code.fingerprint.len() {

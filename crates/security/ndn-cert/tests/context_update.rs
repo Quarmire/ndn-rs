@@ -140,7 +140,11 @@ fn an_earlier_releases_lvs_keeps_its_verdicts_and_updates() {
     let change =
         ndn_cert::schema_change(&held, &current.blobs(), &hint, None, None, false).unwrap();
     assert!(change.removed.is_empty(), "{:?}", change.removed);
-    assert!(change.added.is_empty(), "{:?}", change.added);
+    // T7 added the additive `#service` role rule to the default namespace schema.
+    assert_eq!(
+        change.added,
+        vec![r#"#service: /"home"/"bob"/"service"/_/"KEY"/_/"NDNCERT"/_ <= #ca"#]
+    );
 }
 
 /// Tying a signer to the data it signs, or no longer allowing any, is a

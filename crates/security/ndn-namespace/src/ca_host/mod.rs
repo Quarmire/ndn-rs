@@ -890,9 +890,12 @@ impl PreparedCa {
         let face_id = engine.faces().alloc_id();
         let (face, handle) = InProcFace::new(face_id, 64);
         engine.add_face(face, cancel.clone());
-        // `<prefix>` covers `<prefix>/CA/*` and the certificates issued
-        // under it; more-specific registrations still win.
+        // `<prefix>` covers issued certificates under it; `<prefix>/CA` ensures
+        // local NDNCERT requests win LPM over any `/<ns>` relay link (e.g. a
+        // Hub link in the RIB at cost 0). More-specific registrations still win.
+        let ca_prefix = prefix.clone().append("CA");
         engine.fib().add_nexthop(&prefix, face_id, 0);
+        engine.fib().add_nexthop(&ca_prefix, face_id, 0);
         let task = tokio::spawn(serve(ca, handle, prefix.clone(), approvals.is_some()));
 
         // A namespace CA answers its pairing codes' records under
@@ -1230,6 +1233,9 @@ impl CaHost {
         }
         self.cancel.cancel();
         self.engine.fib().remove_nexthop(&self.prefix, self.face_id);
+        self.engine
+            .fib()
+            .remove_nexthop(&self.prefix.clone().append("CA"), self.face_id);
         self.engine.remove_face(self.face_id);
         if let Some(hints) = self.hints {
             self.engine

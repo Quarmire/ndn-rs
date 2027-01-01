@@ -1254,12 +1254,24 @@ impl Pairing {
         newest: &ndn_packet::Data,
         version: u64,
     ) -> Result<Vec<Bytes>, TrustRefusal> {
-        if version <= 1
-            || !matches!(
-                ndn_security::self_certifying::self_certifying_digest(namespace),
-                Ok(Some(_))
-            )
-        {
+        let self_certifying = matches!(
+            ndn_security::self_certifying::self_certifying_digest(namespace),
+            Ok(Some(_))
+        );
+        // Carry lineage when the namespace is self-certifying (v1 genesis proof) OR when `newest`
+        // was signed by a delegated admin (so a joiner can verify continuity from the last
+        // root-signed ancestor even on named org namespaces).
+        let signed_by_delegated = newest
+            .sig_info()
+            .and_then(|s| s.key_locator_name())
+            .and_then(|signer| {
+                newest
+                    .content()
+                    .and_then(|c| ndn_security::SignedTrustContext::decode_content(c, version).ok())
+                    .map(|ctx| ctx.anchor_for(&signer).is_none() && ctx.delegated_admin_for(&signer).is_some())
+            })
+            .unwrap_or(false);
+        if version <= 1 || (!self_certifying && !signed_by_delegated) {
             return Ok(Vec::new());
         }
         if let Some((at, lineage)) = &*self.inner.lineage.lock()
