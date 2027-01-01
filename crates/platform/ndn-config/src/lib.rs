@@ -39,11 +39,11 @@ pub use config::{
     ChallengeConfig, CsConfig, DirectConfig, DiscoveryTomlConfig, EngineConfig, FaceConfig,
     FaceKind, ForwarderConfig, LinkModeConfig, LinksConfig, ListenersConfig, LoggingConfig,
     ManagementConfig, MgmtSecurityConfig, NdrFaceConfig, NlsrNeighborConfig, NlsrTomlConfig,
-    ObservabilityTomlConfig, PeerConfig, QuotasConfig, RadioDeviceConfig, ReflexiveTomlConfig,
-    RelayConfig, RelayServiceConfig, RelaysConfig, RenewBeforeConfig, RequireAttestationConfig,
-    RouteConfig, RoutingTomlConfig, SecurityConfig, SelfSignedDevConfig, ServeConfig, SmtpConfig,
-    StrategyConfig, TrustRuleConfig, WebRtcListenerConfig, WebTransportListenerConfig,
-    WtIceServers, WtTurnServer,
+    NodeRole, ObservabilityTomlConfig, PeerConfig, QuotasConfig, RadioDeviceConfig,
+    ReflexiveTomlConfig, RelayConfig, RelayServiceConfig, RelaysConfig, RenewBeforeConfig,
+    RequireAttestationConfig, RouteConfig, RoutingTomlConfig, SecurityConfig, SelfSignedDevConfig,
+    ServeConfig, SmtpConfig, StrategyConfig, TrustRuleConfig, WebRtcListenerConfig,
+    WebTransportListenerConfig, WtIceServers, WtTurnServer,
 };
 pub use error::ConfigError;
 pub use notifications::NotificationStream;

@@ -3,10 +3,62 @@ use ndn_mgmt_wire::parse_cert_sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// High-level operator role preset (`role = "device" | "gateway" | "relay"`).
+///
+/// Supplies safe, fail-closed defaults for any fields not explicitly written in
+/// the TOML file so operators never have to assemble 100+ lines of boilerplate:
+/// - `device`: personal endpoint (LAN multicast + interface watch, `admit-adhoc`
+///   CS for overheard broadcast/NDR Data, `context_sync`, fail-closed security,
+///   dial-only QUIC).
+/// - `gateway`: home/LAN supernode (all `device` defaults + dual-stack QUIC
+///   listener on `[::]:6367`, `128 MiB` CS, `[relay_service] hold = true` for
+///   sleeping devices of own namespaces).
+/// - `relay`: always-on rendezvous server (dual-stack QUIC listener on
+///   `[::]:6367`, `256 MiB` CS, `[relay_service] serve = "own", hold = true`,
+///   `[direct] membership = false`, LAN multicast off, `drop-all` unsolicited
+///   policy, `context_sync`, fail-closed security).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NodeRole {
+    Device,
+    Gateway,
+    Relay,
+}
+
+impl std::fmt::Display for NodeRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Device => "device",
+            Self::Gateway => "gateway",
+            Self::Relay => "relay",
+        })
+    }
+}
+
+impl std::str::FromStr for NodeRole {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "device" => Ok(Self::Device),
+            "gateway" => Ok(Self::Gateway),
+            "relay" => Ok(Self::Relay),
+            other => Err(ConfigError::Invalid(format!(
+                "unknown role {other:?}: expected \"device\", \"gateway\", or \"relay\""
+            ))),
+        }
+    }
+}
+
 /// Top-level forwarder configuration loaded from TOML. See
 /// `examples/ndn-fwd.example.toml` for a fully-populated sample.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ForwarderConfig {
+    /// Optional operator role preset (`"device"`, `"gateway"`, or `"relay"`).
+    /// Any field written explicitly in TOML overrides the preset's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<NodeRole>,
+
     #[serde(default)]
     pub engine: EngineConfig,
 
@@ -1111,11 +1163,112 @@ impl std::str::FromStr for ForwarderConfig {
     /// substitution could turn a security-relevant path (a cert/PIB path, a
     /// listen address) into `""`.
     fn from_str(s: &str) -> Result<Self, ConfigError> {
-        let expanded = expand_env_vars(s)?;
-        reject_legacy_sections(&expanded)?;
-        let cfg: ForwarderConfig = toml::from_str(&expanded)?;
-        cfg.validate()?;
-        Ok(cfg)
+        Self::from_str_with_role(s, None)
+    }
+}
+
+/// Whether `table` explicitly specifies the nested key `path` (so a role preset
+/// must not overwrite the user's explicit choice).
+fn has_toml_path(table: &toml::Table, path: &[&str]) -> bool {
+    let mut cur = table;
+    for (i, key) in path.iter().enumerate() {
+        let Some(val) = cur.get(*key) else {
+            return false;
+        };
+        if i + 1 == path.len() {
+            return true;
+        }
+        let Some(next) = val.as_table() else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+
+/// Apply [`NodeRole`] preset defaults to every field not explicitly present in
+/// `explicit` (`None` applies every default, as in [`ForwarderConfig::from_role`]).
+fn apply_role_preset(cfg: &mut ForwarderConfig, role: NodeRole, explicit: Option<&toml::Table>) {
+    let is_set = |path: &[&str]| explicit.is_some_and(|t| has_toml_path(t, path));
+    cfg.role = Some(role);
+
+    // Every role preset runs fail-closed with live revocation sync and safe
+    // first-boot identity initialization unless the operator explicitly opted out.
+    if !is_set(&["security", "profile"]) {
+        cfg.security.profile = "default".to_owned();
+        if !is_set(&["security", "validator_enabled"]) {
+            cfg.security.validator_enabled = true;
+        }
+    }
+    if !is_set(&["security", "auto_init"]) {
+        cfg.security.auto_init = true;
+    }
+    if !is_set(&["security", "context_sync"]) {
+        cfg.security.context_sync = true;
+    }
+
+    match role {
+        NodeRole::Device => {
+            if !is_set(&["face_system", "udp", "auto_multicast"]) {
+                cfg.face_system.udp.auto_multicast = true;
+            }
+            if !is_set(&["face_system", "watch_interfaces"]) {
+                cfg.face_system.watch_interfaces = true;
+            }
+            if !is_set(&["cs", "unsolicited_policy"]) {
+                cfg.cs.unsolicited_policy = "admit-adhoc".to_owned();
+            }
+        }
+        NodeRole::Gateway => {
+            if !is_set(&["face_system", "udp", "auto_multicast"]) {
+                cfg.face_system.udp.auto_multicast = true;
+            }
+            if !is_set(&["face_system", "watch_interfaces"]) {
+                cfg.face_system.watch_interfaces = true;
+            }
+            if !is_set(&["cs", "unsolicited_policy"]) {
+                cfg.cs.unsolicited_policy = "admit-adhoc".to_owned();
+            }
+            if !is_set(&["cs", "capacity_mb"]) {
+                cfg.cs.capacity_mb = 128;
+            }
+            if !is_set(&["relay_service", "hold"]) {
+                cfg.relay_service.hold = true;
+            }
+            if !cfg
+                .faces
+                .iter()
+                .any(|f| matches!(f, FaceConfig::Quic { .. }))
+            {
+                cfg.faces.push(FaceConfig::Quic {
+                    bind: "[::]:6367".to_owned(),
+                    listen: true,
+                    advertise: Vec::new(),
+                });
+            }
+        }
+        NodeRole::Relay => {
+            if !is_set(&["cs", "capacity_mb"]) {
+                cfg.cs.capacity_mb = 256;
+            }
+            if !is_set(&["relay_service", "hold"]) {
+                cfg.relay_service.hold = true;
+            }
+            if !is_set(&["direct", "membership"]) {
+                cfg.direct.membership = false;
+            }
+            if !cfg
+                .faces
+                .iter()
+                .any(|f| matches!(f, FaceConfig::Quic { .. }))
+            {
+                cfg.faces.push(FaceConfig::Quic {
+                    bind: "[::]:6367".to_owned(),
+                    listen: true,
+                    advertise: Vec::new(),
+                });
+            }
+        }
     }
 }
 
@@ -1139,6 +1292,31 @@ fn reject_legacy_sections(toml_src: &str) -> Result<(), ConfigError> {
 }
 
 impl ForwarderConfig {
+    /// Build a complete, validated configuration for `role` with no TOML file.
+    pub fn from_role(role: NodeRole) -> Self {
+        let mut cfg = Self::default();
+        apply_role_preset(&mut cfg, role, None);
+        cfg
+    }
+
+    /// Parse TOML like [`FromStr::from_str`], optionally overriding the top-level
+    /// `role` (e.g. from `ndn-fwd --role <role>`). Explicit keys in `s` always
+    /// win over the preset's defaults.
+    pub fn from_str_with_role(
+        s: &str,
+        role_override: Option<NodeRole>,
+    ) -> Result<Self, ConfigError> {
+        let expanded = expand_env_vars(s)?;
+        reject_legacy_sections(&expanded)?;
+        let raw: toml::Table = toml::from_str(&expanded)?;
+        let mut cfg: ForwarderConfig = toml::from_str(&expanded)?;
+        if let Some(role) = role_override.or(cfg.role) {
+            apply_role_preset(&mut cfg, role, Some(&raw));
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     pub fn from_file(path: &std::path::Path) -> Result<Self, ConfigError> {
         let s = std::fs::read_to_string(path)?;
         s.parse()
@@ -1228,6 +1406,23 @@ impl ForwarderConfig {
         self.links.validate()?;
         self.direct.validate()?;
         validate_cas(&self.ca)?;
+
+        if !matches!(
+            self.cs.unsolicited_policy.as_str(),
+            "drop-all"
+                | "admit-local"
+                | "admit-adhoc"
+                | "admit-local-and-adhoc"
+                | "admit-network"
+                | "admit-all"
+        ) {
+            return Err(ConfigError::Invalid(format!(
+                "[cs] unsolicited_policy = {:?} is unknown: expected \"drop-all\", \
+                 \"admit-local\", \"admit-adhoc\", \"admit-local-and-adhoc\", \
+                 \"admit-network\", or \"admit-all\"",
+                self.cs.unsolicited_policy
+            )));
+        }
 
         if self.engine.cs_capacity_mb > 65536 {
             return Err(ConfigError::Invalid(format!(
@@ -3592,6 +3787,98 @@ relay-rule = "fast"
                 "[[face]]\nkind = \"ndr\"\nmonitor = \"mon0\"\nnested = [1, 2]\n"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn role_presets_apply_fail_closed_defaults_and_respect_explicit_overrides() {
+        let dev: ForwarderConfig = "role = \"device\"\n".parse().unwrap();
+        assert_eq!(dev.role, Some(NodeRole::Device));
+        assert!(dev.security.validator_enabled);
+        assert_eq!(dev.security.profile, "default");
+        assert!(dev.security.auto_init);
+        assert!(dev.security.context_sync);
+        assert!(dev.face_system.udp.auto_multicast);
+        assert!(dev.face_system.watch_interfaces);
+        assert_eq!(dev.cs.unsolicited_policy, "admit-adhoc");
+        assert!(dev.faces.is_empty(), "device is dial-only by default");
+        assert!(!dev.relay_service.hold);
+
+        let gw: ForwarderConfig = "role = \"gateway\"\n".parse().unwrap();
+        assert_eq!(gw.role, Some(NodeRole::Gateway));
+        assert!(gw.security.validator_enabled);
+        assert_eq!(gw.cs.capacity_mb, 128);
+        assert_eq!(gw.cs.unsolicited_policy, "admit-adhoc");
+        assert!(gw.face_system.udp.auto_multicast);
+        assert!(gw.relay_service.hold);
+        assert_eq!(gw.relay_service.serve, ServeConfig::Own);
+        assert!(matches!(
+            gw.faces.as_slice(),
+            [FaceConfig::Quic { bind, listen: true, .. }] if bind == "[::]:6367"
+        ));
+
+        let relay: ForwarderConfig = "role = \"relay\"\n".parse().unwrap();
+        assert_eq!(relay.role, Some(NodeRole::Relay));
+        assert!(relay.security.validator_enabled);
+        assert_eq!(relay.cs.capacity_mb, 256);
+        assert_eq!(relay.cs.unsolicited_policy, "drop-all");
+        assert!(!relay.face_system.udp.auto_multicast);
+        assert!(!relay.face_system.watch_interfaces);
+        assert!(relay.relay_service.hold);
+        assert_eq!(relay.relay_service.serve, ServeConfig::Own);
+        assert!(!relay.direct.membership);
+        assert!(matches!(
+            relay.faces.as_slice(),
+            [FaceConfig::Quic { bind, listen: true, .. }] if bind == "[::]:6367"
+        ));
+
+        // Explicit user fields always override preset defaults and never cause duplicate QUIC faces.
+        let custom = r#"
+role = "relay"
+
+[[face]]
+kind = "quic"
+bind = "0.0.0.0:9999"
+
+[cs]
+capacity_mb = 64
+
+[relay_service]
+hold = false
+
+[direct]
+membership = true
+
+[security]
+profile = "disabled"
+"#;
+        let cfg: ForwarderConfig = custom.parse().unwrap();
+        assert_eq!(cfg.cs.capacity_mb, 64);
+        assert!(!cfg.relay_service.hold);
+        assert!(cfg.direct.membership);
+        assert_eq!(cfg.security.profile, "disabled");
+        assert_eq!(cfg.faces.len(), 1);
+        assert!(matches!(
+            &cfg.faces[0],
+            FaceConfig::Quic { bind, listen: true, .. } if bind == "0.0.0.0:9999"
+        ));
+
+        // CLI role override on a file without `role` works cleanly.
+        let via_cli = ForwarderConfig::from_str_with_role(
+            "[cs]\ncapacity_mb = 32\n",
+            Some(NodeRole::Gateway),
+        )
+        .unwrap();
+        assert_eq!(via_cli.role, Some(NodeRole::Gateway));
+        assert_eq!(via_cli.cs.capacity_mb, 32);
+        assert!(via_cli.relay_service.hold);
+
+        // Unknown role and unknown unsolicited_policy are rejected cleanly.
+        assert!("role = \"supernode\"\n".parse::<ForwarderConfig>().is_err());
+        assert!(
+            "[cs]\nunsolicited_policy = \"bogus\"\n"
+                .parse::<ForwarderConfig>()
+                .is_err()
         );
     }
 

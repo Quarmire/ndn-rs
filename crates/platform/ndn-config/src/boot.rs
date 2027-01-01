@@ -95,6 +95,10 @@ pub fn engine_config(cfg: &ForwarderConfig) -> ndn_engine::EngineConfig {
         cfg.engine.cs_capacity_mb
     };
 
+    let unsolicited_data =
+        ndn_engine::UnsolicitedDataPolicy::from_token(&cfg.cs.unsolicited_policy)
+            .unwrap_or_default();
+
     ndn_engine::EngineConfig {
         cs_capacity_bytes: cs_cap_mb * 1024 * 1024,
         cs_admit_unverified: cfg.cs.admit_unverified,
@@ -106,6 +110,7 @@ pub fn engine_config(cfg: &ForwarderConfig) -> ndn_engine::EngineConfig {
             max_lifetime: std::time::Duration::from_millis(cfg.reflexive.max_lifetime_ms),
         },
         require_local_validation: cfg.engine.require_local_validation,
+        unsolicited_data,
         ..ndn_engine::EngineConfig::default()
     }
 }
@@ -569,6 +574,29 @@ mod tests {
         assert!(
             !strategy_at("/typo").contains("/multicast"),
             "an invalid prefix must not change the root strategy"
+        );
+    }
+
+    #[test]
+    fn role_preset_wires_unsolicited_policy_and_fail_closed_profile_into_engine() {
+        let gw = ForwarderConfig::from_role(crate::NodeRole::Gateway);
+        let eng = engine_config(&gw);
+        assert_eq!(eng.cs_capacity_bytes, 128 * 1024 * 1024);
+        assert_eq!(
+            eng.unsolicited_data,
+            ndn_engine::UnsolicitedDataPolicy::AdmitAdHoc
+        );
+        assert!(matches!(
+            security_profile(&gw),
+            ndn_security::SecurityProfile::Default
+        ));
+
+        let relay = ForwarderConfig::from_role(crate::NodeRole::Relay);
+        let rel_eng = engine_config(&relay);
+        assert_eq!(rel_eng.cs_capacity_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            rel_eng.unsolicited_data,
+            ndn_engine::UnsolicitedDataPolicy::DropAll
         );
     }
 }
