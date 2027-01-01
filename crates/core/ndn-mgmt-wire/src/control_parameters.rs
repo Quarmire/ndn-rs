@@ -108,6 +108,11 @@ pub mod origin {
 pub mod route_flags {
     pub const CHILD_INHERIT: u64 = 1;
     pub const CAPTURE: u64 = 2;
+    /// Local-only hint (`ndn-rs` extension, above NFD wire bits): marks a
+    /// registered prefix as multi-destination fan-out traffic (e.g. a custom
+    /// sync or pub/sub group) so `AutoStrategy` multicasts it without manual
+    /// strategy configuration. Ignored on catch-all `/`.
+    pub const FANOUT: u64 = 1 << 16;
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]

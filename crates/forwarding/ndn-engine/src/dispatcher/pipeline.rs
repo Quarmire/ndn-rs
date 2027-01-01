@@ -531,10 +531,13 @@ impl PacketDispatcher {
             }
         };
 
-        let fib_entry_arc = self.strategy.fib.lpm_past(&name, past).map(|(_, e)| e);
+        let fib_lookup = self.strategy.fib.lpm_past(&name, past);
+        let matched_root = fib_lookup.as_ref().is_some_and(|(depth, _)| *depth == 0);
+        let fib_entry_arc = fib_lookup.map(|(_, e)| e);
         let fib_entry_ref = fib_entry_arc.as_deref();
         let strategy_fib: Option<ndn_strategy::FibEntry> =
             fib_entry_ref.map(|e| ndn_strategy::FibEntry {
+                fanout: e.fanout,
                 nexthops: e
                     .nexthops
                     .iter()
@@ -602,10 +605,18 @@ impl PacketDispatcher {
             })
             .unwrap_or_default();
 
+        let in_face_link_type = self
+            .strategy
+            .face_table
+            .get(ctx.face_id)
+            .map_or(ndn_transport::LinkType::PointToPoint, |f| f.link_type());
         let sctx = ndn_strategy::StrategyContext {
             name: &name,
             in_face: ctx.face_id,
+            in_face_link_type,
             fib_entry: strategy_fib.as_ref(),
+            matched_root,
+            hinted: false,
             pit_token: Some(token),
             tried_faces: &tried_faces,
             suppressed_faces: &suppressed_faces,
@@ -947,6 +958,24 @@ impl PacketDispatcher {
                 }
             }
         };
+
+        // Record observed RTT for solicited, validated Data under its matched
+        // FIB prefix so `MeasuredStrategy` / `AutoStrategy` adapts across
+        // segments and versions without untrusted Data poisoning measurements.
+        if !ctx.unsolicited
+            && let Some(&crate::stages::pit::MeasuredRttTag(rtt_ns)) =
+                ctx.tags.get::<crate::stages::pit::MeasuredRttTag>()
+            && let DecodedPacket::Data(data) = &ctx.packet
+            && let Some((depth, _)) = self.strategy.fib.lpm_past(&data.name, None)
+        {
+            let prefix = Name::from_components(data.name.components().iter().take(depth).cloned());
+            self.strategy.measurements.update_rtt_at(
+                Arc::new(prefix),
+                ctx.face_id,
+                rtt_ns as f64,
+                ctx.arrival,
+            );
+        }
 
         // Self-learning: a Data may carry a PrefixAnnouncement; learn a route
         // from it (validated) before caching/satisfying. Unsolicited Data is

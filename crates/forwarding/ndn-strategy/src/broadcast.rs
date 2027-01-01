@@ -101,7 +101,10 @@ mod tests {
         StrategyContext {
             name,
             in_face,
+            in_face_link_type: ndn_transport::LinkType::PointToPoint,
             fib_entry,
+            matched_root: false,
+            hinted: false,
             pit_token: None,
             tried_faces: &[],
             suppressed_faces: &[],
@@ -132,6 +135,7 @@ mod tests {
         let name = Arc::new(Name::root());
         let m = MeasurementsTable::new();
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![FibNexthop {
                 face_id: FaceId(1),
                 cost: 0,

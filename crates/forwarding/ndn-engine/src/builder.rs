@@ -14,7 +14,7 @@ use ndn_store::{
     CsAdmissionPolicy, CsObserver, DeadNonceList, ErasedContentStore, LruCs, ObservableCs, Pit,
     StrategyTable,
 };
-use ndn_strategy::{BestRouteStrategy, MeasurementsTable, SignalsTable};
+use ndn_strategy::{AutoStrategy, MeasurementsTable, SignalsTable};
 use ndn_transport::{FaceTable, Transport};
 
 use crate::observability::targets as t;
@@ -610,7 +610,7 @@ impl EngineBuilder {
 
         let default_strategy: Arc<dyn ErasedStrategy> = self
             .strategy
-            .unwrap_or_else(|| Arc::new(BestRouteStrategy::new()));
+            .unwrap_or_else(|| Arc::new(AutoStrategy::new()));
         let strategy_table = Arc::new(StrategyTable::<dyn ErasedStrategy>::new());
         strategy_table.insert(&Name::root(), Arc::clone(&default_strategy));
 

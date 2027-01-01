@@ -396,22 +396,27 @@ impl Rib {
     /// three `/muas` peers all at cost 10, WHICH peer best-route forwards to
     /// (`nexthops.first()`) changed from one forwarder restart to the next,
     /// and a seeded simulation of the same config was not reproducible.
-    fn effective_nexthops(&self, prefix: &Name) -> Vec<FibNexthop> {
-        // Route-flag bits (ndn_config::control_parameters::route_flags;
-        // ndn-cxx nfd-constants.hpp): CHILD_INHERIT=1, CAPTURE=2.
+    fn effective_nexthops(&self, prefix: &Name) -> (Vec<FibNexthop>, bool) {
+        // Route-flag bits (`ndn_mgmt_wire::control_parameters::route_flags`):
+        // CHILD_INHERIT=1, CAPTURE=2, FANOUT=1<<16 (local-only hint).
         const CHILD_INHERIT: u64 = 1;
         const CAPTURE: u64 = 2;
+        const FANOUT: u64 = 1 << 16;
 
         let Some(own_entry) = self.routes.get(prefix) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         // Best own cost per face (ties → lowest origin), in RIB order, and
         // whether this prefix captures (blocks inheriting from ancestors).
         // Linear scans: a prefix carries a handful of routes.
         let mut own: Vec<(FaceId, u32, u64)> = Vec::new();
         let mut own_captures = false;
+        let mut fanout = false;
         for r in own_entry.iter() {
             own_captures |= r.flags & CAPTURE != 0;
+            if !prefix.is_empty() {
+                fanout |= r.flags & FANOUT != 0;
+            }
             match own.iter_mut().find(|(face, _, _)| *face == r.face_id) {
                 Some(e) => {
                     if r.cost < e.1 || (r.cost == e.1 && r.origin < e.2) {
@@ -436,6 +441,9 @@ impl Rib {
                 for r in routes.iter() {
                     anc_captures |= r.flags & CAPTURE != 0;
                     if r.flags & CHILD_INHERIT != 0 {
+                        if !anc.is_empty() {
+                            fanout |= r.flags & FANOUT != 0;
+                        }
                         match inherited.iter_mut().find(|(face, _)| *face == r.face_id) {
                             Some(e) => e.1 = e.1.min(r.cost),
                             None => inherited.push((r.face_id, r.cost)),
@@ -458,7 +466,7 @@ impl Rib {
                 .filter(|(face, _)| !own.iter().any(|o| o.0 == *face))
                 .map(|(face_id, cost)| FibNexthop { face_id, cost }),
         );
-        nexthops
+        (nexthops, fanout)
     }
 
     /// Recompute the FIB for `prefix` **and every RIB descendant** — a change
@@ -492,8 +500,13 @@ impl Rib {
         // one, having read the routes after the earlier one's caller changed
         // them, is the one that stands.
         let mut written = self.written.entry(prefix.clone()).or_default();
-        let nexthops = self.effective_nexthops(prefix);
-        let before = fib.update_nexthops(prefix, |current| {
+        let (nexthops, fanout) = self.effective_nexthops(prefix);
+        let rib_fanout = if nexthops.is_empty() {
+            None
+        } else {
+            Some(fanout)
+        };
+        let before = fib.update_nexthops_and_fanout(prefix, rib_fanout, |current| {
             let mut merged = nexthops.clone();
             merged.extend(
                 current
@@ -1127,5 +1140,48 @@ mod tests {
                 "round {round}: the FIB is not the RIB's state"
             );
         }
+    }
+
+    #[test]
+    fn fanout_flag_propagates_with_child_inherit_stops_at_capture_and_ignores_root() {
+        const CHILD_INHERIT: u64 = 1;
+        const CAPTURE: u64 = 2;
+        const FANOUT: u64 = 1 << 16;
+
+        let rib = Rib::new();
+        let fib = Fib::new();
+
+        // Catch-all `/` must NEVER mark FIB fanout true even if FANOUT is set.
+        let root = Name::root();
+        rib.add(&root, flagged(1, 0, CHILD_INHERIT | FANOUT));
+        rib.apply_to_fib(&root, &fib);
+        assert!(
+            !fib.get(&root).unwrap().fanout,
+            "root `/` must never carry fanout=true"
+        );
+
+        // Non-root `/chat` with FANOUT | CHILD_INHERIT propagates to child `/chat/room1`,
+        // but stops at capturing child `/chat/private`.
+        let chat = nn("/chat");
+        let room1 = nn("/chat/room1");
+        let private = nn("/chat/private");
+        rib.add(&chat, flagged(2, 0, CHILD_INHERIT | FANOUT));
+        rib.add(&room1, flagged(3, 0, 0));
+        rib.add(&private, flagged(4, 0, CAPTURE));
+        rib.apply_to_fib(&chat, &fib);
+        rib.apply_to_fib(&room1, &fib);
+        rib.apply_to_fib(&private, &fib);
+
+        assert!(fib.get(&chat).unwrap().fanout);
+        assert!(fib.get(&room1).unwrap().fanout);
+        assert!(
+            !fib.get(&private).unwrap().fanout,
+            "CAPTURE blocks inherited FANOUT"
+        );
+
+        // Removing the FANOUT route clears fanout on descendants too.
+        rib.remove(&chat, FaceId(2), 255);
+        rib.apply_to_fib(&chat, &fib);
+        assert!(!fib.get(&room1).unwrap().fanout);
     }
 }

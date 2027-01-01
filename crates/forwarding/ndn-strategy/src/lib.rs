@@ -14,6 +14,7 @@
 // expansion. There is no hand-written `unsafe` in this crate.
 #![allow(unsafe_code)]
 
+pub mod auto;
 pub mod best_route;
 pub mod broadcast;
 pub mod congestion;
@@ -30,6 +31,7 @@ pub mod self_learning;
 pub mod signals;
 pub mod strategy;
 
+pub use auto::{AutoChoice, AutoStrategy, is_sync_keyword_name};
 pub use best_route::BestRouteStrategy;
 pub use broadcast::BroadcastStrategy;
 pub use congestion::{CongestionConfig, CongestionFeedback, CongestionSource, congestion_feedback};

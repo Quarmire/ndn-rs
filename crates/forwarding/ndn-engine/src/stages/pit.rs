@@ -599,19 +599,35 @@ async fn subscription_validation(
 #[derive(Clone, Copy, Debug)]
 pub struct DataFromUnaskedFace;
 
-/// Whether the Interest of an entry the Data consumed went out of the face the Data came in on.
+/// Round-trip time (nanoseconds on the engine's runtime clock) observed from
+/// the PIT out-record on the Data's arrival face, consumed by `data_pipeline`
+/// after validation to update `MeasurementsTable`.
+pub struct MeasuredRttTag(pub u64);
+
+/// Whether the Interest of an entry the Data consumed went out of the face the Data came in on,
+/// and the latest `sent_at` timestamp on that face for RTT measurement.
 struct ArrivalAsked {
     face: u64,
     asked: bool,
+    sent_at: Option<u64>,
 }
 
 impl ArrivalAsked {
     fn new(face: u64) -> Self {
-        Self { face, asked: false }
+        Self {
+            face,
+            asked: false,
+            sent_at: None,
+        }
     }
 
     fn note(&mut self, out_records: &[ndn_store::OutRecord]) {
-        self.asked |= out_records.iter().any(|r| r.face_id == self.face);
+        for r in out_records {
+            if r.face_id == self.face {
+                self.asked = true;
+                self.sent_at = Some(self.sent_at.map_or(r.sent_at, |prev| prev.max(r.sent_at)));
+            }
+        }
     }
 }
 
@@ -849,6 +865,10 @@ impl PitMatchStage {
                 crate::observability::fan_out::emit_data_fan_out(fan_out, &data_name.to_string());
             }
             trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%data_name, out_faces=?faces, action="satisfy", "pit op");
+            if let Some(sent_at) = asked.sent_at {
+                ctx.tags
+                    .insert(MeasuredRttTag(arrival.saturating_sub(sent_at)));
+            }
             if !asked.asked && ctx.tags.get::<SideRouteTag>().is_some() {
                 ctx.tags.insert(DataFromUnaskedFace);
             }

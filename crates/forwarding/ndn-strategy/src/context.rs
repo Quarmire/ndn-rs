@@ -4,7 +4,7 @@ use ndn_packet::Name;
 use ndn_runtime::Runtime;
 use ndn_signals_core::{GeoPos, SignalView};
 use ndn_store::PitToken;
-use ndn_transport::{AnyMap, FaceId};
+use ndn_transport::{AnyMap, FaceId, LinkType};
 
 use crate::MeasurementsTable;
 
@@ -25,12 +25,22 @@ pub struct FibNexthop {
     pub cost: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FibEntry {
     pub nexthops: Vec<FibNexthop>,
+    /// Local-only fan-out hint propagated from RIB `route_flags::FANOUT` or
+    /// `Fib::set_fanout`.
+    pub fanout: bool,
 }
 
 impl FibEntry {
+    pub fn new(nexthops: Vec<FibNexthop>) -> Self {
+        Self {
+            nexthops,
+            fanout: false,
+        }
+    }
+
     /// Split-horizon: exclude a specific face.
     pub fn nexthops_excluding(&self, exclude: FaceId) -> Vec<FibNexthop> {
         self.nexthops
@@ -58,7 +68,13 @@ impl FibEntry {
 pub struct StrategyContext<'a> {
     pub name: &'a Arc<Name>,
     pub in_face: FaceId,
+    /// Link type of `in_face` (`AdHoc` allows re-radiation on shared radios).
+    pub in_face_link_type: LinkType,
     pub fib_entry: Option<&'a FibEntry>,
+    /// True when `fib_entry` came from the catch-all root `/` entry (depth 0).
+    pub matched_root: bool,
+    /// True when the Interest is being routed via a `ForwardingHint` delegation.
+    pub hinted: bool,
     pub pit_token: Option<PitToken>,
     /// Upstreams this PIT entry already forwarded to (its out-record faces).
     /// Empty on the first forward; populated when the strategy reconsiders an

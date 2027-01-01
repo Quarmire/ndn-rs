@@ -63,7 +63,9 @@ fn ensure_builtins() {
     use std::sync::Once;
     static SEEDED: Once = Once::new();
     SEEDED.call_once(|| {
+        register(&crate::auto::AUTO_REG);
         register(&crate::best_route::BEST_ROUTE_REG);
+        register(&crate::measured::MEASURED_REG);
         register(&crate::multicast::MULTICAST_REG);
     });
 }

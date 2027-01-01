@@ -169,14 +169,16 @@ fn peer_host(
 ) -> Option<String> {
     use ndn_transport::FaceKind;
     let face = face_table.get(face_id)?;
-    if matches!(
-        face.kind(),
-        FaceKind::Quic
-            | FaceKind::Tcp
-            | FaceKind::WebSocket
-            | FaceKind::WebTransport
-            | FaceKind::WebRtc
-    ) {
+    if face.link_type() == ndn_transport::LinkType::AdHoc
+        || matches!(
+            face.kind(),
+            FaceKind::Quic
+                | FaceKind::Tcp
+                | FaceKind::WebSocket
+                | FaceKind::WebTransport
+                | FaceKind::WebRtc
+        )
+    {
         return None;
     }
     let uri = face.remote_uri()?;
@@ -345,6 +347,7 @@ impl StrategyStage {
         let left_out = |f: ndn_transport::FaceId| Some(f) == lost || Some(f) == past;
         let strategy_fib: Option<ndn_strategy::FibEntry> =
             fib_entry_ref.map(|e| ndn_strategy::FibEntry {
+                fanout: e.fanout,
                 nexthops: e
                     .nexthops
                     .iter()
@@ -450,10 +453,19 @@ impl StrategyStage {
             .map(|&(face_id, _, _)| ndn_transport::FaceId(face_id))
             .collect();
 
+        let in_face_link_type = self
+            .face_table
+            .get(ctx.face_id)
+            .map_or(ndn_transport::LinkType::PointToPoint, |f| f.link_type());
+        let matched_root = fib_lookup.as_ref().is_some_and(|(depth, _)| *depth == 0);
+        let hinted = fib_name != *name;
         let sctx = StrategyContext {
             name: &name,
             in_face: ctx.face_id,
+            in_face_link_type,
             fib_entry: strategy_fib.as_ref(),
+            matched_root,
+            hinted,
             pit_token: ctx.pit_token,
             tried_faces: &tried_faces,
             suppressed_faces: &suppressed_faces,
@@ -477,7 +489,16 @@ impl StrategyStage {
             .strategy_table
             .lpm(&fib_name)
             .unwrap_or_else(|| Arc::clone(&self.default_strategy));
-        trace!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, fib_name=%fib_name, strategy=%strategy.name(), "strategy invoked");
+        if tracing::enabled!(target: t::FWD_STRATEGY, tracing::Level::TRACE) {
+            static AUTO_NAME: std::sync::LazyLock<Name> =
+                std::sync::LazyLock::new(ndn_strategy::AutoStrategy::strategy_name);
+            let reason = if *strategy.name() == *AUTO_NAME {
+                ndn_strategy::AutoStrategy::classify(&sctx).as_str()
+            } else {
+                "explicit"
+            };
+            trace!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, fib_name=%fib_name, strategy=%strategy.name(), reason, "strategy invoked");
+        }
 
         let actions = if let Some(a) = strategy.decide_sync(&sctx) {
             a

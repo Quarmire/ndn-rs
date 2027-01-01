@@ -80,7 +80,10 @@ mod tests {
         StrategyContext {
             name,
             in_face: FaceId(0),
+            in_face_link_type: ndn_transport::LinkType::PointToPoint,
             fib_entry: None,
+            matched_root: false,
+            hinted: false,
             pit_token: None,
             tried_faces: &[],
             suppressed_faces: &[],

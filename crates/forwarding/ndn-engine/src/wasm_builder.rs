@@ -18,7 +18,7 @@ use ndn_packet::Name;
 use ndn_runtime::{Runtime, default_runtime};
 use ndn_security::Validator;
 use ndn_store::{DeadNonceList, ErasedContentStore, LruCs, ObservableCs, Pit, StrategyTable};
-use ndn_strategy::{BestRouteStrategy, MeasurementsTable, SignalsTable};
+use ndn_strategy::{AutoStrategy, MeasurementsTable, SignalsTable};
 use ndn_transport::{Face, FacePersistency, FaceTable};
 use tokio_util::sync::CancellationToken;
 
@@ -235,7 +235,7 @@ impl WasmEngineBuilder {
 
         let default_strategy: Arc<dyn ErasedStrategy> = self
             .strategy
-            .unwrap_or_else(|| Arc::new(BestRouteStrategy::new()));
+            .unwrap_or_else(|| Arc::new(AutoStrategy::new()));
         let strategy_table = Arc::new(StrategyTable::<dyn ErasedStrategy>::new());
         strategy_table.insert(&Name::root(), Arc::clone(&default_strategy));
 

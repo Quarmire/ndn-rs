@@ -242,7 +242,10 @@ mod tests {
         StrategyContext {
             name,
             in_face: FaceId(0),
+            in_face_link_type: ndn_transport::LinkType::PointToPoint,
             fib_entry: Some(fib),
+            matched_root: false,
+            hinted: false,
             pit_token: None,
             tried_faces: &[],
             suppressed_faces: &[],
@@ -294,6 +297,7 @@ mod tests {
     fn equal_faces_share_load_evenly() {
         let r = Rig::new();
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![
                 FibNexthop {
                     face_id: FaceId(1),
@@ -323,6 +327,7 @@ mod tests {
     fn congested_face_loses_the_bulk_of_traffic() {
         let r = Rig::new();
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![
                 FibNexthop {
                     face_id: FaceId(1),
@@ -369,6 +374,7 @@ mod tests {
     fn single_viable_face_always_picked() {
         let r = Rig::new();
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![FibNexthop {
                 face_id: FaceId(7),
                 cost: 10,
@@ -386,7 +392,7 @@ mod tests {
         let r = Rig::new();
         let signals = SignalsTable::new();
         let s = CongestionAwareStrategy::new();
-        let empty = FibEntry { nexthops: vec![] };
+        let empty = FibEntry::new(vec![]);
         let mut ctx = ctx_with(&r.name, &empty, &signals, &r.measurements, &r.rt, &r.ext);
         ctx.fib_entry = None;
         assert!(matches!(
@@ -399,6 +405,7 @@ mod tests {
     fn on_nack_fails_over_to_untried() {
         let r = Rig::new();
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![
                 FibNexthop {
                     face_id: FaceId(1),

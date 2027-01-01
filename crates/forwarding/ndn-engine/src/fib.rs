@@ -14,9 +14,18 @@ pub struct FibNexthop {
 #[derive(Clone, Debug)]
 pub struct FibEntry {
     pub nexthops: Vec<FibNexthop>,
+    /// Local-only fan-out hint set via `route_flags::FANOUT` or [`Fib::set_fanout`].
+    pub fanout: bool,
 }
 
 impl FibEntry {
+    pub fn new(nexthops: Vec<FibNexthop>) -> Self {
+        Self {
+            nexthops,
+            fanout: false,
+        }
+    }
+
     pub fn nexthops_excluding(&self, exclude: FaceId) -> Vec<FibNexthop> {
         self.nexthops
             .iter()
@@ -196,10 +205,9 @@ impl Fib {
         // engine-side get-then-insert here used to race).
         self.trie.rcu(|cur| {
             let mut t = FibTrie::clone(cur);
-            let mut nexthops = t
-                .get(prefix)
-                .map(|e| e.nexthops.clone())
-                .unwrap_or_default();
+            let current = t.get(prefix);
+            let fanout = current.as_ref().is_some_and(|e| e.fanout);
+            let mut nexthops = current.map(|e| e.nexthops.clone()).unwrap_or_default();
             nexthops.retain(|n| n.face_id != face_id);
             nexthops.push(FibNexthop { face_id, cost });
             // FIB invariant: nexthops are kept sorted by ascending cost, so
@@ -208,7 +216,7 @@ impl Fib {
             // lower-cost nexthop after a higher-cost one (e.g. a NAN NDP face at
             // cost 10 after the NAN-coordination face at cost 20) would be ignored.
             nexthops.sort_by_key(|n| n.cost);
-            t.insert(prefix, Arc::new(FibEntry { nexthops }));
+            t.insert(prefix, Arc::new(FibEntry { nexthops, fanout }));
             t
         });
         self.bump();
@@ -237,6 +245,31 @@ impl Fib {
         self.bump();
     }
 
+    /// Set or clear the local-only fan-out hint on an existing FIB entry at
+    /// `prefix` (no-op if no entry exists or `prefix` is root `/`).
+    pub fn set_fanout(&self, prefix: &Name, fanout: bool) {
+        if Self::refuses(prefix) || prefix.is_empty() {
+            return;
+        }
+        if self.get(prefix).is_none_or(|e| e.fanout == fanout) {
+            return;
+        }
+        self.trie.rcu(|cur| {
+            let mut t = FibTrie::clone(cur);
+            if let Some(existing) = t.get(prefix) {
+                t.insert(
+                    prefix,
+                    Arc::new(FibEntry {
+                        nexthops: existing.nexthops.clone(),
+                        fanout,
+                    }),
+                );
+            }
+            t
+        });
+        self.bump();
+    }
+
     pub fn set_nexthops(&self, prefix: &Name, nexthops: Vec<FibNexthop>) {
         if Self::refuses(prefix) {
             return;
@@ -246,9 +279,10 @@ impl Fib {
             if nexthops.is_empty() {
                 t.remove(prefix);
             } else {
+                let fanout = t.get(prefix).is_some_and(|e| e.fanout);
                 let mut nexthops = nexthops.clone();
                 nexthops.sort_by_key(|n| n.cost); // FIB invariant: cost-sorted (see add_nexthop)
-                t.insert(prefix, Arc::new(FibEntry { nexthops }));
+                t.insert(prefix, Arc::new(FibEntry { nexthops, fanout }));
             }
             t
         });
@@ -264,6 +298,18 @@ impl Fib {
         prefix: &Name,
         update: impl Fn(&[FibNexthop]) -> Vec<FibNexthop>,
     ) -> Option<Arc<FibEntry>> {
+        self.update_nexthops_and_fanout(prefix, None, update)
+    }
+
+    /// Like [`Self::update_nexthops`], optionally updating the local `fanout`
+    /// hint atomically (`None` preserves any existing `fanout` bit; catch-all
+    /// root `/` is always kept `false`).
+    pub fn update_nexthops_and_fanout(
+        &self,
+        prefix: &Name,
+        fanout: Option<bool>,
+        update: impl Fn(&[FibNexthop]) -> Vec<FibNexthop>,
+    ) -> Option<Arc<FibEntry>> {
         if Self::refuses(prefix) {
             return None;
         }
@@ -275,7 +321,18 @@ impl Fib {
                 t.remove(prefix);
             } else {
                 nexthops.sort_by_key(|n| n.cost); // FIB invariant: cost-sorted (see add_nexthop)
-                t.insert(prefix, Arc::new(FibEntry { nexthops }));
+                let next_fanout = if prefix.is_empty() {
+                    false
+                } else {
+                    fanout.unwrap_or_else(|| current.as_ref().is_some_and(|e| e.fanout))
+                };
+                t.insert(
+                    prefix,
+                    Arc::new(FibEntry {
+                        nexthops,
+                        fanout: next_fanout,
+                    }),
+                );
             }
             t
         });
@@ -302,7 +359,13 @@ impl Fib {
                     if nexthops.is_empty() {
                         t.remove(&prefix);
                     } else {
-                        t.insert(&prefix, Arc::new(FibEntry { nexthops }));
+                        t.insert(
+                            &prefix,
+                            Arc::new(FibEntry {
+                                nexthops,
+                                fanout: entry.fanout,
+                            }),
+                        );
                     }
                 }
             }
@@ -328,7 +391,13 @@ impl Fib {
                 if nexthops.is_empty() {
                     t.remove(prefix);
                 } else {
-                    t.insert(prefix, Arc::new(FibEntry { nexthops }));
+                    t.insert(
+                        prefix,
+                        Arc::new(FibEntry {
+                            nexthops,
+                            fanout: existing.fanout,
+                        }),
+                    );
                 }
             }
             t
@@ -484,18 +553,16 @@ mod tests {
 
     #[test]
     fn nexthops_excluding_filters_in_face() {
-        let entry = FibEntry {
-            nexthops: vec![
-                FibNexthop {
-                    face_id: FaceId(1),
-                    cost: 0,
-                },
-                FibNexthop {
-                    face_id: FaceId(2),
-                    cost: 0,
-                },
-            ],
-        };
+        let entry = FibEntry::new(vec![
+            FibNexthop {
+                face_id: FaceId(1),
+                cost: 0,
+            },
+            FibNexthop {
+                face_id: FaceId(2),
+                cost: 0,
+            },
+        ]);
         let filtered = entry.nexthops_excluding(FaceId(1));
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].face_id, FaceId(2));

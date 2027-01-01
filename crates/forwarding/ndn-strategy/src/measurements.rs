@@ -11,10 +11,19 @@ pub struct EwmaRtt {
     pub srtt_ns: f64,
     pub rttvar_ns: f64,
     pub samples: u32,
+    /// Timestamp (nanoseconds since Unix epoch on the engine's runtime clock)
+    /// of the most recent sample for this face. `0` if unrecorded.
+    pub last_updated_ns: u64,
 }
 
 impl EwmaRtt {
     pub fn update(&mut self, sample_ns: f64) {
+        self.update_at(sample_ns, now_ns());
+    }
+
+    /// Update EWMA RTT with an explicit timestamp (deterministic under virtual
+    /// and DES clocks).
+    pub fn update_at(&mut self, sample_ns: f64, at_ns: u64) {
         const ALPHA: f64 = 0.125;
         const BETA: f64 = 0.25;
         if self.samples == 0 {
@@ -26,6 +35,7 @@ impl EwmaRtt {
             self.srtt_ns = (1.0 - ALPHA) * self.srtt_ns + ALPHA * sample_ns;
         }
         self.samples += 1;
+        self.last_updated_ns = at_ns;
     }
 
     pub fn rto_ns(&self) -> f64 {
@@ -39,6 +49,7 @@ impl Default for EwmaRtt {
             srtt_ns: 0.0,
             rttvar_ns: 0.0,
             samples: 0,
+            last_updated_ns: 0,
         }
     }
 }
@@ -127,21 +138,55 @@ impl MeasurementsTable {
         return self.entries.lock().unwrap().get(name).cloned();
     }
 
+    /// Longest-prefix lookup: exact `name` first, then walking shorter prefixes
+    /// down to `/` so segment/versioned Interests hit FIB-prefix measurements.
+    pub fn get_lpm(&self, name: &Arc<Name>) -> Option<MeasurementsEntry> {
+        if let Some(entry) = self.get(name) {
+            return Some(entry);
+        }
+        let comps = name.components();
+        for len in (0..comps.len()).rev() {
+            let prefix = Name::from_components(comps[..len].iter().cloned());
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(entry) = self.entries.get(&prefix) {
+                return Some(entry.clone());
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(entry) = self.entries.lock().unwrap().get(&prefix) {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
     pub fn update_rtt(&self, name: Arc<Name>, face: FaceId, rtt_ns: f64) {
+        self.update_rtt_at(name, face, rtt_ns, now_ns());
+    }
+
+    /// Record an RTT sample with an explicit runtime timestamp (nanoseconds).
+    pub fn update_rtt_at(&self, name: Arc<Name>, face: FaceId, rtt_ns: f64, at_ns: u64) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.evict_if_full(&name);
             let mut entry = self.entries.entry(name).or_default();
-            entry.rtt_per_face.entry(face).or_default().update(rtt_ns);
-            entry.last_updated = now_ns();
+            entry
+                .rtt_per_face
+                .entry(face)
+                .or_default()
+                .update_at(rtt_ns, at_ns);
+            entry.last_updated = at_ns;
         }
         #[cfg(target_arch = "wasm32")]
         {
             let mut entries = self.entries.lock().unwrap();
             evict_if_full_locked(&mut entries, &name, self.capacity);
             let entry = entries.entry(name).or_default();
-            entry.rtt_per_face.entry(face).or_default().update(rtt_ns);
-            entry.last_updated = now_ns();
+            entry
+                .rtt_per_face
+                .entry(face)
+                .or_default()
+                .update_at(rtt_ns, at_ns);
+            entry.last_updated = at_ns;
         }
     }
 

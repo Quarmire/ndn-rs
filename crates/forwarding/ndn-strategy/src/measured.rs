@@ -57,6 +57,13 @@ impl MeasuredStrategy {
         }
     }
 
+    /// After this idle window without fresh RTT samples on a face, its RTT
+    /// penalty decays linearly back toward the static cost prior so a healed
+    /// primary link recovers automatically with zero extra probe traffic.
+    pub const RTT_DECAY_START_NS: u64 = 30_000_000_000;
+    /// Idle duration at which the stale RTT penalty has fully decayed to 0.
+    pub const RTT_DECAY_END_NS: u64 = 60_000_000_000;
+
     /// Cost score for a nexthop — **lower is better**. The static cost is the
     /// prior; measured signals adjust it (all in the same small "cost point"
     /// units as `LinkProfile`, so e.g. a 200 ms RTT (+20) can outweigh the
@@ -65,11 +72,26 @@ impl MeasuredStrategy {
         let mut s = static_cost as i64;
 
         // Prefix-level EWMA RTT (the forwarder's own round-trip measurement):
-        // +1 point per 10 ms.
-        if let Some(entry) = ctx.measurements.get(ctx.name)
+        // +1 point per 10 ms, decaying linearly toward 0 after 30 s idle.
+        if let Some(entry) = ctx.measurements.get_lpm(ctx.name)
             && let Some(rtt) = entry.rtt_per_face.get(&face_id)
         {
-            s += (rtt.srtt_ns / 1.0e7) as i64;
+            let raw_penalty = rtt.srtt_ns / 1.0e7;
+            let decayed = if rtt.last_updated_ns > 0 {
+                let idle = ctx.runtime.unix_nanos().saturating_sub(rtt.last_updated_ns);
+                if idle <= Self::RTT_DECAY_START_NS {
+                    raw_penalty
+                } else if idle >= Self::RTT_DECAY_END_NS {
+                    0.0
+                } else {
+                    let rem = (Self::RTT_DECAY_END_NS - idle) as f64;
+                    let span = (Self::RTT_DECAY_END_NS - Self::RTT_DECAY_START_NS) as f64;
+                    raw_penalty * (rem / span)
+                }
+            } else {
+                raw_penalty
+            };
+            s += decayed as i64;
         }
 
         // Per-face link signals (what the radio/backend can read).
@@ -100,13 +122,21 @@ impl MeasuredStrategy {
         s.max(0)
     }
 
-    /// Nexthops (excluding the in-face) sorted best-first by [`Self::score`].
-    fn ranked(&self, ctx: &StrategyContext<'_>) -> SmallVec<[FaceId; 4]> {
+    /// Untried nexthops (excluding `in_face` and `tried_faces`) sorted
+    /// best-first by [`Self::score`]. When `allow_wrap` is true (retransmission
+    /// liveness on `decide`), falls back to all non-`in_face` nexthops once
+    /// every upstream has been tried.
+    fn ranked(&self, ctx: &StrategyContext<'_>, allow_wrap: bool) -> SmallVec<[FaceId; 4]> {
         let Some(fib) = ctx.fib_entry else {
             return SmallVec::new();
         };
-        let mut scored: SmallVec<[(i64, FaceId); 4]> = fib
-            .nexthops_excluding(ctx.in_face)
+        let untried = fib.nexthops_excluding_any(ctx.in_face, ctx.tried_faces);
+        let candidates = if untried.is_empty() && allow_wrap {
+            fib.nexthops_excluding(ctx.in_face)
+        } else {
+            untried
+        };
+        let mut scored: SmallVec<[(i64, FaceId); 4]> = candidates
             .iter()
             .map(|nh| (self.score(ctx, nh.face_id, nh.cost), nh.face_id))
             .collect();
@@ -130,7 +160,10 @@ impl Strategy for MeasuredStrategy {
         if ctx.fib_entry.is_none() {
             return Some(smallvec![ForwardingAction::Nack(NackReason::NoRoute)]);
         }
-        match self.ranked(ctx).first() {
+        if ctx.entry_retx_suppressed {
+            return Some(smallvec![ForwardingAction::Suppress]);
+        }
+        match self.ranked(ctx, true).first() {
             Some(&face_id) => Some(smallvec![ForwardingAction::Forward(smallvec![face_id])]),
             None => Some(smallvec![ForwardingAction::Nack(NackReason::NoRoute)]),
         }
@@ -144,10 +177,11 @@ impl Strategy for MeasuredStrategy {
         SmallVec::new()
     }
 
-    /// On Nack, retry on the next-best nexthop (the nacking `in_face` is already
-    /// excluded by `Self::ranked`); propagate downstream if none remain.
+    /// On Nack, exclude the nacking upstream and every upstream already tried
+    /// for this PIT entry (D.09), then retry on the next-best nexthop;
+    /// propagate downstream if none remain.
     fn on_nack(&self, ctx: &StrategyContext<'_>, reason: NackReason) -> ForwardingAction {
-        match self.ranked(ctx).first() {
+        match self.ranked(ctx, false).first() {
             Some(&face_id) => ForwardingAction::Forward(smallvec![face_id]),
             None => ForwardingAction::Nack(reason),
         }
@@ -173,7 +207,10 @@ mod tests {
         StrategyContext {
             name,
             in_face: FaceId(0),
+            in_face_link_type: ndn_transport::LinkType::PointToPoint,
             fib_entry: Some(fib),
+            matched_root: false,
+            hinted: false,
             pit_token: None,
             tried_faces: &[],
             suppressed_faces: &[],
@@ -190,6 +227,7 @@ mod tests {
         // No signals → pick the lowest static cost (like BestRoute).
         let name: Arc<Name> = Arc::new("/ndn/node/peer".parse().unwrap());
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![
                 FibNexthop {
                     face_id: FaceId(8),
@@ -211,9 +249,12 @@ mod tests {
         let ext = ndn_transport::AnyMap::new();
         let s = MeasuredStrategy::new();
         assert_eq!(
-            s.ranked(&ctx_with(&name, &fib, &signals, &measurements, &rt, &ext))
-                .first()
-                .copied(),
+            s.ranked(
+                &ctx_with(&name, &fib, &signals, &measurements, &rt, &ext),
+                true
+            )
+            .first()
+            .copied(),
             Some(FaceId(11))
         );
     }
@@ -224,6 +265,7 @@ mod tests {
         // face (cost 50) is clean → BLE should win.
         let name: Arc<Name> = Arc::new("/ndn/node/peer".parse().unwrap());
         let fib = FibEntry {
+            fanout: false,
             nexthops: vec![
                 FibNexthop {
                     face_id: FaceId(11),
@@ -249,11 +291,136 @@ mod tests {
         let ext = ndn_transport::AnyMap::new();
         let s = MeasuredStrategy::new();
         assert_eq!(
-            s.ranked(&ctx_with(&name, &fib, &signals, &measurements, &rt, &ext))
-                .first()
-                .copied(),
+            s.ranked(
+                &ctx_with(&name, &fib, &signals, &measurements, &rt, &ext),
+                true
+            )
+            .first()
+            .copied(),
             Some(FaceId(9)),
             "a congested 800ms NDP should lose to a clean BLE despite lower static cost",
         );
+    }
+
+    #[test]
+    fn suppressed_retransmission_returns_suppress_and_on_nack_skips_tried_faces() {
+        let name: Arc<Name> = Arc::new("/demo/item".parse().unwrap());
+        let fib = FibEntry::new(vec![
+            FibNexthop {
+                face_id: FaceId(1),
+                cost: 10,
+            },
+            FibNexthop {
+                face_id: FaceId(2),
+                cost: 20,
+            },
+        ]);
+        let signals = SignalsTable::new();
+        let measurements = MeasurementsTable::new();
+        let rt: Arc<dyn ndn_runtime::Runtime> = ndn_runtime::default_runtime();
+        let ext = ndn_transport::AnyMap::new();
+        let s = MeasuredStrategy::new();
+
+        // Suppressed retransmission must return Suppress without trying face 2.
+        let mut ctx = ctx_with(&name, &fib, &signals, &measurements, &rt, &ext);
+        ctx.entry_retx_suppressed = true;
+        assert!(matches!(
+            s.decide(&ctx).unwrap().as_slice(),
+            [ForwardingAction::Suppress]
+        ));
+
+        // D.09 failover: if face 1 was tried and nacked, fail over to face 2;
+        // once both are tried, propagate Nack instead of ping-ponging.
+        let tried_one = [FaceId(1)];
+        let mut nack_ctx = ctx_with(&name, &fib, &signals, &measurements, &rt, &ext);
+        nack_ctx.in_face = FaceId(1);
+        nack_ctx.tried_faces = &tried_one;
+        assert!(matches!(
+            s.on_nack(&nack_ctx, NackReason::NoRoute),
+            ForwardingAction::Forward(faces) if faces.as_slice() == [FaceId(2)]
+        ));
+
+        let tried_both = [FaceId(1), FaceId(2)];
+        nack_ctx.in_face = FaceId(2);
+        nack_ctx.tried_faces = &tried_both;
+        assert!(matches!(
+            s.on_nack(&nack_ctx, NackReason::Congestion),
+            ForwardingAction::Nack(NackReason::Congestion)
+        ));
+    }
+
+    #[test]
+    fn rtt_penalty_uses_lpm_and_decays_after_idle_window() {
+        use ndn_runtime::{BoxFuture, Now, Runtime, Sleep, Spawn};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        struct FakeClock(AtomicU64);
+        impl Spawn for FakeClock {
+            fn spawn(&self, _: BoxFuture) {}
+        }
+        impl Sleep for FakeClock {
+            fn sleep(&self, _: Duration) -> BoxFuture {
+                Box::pin(std::future::ready(()))
+            }
+        }
+        impl Now for FakeClock {
+            fn now(&self) -> ndn_runtime::Instant {
+                ndn_runtime::Instant::now()
+            }
+            fn unix_nanos(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        impl Runtime for FakeClock {}
+
+        let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000_000_000)));
+        let rt: Arc<dyn ndn_runtime::Runtime> = clock.clone();
+        let fib_prefix: Arc<Name> = Arc::new("/notes".parse().unwrap());
+        let seg_name: Arc<Name> = Arc::new("/notes/v=1/seg=42".parse().unwrap());
+        let fib = FibEntry::new(vec![
+            FibNexthop {
+                face_id: FaceId(1),
+                cost: 10,
+            }, // cheaper primary
+            FibNexthop {
+                face_id: FaceId(2),
+                cost: 25,
+            }, // backup
+        ]);
+        let signals = SignalsTable::new();
+        let measurements = MeasurementsTable::new();
+        let ext = ndn_transport::AnyMap::new();
+        let s = MeasuredStrategy::new();
+
+        // Record 500ms RTT spike on face 1 under FIB prefix `/notes` at t=0.
+        let t0 = clock.unix_nanos();
+        measurements.update_rtt_at(fib_prefix, FaceId(1), 500_000_000.0, t0);
+
+        // Immediately (idle = 0s): LPM hits `/notes`; face 1 scores 10+50=60 > face 2 (25).
+        assert!(matches!(
+            s.decide(&ctx_with(&seg_name, &fib, &signals, &measurements, &rt, &ext))
+                .unwrap()
+                .as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2)]
+        ));
+
+        // At 25s idle (before 30s decay start): face 2 still wins.
+        clock.0.store(t0 + 25_000_000_000, Ordering::Relaxed);
+        assert!(matches!(
+            s.decide(&ctx_with(&seg_name, &fib, &signals, &measurements, &rt, &ext))
+                .unwrap()
+                .as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2)]
+        ));
+
+        // At 60s idle: face 1's stale RTT penalty has decayed back to 0 -> primary recovers.
+        clock.0.store(t0 + 60_000_000_000, Ordering::Relaxed);
+        assert!(matches!(
+            s.decide(&ctx_with(&seg_name, &fib, &signals, &measurements, &rt, &ext))
+                .unwrap()
+                .as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(1)]
+        ));
     }
 }
