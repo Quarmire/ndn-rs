@@ -681,6 +681,35 @@ async fn bare_tlv_non_local_face_does_not_receive_forced_lp_pa() {
     shutdown.shutdown().await;
 }
 
+/// Security (re-check Regression #1): an oversized (>2048 B) padded PA is
+/// rejected before validation so attackers cannot bypass `validation_cache`.
+#[tokio::test]
+async fn oversized_padded_pa_is_rejected() {
+    use ndn_packet::meta_info::ContentType;
+    use ndn_security::SignWith;
+
+    let learned: Name = "/learned".parse().unwrap();
+    let mut padded =
+        ndn_packet::PrefixAnnouncement::encode_content(Duration::from_secs(600)).to_vec();
+    let mut extra = TlvWriter::new();
+    extra.write_tlv(0x0200, &vec![0xAA; 2100]); // non-critical TLV padding > 2048B
+    padded.extend_from_slice(&extra.finish());
+    let pa = DataBuilder::new(
+        ndn_packet::PrefixAnnouncement::name_for(&learned, 1),
+        &padded,
+    )
+    .content_type(ContentType::PrefixAnn)
+    .sign_with_sync(&announcer(&learned))
+    .unwrap();
+    assert!(pa.len() > 2048);
+    let (engine, shutdown, _hc, _hnb) = run_announcement_flow(true, pa).await;
+    assert!(
+        !learned_route_present(&engine),
+        "oversized >2048B padded PA must be rejected before validation"
+    );
+    shutdown.shutdown().await;
+}
+
 /// Self-learning floods an Interest with no route to all other faces.
 #[tokio::test]
 async fn no_route_interest_is_broadcast() {

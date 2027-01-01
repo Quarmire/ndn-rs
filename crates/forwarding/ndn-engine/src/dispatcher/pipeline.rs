@@ -1088,6 +1088,10 @@ impl PacketDispatcher {
         let Some(pa_raw) = ctx.tags.get::<PaTag>().map(|t| t.0.clone()) else {
             return;
         };
+        if pa_raw.len() > crate::engine::MAX_PA_WIRE_BYTES {
+            debug!(target: t::SECURITY, len=pa_raw.len(), face=%ctx.face_id, "self-learning: oversized PrefixAnnouncement rejected");
+            return;
+        }
         let Ok(pa) = ndn_packet::PrefixAnnouncement::decode(pa_raw.clone()) else {
             return;
         };
@@ -1150,10 +1154,13 @@ impl PacketDispatcher {
         };
 
         let now = self.runtime.now();
-        let validated = match self
-            .prefix_announcements
-            .cached_validation(ctx.face_id, &pa_raw, now)
-        {
+        let trust_epoch = validator.trust_epoch();
+        let validated = match self.prefix_announcements.cached_validation(
+            ctx.face_id,
+            &pa_raw,
+            trust_epoch,
+            now,
+        ) {
             Some(v) => v,
             None => match validator.validate_command_data_cached(&pa.data).await {
                 (ndn_security::ValidationResult::Valid(safe), _) if safe.is_authenticated() => {
@@ -1161,6 +1168,7 @@ impl PacketDispatcher {
                         ctx.face_id,
                         pa_raw.clone(),
                         true,
+                        trust_epoch,
                         now,
                     );
                     true
@@ -1179,6 +1187,7 @@ impl PacketDispatcher {
                         ctx.face_id,
                         pa_raw.clone(),
                         false,
+                        trust_epoch,
                         now,
                     );
                     false

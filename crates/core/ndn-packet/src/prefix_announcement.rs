@@ -17,6 +17,7 @@ use core::time::Duration;
 use bytes::Bytes;
 use ndn_tlv::{TlvReader, TlvWriter, varu64_size};
 
+#[cfg(feature = "std")]
 use crate::encode::DataBuilder;
 use crate::meta_info::ContentType;
 use crate::{Data, Name, NameComponent, PacketError, tlv_type};
@@ -105,6 +106,7 @@ impl PrefixAnnouncement {
     /// Build an unsigned `DataBuilder` for `/<prefix>/32=PA/v=<version>` with
     /// `ContentType::PrefixAnn` (`5`) and `ExpirationPeriod = expiration`,
     /// ready for `SignWith::sign_with`.
+    #[cfg(feature = "std")]
     pub fn data_builder(prefix: &Name, version: u64, expiration: Duration) -> DataBuilder {
         DataBuilder::new(
             Self::name_for(prefix, version),
@@ -116,6 +118,7 @@ impl PrefixAnnouncement {
     /// Build an unsigned `DataBuilder` for `/<prefix>/32=PA/v=<version>` with
     /// `ContentType::PrefixAnn` (`5`), `ExpirationPeriod`, and an absolute
     /// `ValidityPeriod` (`[not_before_secs, not_after_secs]` in Unix seconds).
+    #[cfg(feature = "std")]
     pub fn data_builder_with_validity(
         prefix: &Name,
         version: u64,
@@ -312,7 +315,7 @@ fn parse_iso_secs(bytes: &[u8]) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(y as i64, mo as i64, d as i64);
-    if days < 0 {
+    if days < 0 || civil_from_days(days) != (y, mo, d) {
         return None;
     }
     Some(days as u64 * 86_400 + h as u64 * 3600 + mi as u64 * 60 + s as u64)
@@ -360,7 +363,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use crate::NameComponent;
@@ -430,6 +433,9 @@ mod tests {
         .content_type(ContentType::PrefixAnn)
         .sign_digest_sha256();
         assert!(PrefixAnnouncement::decode(bad_shape).is_err());
+
+        // Invalid calendar rollover date (Feb 31) must be rejected
+        assert!(parse_iso_secs(b"20270231T000000").is_none());
 
         // Inverted ValidityPeriod (not_before > not_after)
         let inverted = PrefixAnnouncement::data_builder_with_validity(

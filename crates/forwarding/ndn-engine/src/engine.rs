@@ -235,8 +235,10 @@ pub fn frame_with_intent(payload: &[u8], intent: &EgressIntent, uses_lp: bool) -
 /// `(out_face, announced_prefix)`: packet 1 always attaches immediately, while
 /// high-rate Data streams and relay hops avoid per-packet LP PA amplification.
 const PA_ATTACH_COOLDOWN: Duration = Duration::from_secs(1);
-/// Maximum cached PA wire size eligible for validation-result caching.
-const MAX_CACHED_PA_BYTES: usize = 2048;
+/// Maximum wire size (bytes) accepted for any `PrefixAnnouncement` Data object
+/// (both inbound in `try_self_learn` and local in `PrefixAnnouncementTable::set`),
+/// preventing padded-PA validation-cache bypasses.
+pub(crate) const MAX_PA_WIRE_BYTES: usize = 2048;
 /// Maximum entries retained in the per-face PA validation cache.
 const MAX_PA_VALIDATION_CACHE: usize = 1024;
 /// Positive PA validation cache TTL (short so revocations/suspect marks take effect quickly).
@@ -250,9 +252,11 @@ const PA_NEG_CACHE_TTL: Duration = Duration::from_secs(5);
 pub struct PrefixAnnouncementTable {
     entries: DashMap<Name, bytes::Bytes>,
     last_sent: DashMap<(FaceId, Name), web_time::Instant>,
-    /// Bounded `(in_face, raw_pa_bytes) -> (valid, expires_at)` cache to defeat
-    /// per-packet Ed25519 verification DoS on repeated valid or forged PAs.
-    validation_cache: DashMap<(FaceId, bytes::Bytes), (bool, web_time::Instant)>,
+    /// Bounded `(in_face, raw_pa_bytes) -> (valid, trust_epoch, expires_at)`
+    /// cache to defeat per-packet Ed25519 verification DoS while invalidating
+    /// immediately whenever `validator.trust_epoch()` advances (revocation,
+    /// suspect mark, or context update).
+    validation_cache: DashMap<(FaceId, bytes::Bytes), (bool, u64, web_time::Instant)>,
 }
 
 impl PrefixAnnouncementTable {
@@ -264,6 +268,11 @@ impl PrefixAnnouncementTable {
     /// `announced_prefix`. Refuses malformed, host-scoped (`/localhost`,
     /// `/localhop`), or root (`/`) announcements.
     pub fn set(&self, pa_wire: bytes::Bytes) -> Result<Name, ndn_packet::PacketError> {
+        if pa_wire.len() > MAX_PA_WIRE_BYTES {
+            return Err(ndn_packet::PacketError::MalformedPacket(
+                "PrefixAnnouncement: wire size exceeds maximum".into(),
+            ));
+        }
         let pa = ndn_packet::PrefixAnnouncement::decode(pa_wire.clone())?;
         if pa.announced_prefix.is_empty() || pa.announced_prefix.is_host_scoped() {
             return Err(ndn_packet::PacketError::MalformedPacket(
@@ -343,21 +352,24 @@ impl PrefixAnnouncementTable {
         self.allow_egress(out_face, &prefix, now).then_some(wire)
     }
 
-    /// Look up a recent `(in_face, pa_raw)` validation outcome (`Some(true)` =
-    /// recently validated, `Some(false)` = recently rejected).
+    /// Look up a recent `(in_face, pa_raw)` validation outcome at `trust_epoch`
+    /// (`Some(true)` = recently validated, `Some(false)` = recently rejected).
+    /// Positive verdicts are invalidated immediately if `trust_epoch` changed.
     pub(crate) fn cached_validation(
         &self,
         in_face: FaceId,
         pa_raw: &bytes::Bytes,
+        trust_epoch: u64,
         now: web_time::Instant,
     ) -> Option<bool> {
-        if pa_raw.len() > MAX_CACHED_PA_BYTES {
+        if pa_raw.len() > MAX_PA_WIRE_BYTES {
             return None;
         }
         let key = (in_face, pa_raw.clone());
         let entry = self.validation_cache.get(&key)?;
-        if now < entry.1 {
-            Some(entry.0)
+        let (valid, cached_epoch, exp) = *entry;
+        if now < exp && (!valid || cached_epoch == trust_epoch) {
+            Some(valid)
         } else {
             drop(entry);
             self.validation_cache.remove(&key);
@@ -365,16 +377,17 @@ impl PrefixAnnouncementTable {
         }
     }
 
-    /// Record a `(in_face, pa_raw)` validation verdict (`valid`: 2s TTL,
-    /// `invalid`: 5s TTL) with bounded eviction.
+    /// Record a `(in_face, pa_raw)` validation verdict (`valid`: 2s TTL bound
+    /// to `trust_epoch`, `invalid`: 5s TTL) with bounded eviction.
     pub(crate) fn record_validation(
         &self,
         in_face: FaceId,
         pa_raw: bytes::Bytes,
         valid: bool,
+        trust_epoch: u64,
         now: web_time::Instant,
     ) {
-        if pa_raw.len() > MAX_CACHED_PA_BYTES {
+        if pa_raw.len() > MAX_PA_WIRE_BYTES {
             return;
         }
         let ttl = if valid {
@@ -386,13 +399,13 @@ impl PrefixAnnouncementTable {
             return;
         };
         if self.validation_cache.len() >= MAX_PA_VALIDATION_CACHE {
-            self.validation_cache.retain(|_, (_, exp)| now < *exp);
+            self.validation_cache.retain(|_, (_, _, exp)| now < *exp);
             if self.validation_cache.len() >= MAX_PA_VALIDATION_CACHE {
                 return;
             }
         }
         self.validation_cache
-            .insert((in_face, pa_raw), (valid, until));
+            .insert((in_face, pa_raw), (valid, trust_epoch, until));
     }
 }
 
