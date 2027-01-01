@@ -49,6 +49,12 @@ pub mod module {
 
 pub mod verb {
     pub const GET: &[u8] = b"get";
+    /// `status/explain`: unified per-name diagnostic verdict (FIB, strategy,
+    /// trust context, prefix announcements, and plain-language reasons).
+    pub const EXPLAIN: &[u8] = b"explain";
+    /// `status/diagnostics`: node-wide read-only diagnostic snapshot (held
+    /// trust contexts with anchor fingerprints, local & learned PAs).
+    pub const DIAGNOSTICS: &[u8] = b"diagnostics";
 
     pub const CREATE: &[u8] = b"create";
     pub const UPDATE: &[u8] = b"update";

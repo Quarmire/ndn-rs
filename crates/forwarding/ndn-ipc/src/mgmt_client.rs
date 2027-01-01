@@ -752,6 +752,23 @@ impl MgmtClient {
         ndn_mgmt_wire::GeneralStatus::decode(bytes).map_err(|_| ForwarderError::MalformedResponse)
     }
 
+    /// Unified "Why?" diagnostic explanation for `target`: `status/explain`.
+    /// Read-only public query returning JSON in `ControlResponse::status_text`.
+    pub async fn status_explain(&self, target: &Name) -> Result<ControlResponse, ForwarderError> {
+        let params = ControlParameters {
+            name: Some(target.clone()),
+            ..Default::default()
+        };
+        let name = command_name(module::STATUS, verb::EXPLAIN, &params);
+        self.send_interest(name).await
+    }
+
+    /// Node-wide read-only diagnostic snapshot: `status/diagnostics` (held
+    /// trust contexts with anchor fingerprints, local & learned PAs).
+    pub async fn status_diagnostics(&self) -> Result<ControlResponse, ForwarderError> {
+        self.dataset(module::STATUS, verb::DIAGNOSTICS).await
+    }
+
     /// Request graceful shutdown: `status/shutdown`.
     pub async fn shutdown(&self) -> Result<ControlResponse, ForwarderError> {
         self.dataset(module::STATUS, b"shutdown").await

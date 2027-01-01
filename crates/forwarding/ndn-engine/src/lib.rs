@@ -59,7 +59,9 @@ pub use egress::{
     DeficitRoundRobinScheduler, EgressClassifier, EgressScheduler, EgressSchedulerFactory,
     PrefixClassifier, PriorityScheduler, TrafficClass,
 };
-pub use engine::{FaceCounters, FaceState, ForwarderEngine, ShutdownHandle};
+pub use engine::{
+    FaceCounters, FaceState, ForwarderEngine, PrefixAnnouncementInfo, ShutdownHandle,
+};
 pub use traceroute::TracerouteResponder;
 // Cross-layer signal access for callers of `ForwarderEngine::signals()` /
 // `EngineBuilder::signals()` — the traits needed to read/write the store.

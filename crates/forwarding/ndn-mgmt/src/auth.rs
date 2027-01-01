@@ -117,7 +117,7 @@ pub(crate) fn is_public_dataset_verb(module: &[u8], verb: &[u8]) -> bool {
     // error response as a GeneralStatus → "malformed management response",
     // leaving every client (ndn-ctl, the dashboard) unable to read basic
     // status. `status/shutdown` stays gated — it is a command, not a read.
-    if module == m::STATUS && verb == b"general" {
+    if module == m::STATUS && (verb == b"general" || verb == v::EXPLAIN || verb == v::DIAGNOSTICS) {
         return true;
     }
     // NFD also serves the CS info dataset (`cs/info`) unsigned — read-only
@@ -975,6 +975,9 @@ mod trust_admin_tests {
 
     #[test]
     fn trust_admin_verb_table() {
+        assert!(is_public_dataset_verb(b"status", b"explain"));
+        assert!(is_public_dataset_verb(b"status", b"diagnostics"));
+        assert!(!is_public_dataset_verb(b"status", b"shutdown"));
         assert!(is_trust_admin_verb(b"security", b"context-adopt"));
         assert!(is_trust_admin_verb(b"security", b"enroll"));
         assert!(is_trust_admin_verb(b"security", b"context-refresh"));

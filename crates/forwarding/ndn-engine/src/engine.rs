@@ -246,6 +246,15 @@ const PA_POS_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Negative PA validation cache TTL (absorbs forged-PA verification floods).
 const PA_NEG_CACHE_TTL: Duration = Duration::from_secs(5);
 
+/// Public metadata summary of a local signed `PrefixAnnouncement` held by the
+/// forwarder (for read-only diagnostics / `status/diagnostics`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixAnnouncementInfo {
+    pub announced_prefix: Name,
+    pub expiration_secs: u64,
+    pub validity: Option<(u64, u64)>,
+}
+
 /// Local signed `PrefixAnnouncement` table, egress cooldowns, and inbound PA
 /// validation cache owned by a [`ForwarderEngine`].
 #[derive(Default)]
@@ -300,6 +309,25 @@ impl PrefixAnnouncementTable {
     /// Currently registered announced prefixes (introspection / tests).
     pub fn prefixes(&self) -> Vec<Name> {
         self.entries.iter().map(|e| e.key().clone()).collect()
+    }
+
+    /// Detailed metadata for every locally registered `PrefixAnnouncement`,
+    /// sorted by announced prefix.
+    pub fn detailed(&self) -> Vec<PrefixAnnouncementInfo> {
+        let mut out: Vec<PrefixAnnouncementInfo> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let pa = ndn_packet::PrefixAnnouncement::decode(e.value().clone()).ok()?;
+                Some(PrefixAnnouncementInfo {
+                    announced_prefix: pa.announced_prefix,
+                    expiration_secs: pa.expiration.as_secs(),
+                    validity: pa.validity,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.announced_prefix.cmp(&b.announced_prefix));
+        out
     }
 
     /// Check and record the per-`(out_face, announced_prefix)` egress cooldown
@@ -839,6 +867,12 @@ impl ForwarderEngine {
     /// Prefixes currently carrying a local `PrefixAnnouncement` on this engine.
     pub fn prefix_announcements(&self) -> Vec<Name> {
         self.inner.prefix_announcements.prefixes()
+    }
+
+    /// Detailed metadata for every locally registered `PrefixAnnouncement`
+    /// (for read-only diagnostics).
+    pub fn prefix_announcements_detailed(&self) -> Vec<PrefixAnnouncementInfo> {
+        self.inner.prefix_announcements.detailed()
     }
 
     /// Pre-PIT replay guard. `Some` for production-shaped engines; `None`
