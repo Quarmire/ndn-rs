@@ -272,6 +272,15 @@ pub struct PitEntry {
     /// *lost* upstream leg from one that simply hasn't forwarded yet. It is
     /// the face lost last.
     pub upstream_lost: Option<u64>,
+    /// Set while a strategy's `ForwardAfter` timer is pending for this entry
+    /// so a second arrival aggregates instead of spawning a duplicate pass
+    /// (decision 018). Cleared as soon as the scheduled task wakes.
+    pub forward_scheduled: bool,
+    /// Highest HopLimit this forwarder has already relayed upstream for this
+    /// pending entry (`NDR-MAC-011`). A fresh-nonce Interest arriving with a
+    /// strictly larger decremented HopLimit bypasses aggregation so expanding-
+    /// ring searches pass relays that forwarded a narrower ring.
+    pub last_relayed_hop_limit: Option<u8>,
 }
 
 /// What [`Pit::remove_face`] did.
@@ -311,6 +320,8 @@ impl PitEntry {
             persistent: None,
             forward_cancelled: false,
             upstream_lost: None,
+            forward_scheduled: false,
+            last_relayed_hop_limit: None,
         }
     }
 

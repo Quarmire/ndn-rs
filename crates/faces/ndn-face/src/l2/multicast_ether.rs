@@ -33,6 +33,7 @@ pub struct MulticastEtherFace<P: EtherPort = AfPacketPort> {
     iface: String,
     port: P,
     mtu: AtomicUsize,
+    link_type: LinkType,
 }
 
 impl MulticastEtherFace {
@@ -101,7 +102,20 @@ impl<P: EtherPort> MulticastEtherFace<P> {
             iface: iface.into(),
             port,
             mtu: AtomicUsize::new(ETHER_PAYLOAD_MTU),
+            link_type: LinkType::MultiAccess,
         }
+    }
+
+    /// Advertise this multicast face as `AdHoc` instead of `MultiAccess`
+    /// (NFD `mcast_ad_hoc`) so strategies may relay Interests back onto the
+    /// shared medium.
+    pub fn ad_hoc(mut self, ad_hoc: bool) -> Self {
+        self.link_type = if ad_hoc {
+            LinkType::AdHoc
+        } else {
+            LinkType::MultiAccess
+        };
+        self
     }
 
     pub fn iface(&self) -> &str {
@@ -127,7 +141,7 @@ impl<P: EtherPort> Transport for MulticastEtherFace<P> {
     }
 
     fn link_type(&self) -> LinkType {
-        LinkType::MultiAccess
+        self.link_type
     }
 
     fn remote_uri(&self) -> Option<String> {

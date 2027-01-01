@@ -47,6 +47,11 @@ pub struct OwnAskTag {
 /// private answer, not this one's.
 pub struct NewLocalDownstreamTag;
 
+/// Tag on a fresh-nonce Interest whose decremented `HopLimit` strictly exceeds
+/// `PitEntry::last_relayed_hop_limit` (`NDR-MAC-011`).
+#[derive(Clone, Copy, Debug)]
+pub struct HopLimitEscalatedTag;
+
 /// Tag on an Interest that asks what others have
 /// ([`ForwarderEngine::set_asks_past`](crate::ForwarderEngine::set_asks_past)): not the Content
 /// Store, nor the face named.
@@ -252,6 +257,9 @@ impl PitCheckStage {
             /// yet: re-forwarded as `ReForward`, tagged so the strategy asks a
             /// token-receiving nexthop on its own (`NewLocalDownstreamTag`).
             NewLocalDownstream,
+            /// Fresh-nonce Interest whose decremented `HopLimit` exceeds
+            /// `entry.last_relayed_hop_limit` (`NDR-MAC-011`).
+            HopLimitEscalated,
         }
         // An entry past its deadline is no entry to join.
         self.pit.lapse(&token, now_ns);
@@ -367,9 +375,15 @@ impl PitCheckStage {
                 } else {
                     SmallVec::new()
                 };
+                let hop_limit_escalated = interest
+                    .hop_limit()
+                    .zip(entry.last_relayed_hop_limit)
+                    .is_some_and(|(hl, prev)| hl > prev);
                 if persistent.is_some() {
                     entry.upstream_lost = None;
                     CheckResult::ReForward
+                } else if hop_limit_escalated {
+                    CheckResult::HopLimitEscalated
                 } else if should_retx_reforward(entry, now_ns) {
                     // Retransmission suppression (NFD RetxSuppression, D.09):
                     // classical only — the persistent path keeps its own F15
@@ -397,7 +411,8 @@ impl PitCheckStage {
                         answerers,
                         retransmission: false,
                     }
-                } else if new_downstream && entry.out_records.is_empty() {
+                } else if new_downstream && entry.out_records.is_empty() && !entry.forward_scheduled
+                {
                     // Nothing was sent upstream yet: the Interest that made the
                     // entry is still in its strategy pass, which excludes the
                     // face IT came in on, and may end in a Nack (only nexthop
@@ -480,6 +495,11 @@ impl PitCheckStage {
             CheckResult::NewLocalDownstream => {
                 trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="new-local-downstream", "pit op");
                 ctx.tags.insert(NewLocalDownstreamTag);
+                Action::Continue(ctx)
+            }
+            CheckResult::HopLimitEscalated => {
+                trace!(target: t::FWD_PIT, face=%ctx.face_id, name=%interest.name, nonce, action="hop-limit-escalated", "pit op");
+                ctx.tags.insert(HopLimitEscalatedTag);
                 Action::Continue(ctx)
             }
         }

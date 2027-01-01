@@ -51,6 +51,8 @@ pub enum AutoChoice {
     FanoutSync,
     /// Non-root FIB entry marked with the local `fanout` route hint.
     FanoutRoute,
+    /// Route-free egress/relay onto the node's `FaceKind::Ndr` radio (`NDR-MAC-010`).
+    NdrRouteFree,
     /// Unicast Interest on `LinkType::AdHoc` with only `in_face` as a nexthop.
     AdhocRelay,
     /// Standard adaptive unicast via [`MeasuredStrategy`].
@@ -64,6 +66,7 @@ impl AutoChoice {
             Self::HintedUnicast => "auto:hinted-unicast",
             Self::FanoutSync => "auto:multicast(sync)",
             Self::FanoutRoute => "auto:multicast(route-fanout)",
+            Self::NdrRouteFree => "auto:ndr-route-free",
             Self::AdhocRelay => "auto:adhoc-relay",
             Self::Measured => "auto:measured",
         }
@@ -111,23 +114,60 @@ impl AutoStrategy {
         if ctx.hinted {
             return AutoChoice::HintedUnicast;
         }
-        if let Some(fib) = ctx.fib_entry {
-            if !ctx.matched_root {
-                if fib.fanout {
-                    return AutoChoice::FanoutRoute;
-                }
-                if is_sync_keyword_name(ctx.name) {
-                    return AutoChoice::FanoutSync;
-                }
+        let Some(fib) = ctx.fib_entry else {
+            return if ctx.ndr_face.is_some() {
+                AutoChoice::NdrRouteFree
+            } else {
+                AutoChoice::Measured
+            };
+        };
+        if !ctx.matched_root {
+            if fib.fanout {
+                return AutoChoice::FanoutRoute;
             }
-            if ctx.in_face_link_type == LinkType::AdHoc
-                && fib.nexthops_excluding(ctx.in_face).is_empty()
-                && fib.nexthops.iter().any(|n| n.face_id == ctx.in_face)
-            {
-                return AutoChoice::AdhocRelay;
+            if is_sync_keyword_name(ctx.name) {
+                return AutoChoice::FanoutSync;
             }
         }
+        if ctx.in_face_link_type == LinkType::AdHoc
+            && fib.nexthops_excluding(ctx.in_face).is_empty()
+            && fib.nexthops.iter().any(|n| n.face_id == ctx.in_face)
+        {
+            return AutoChoice::AdhocRelay;
+        }
         AutoChoice::Measured
+    }
+
+    /// NDR-MAC-010: when a node has an NDR face, that face is always an
+    /// eligible outgoing face (including for Interests arriving on it),
+    /// whatever the node's routes. Respects suppression, already-tried faces,
+    /// and explicit ForwardingHints.
+    fn append_ndr_if_eligible(
+        &self,
+        ctx: &StrategyContext<'_>,
+        mut actions: SmallVec<[ForwardingAction; 2]>,
+    ) -> SmallVec<[ForwardingAction; 2]> {
+        let Some(ndr) = ctx.ndr_face else {
+            return actions;
+        };
+        if ctx.hinted || ctx.entry_retx_suppressed || ctx.suppressed_faces.contains(&ndr) {
+            return actions;
+        }
+        if ctx.tried_faces.contains(&ndr) {
+            return actions;
+        }
+        match actions.as_mut_slice() {
+            [ForwardingAction::Forward(faces)] => {
+                if !faces.contains(&ndr) {
+                    faces.push(ndr);
+                }
+            }
+            [ForwardingAction::Nack(NackReason::NoRoute)] => {
+                actions = smallvec![ForwardingAction::Forward(smallvec![ndr])];
+            }
+            _ => {}
+        }
+        actions
     }
 
     fn decide_fanout(&self, ctx: &StrategyContext<'_>) -> SmallVec<[ForwardingAction; 2]> {
@@ -183,10 +223,20 @@ impl Strategy for AutoStrategy {
 
     fn decide(&self, ctx: &StrategyContext<'_>) -> Option<SmallVec<[ForwardingAction; 2]>> {
         if ctx.fib_entry.is_none() {
+            if let Some(ndr) = ctx.ndr_face {
+                if ctx.entry_retx_suppressed || ctx.suppressed_faces.contains(&ndr) {
+                    return Some(smallvec![ForwardingAction::Suppress]);
+                }
+                if ctx.tried_faces.contains(&ndr) {
+                    return Some(smallvec![ForwardingAction::Nack(NackReason::NoRoute)]);
+                }
+                return Some(smallvec![ForwardingAction::Forward(smallvec![ndr])]);
+            }
             return Some(smallvec![ForwardingAction::Nack(NackReason::NoRoute)]);
         }
         let action = match Self::classify(ctx) {
             AutoChoice::FanoutSync | AutoChoice::FanoutRoute => self.decide_fanout(ctx),
+            AutoChoice::NdrRouteFree => unreachable!("fib_entry is Some"),
             AutoChoice::AdhocRelay => self.decide_adhoc_relay(ctx),
             AutoChoice::HintedUnicast => {
                 // Hinted Interests prefer non-in_face nexthops; fall back to
@@ -203,7 +253,7 @@ impl Strategy for AutoStrategy {
             }
             AutoChoice::Measured => self.measured.decide(ctx).unwrap(),
         };
-        Some(action)
+        Some(self.append_ndr_if_eligible(ctx, action))
     }
 
     fn after_receive_interest(&self, ctx: &StrategyContext<'_>) -> SmallVec<[ForwardingAction; 2]> {
@@ -217,7 +267,7 @@ impl Strategy for AutoStrategy {
     fn on_nack(&self, ctx: &StrategyContext<'_>, reason: NackReason) -> ForwardingAction {
         match Self::classify(ctx) {
             AutoChoice::FanoutSync | AutoChoice::FanoutRoute => self.multicast.on_nack(ctx, reason),
-            AutoChoice::AdhocRelay => ForwardingAction::Nack(reason),
+            AutoChoice::NdrRouteFree | AutoChoice::AdhocRelay => ForwardingAction::Nack(reason),
             AutoChoice::HintedUnicast | AutoChoice::Measured => self.measured.on_nack(ctx, reason),
         }
     }
@@ -250,6 +300,7 @@ mod tests {
             fib_entry: fib,
             matched_root: false,
             hinted: false,
+            ndr_face: None,
             pit_token: None,
             tried_faces: &[],
             suppressed_faces: &[],
@@ -453,6 +504,50 @@ mod tests {
         assert!(matches!(
             strat.decide(&ctx).unwrap().as_slice(),
             [ForwardingAction::Suppress]
+        ));
+    }
+
+    #[test]
+    fn ndr_face_routes_free_and_joins_hybrid_gateway_unless_hinted() {
+        let strat = AutoStrategy::new();
+        let m = MeasurementsTable::new();
+        let ext = AnyMap::new();
+        let rt = ndn_runtime::default_runtime();
+        let name = n("/mesh/doc/v=1");
+        let ndr = FaceId(42);
+
+        // Zero FIB routes: NDR-MAC-010 sends onto the NDR face route-free.
+        let mut route_free = make_ctx(&name, FaceId(1), None, &m, &ext, &rt);
+        route_free.ndr_face = Some(ndr);
+        assert_eq!(
+            AutoStrategy::classify(&route_free),
+            AutoChoice::NdrRouteFree
+        );
+        assert!(matches!(
+            strat.decide(&route_free).unwrap().as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [ndr]
+        ));
+
+        // Hybrid gateway with wired uplink: includes both wired uplink and NDR.
+        let wired_fib = FibEntry::new(vec![FibNexthop {
+            face_id: FaceId(2),
+            cost: 10,
+        }]);
+        let mut gw = make_ctx(&name, ndr, Some(&wired_fib), &m, &ext, &rt);
+        gw.in_face_link_type = LinkType::AdHoc;
+        gw.ndr_face = Some(ndr);
+        assert!(matches!(
+            strat.decide(&gw).unwrap().as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2), ndr]
+        ));
+
+        // Hinted Interest stays unicast toward its delegation (does not flood NDR).
+        let mut hinted = make_ctx(&name, FaceId(1), Some(&wired_fib), &m, &ext, &rt);
+        hinted.ndr_face = Some(ndr);
+        hinted.hinted = true;
+        assert!(matches!(
+            strat.decide(&hinted).unwrap().as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2)]
         ));
     }
 }

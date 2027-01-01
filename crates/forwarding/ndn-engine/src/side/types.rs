@@ -149,7 +149,9 @@ impl SideConfig {
     /// The rate a face of `kind` starts with.
     pub fn rate_for(&self, kind: FaceKind) -> Option<SideRate> {
         match kind {
-            FaceKind::Wfb | FaceKind::WifiAware | FaceKind::WifiDirect => self.radio_rate,
+            FaceKind::Wfb | FaceKind::WifiAware | FaceKind::WifiDirect | FaceKind::Ndr => {
+                self.radio_rate
+            }
             FaceKind::Ethernet | FaceKind::EtherMulticast => self.ethernet_rate,
             _ => None,
         }

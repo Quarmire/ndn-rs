@@ -1432,6 +1432,27 @@ fn validate_face_config(face: &FaceConfig) -> Result<(), ConfigError> {
                 }
             }
         }
+        FaceConfig::Ndr(c) => {
+            let media = [c.radio.is_some(), c.medium.is_some(), c.monitor.is_some()];
+            if media.iter().filter(|&&m| m).count() != 1 || c.radio.is_some() != c.ch.is_some() {
+                return Err(ConfigError::Invalid(
+                    "ndr face needs exactly one medium: radio with ch, medium, or monitor".into(),
+                ));
+            }
+            for (k, v) in &c.options {
+                if !matches!(
+                    v,
+                    toml::Value::String(_)
+                        | toml::Value::Integer(_)
+                        | toml::Value::Float(_)
+                        | toml::Value::Boolean(_)
+                ) {
+                    return Err(ConfigError::Invalid(format!(
+                        "ndr face option {k:?} must be a scalar (string, number, or boolean)"
+                    )));
+                }
+            }
+        }
         FaceConfig::Unix { .. } | FaceConfig::EtherMulticast { .. } => {}
     }
     Ok(())
@@ -1457,9 +1478,9 @@ pub struct CsConfig {
     #[serde(default = "default_admission_policy")]
     pub admission_policy: String,
     /// Caching of **unsolicited** Data (Data with no matching PIT entry).
-    /// NFD-compatible tokens: `drop-all` (default), `admit-local`,
-    /// `admit-network`, `admit-all`. `admit-network` is the choice for a
-    /// broadcast/ad-hoc bearer where overhearing peers' Data is the point.
+    /// Tokens: `drop-all` (default), `admit-local`, `admit-adhoc` (overheard
+    /// broadcast/NDR radios only, keeping WAN faces closed),
+    /// `admit-local-and-adhoc`, `admit-network`, `admit-all`.
     #[serde(default = "default_unsolicited_policy")]
     pub unsolicited_policy: String,
     /// Cache Data that no validator ever checked, i.e. when `[security]
@@ -1653,7 +1674,12 @@ pub enum FaceConfig {
         baud: u32,
     },
     #[serde(rename = "ether-multicast")]
-    EtherMulticast { interface: String },
+    EtherMulticast {
+        interface: String,
+        /// Advertise this face as `AdHoc` instead of `MultiAccess` (NFD `mcast_ad_hoc`).
+        #[serde(default)]
+        ad_hoc: bool,
+    },
     /// Unicast NDN-over-Ethernet link to a known peer MAC on `interface`
     /// (EtherType 0x8624). Linux/macOS/Windows; requires `CAP_NET_RAW`/root.
     /// Peer MAC must be supplied — neighbor discovery is not yet wired.
@@ -1683,6 +1709,62 @@ pub enum FaceConfig {
         /// The radio capabilities bound into this medium (≥1).
         radios: Vec<RadioDeviceConfig>,
     },
+    /// **NDR (Named Data Radio)**: the NDR link run in process over broadcast
+    /// radios. Structural medium selection is validated here; link-specific
+    /// tuning options pass through verbatim to the out-of-core `ndr-face`
+    /// factory (which validates its own keys).
+    Ndr(Box<NdrFaceConfig>),
+}
+
+/// Settings for [`FaceConfig::Ndr`]: exactly one medium (`radio` + `ch`,
+/// `medium`, or `monitor`) plus arbitrary link-layer scalar options passed
+/// straight to `ndr-face::Options::parse`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct NdrFaceConfig {
+    #[serde(default)]
+    pub radio: Option<String>,
+    #[serde(default)]
+    pub ch: Option<u8>,
+    #[serde(default)]
+    pub medium: Option<String>,
+    #[serde(default)]
+    pub monitor: Option<String>,
+    /// Link-specific scalar options (kebab-case keys) forwarded verbatim to
+    /// `ndr-face` without duplicating its research/tuning schema in `ndn-config`.
+    #[serde(flatten)]
+    pub options: std::collections::BTreeMap<String, toml::Value>,
+}
+
+impl NdrFaceConfig {
+    /// Format settings as `key -> value` pairs for `ndr-face::Options::parse`
+    /// (`FaceParams::opts`), encoding booleans as `"on"` / `"off"`.
+    pub fn opts(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(4 + self.options.len());
+        if let Some(ref v) = self.radio {
+            out.push(("radio".into(), v.clone()));
+        }
+        if let Some(v) = self.ch {
+            out.push(("ch".into(), v.to_string()));
+        }
+        if let Some(ref v) = self.medium {
+            out.push(("medium".into(), v.clone()));
+        }
+        if let Some(ref v) = self.monitor {
+            out.push(("monitor".into(), v.clone()));
+        }
+        for (k, v) in &self.options {
+            let formatted = match v {
+                toml::Value::String(s) => s.clone(),
+                toml::Value::Integer(n) => n.to_string(),
+                toml::Value::Float(f) => f.to_string(),
+                toml::Value::Boolean(b) => if *b { "on" } else { "off" }.to_string(),
+                _ => continue,
+            };
+            out.push((k.clone(), formatted));
+        }
+        out
+    }
 }
 
 /// One radio capability bound into a [`FaceConfig::Radio`] medium.
@@ -2601,6 +2683,10 @@ pub struct EtherFaceSystemConfig {
     /// whitelist/blacklist filters.
     #[serde(default)]
     pub auto_multicast: bool,
+    /// Advertise auto-created multicast faces as `AdHoc` instead of
+    /// `MultiAccess` (NFD `mcast_ad_hoc`).
+    #[serde(default)]
+    pub ad_hoc: bool,
     /// Glob patterns to include (`*` / `?`); default `["*"]`.
     #[serde(default = "default_iface_whitelist")]
     pub whitelist: Vec<String>,
@@ -2613,6 +2699,7 @@ impl Default for EtherFaceSystemConfig {
     fn default() -> Self {
         Self {
             auto_multicast: false,
+            ad_hoc: false,
             whitelist: default_iface_whitelist(),
             blacklist: default_ether_iface_blacklist(),
         }
@@ -3456,6 +3543,56 @@ channel = 161
             }],
         };
         assert!(validate_face_config(&usb).is_ok());
+    }
+
+    #[test]
+    fn ndr_face_slim_config_forwards_scalar_options_and_validates_medium() {
+        let toml = r#"
+[[face]]
+kind = "ndr"
+monitor = "mon0"
+frame-bytes = 1600
+d-ms = 20
+filter = false
+radio-filter = true
+relay-rule = "fast"
+"#;
+        let cfg = ForwarderConfig::from_str(toml).unwrap();
+        let FaceConfig::Ndr(ndr) = &cfg.faces[0] else {
+            panic!("expected an ndr face, got {:?}", cfg.faces[0]);
+        };
+        let mut opts = ndr.opts();
+        opts.sort();
+        let want: Vec<(String, String)> = [
+            ("d-ms", "20"),
+            ("filter", "off"),
+            ("frame-bytes", "1600"),
+            ("monitor", "mon0"),
+            ("radio-filter", "on"),
+            ("relay-rule", "fast"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(opts, want);
+        assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\n").is_err());
+        assert!(
+            ForwarderConfig::from_str(
+                "[[face]]\nkind = \"ndr\"\nmonitor = \"mon0\"\nmedium = \"udp:239.77.0.1:7777\"\n"
+            )
+            .is_err()
+        );
+        assert!(ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\nradio = \"8812\"\n").is_err());
+        assert!(
+            ForwarderConfig::from_str("[[face]]\nkind = \"ndr\"\nradio = \"8812\"\nch = 48\n")
+                .is_ok()
+        );
+        assert!(
+            ForwarderConfig::from_str(
+                "[[face]]\nkind = \"ndr\"\nmonitor = \"mon0\"\nnested = [1, 2]\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

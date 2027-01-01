@@ -169,21 +169,67 @@ fn peer_host(
 ) -> Option<String> {
     use ndn_transport::FaceKind;
     let face = face_table.get(face_id)?;
-    if face.link_type() == ndn_transport::LinkType::AdHoc
-        || matches!(
-            face.kind(),
-            FaceKind::Quic
-                | FaceKind::Tcp
-                | FaceKind::WebSocket
-                | FaceKind::WebTransport
-                | FaceKind::WebRtc
-        )
-    {
+    if matches!(
+        face.kind(),
+        FaceKind::Quic
+            | FaceKind::Tcp
+            | FaceKind::WebSocket
+            | FaceKind::WebTransport
+            | FaceKind::WebRtc
+    ) {
         return None;
     }
     let uri = face.remote_uri()?;
     // strip scheme
     Some(host_of_remote_uri(&uri).to_string())
+}
+
+/// Tag attached to an origin Interest (no HopLimit from local app) when
+/// forwarded onto `FaceKind::Ndr`, carrying its expanding-ring HopLimit
+/// (`NDR-MAC-012`: `min(2 * 2^(k-1), 32)`). `outbound.rs` stamps this HopLimit
+/// only on the NDR face copy so `PointToPoint` WAN copies stay untouched.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NdrOriginHopLimitTag(pub(crate) u8);
+
+/// Bounded per-name re-expression counter for `NDR-MAC-012` origin expanding-
+/// ring search (`H0 = 2`, `Hmax = 32`, reset on Data satisfaction or 12 s idle).
+#[derive(Default)]
+pub struct NdrOriginRings {
+    entries: std::sync::Mutex<std::collections::HashMap<u64, (u8, u64)>>,
+}
+
+impl NdrOriginRings {
+    pub const H0: u8 = 2;
+    pub const HMAX: u8 = 32;
+    const RING_TTL_NS: u64 = 12_000_000_000;
+    const MAX_ENTRIES: usize = 4096;
+
+    pub fn next_hop_limit(&self, name: &Name, now_ns: u64) -> u8 {
+        let key = ndn_store::NameHashes::full_name_hash(name);
+        let mut map = self.entries.lock().unwrap();
+        let k = match map.get(&key).copied() {
+            Some((prev_k, last_ns)) if now_ns.saturating_sub(last_ns) <= Self::RING_TTL_NS => {
+                prev_k.saturating_add(1)
+            }
+            _ => 1,
+        };
+        if map.len() >= Self::MAX_ENTRIES && !map.contains_key(&key) {
+            map.retain(|_, (_, last_ns)| now_ns.saturating_sub(*last_ns) <= Self::RING_TTL_NS);
+            if map.len() >= Self::MAX_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(key, (k, now_ns));
+        let shift = u32::from(k.saturating_sub(1));
+        Self::H0
+            .saturating_mul(1u8.checked_shl(shift).unwrap_or(16))
+            .min(Self::HMAX)
+    }
+
+    pub fn clear(&self, name: &Name) {
+        let key = ndn_store::NameHashes::full_name_hash(name);
+        self.entries.lock().unwrap().remove(&key);
+    }
 }
 
 pub struct StrategyStage {
@@ -197,6 +243,7 @@ pub struct StrategyStage {
     pub enrichers: Vec<Arc<dyn ContextEnricher>>,
     pub runtime: Arc<dyn ndn_runtime::Runtime>,
     pub network_region: Arc<NetworkRegionTable>,
+    pub ndr_origin_rings: NdrOriginRings,
 }
 
 impl StrategyStage {
@@ -420,6 +467,10 @@ impl StrategyStage {
                             .is_some_and(|f| f.receives_answer_tokens())
                     })
                 }));
+        let hop_limit_escalated = ctx
+            .tags
+            .get::<crate::stages::pit::HopLimitEscalatedTag>()
+            .is_some();
         let (seen, suppressed_faces, entry_retx_suppressed) = ctx
             .pit_token
             .filter(|_| !own_ask)
@@ -436,22 +487,33 @@ impl StrategyStage {
                         // per-entry window grows in `note_forward_decision`,
                         // i.e. when a forward actually happens, so merely
                         // consulting a strategy never advances it.
-                        e.suppressed_upstreams(arrival)
-                            .into_iter()
-                            .map(ndn_transport::FaceId)
-                            .collect::<SmallVec<[ndn_transport::FaceId; 4]>>(),
-                        e.entry_retx_suppressed(arrival),
+                        if hop_limit_escalated {
+                            SmallVec::new()
+                        } else {
+                            e.suppressed_upstreams(arrival)
+                                .into_iter()
+                                .map(ndn_transport::FaceId)
+                                .collect::<SmallVec<[ndn_transport::FaceId; 4]>>()
+                        },
+                        if hop_limit_escalated {
+                            false
+                        } else {
+                            e.entry_retx_suppressed(arrival)
+                        },
                     )
                 })
             })
             .unwrap_or_default();
         // Upstreams already forwarded to for this PIT entry (D.09). Empty on the
-        // first forward; populated when PitCheck re-forwards a retransmission,
-        // so the strategy picks an untried nexthop instead of the same one.
-        let tried_faces: SmallVec<[ndn_transport::FaceId; 4]> = seen
-            .iter()
-            .map(|&(face_id, _, _)| ndn_transport::FaceId(face_id))
-            .collect();
+        // first forward or when an expanding-ring HopLimit escalation
+        // (`NDR-MAC-011`) must re-relay across the same upstream.
+        let tried_faces: SmallVec<[ndn_transport::FaceId; 4]> = if hop_limit_escalated {
+            SmallVec::new()
+        } else {
+            seen.iter()
+                .map(|&(face_id, _, _)| ndn_transport::FaceId(face_id))
+                .collect()
+        };
 
         let in_face_link_type = self
             .face_table
@@ -459,6 +521,7 @@ impl StrategyStage {
             .map_or(ndn_transport::LinkType::PointToPoint, |f| f.link_type());
         let matched_root = fib_lookup.as_ref().is_some_and(|(depth, _)| *depth == 0);
         let hinted = fib_name != *name;
+        let ndr_face = self.face_table.ndr_face();
         let sctx = StrategyContext {
             name: &name,
             in_face: ctx.face_id,
@@ -466,6 +529,7 @@ impl StrategyStage {
             fib_entry: strategy_fib.as_ref(),
             matched_root,
             hinted,
+            ndr_face,
             pit_token: ctx.pit_token,
             tried_faces: &tried_faces,
             suppressed_faces: &suppressed_faces,
@@ -594,9 +658,19 @@ impl StrategyStage {
                         .get(ctx.face_id)
                         .map(|f| f.scope())
                         .unwrap_or(FaceScope::NonLocal);
+                    // NFD §4.2.1 & NDR-MAC-011: an Interest whose decremented
+                    // HopLimit reached 0 may still be satisfied locally (CS or
+                    // local app), but MUST NOT egress onto any non-local face.
+                    let interest_hop_limit = match &ctx.packet {
+                        DecodedPacket::Interest(i) => i.hop_limit(),
+                        _ => None,
+                    };
+                    let hop_limit_exhausted =
+                        in_face_scope == FaceScope::NonLocal && interest_hop_limit == Some(0);
                     let restrict_to_local = is_link_local(&name)
                         || is_localhost_name(&name)
-                        || (is_localhop_name(&name) && in_face_scope == FaceScope::NonLocal);
+                        || (is_localhop_name(&name) && in_face_scope == FaceScope::NonLocal)
+                        || hop_limit_exhausted;
                     let effective_faces: SmallVec<[ndn_transport::FaceId; 4]> = if restrict_to_local
                     {
                         faces
@@ -682,13 +756,23 @@ impl StrategyStage {
                     // (ephemeral local port) delivers its packets on a separate
                     // on-demand face, so the same node appears twice in the
                     // face table and the FIB nexthop survives that exclusion.
+                    // An ad hoc face is a shared medium, not one node: sending
+                    // an Interest back out it reaches the other listeners (NFD
+                    // `isNextHopEligible` allows the ingress face when ad hoc),
+                    // while a *different* face to the same host stays excluded.
+                    let ingress_ad_hoc = in_face_link_type == ndn_transport::LinkType::AdHoc;
                     let surviving_faces: SmallVec<[ndn_transport::FaceId; 4]> =
                         match peer_host(&self.face_table, ctx.face_id) {
                             Some(ingress_host) => surviving_faces
                                 .into_iter()
                                 .filter(|fid| {
-                                    peer_host(&self.face_table, *fid)
-                                        .is_none_or(|h| h != ingress_host)
+                                    keeps_out_face(
+                                        ctx.face_id,
+                                        &ingress_host,
+                                        ingress_ad_hoc,
+                                        *fid,
+                                        peer_host(&self.face_table, *fid).as_deref(),
+                                    )
                                 })
                                 .collect(),
                             None => surviving_faces,
@@ -697,12 +781,42 @@ impl StrategyStage {
                         trace!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, action="drop", "strategy decision: no chosen upstream left (each already has this entry's Interest, or is the ingress node)");
                         return Action::Drop(DropReason::Suppressed);
                     }
+                    // NDR-MAC-012: an origin Interest (arriving from a local
+                    // face without a HopLimit) targeting a `FaceKind::Ndr`
+                    // face gets expanding-ring HopLimit `min(2 * 2^(k-1), 32)`
+                    // stamped on the NDR egress copy in `outbound.rs`.
+                    let sends_to_ndr = surviving_faces.iter().any(|fid| {
+                        self.face_table
+                            .get(*fid)
+                            .is_some_and(|f| f.kind() == ndn_transport::FaceKind::Ndr)
+                    });
+                    let stamped_ndr_hl = if sends_to_ndr
+                        && in_face_scope == FaceScope::Local
+                        && interest_hop_limit.is_none()
+                    {
+                        let hl = self.ndr_origin_rings.next_hop_limit(&name, now);
+                        ctx.tags.insert(NdrOriginHopLimitTag(hl));
+                        Some(hl)
+                    } else {
+                        None
+                    };
+                    let relayed_hl = interest_hop_limit.or(stamped_ndr_hl);
+                    let sends_non_local = surviving_faces.iter().any(|fid| {
+                        self.face_table
+                            .get(*fid)
+                            .is_some_and(|f| f.scope() == FaceScope::NonLocal)
+                    });
                     // One forward DECISION -> one growth of the per-entry
                     // suppression window, however many upstreams it fans out to
                     // (NFD's decidePerPitEntry takes the entry, not a face).
                     if let Some(token) = pit_token {
                         self.pit.with_entry_mut(&token, |entry| {
                             entry.note_forward_decision();
+                            if sends_non_local && let Some(hl) = relayed_hl {
+                                entry.last_relayed_hop_limit = Some(
+                                    entry.last_relayed_hop_limit.map_or(hl, |prev| prev.max(hl)),
+                                );
+                            }
                         });
                     }
                     ctx.out_faces.extend_from_slice(&surviving_faces);
@@ -711,13 +825,45 @@ impl StrategyStage {
                 }
                 ForwardingAction::ForwardAfter { faces, delay } => {
                     trace!(target: t::FWD_STRATEGY, face=%ctx.face_id, name=%name, out_faces=?faces, delay_ms=%delay.as_millis(), action="forward-after", "strategy decision");
+                    let in_face_scope = self
+                        .face_table
+                        .get(ctx.face_id)
+                        .map(|f| f.scope())
+                        .unwrap_or(FaceScope::NonLocal);
+                    let hop_limit_exhausted = in_face_scope == FaceScope::NonLocal
+                        && matches!(
+                            &ctx.packet,
+                            DecodedPacket::Interest(i) if i.hop_limit() == Some(0)
+                        );
+                    let restrict_to_local = is_link_local(&name)
+                        || is_localhost_name(&name)
+                        || (is_localhop_name(&name) && in_face_scope == FaceScope::NonLocal)
+                        || hop_limit_exhausted;
+                    let faces: SmallVec<[ndn_transport::FaceId; 4]> = if restrict_to_local {
+                        faces
+                            .into_iter()
+                            .filter(|fid| {
+                                self.face_table
+                                    .get(*fid)
+                                    .is_some_and(|f| f.scope() == FaceScope::Local)
+                            })
+                            .collect()
+                    } else {
+                        faces
+                    };
+                    if faces.is_empty() {
+                        return Action::Nack(ctx, NackReason::NoRoute);
+                    }
                     let pit = Arc::clone(&self.pit);
                     let face_table = Arc::clone(&self.face_table);
                     let raw_bytes = ctx.raw_bytes.clone();
                     let pit_token = ctx.pit_token;
-                    // It is on its way: a repeat until then joins it.
+                    // It is on its way: a repeat until then joins it (decision 018).
                     if let Some(token) = pit_token {
-                        pit.with_entry_mut(&token, |e| e.upstream_lost = None);
+                        pit.with_entry_mut(&token, |e| {
+                            e.upstream_lost = None;
+                            e.forward_scheduled = true;
+                        });
                     }
                     let sent_nonce = match &ctx.packet {
                         DecodedPacket::Interest(i) => i.nonce(),
@@ -729,13 +875,15 @@ impl StrategyStage {
                     let sleep = runtime.sleep(delay);
                     self.runtime.spawn(Box::pin(async move {
                         sleep.await;
-                        // Re-check the PIT on wake. Skip the (re)broadcast if the
-                        // entry is gone (satisfied by Data / expired) OR its
-                        // overhear-cancel flag was set — a neighbor forwarded the
-                        // same Interest first and won the CCLF election.
+                        // Re-check the PIT on wake and always clear
+                        // `forward_scheduled` so a cancelled send never leaves
+                        // the entry permanently unable to accept new arrivals.
                         if let Some(token) = pit_token {
                             let proceed = pit
-                                .with_entry(&token, |e| !e.forward_cancelled)
+                                .with_entry_mut(&token, |e| {
+                                    e.forward_scheduled = false;
+                                    !e.forward_cancelled
+                                })
                                 .unwrap_or(false);
                             if !proceed {
                                 return;
@@ -792,6 +940,19 @@ impl StrategyStage {
     }
 }
 
+/// Whether an Interest that arrived on `ingress` (whose peer is `ingress_host`)
+/// may leave on `out`: not to the node it came from, unless `out` is the
+/// ingress face itself and that face is ad hoc.
+fn keeps_out_face(
+    ingress: ndn_transport::FaceId,
+    ingress_host: &str,
+    ingress_ad_hoc: bool,
+    out: ndn_transport::FaceId,
+    out_host: Option<&str>,
+) -> bool {
+    (ingress_ad_hoc && out == ingress) || out_host.is_none_or(|h| h != ingress_host)
+}
+
 /// Host extraction, factored out of `peer_host` so it is testable without a
 /// FaceTable.
 fn host_of_remote_uri(uri: &str) -> &str {
@@ -807,7 +968,48 @@ fn host_of_remote_uri(uri: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::host_of_remote_uri;
+    use super::{NdrOriginRings, host_of_remote_uri, keeps_out_face};
+
+    #[test]
+    fn an_ad_hoc_ingress_face_may_send_back_but_not_to_the_same_node() {
+        use ndn_transport::FaceId;
+        let (radio, other) = (FaceId(1), FaceId(2));
+        assert!(keeps_out_face(radio, "medium", true, radio, Some("medium")));
+        assert!(!keeps_out_face(
+            radio,
+            "medium",
+            false,
+            radio,
+            Some("medium")
+        ));
+        assert!(!keeps_out_face(
+            radio,
+            "medium",
+            true,
+            other,
+            Some("medium")
+        ));
+        assert!(keeps_out_face(
+            radio,
+            "medium",
+            true,
+            other,
+            Some("elsewhere")
+        ));
+    }
+
+    #[test]
+    fn ndr_origin_rings_double_from_h0_to_hmax_and_reset_on_clear() {
+        let rings = NdrOriginRings::default();
+        let name: ndn_packet::Name = "/mesh/sensor/temp".parse().unwrap();
+        let t0 = 1_000_000_000_000u64;
+        let seq: Vec<u8> = (0..6)
+            .map(|i| rings.next_hop_limit(&name, t0 + i * 500_000_000))
+            .collect();
+        assert_eq!(seq, vec![2, 4, 8, 16, 32, 32]);
+        rings.clear(&name);
+        assert_eq!(rings.next_hop_limit(&name, t0 + 4_000_000_000), 2);
+    }
 
     /// The same neighbour reached over a pre-connected face and over the
     /// on-demand face its replies create must resolve to ONE host, so the
@@ -1085,6 +1287,7 @@ mod concurrent_pass_tests {
                 enrichers: Vec::new(),
                 runtime,
                 network_region: Arc::new(NetworkRegionTable::new(Vec::new())),
+                ndr_origin_rings: NdrOriginRings::default(),
             },
             matcher: PitMatchStage {
                 pit,

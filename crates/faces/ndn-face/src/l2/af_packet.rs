@@ -102,6 +102,25 @@ pub(crate) const fn tpacket_align(x: usize) -> usize {
     (x + TPACKET_ALIGNMENT - 1) & !(TPACKET_ALIGNMENT - 1)
 }
 
+/// Length of the one NDN TLV element (Interest, Data or LpPacket) that starts an Ethernet payload.
+///
+/// A NIC pads a frame shorter than 60 bytes with zeros, and the kernel hands the padding up with the
+/// frame. Like NFD's `EthernetTransport`, which parses one Block, the face keeps only the element;
+/// passed on, the padding reached the application as stray bytes after the packet. A payload whose
+/// TLV header does not parse, or that is shorter than its header says, is left whole for the decoder
+/// to reject.
+pub(crate) fn ndn_element_len(data: &[u8]) -> usize {
+    let element = || {
+        let (_, t) = ndn_tlv::read_varu64(data).ok()?;
+        let (len, l) = ndn_tlv::read_varu64(data.get(t..)?).ok()?;
+        (t + l).checked_add(usize::try_from(len).ok()?)
+    };
+    match element() {
+        Some(n) if n <= data.len() => n,
+        _ => data.len(),
+    }
+}
+
 pub(crate) const RING_FRAME_SIZE: u32 = 2048;
 pub(crate) const RING_BLOCK_SIZE: u32 = 1 << 12; // 4 KiB (1 page, 2 frames/block)
 pub(crate) const RING_BLOCK_NR: u32 = 32; // 128 KiB per ring
@@ -238,6 +257,7 @@ impl PacketRing {
         });
 
         let data = unsafe { std::slice::from_raw_parts(frame.add(tp_mac), tp_snaplen) };
+        let data = &data[..ndn_element_len(data)];
         let bytes = Bytes::copy_from_slice(data);
 
         unsafe { write_tp_status(frame, libc::TP_STATUS_KERNEL) };
@@ -647,5 +667,20 @@ mod tests {
             .collect();
         assert_eq!(kernel.wire, expected);
         assert!(ring.try_push_tx(&[0xff; 60], &MCAST));
+    }
+
+    #[test]
+    fn padding_after_a_short_frame_is_not_part_of_the_packet() {
+        // A 19-byte Interest (/ndr, Nonce, InterestLifetime 4 s) a NIC padded to the 46-byte minimum.
+        let interest = [
+            0x05, 0x11, 0x07, 0x05, 0x08, 0x03, b'n', b'd', b'r', 0x0a, 0x04, 1, 2, 3, 4, 0x0c,
+            0x02, 0x0f, 0xa0,
+        ];
+        let mut frame = interest.to_vec();
+        frame.resize(46, 0);
+        assert_eq!(&frame[..ndn_element_len(&frame)], &interest);
+        // An unpadded packet, and a payload shorter than its header claims, stay whole.
+        assert_eq!(ndn_element_len(&interest), interest.len());
+        assert_eq!(ndn_element_len(&interest[..10]), 10);
     }
 }

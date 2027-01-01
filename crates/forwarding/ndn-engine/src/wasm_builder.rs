@@ -359,6 +359,7 @@ impl WasmEngineBuilder {
                 network_region: Arc::new(crate::stages::strategy::NetworkRegionTable::new(
                     self.config.network_region.clone(),
                 )),
+                ndr_origin_rings: crate::stages::strategy::NdrOriginRings::default(),
             },
             pit_match: PitMatchStage {
                 pit: Arc::clone(&pit),

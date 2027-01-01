@@ -108,6 +108,7 @@ mod tests {
             fib_entry: fib,
             matched_root: false,
             hinted: false,
+            ndr_face: None,
             pit_token: None,
             tried_faces: &[],
             suppressed_faces: &[],

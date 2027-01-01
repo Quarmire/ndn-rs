@@ -556,6 +556,65 @@ pub fn decrement_hop_limit_in_place(wire: &mut [u8]) -> Option<u8> {
     None
 }
 
+/// Set (insert or replace) the `HopLimit` field of an Interest wire to
+/// `hop_limit`, preserving NDN v0.3 element order (`HopLimit` sits after
+/// `InterestLifetime` and before `ApplicationParameters` / signature elements)
+/// and keeping any Interest signature intact. Returns `None` if `raw` is not a
+/// well-formed Interest TLV.
+pub fn set_hop_limit(raw: &Bytes, hop_limit: u8) -> Option<Bytes> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (typ, type_len) = ndn_tlv::read_varu64(raw).ok()?;
+    if typ != tlv_type::INTEREST {
+        return None;
+    }
+    let (len, len_len) = ndn_tlv::read_varu64(raw.get(type_len..)?).ok()?;
+    let header_len = type_len + len_len;
+    let body = raw.get(header_len..header_len + usize::try_from(len).ok()?)?;
+
+    let mut pos = 0;
+    let mut insert_at = body.len();
+    while pos < body.len() {
+        let rest = &body[pos..];
+        let (t, t_len) = ndn_tlv::read_varu64(rest).ok()?;
+        let (l, l_len) = ndn_tlv::read_varu64(rest.get(t_len..)?).ok()?;
+        let val_off = t_len + l_len;
+        let val_len = usize::try_from(l).ok()?;
+        let end = pos + val_off + val_len;
+        if end > body.len() {
+            return None;
+        }
+        if t == tlv_type::HOP_LIMIT && val_len == 1 {
+            let mut out = Vec::with_capacity(raw.len());
+            out.extend_from_slice(raw);
+            out[header_len + pos + val_off] = hop_limit;
+            return Some(Bytes::from(out));
+        }
+        if insert_at == body.len()
+            && matches!(
+                t,
+                tlv_type::APP_PARAMETERS
+                    | tlv_type::INTEREST_SIGNATURE_INFO
+                    | tlv_type::INTEREST_SIGNATURE_VALUE
+            )
+        {
+            insert_at = pos;
+        }
+        pos = end;
+    }
+
+    let hl_tlv = [tlv_type::HOP_LIMIT as u8, 1, hop_limit];
+    let new_body_len = body.len() + hl_tlv.len();
+    let mut w = ndn_tlv::TlvWriter::with_capacity(raw.len() + hl_tlv.len() + 2);
+    w.write_varu64(typ);
+    w.write_varu64(new_body_len as u64);
+    w.write_raw(&body[..insert_at]);
+    w.write_raw(&hl_tlv);
+    w.write_raw(&body[insert_at..]);
+    Some(w.finish())
+}
+
 /// The Interest wire `raw` without its `ForwardingHint`, as a forwarder
 /// sends it on once the hint has reached a producer region (NFD
 /// `onIncomingInterest`): from there the Interest is forwarded by its name.
@@ -1191,6 +1250,30 @@ mod tests {
 
     /// `decrement_hop_limit` reduces the wire's HopLimit byte by one and
     /// returns the new value.
+    #[test]
+    fn set_hop_limit_inserts_in_canonical_order_and_replaces_existing() {
+        let bare = crate::encode::InterestBuilder::new("/a/b".parse::<crate::Name>().unwrap())
+            .app_parameters(Bytes::from_static(b"hi"))
+            .build();
+        assert_eq!(Interest::decode(bare.clone()).unwrap().hop_limit(), None);
+
+        let stamped = set_hop_limit(&bare, 4).expect("set_hop_limit insert");
+        let parsed = Interest::decode(stamped.clone()).expect("valid canonical Interest");
+        assert_eq!(parsed.hop_limit(), Some(4));
+        assert_eq!(
+            parsed.app_parameters().map(Bytes::as_ref),
+            Some(b"hi".as_slice())
+        );
+
+        let replaced = set_hop_limit(&stamped, 16).expect("set_hop_limit replace");
+        let parsed2 = Interest::decode(replaced).expect("valid replaced Interest");
+        assert_eq!(parsed2.hop_limit(), Some(16));
+        assert_eq!(
+            parsed2.app_parameters().map(Bytes::as_ref),
+            Some(b"hi".as_slice())
+        );
+    }
+
     #[test]
     fn d01_decrement_hop_limit_reduces_value_by_one() {
         use crate::Name;

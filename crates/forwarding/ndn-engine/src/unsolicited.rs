@@ -17,10 +17,11 @@
 //! *verified* Data enters the CS, so an admitted packet still passes through
 //! validation (see `data_pipeline`).
 
-use ndn_transport::FaceScope;
+use ndn_transport::{FaceScope, LinkType};
 
-/// Decision for a piece of unsolicited Data, keyed by the scope of the face it
-/// arrived on. `DropAll` is the default and preserves pre-existing behavior.
+/// Decision for a piece of unsolicited Data, keyed by the scope and link type
+/// of the face it arrived on. `DropAll` is the default and preserves
+/// pre-existing behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnsolicitedDataPolicy {
     /// Never cache unsolicited Data (NFD `DropAllUnsolicitedDataPolicy`).
@@ -28,9 +29,14 @@ pub enum UnsolicitedDataPolicy {
     DropAll,
     /// Cache only when it arrived on a local face (NFD `AdmitLocal`).
     AdmitLocal,
+    /// Cache only when it arrived on an `AdHoc` broadcast radio face (such as
+    /// `FaceKind::Ndr`, `NDR-MAC-018`) while keeping WAN/point-to-point faces
+    /// closed against unsolicited cache churn.
+    AdmitAdHoc,
+    /// Cache on local faces or `AdHoc` broadcast radio faces.
+    AdmitLocalAndAdHoc,
     /// Cache only when it arrived on a non-local (network) face
-    /// (NFD `AdmitNetwork`). The right choice for a broadcast/ad-hoc bearer
-    /// where overhearing peers' Data is the point.
+    /// (NFD `AdmitNetwork`).
     AdmitNetwork,
     /// Cache unconditionally (NFD `AdmitAll`).
     AdmitAll,
@@ -38,22 +44,33 @@ pub enum UnsolicitedDataPolicy {
 
 impl UnsolicitedDataPolicy {
     /// Whether unsolicited Data arriving on a face with `scope` should be
-    /// admitted to the Content Store.
+    /// admitted to the Content Store (assumes `LinkType::PointToPoint`).
     pub fn admits(&self, scope: FaceScope) -> bool {
+        self.admits_face(scope, LinkType::PointToPoint)
+    }
+
+    /// Whether unsolicited Data arriving on a face with `(scope, link_type)`
+    /// should be admitted to the Content Store.
+    pub fn admits_face(&self, scope: FaceScope, link_type: LinkType) -> bool {
         match self {
             Self::DropAll => false,
             Self::AdmitLocal => scope == FaceScope::Local,
+            Self::AdmitAdHoc => link_type == LinkType::AdHoc,
+            Self::AdmitLocalAndAdHoc => scope == FaceScope::Local || link_type == LinkType::AdHoc,
             Self::AdmitNetwork => scope == FaceScope::NonLocal,
             Self::AdmitAll => true,
         }
     }
 
-    /// Parse the NFD-compatible config token (`drop-all`, `admit-local`,
-    /// `admit-network`, `admit-all`). Returns `None` for an unknown token.
+    /// Parse the config token (`drop-all`, `admit-local`, `admit-adhoc`,
+    /// `admit-local-and-adhoc`, `admit-network`, `admit-all`). Returns `None`
+    /// for an unknown token.
     pub fn from_token(s: &str) -> Option<Self> {
         match s {
             "drop-all" => Some(Self::DropAll),
             "admit-local" => Some(Self::AdmitLocal),
+            "admit-adhoc" => Some(Self::AdmitAdHoc),
+            "admit-local-and-adhoc" => Some(Self::AdmitLocalAndAdHoc),
             "admit-network" => Some(Self::AdmitNetwork),
             "admit-all" => Some(Self::AdmitAll),
             _ => None,
@@ -94,8 +111,43 @@ mod tests {
         );
         assert_eq!(UnsolicitedDataPolicy::from_token("bogus"), None);
         assert_eq!(
+            UnsolicitedDataPolicy::from_token("admit-adhoc"),
+            Some(UnsolicitedDataPolicy::AdmitAdHoc)
+        );
+        assert_eq!(
+            UnsolicitedDataPolicy::from_token("admit-local-and-adhoc"),
+            Some(UnsolicitedDataPolicy::AdmitLocalAndAdHoc)
+        );
+        assert_eq!(
             UnsolicitedDataPolicy::default(),
             UnsolicitedDataPolicy::DropAll
+        );
+    }
+
+    #[test]
+    fn adhoc_policies_admit_radio_without_opening_wan_faces() {
+        assert!(
+            UnsolicitedDataPolicy::AdmitAdHoc.admits_face(FaceScope::NonLocal, LinkType::AdHoc)
+        );
+        assert!(
+            !UnsolicitedDataPolicy::AdmitAdHoc
+                .admits_face(FaceScope::NonLocal, LinkType::PointToPoint)
+        );
+        assert!(
+            !UnsolicitedDataPolicy::AdmitAdHoc
+                .admits_face(FaceScope::Local, LinkType::PointToPoint)
+        );
+        assert!(
+            UnsolicitedDataPolicy::AdmitLocalAndAdHoc
+                .admits_face(FaceScope::Local, LinkType::PointToPoint)
+        );
+        assert!(
+            UnsolicitedDataPolicy::AdmitLocalAndAdHoc
+                .admits_face(FaceScope::NonLocal, LinkType::AdHoc)
+        );
+        assert!(
+            !UnsolicitedDataPolicy::AdmitLocalAndAdHoc
+                .admits_face(FaceScope::NonLocal, LinkType::PointToPoint)
         );
     }
 }

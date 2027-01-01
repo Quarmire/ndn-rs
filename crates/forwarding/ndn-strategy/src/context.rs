@@ -75,6 +75,9 @@ pub struct StrategyContext<'a> {
     pub matched_root: bool,
     /// True when the Interest is being routed via a `ForwardingHint` delegation.
     pub hinted: bool,
+    /// Live `FaceKind::Ndr` face on this forwarder, if mounted (`NDR-MAC-010`:
+    /// route-free egress & relay across the shared NDR radio neighborhood).
+    pub ndr_face: Option<FaceId>,
     pub pit_token: Option<PitToken>,
     /// Upstreams this PIT entry already forwarded to (its out-record faces).
     /// Empty on the first forward; populated when the strategy reconsiders an

@@ -617,6 +617,7 @@ impl PacketDispatcher {
             fib_entry: strategy_fib.as_ref(),
             matched_root,
             hinted: false,
+            ndr_face: self.strategy.face_table.ndr_face(),
             pit_token: Some(token),
             tried_faces: &tried_faces,
             suppressed_faces: &suppressed_faces,
@@ -862,7 +863,7 @@ impl PacketDispatcher {
         // local app must not poison the shared CS or spoof another app's
         // namespace). When required, validation runs as for a validated face,
         // and fail-closes if no validator is configured.
-        let (scope, is_program, local) = self
+        let (scope, link_type, is_program, local) = self
             .face_table
             .get(ctx.face_id)
             .map(|f| {
@@ -873,9 +874,19 @@ impl PacketDispatcher {
                     }
                     _ => None,
                 };
-                (f.scope(), f.trust() == FaceTrust::Program, local)
+                (
+                    f.scope(),
+                    f.link_type(),
+                    f.trust() == FaceTrust::Program,
+                    local,
+                )
             })
-            .unwrap_or((FaceScope::NonLocal, false, None));
+            .unwrap_or((
+                FaceScope::NonLocal,
+                ndn_transport::LinkType::PointToPoint,
+                false,
+                None,
+            ));
         let require_program_validation = is_program
             && self
                 .face_states
@@ -919,7 +930,7 @@ impl PacketDispatcher {
         // or opportunistically cache when overheard on a broadcast/ad-hoc
         // bearer. Admission still flows through validation below, so only
         // verified Data ever enters the CS (fail-secure).
-        if ctx.unsolicited && !self.unsolicited_policy.admits(scope) {
+        if ctx.unsolicited && !self.unsolicited_policy.admits_face(scope, link_type) {
             debug!(target: t::FWD_PIT, face=%ctx.face_id, "unsolicited data dropped (policy)");
             return;
         }
@@ -963,18 +974,23 @@ impl PacketDispatcher {
         // FIB prefix so `MeasuredStrategy` / `AutoStrategy` adapts across
         // segments and versions without untrusted Data poisoning measurements.
         if !ctx.unsolicited
-            && let Some(&crate::stages::pit::MeasuredRttTag(rtt_ns)) =
-                ctx.tags.get::<crate::stages::pit::MeasuredRttTag>()
             && let DecodedPacket::Data(data) = &ctx.packet
-            && let Some((depth, _)) = self.strategy.fib.lpm_past(&data.name, None)
         {
-            let prefix = Name::from_components(data.name.components().iter().take(depth).cloned());
-            self.strategy.measurements.update_rtt_at(
-                Arc::new(prefix),
-                ctx.face_id,
-                rtt_ns as f64,
-                ctx.arrival,
-            );
+            // Reset any expanding-ring origin counter (`NDR-MAC-012`) on satisfaction.
+            self.strategy.ndr_origin_rings.clear(&data.name);
+            if let Some(&crate::stages::pit::MeasuredRttTag(rtt_ns)) =
+                ctx.tags.get::<crate::stages::pit::MeasuredRttTag>()
+                && let Some((depth, _)) = self.strategy.fib.lpm_past(&data.name, None)
+            {
+                let prefix =
+                    Name::from_components(data.name.components().iter().take(depth).cloned());
+                self.strategy.measurements.update_rtt_at(
+                    Arc::new(prefix),
+                    ctx.face_id,
+                    rtt_ns as f64,
+                    ctx.arrival,
+                );
+            }
         }
 
         // Self-learning: a Data may carry a PrefixAnnouncement; learn a route

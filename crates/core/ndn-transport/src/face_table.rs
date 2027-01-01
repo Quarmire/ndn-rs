@@ -22,6 +22,9 @@ pub struct FaceTable {
     #[cfg(target_arch = "wasm32")]
     faces: Mutex<std::collections::HashMap<FaceId, Arc<Face>>>,
     next_id: portable_atomic::AtomicU64,
+    /// Cached `FaceId` of the live `FaceKind::Ndr` face (`0` = none), for
+    /// lock-free O(1) lookup on every Interest (`NDR-MAC-010`).
+    ndr_face: portable_atomic::AtomicU64,
 }
 
 /// Snapshot of a face's metadata.
@@ -41,6 +44,16 @@ impl FaceTable {
             #[cfg(target_arch = "wasm32")]
             faces: Mutex::new(std::collections::HashMap::new()),
             next_id: portable_atomic::AtomicU64::new(1),
+            ndr_face: portable_atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The live `FaceKind::Ndr` face id, if one is mounted (one relaxed atomic
+    /// load; zero locking on non-NDR nodes).
+    pub fn ndr_face(&self) -> Option<FaceId> {
+        match self.ndr_face.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            id => Some(FaceId(id)),
         }
     }
 
@@ -65,6 +78,7 @@ impl FaceTable {
 
     pub fn insert_arc(&self, face: Arc<Face>) -> FaceId {
         let id = face.id();
+        let is_ndr = face.kind() == crate::face::FaceKind::Ndr;
         // Keep the id allocator ahead of explicitly-inserted ids, so a later
         // `alloc_id()` can never collide with a face inserted at a fixed id
         // (e.g. the dioxus upstream WebTransport face at `FaceId(1)`, which
@@ -75,6 +89,10 @@ impl FaceTable {
         self.faces.insert(id, face);
         #[cfg(target_arch = "wasm32")]
         self.faces.lock().unwrap().insert(id, face);
+        if is_ndr {
+            self.ndr_face
+                .store(id.0, std::sync::atomic::Ordering::Relaxed);
+        }
         id
     }
 
@@ -88,9 +106,20 @@ impl FaceTable {
     /// Remove a face. The id is not recycled.
     pub fn remove(&self, id: FaceId) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.faces.remove(&id);
+        let removed = self.faces.remove(&id).map(|(_, f)| f);
         #[cfg(target_arch = "wasm32")]
-        self.faces.lock().unwrap().remove(&id);
+        let removed = self.faces.lock().unwrap().remove(&id);
+        if removed.is_some_and(|f| f.kind() == crate::face::FaceKind::Ndr)
+            && self.ndr_face.load(std::sync::atomic::Ordering::Relaxed) == id.0
+        {
+            let replacement = self
+                .face_entries()
+                .into_iter()
+                .find_map(|(fid, k)| (k == crate::face::FaceKind::Ndr).then_some(fid.0))
+                .unwrap_or(0);
+            self.ndr_face
+                .store(replacement, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -58,9 +58,15 @@ pub(super) fn faces_list_dataset(engine: &ForwarderEngine) -> bytes::Bytes {
             } else {
                 0
             };
-        let link_type = match info.kind {
-            FaceKind::EtherMulticast | FaceKind::Multicast => 1,
-            _ => 0,
+        let link_type = match engine.faces().get(info.id).map(|f| f.link_type()) {
+            Some(ndn_transport::LinkType::AdHoc) => 2,
+            Some(ndn_transport::LinkType::MultiAccess) => 1,
+            Some(ndn_transport::LinkType::PointToPoint) => 0,
+            None => match info.kind {
+                FaceKind::Ndr => 2,
+                FaceKind::EtherMulticast | FaceKind::Multicast => 1,
+                _ => 0,
+            },
         };
         let uri = info
             .remote_uri

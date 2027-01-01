@@ -798,6 +798,7 @@ impl EngineBuilder {
                 enrichers: self.enrichers,
                 runtime: Arc::clone(&runtime),
                 network_region: Arc::clone(&network_region),
+                ndr_origin_rings: crate::stages::strategy::NdrOriginRings::default(),
             },
             pit_match: PitMatchStage {
                 pit: Arc::clone(&pit),

@@ -240,9 +240,23 @@ impl PacketDispatcher {
                     if let Some(state) = self.face_states.get(face_id) {
                         state.counters.out_interests.fetch_add(1, Ordering::Relaxed);
                     }
+                    // NDR-MAC-012: stamp expanding-ring HopLimit only on the
+                    // `FaceKind::Ndr` copy, leaving other faces untouched.
+                    let wire = if face
+                        .as_ref()
+                        .is_some_and(|f| f.kind() == ndn_transport::FaceKind::Ndr)
+                        && let Some(&crate::stages::strategy::NdrOriginHopLimitTag(hl)) =
+                            ctx.tags
+                                .get::<crate::stages::strategy::NdrOriginHopLimitTag>()
+                    {
+                        ndn_packet::interest::set_hop_limit(&ctx.raw_bytes, hl)
+                            .unwrap_or_else(|| ctx.raw_bytes.clone())
+                    } else {
+                        ctx.raw_bytes.clone()
+                    };
                     self.enqueue_send_with_source(
                         *face_id,
-                        ctx.raw_bytes.clone(),
+                        wire,
                         ctx.face_id,
                         intent,
                         self.classify(name_for_rl, true),

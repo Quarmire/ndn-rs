@@ -104,6 +104,11 @@ pub enum FaceKind {
     /// socket (`0600`, router user) gate operator-level access without
     /// requiring signed Interests.
     Management,
+    /// NDR (Named Data Radio): the NDR link run in the forwarder's process over
+    /// broadcast radios (`ndr-face`). The transport takes and returns bare
+    /// Interests and Data; NDR's own frame header replaces NDNLPv2 on the air.
+    /// `link_type() == AdHoc`.
+    Ndr,
 }
 
 impl FaceKind {
@@ -123,7 +128,8 @@ impl FaceKind {
             | FaceKind::Wfb
             | FaceKind::WifiAware
             | FaceKind::WifiDirect
-            | FaceKind::Multicast => ScopePolicy::AlwaysNonLocal,
+            | FaceKind::Multicast
+            | FaceKind::Ndr => ScopePolicy::AlwaysNonLocal,
             FaceKind::Udp
             | FaceKind::Tcp
             | FaceKind::WebSocket
@@ -145,7 +151,8 @@ impl FaceKind {
             | FaceKind::Shm
             | FaceKind::Internal
             | FaceKind::Compute
-            | FaceKind::Management => false,
+            | FaceKind::Management
+            | FaceKind::Ndr => false,
             FaceKind::Udp
             | FaceKind::Tcp
             | FaceKind::Ethernet
@@ -200,6 +207,7 @@ impl core::fmt::Display for FaceKind {
             Self::WebRtc => "web-rtc",
             Self::Quic => "quic",
             Self::Management => "management",
+            Self::Ndr => "ndr",
         })
     }
 }
@@ -230,6 +238,7 @@ impl core::str::FromStr for FaceKind {
             "web-rtc" => Ok(Self::WebRtc),
             "quic" => Ok(Self::Quic),
             "management" => Ok(Self::Management),
+            "ndr" => Ok(Self::Ndr),
             _ => Err(()),
         }
     }
@@ -1144,6 +1153,7 @@ mod tests {
             FaceKind::WebRtc,
             FaceKind::Quic,
             FaceKind::Management,
+            FaceKind::Ndr,
         ];
         for kind in all {
             let s = kind.to_string();

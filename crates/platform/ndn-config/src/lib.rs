@@ -38,7 +38,7 @@ pub use config::{
     AcmeTomlConfig, CaRelayConfig, CaTomlConfig, CertSourceConfig, CertValidityDays,
     ChallengeConfig, CsConfig, DirectConfig, DiscoveryTomlConfig, EngineConfig, FaceConfig,
     FaceKind, ForwarderConfig, LinkModeConfig, LinksConfig, ListenersConfig, LoggingConfig,
-    ManagementConfig, MgmtSecurityConfig, NlsrNeighborConfig, NlsrTomlConfig,
+    ManagementConfig, MgmtSecurityConfig, NdrFaceConfig, NlsrNeighborConfig, NlsrTomlConfig,
     ObservabilityTomlConfig, PeerConfig, QuotasConfig, RadioDeviceConfig, ReflexiveTomlConfig,
     RelayConfig, RelayServiceConfig, RelaysConfig, RenewBeforeConfig, RequireAttestationConfig,
     RouteConfig, RoutingTomlConfig, SecurityConfig, SelfSignedDevConfig, ServeConfig, SmtpConfig,
