@@ -12,6 +12,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(missing_docs)]
 
+/// **Retired stopgap (T9):** BN-254 `rabe` (~100-bit effective security, no per-user revocation).
+/// Superseded for group confidentiality by 128-bit X25519 NAC (`ndn-access` / `ndn-agent::group`).
+/// Retained behind the opt-in `abe` feature solely for archived `ndf-rs/refounding/old` references;
+/// do not use in new code.
 #[cfg(feature = "abe")]
 #[cfg_attr(docsrs, doc(cfg(feature = "abe")))]
 pub mod abe;
