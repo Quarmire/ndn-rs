@@ -504,6 +504,15 @@ pub fn namespace_schema(namespace: &Name) -> Result<NamespaceSchema, RoleError> 
         "{ns}/32=enc/32=grant/<**data> => {ns}/{}/<device>/KEY/<key>\n",
         Role::Admin
     ));
+    // Namespace-level PrefixAnnouncements (`/<ns>/32=PA/<v>`): admin, member,
+    // and node (gateway/relay) devices may announce reachability for `<ns>` on
+    // shared media without granting write rights to shared/object data. Guests
+    // and services remain strictly confined to their own `<role>/<device>` subtree.
+    for role in [Role::Admin, Role::Member, Role::Node] {
+        native.push_str(&format!(
+            "{ns}/32=PA/<version> => {ns}/{role}/<device>/KEY/<key>\n"
+        ));
+    }
 
     let lvs_binary = compile_lvs_to_binary(&lvs)?;
     Ok(NamespaceSchema {
@@ -767,6 +776,20 @@ mod tests {
             // the shared namespace, by admins and members
             ("/home/bob/shared/calendar/2026", admin),
             ("/home/bob/shared/calendar/2026", member),
+            // Namespace-level PrefixAnnouncements: admin, member, node allowed;
+            // device-subtree PAs allowed under each role's own device prefix.
+            ("/home/bob/32=PA/v=1", admin),
+            ("/home/bob/32=PA/v=1", member),
+            ("/home/bob/32=PA/v=1", "/home/bob/node/relay/KEY/k1"),
+            ("/home/bob/shared/notes/32=PA/v=1", member),
+            (
+                "/home/bob/service/sensor/32=PA/v=1",
+                "/home/bob/service/sensor/KEY/k1",
+            ),
+            (
+                "/home/bob/guest/friend/32=PA/v=1",
+                "/home/bob/guest/friend/KEY/k1",
+            ),
         ];
         for (data, key) in allowed {
             assert!(hop(&ctx, data, key), "{data} by {key} must be allowed");
@@ -820,6 +843,21 @@ mod tests {
             (
                 "/home/bob/member/tablet/KEY/k1/NDNCERT/v=1",
                 "/home/bob/admin/laptop/KEY/k1",
+            ),
+            // Guest and Service must never hijack namespace-level PrefixAnnouncements.
+            ("/home/bob/32=PA/v=1", "/home/bob/guest/friend/KEY/k1"),
+            ("/home/bob/32=PA/v=1", "/home/bob/service/sensor/KEY/k1"),
+            (
+                "/home/bob/shared/notes/32=PA/v=1",
+                "/home/bob/node/relay/KEY/k1",
+            ),
+            (
+                "/home/bob/shared/notes/32=PA/v=1",
+                "/home/bob/service/sensor/KEY/k1",
+            ),
+            (
+                "/home/bob/service/other/32=PA/v=1",
+                "/home/bob/service/sensor/KEY/k1",
             ),
             // a member signs another device's data, or another role's
             (
@@ -1028,11 +1066,23 @@ mod tests {
         // Service can sign strictly under its own prefix (non-KEY).
         assert!(hop(&ctx, "/home/bob/service/ci-bot/metrics/v=1", svc_key));
         // Service CANNOT sign another service's prefix, sub-keys, shared/, data keywords, or admin approvals.
-        assert!(!hop(&ctx, "/home/bob/service/other-bot/metrics/v=1", svc_key));
-        assert!(!hop(&ctx, "/home/bob/service/ci-bot/KEY/k2/self/v=1", svc_key));
+        assert!(!hop(
+            &ctx,
+            "/home/bob/service/other-bot/metrics/v=1",
+            svc_key
+        ));
+        assert!(!hop(
+            &ctx,
+            "/home/bob/service/ci-bot/KEY/k2/self/v=1",
+            svc_key
+        ));
         assert!(!hop(&ctx, "/home/bob/shared/notes/1", svc_key));
         assert!(!hop(&ctx, "/home/bob/32=obj/o1/v=1", svc_key));
-        assert!(!hop(&ctx, "/home/bob/32=enc/32=grant/0011223344556677/r1", svc_key));
+        assert!(!hop(
+            &ctx,
+            "/home/bob/32=enc/32=grant/0011223344556677/r1",
+            svc_key
+        ));
         assert!(!hop(
             &ctx,
             "/home/bob/member/phone/KEY/k2/ndncert-approve/req1",

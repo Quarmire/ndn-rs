@@ -161,6 +161,9 @@ pub fn encode_lp_with_headers(fragment: &[u8], headers: &LpHeaders) -> Bytes {
         inner_len += tlv_len(tlv_type::LP_CONGESTION_MARK, pair.1);
         pair
     });
+    if let Some(ref pa) = headers.prefix_announcement {
+        inner_len += tlv_len(tlv_type::LP_PREFIX_ANNOUNCEMENT, pa.len());
+    }
     let side_route = headers.side_route.map(|route| {
         let v = route.to_value();
         inner_len += tlv_len(tlv_type::LP_SIDE_ROUTE, v.len());
@@ -187,6 +190,9 @@ pub fn encode_lp_with_headers(fragment: &[u8], headers: &LpHeaders) -> Bytes {
     }
     if let Some((buf, len)) = congestion {
         w.write_tlv(tlv_type::LP_CONGESTION_MARK, &buf[..len]);
+    }
+    if let Some(ref pa) = headers.prefix_announcement {
+        w.write_tlv(tlv_type::LP_PREFIX_ANNOUNCEMENT, pa);
     }
     if let Some(val) = side_route {
         w.write_tlv(tlv_type::LP_SIDE_ROUTE, &val);
@@ -234,6 +240,30 @@ mod tests {
         assert!(lp.nack.is_none());
         let interest = Interest::decode(lp.fragment.unwrap()).unwrap();
         assert_eq!(*interest.name, n);
+    }
+
+    #[test]
+    fn encode_lp_with_headers_round_trips_prefix_announcement() {
+        let pa = crate::PrefixAnnouncement::data_builder(
+            &crate::name!("/home/bob"),
+            1,
+            core::time::Duration::from_secs(600),
+        )
+        .sign_digest_sha256();
+        let data = crate::encode::DataBuilder::new(crate::name!("/home/bob/x"), b"hi")
+            .sign_digest_sha256();
+        let headers = LpHeaders {
+            pit_token: Some(Bytes::from_static(&[1, 2, 3, 4])),
+            congestion_mark: Some(1),
+            prefix_announcement: Some(pa.clone()),
+            ..Default::default()
+        };
+        let lp_wire = encode_lp_with_headers(&data, &headers);
+        let lp = LpPacket::decode(lp_wire).unwrap();
+        assert_eq!(lp.pit_token.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(lp.congestion_mark, Some(1));
+        assert_eq!(lp.prefix_announcement.as_ref(), Some(&pa));
+        assert_eq!(lp.fragment.as_ref(), Some(&data));
     }
 
     #[test]

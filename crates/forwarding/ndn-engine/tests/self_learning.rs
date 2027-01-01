@@ -105,11 +105,13 @@ fn use_self_learning(engine: &ndn_engine::ForwarderEngine) {
         .insert(&"/".parse::<Name>().unwrap(), sl);
 }
 
-/// Drive a consumer Interest for `/carrier/d` that the neighbor answers with a
-/// Data carrying a PrefixAnnouncement for `/learned`. Returns the engine so the
-/// caller can inspect the FIB. `self_learning` chooses the gate.
-async fn run_announcement_flow(
+/// Drive a consumer Interest for `data_name` (routed via `route_prefix`) that
+/// the neighbor answers with a Data carrying `pa`. Returns the engine so the
+/// caller can inspect the RIB/FIB.
+async fn run_announcement_flow_for(
     self_learning: bool,
+    route_prefix: &str,
+    data_name: &str,
     pa: Bytes,
 ) -> (
     ndn_engine::ForwarderEngine,
@@ -137,15 +139,16 @@ async fn run_announcement_flow(
     }
     engine
         .fib()
-        .add_nexthop(&"/carrier".parse().unwrap(), FaceId(NEIGHBOR), 0);
+        .add_nexthop(&route_prefix.parse().unwrap(), FaceId(NEIGHBOR), 0);
 
-    let interest = InterestBuilder::new(ndn_packet::name!("/carrier/d"))
+    let dname: Name = data_name.parse().unwrap();
+    let interest = InterestBuilder::new(dname.clone())
         .lifetime(Duration::from_secs(2))
         .build();
     hc.send(interest).await.unwrap();
     let _ = recv_timeout(&hnb).await;
 
-    let data = DataBuilder::new(ndn_packet::name!("/carrier/d"), b"x").sign_digest_sha256();
+    let data = DataBuilder::new(dname, b"x").sign_digest_sha256();
     let wire = data_with_prefix_announcement(&data, &pa);
     hnb.send(wire).await.unwrap();
     let _ = recv_timeout(&hc).await;
@@ -153,10 +156,28 @@ async fn run_announcement_flow(
     (engine, shutdown, hc, hnb)
 }
 
+/// Drive a consumer Interest for `/learned/d` (bootstrapped via `/`) that the
+/// neighbor answers with a Data carrying `pa`.
+async fn run_announcement_flow(
+    self_learning: bool,
+    pa: Bytes,
+) -> (
+    ndn_engine::ForwarderEngine,
+    ndn_engine::ShutdownHandle,
+    InProcHandle,
+    InProcHandle,
+) {
+    let (engine, shutdown, hc, hnb) =
+        run_announcement_flow_for(self_learning, "/", "/learned/d", pa).await;
+    // Drop the bootstrap `/` route so follow-up checks prove `/learned` itself was installed.
+    engine.fib().remove_nexthop(&Name::root(), FaceId(NEIGHBOR));
+    (engine, shutdown, hc, hnb)
+}
+
 fn learned_route_present(engine: &ndn_engine::ForwarderEngine) -> bool {
     engine
         .fib()
-        .lpm(&"/learned".parse().unwrap())
+        .get(&"/learned".parse().unwrap())
         .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == FaceId(NEIGHBOR)))
 }
 
@@ -262,10 +283,6 @@ async fn auto_strategy_learns_validated_announcement_without_flooding() {
         .await
         .expect("engine build");
     trust_announcers(&engine);
-    engine
-        .fib()
-        .add_nexthop(&"/carrier".parse().unwrap(), FaceId(NEIGHBOR), 0);
-
     // 1. Unknown prefix with no route is NOT flooded across PointToPoint faces.
     let unknown = InterestBuilder::new(ndn_packet::name!("/unknown/probe"))
         .lifetime(Duration::from_secs(2))
@@ -277,15 +294,14 @@ async fn auto_strategy_learns_validated_announcement_without_flooding() {
     );
 
     // 2. Validated PrefixAnnouncement carried back on Data installs a RIB route.
-    let interest = InterestBuilder::new(ndn_packet::name!("/carrier/d"))
+    engine.fib().add_nexthop(&Name::root(), FaceId(NEIGHBOR), 0);
+    let interest = InterestBuilder::new(ndn_packet::name!("/learned/d"))
         .lifetime(Duration::from_secs(2))
         .build();
     hc.send(interest).await.unwrap();
-    let _ = recv_timeout(&hnb)
-        .await
-        .expect("carrier Interest reaches neighbor");
+    let _ = recv_timeout(&hnb).await.expect("Interest reaches neighbor");
 
-    let data = DataBuilder::new(ndn_packet::name!("/carrier/d"), b"x").sign_digest_sha256();
+    let data = DataBuilder::new(ndn_packet::name!("/learned/d"), b"x").sign_digest_sha256();
     let wire = data_with_prefix_announcement(&data, &pa_for("/learned"));
     hnb.send(wire).await.unwrap();
     let _ = recv_timeout(&hc).await;
@@ -349,6 +365,141 @@ async fn an_announcement_under_localhost_installs_no_route() {
         );
         shutdown.shutdown().await;
     }
+}
+
+/// Security (NFD self-learning invariant): a validly signed PrefixAnnouncement
+/// for `/learned` carried on an unrelated Data `/carrier/d` must NOT install a
+/// route (prevents a responder from replaying an unrelated PA to hijack traffic).
+#[tokio::test]
+async fn unrelated_prefix_announcement_installs_no_route() {
+    let (engine, shutdown, _hc, _hnb) =
+        run_announcement_flow_for(true, "/carrier", "/carrier/d", pa_for("/learned")).await;
+    assert!(
+        !learned_route_present(&engine),
+        "PA whose announced_prefix is not a prefix of Data name must be refused"
+    );
+    shutdown.shutdown().await;
+}
+
+/// Edge case: a PrefixAnnouncement with ExpirationPeriod == 0 installs no route.
+#[tokio::test]
+async fn zero_expiration_announcement_installs_no_route() {
+    use ndn_security::SignWith;
+    let learned: Name = "/learned".parse().unwrap();
+    let pa = ndn_packet::PrefixAnnouncement::data_builder(&learned, 1, Duration::ZERO)
+        .sign_with_sync(&announcer(&learned))
+        .unwrap();
+    let (engine, shutdown, _hc, _hnb) = run_announcement_flow(true, pa).await;
+    assert!(
+        !learned_route_present(&engine),
+        "zero-expiration PA must install no route"
+    );
+    shutdown.shutdown().await;
+}
+
+/// Origin local PA attachment & multi-hop propagation:
+/// - `engine.set_prefix_announcement` automatically attaches the signed PA onto
+///   outbound Data leaving for a `NonLocal` face (and suppresses duplicate
+///   attachment during the 1s per-face cooldown).
+/// - A downstream relay receiving that validated PA installs the route AND
+///   propagates the validated PA onward to its own NonLocal downstream.
+#[tokio::test]
+async fn local_pa_attaches_and_propagates_across_hops() {
+    use ndn_packet::lp::LpPacket;
+    use ndn_security::SignWith;
+    use ndn_transport::FaceKind;
+
+    let learned: Name = "/learned".parse().unwrap();
+    let signer = announcer(&learned);
+    let pa_wire =
+        ndn_packet::PrefixAnnouncement::data_builder(&learned, 1, Duration::from_secs(600))
+            .sign_with_sync(&signer)
+            .unwrap();
+
+    // Node 1 (origin): NonLocal downlink face 10 + local producer face 11.
+    let (f_down, h_down) = InProcFace::new_kind(FaceId(10), 128, FaceKind::Udp);
+    let (f_app, h_app) = InProcFace::new(FaceId(11), 128);
+    let (origin, origin_shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(f_down)
+        .face(f_app)
+        .build()
+        .await
+        .unwrap();
+    origin
+        .fib()
+        .add_nexthop(&"/learned".parse().unwrap(), FaceId(11), 0);
+    assert_eq!(
+        origin.set_prefix_announcement(pa_wire.clone()).unwrap(),
+        "/learned".parse::<Name>().unwrap()
+    );
+
+    // First Data carries the local PA; immediate second Data hits the 1s cooldown.
+    let i1 = InterestBuilder::new(ndn_packet::name!("/learned/item1")).build();
+    h_down.send(i1).await.unwrap();
+    let _ = recv_timeout(&h_app).await.expect("producer gets item1");
+    let d1 = DataBuilder::new(ndn_packet::name!("/learned/item1"), b"one")
+        .sign_with_sync(&signer)
+        .unwrap();
+    h_app.send(d1).await.unwrap();
+    let wire1 = recv_timeout(&h_down).await.expect("downlink gets item1");
+    let lp1 = LpPacket::decode(wire1.clone()).expect("LP frame with PA");
+    assert_eq!(
+        lp1.prefix_announcement.as_ref(),
+        Some(&pa_wire),
+        "first NonLocal Data must carry local PA"
+    );
+
+    let i2 = InterestBuilder::new(ndn_packet::name!("/learned/item2")).build();
+    h_down.send(i2).await.unwrap();
+    let _ = recv_timeout(&h_app).await.expect("producer gets item2");
+    let d2 = DataBuilder::new(ndn_packet::name!("/learned/item2"), b"two")
+        .sign_with_sync(&signer)
+        .unwrap();
+    h_app.send(d2).await.unwrap();
+    let wire2 = recv_timeout(&h_down).await.expect("downlink gets item2");
+    let lp2 = LpPacket::decode(wire2).expect("LP frame");
+    assert!(
+        lp2.prefix_announcement.is_none(),
+        "second immediate Data on same face/prefix must respect PA attach cooldown"
+    );
+
+    // Node 2 (relay): receives wire1 from upstream face 20 (NonLocal), validates
+    // the PA, installs `/learned` in its RIB, and forwards wire1 to NonLocal
+    // downstream face 21 WITH the validated PA still attached.
+    let (f_up, h_up) = InProcFace::new_kind(FaceId(20), 128, FaceKind::Udp);
+    let (f_client, h_client) = InProcFace::new_kind(FaceId(21), 128, FaceKind::Udp);
+    let (relay, relay_shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(f_up)
+        .face(f_client)
+        .build()
+        .await
+        .unwrap();
+    trust_announcers(&relay);
+    relay.fib().add_nexthop(&Name::root(), FaceId(20), 0);
+
+    let ic = InterestBuilder::new(ndn_packet::name!("/learned/item1")).build();
+    h_client.send(ic).await.unwrap();
+    let _ = recv_timeout(&h_up).await.expect("relay forwards Interest");
+    h_up.send(wire1).await.unwrap();
+    let forwarded = recv_timeout(&h_client)
+        .await
+        .expect("client receives Data from relay");
+    let forwarded_lp = LpPacket::decode(forwarded).expect("relay LP frame");
+    assert_eq!(
+        forwarded_lp.prefix_announcement.as_ref(),
+        Some(&pa_wire),
+        "relay must propagate validated PA hop-by-hop to NonLocal downstream"
+    );
+    assert!(
+        relay
+            .fib()
+            .get(&learned)
+            .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == FaceId(20))),
+        "relay must install validated PA route in FIB"
+    );
+
+    relay_shutdown.shutdown().await;
+    origin_shutdown.shutdown().await;
 }
 
 /// Self-learning floods an Interest with no route to all other faces.

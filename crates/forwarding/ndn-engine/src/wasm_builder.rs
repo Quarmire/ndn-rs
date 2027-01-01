@@ -210,6 +210,7 @@ impl WasmEngineBuilder {
             crate::side::SideConfig::default(),
             Arc::clone(&runtime),
         ));
+        let prefix_announcements = Arc::new(crate::engine::PrefixAnnouncementTable::new());
 
         {
             let rib_clone = Arc::clone(&rib);
@@ -307,6 +308,7 @@ impl WasmEngineBuilder {
             reflexive: Arc::clone(&reflexive),
             transit: Arc::clone(&transit),
             side: Arc::clone(&side),
+            prefix_announcements: Arc::clone(&prefix_announcements),
             discovery_ctx: OnceLock::new(),
             runtime: Arc::clone(&runtime),
             face_lifecycle_sink: OnceLock::new(),
@@ -385,6 +387,7 @@ impl WasmEngineBuilder {
             discovery_ctx: Arc::clone(&discovery_ctx),
             reflexive: Arc::clone(&reflexive),
             side: Arc::clone(&side),
+            prefix_announcements: Arc::clone(&prefix_announcements),
             rate_limit: self.rate_limit_hook.clone(),
             // wasm drives no signal sources, so the congestion-feedback bridge (which
             // decays via a polled source) has nothing to run it — not wired here.

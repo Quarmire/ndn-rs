@@ -8,7 +8,7 @@ use crate::engine::EgressIntent;
 use crate::observability::targets as t;
 use crate::pipeline::{Action, DecodedPacket, NackReason, PacketContext};
 use crate::side::{SideId, SideRefusal};
-use crate::stages::decode::{LpCachePolicy, SideRouteTag};
+use crate::stages::decode::{LpCachePolicy, SideRouteTag, ValidatedPrefixAnnouncement};
 use crate::stages::pit::DataFromUnaskedFace;
 use ndn_packet::Name;
 use ndn_packet::SideRoute;
@@ -383,6 +383,15 @@ impl PacketDispatcher {
                 .tags
                 .get::<crate::stages::decode::PrivateAnswerTag>()
                 .is_some();
+        // Validated incoming PrefixAnnouncement to propagate hop-by-hop.
+        let validated_pa = (!ctx.cs_hit)
+            .then(|| {
+                ctx.tags
+                    .get::<ValidatedPrefixAnnouncement>()
+                    .map(|t| t.0.clone())
+            })
+            .flatten();
+        let is_host_scoped = ctx.name.as_ref().is_some_and(|n| n.is_host_scoped());
         for (i, face_id) in ctx.out_faces.iter().enumerate() {
             // Don't echo forwarded Data back out the face it arrived on —
             // EXCEPT on ad-hoc links, where re-radiating onto the shared
@@ -435,11 +444,14 @@ impl PacketDispatcher {
             // face the Data arrived on (producer face, or the reserved
             // Content-Store id on a cache hit, NFD onContentStoreHit). The LP
             // wrap (or bare TLV, for IPC) is applied once, in the send loop.
-            let uses_lp = self
-                .face_table
-                .get(*face_id)
+            let out_face = self.face_table.get(*face_id);
+            let uses_lp = out_face
+                .as_ref()
                 .map(|f| f.kind().uses_lp_framing())
                 .unwrap_or(false);
+            let is_non_local = out_face
+                .as_ref()
+                .is_some_and(|f| f.scope() == FaceScope::NonLocal);
             let incoming_face_id =
                 (uses_lp && self.local_fields_enabled(*face_id)).then_some(if ctx.cs_hit {
                     FaceId::CONTENT_STORE.0
@@ -456,10 +468,24 @@ impl PacketDispatcher {
                     .as_deref()
                     .and_then(ndn_transport::AnswerToken::parse)
                     .is_some();
+            // Attach a PrefixAnnouncement on NonLocal egress: propagate a
+            // validated incoming PA hop-by-hop, or attach a locally registered
+            // PA covering this Data's name (subject to per-face cooldown).
+            let prefix_announcement = if is_non_local && !is_host_scoped {
+                validated_pa.clone().or_else(|| {
+                    name_for_rl.and_then(|n| {
+                        self.prefix_announcements
+                            .take_for_egress(n, *face_id, self.runtime.now())
+                    })
+                })
+            } else {
+                None
+            };
             let intent = EgressIntent {
                 headers: LpHeaders {
                     pit_token,
                     incoming_face_id,
+                    prefix_announcement,
                     side_route,
                     cache_policy,
                     private_answer,

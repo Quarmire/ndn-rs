@@ -536,6 +536,7 @@ impl EngineBuilder {
             self.config.side,
             Arc::clone(&runtime),
         ));
+        let prefix_announcements = Arc::new(crate::engine::PrefixAnnouncementTable::new());
 
         // Must outlive the expiry task, which credits `NUnsatisfiedInterests`
         // on the in-faces of timed-out PIT entries.
@@ -709,6 +710,7 @@ impl EngineBuilder {
             reflexive: Arc::clone(&reflexive),
             transit: Arc::clone(&transit),
             side: Arc::clone(&side),
+            prefix_announcements: Arc::clone(&prefix_announcements),
             discovery_ctx: OnceLock::new(),
             runtime: Arc::clone(&runtime),
             face_lifecycle_sink: OnceLock::new(),
@@ -829,6 +831,7 @@ impl EngineBuilder {
             discovery_ctx: Arc::clone(&discovery_ctx),
             reflexive: Arc::clone(&reflexive),
             side: Arc::clone(&side),
+            prefix_announcements: Arc::clone(&prefix_announcements),
             rate_limit: self.rate_limit_hook.clone(),
             congestion_feedback: congestion_fb,
             name_activity: self.name_activity,

@@ -37,6 +37,9 @@ pub struct LpHeaders {
     /// named face. Honored by ndn-rs via `NextHopOverride` in the strategy stage.
     pub next_hop_face_id: Option<u64>,
     pub cache_policy: Option<CachePolicyType>,
+    /// `PrefixAnnouncement` (0x0350): signed Data object announcing a routable
+    /// prefix for verified self-learning.
+    pub prefix_announcement: Option<bytes::Bytes>,
     /// `SideRoute` (0x0370): the fan-out label of a channel session Data.
     pub side_route: Option<SideRoute>,
     /// `PrivateAnswer` (0x0371, empty): the Data answers exactly the

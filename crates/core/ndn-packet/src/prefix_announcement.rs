@@ -8,9 +8,10 @@
 use core::time::Duration;
 
 use bytes::Bytes;
-use ndn_tlv::TlvReader;
+use ndn_tlv::{TlvReader, TlvWriter, varu64_size};
 
-use crate::{Data, Name, PacketError, tlv_type};
+use crate::encode::DataBuilder;
+use crate::{Data, Name, NameComponent, PacketError, tlv_type};
 
 /// NFD `ExpirationPeriod` TLV (`tlv-nfd.hpp` = 109), NonNegativeInteger ms.
 const TLV_NFD_EXPIRATION_PERIOD: u64 = 109;
@@ -30,6 +31,35 @@ pub struct PrefixAnnouncement {
 }
 
 impl PrefixAnnouncement {
+    /// Canonical Data name for an announcement of `prefix`:
+    /// `/<prefix>/32=PA/v=<version>`.
+    pub fn name_for(prefix: &Name, version: u64) -> Name {
+        prefix
+            .clone()
+            .append_component(NameComponent::keyword(Bytes::from_static(PA_KEYWORD)))
+            .append_version(version)
+    }
+
+    /// Encode the Content payload carrying NFD's `ExpirationPeriod` TLV (109)
+    /// in milliseconds.
+    pub fn encode_content(expiration: Duration) -> Bytes {
+        let ms = u64::try_from(expiration.as_millis()).unwrap_or(u64::MAX);
+        let (buf, len) = encode_nni(ms);
+        let total = varu64_size(TLV_NFD_EXPIRATION_PERIOD) + varu64_size(len as u64) + len;
+        let mut w = TlvWriter::with_capacity(total);
+        w.write_tlv(TLV_NFD_EXPIRATION_PERIOD, &buf[..len]);
+        w.finish()
+    }
+
+    /// Build an unsigned `DataBuilder` for `/<prefix>/32=PA/v=<version>` with
+    /// `ExpirationPeriod = expiration`, ready for `SignWith::sign_with`.
+    pub fn data_builder(prefix: &Name, version: u64, expiration: Duration) -> DataBuilder {
+        DataBuilder::new(
+            Self::name_for(prefix, version),
+            &Self::encode_content(expiration),
+        )
+    }
+
     /// Parse PrefixAnnouncement wire bytes (a Data). Does **not** verify the
     /// signature — the caller must validate `data` against its trust anchors
     /// before installing a route for `announced_prefix`.
@@ -54,6 +84,20 @@ impl PrefixAnnouncement {
             expiration,
             data,
         })
+    }
+}
+
+fn encode_nni(val: u64) -> ([u8; 8], usize) {
+    if val <= 0xFF {
+        ([val as u8, 0, 0, 0, 0, 0, 0, 0], 1)
+    } else if val <= 0xFFFF {
+        let b = (val as u16).to_be_bytes();
+        ([b[0], b[1], 0, 0, 0, 0, 0, 0], 2)
+    } else if val <= 0xFFFF_FFFF {
+        let b = (val as u32).to_be_bytes();
+        ([b[0], b[1], b[2], b[3], 0, 0, 0, 0], 4)
+    } else {
+        (val.to_be_bytes(), 8)
     }
 }
 
@@ -91,5 +135,16 @@ mod tests {
     fn rejects_data_without_pa_keyword() {
         let data = DataBuilder::new(crate::name!("/app/svc/data"), b"x").sign_digest_sha256();
         assert!(PrefixAnnouncement::decode(data).is_err());
+    }
+
+    #[test]
+    fn data_builder_round_trips_prefix_and_expiration() {
+        let announced: Name = "/home/bob/notes".parse().unwrap();
+        let exp = Duration::from_secs(3600);
+        let wire = PrefixAnnouncement::data_builder(&announced, 7, exp).sign_digest_sha256();
+        let pa = PrefixAnnouncement::decode(wire).expect("decode");
+        assert_eq!(pa.announced_prefix, announced);
+        assert_eq!(pa.expiration, Some(exp));
+        assert_eq!(*pa.data.name, PrefixAnnouncement::name_for(&announced, 7));
     }
 }

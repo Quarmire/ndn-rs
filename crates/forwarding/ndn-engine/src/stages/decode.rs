@@ -45,6 +45,12 @@ pub struct LpCachePolicy(pub ndn_packet::CachePolicyType);
 #[derive(Clone, Debug)]
 pub struct PrefixAnnouncement(pub Bytes);
 
+/// A [`PrefixAnnouncement`] that passed `try_self_learn`'s prefix-match and
+/// trust-chain validation, safe to propagate hop-by-hop to downstream NonLocal
+/// faces in `satisfy()`.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedPrefixAnnouncement(pub Bytes);
+
 /// The NDNLPv2 `SideRoute` header (TLV 0x0370) a Data arrived with, surfaced
 /// into `ctx.tags`: the Data pipeline installs a side route from it after the
 /// PIT matched (see [`crate::side`]). A header split over fragments counts only

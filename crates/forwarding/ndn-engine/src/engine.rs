@@ -16,6 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use web_time::SystemTime;
 use web_time::UNIX_EPOCH;
 
@@ -26,7 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use ndn_packet::Interest;
+use ndn_packet::{Interest, Name};
 #[cfg(not(target_arch = "wasm32"))]
 use ndn_security::SecurityManager;
 use ndn_security::Validator;
@@ -184,6 +185,7 @@ pub fn frame_bytes_with_intent(
     }
     if uses_lp
         || intent.headers.pit_token.is_some()
+        || intent.headers.prefix_announcement.is_some()
         || intent.headers.side_route.is_some()
         || intent.headers.cache_policy.is_some()
     {
@@ -219,12 +221,102 @@ pub fn frame_with_intent(payload: &[u8], intent: &EgressIntent, uses_lp: bool) -
     }
     if uses_lp
         || intent.headers.pit_token.is_some()
+        || intent.headers.prefix_announcement.is_some()
         || intent.headers.side_route.is_some()
         || intent.headers.cache_policy.is_some()
     {
         encode_lp_with_headers(payload, &intent.headers)
     } else {
         bytes::Bytes::copy_from_slice(payload)
+    }
+}
+
+/// Minimum interval between attaching the same local `PrefixAnnouncement` onto
+/// the same outbound `NonLocal` face: packet 1 always attaches immediately,
+/// while high-rate Data streams avoid per-packet LP PA overhead.
+const PA_ATTACH_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Local signed `PrefixAnnouncement` table owned by a [`ForwarderEngine`].
+///
+/// Entries are attached onto matching outbound Data leaving for `NonLocal`
+/// faces (subject to [`PA_ATTACH_COOLDOWN`] per `(face, announced_prefix)`),
+/// enabling zero-config verified self-learning on shared media without
+/// requiring apps to manually frame NDNLPv2 headers.
+#[derive(Default)]
+pub struct PrefixAnnouncementTable {
+    entries: DashMap<Name, bytes::Bytes>,
+    last_sent: DashMap<(FaceId, Name), web_time::Instant>,
+}
+
+impl PrefixAnnouncementTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Store a signed `PrefixAnnouncement` Data wire packet keyed by its
+    /// `announced_prefix`. Refuses malformed, host-scoped (`/localhost`,
+    /// `/localhop`), root (`/`), or zero-expiration announcements.
+    pub fn set(&self, pa_wire: bytes::Bytes) -> Result<Name, ndn_packet::PacketError> {
+        let pa = ndn_packet::PrefixAnnouncement::decode(pa_wire.clone())?;
+        if pa.announced_prefix.is_empty() || pa.announced_prefix.is_host_scoped() {
+            return Err(ndn_packet::PacketError::MalformedPacket(
+                "PrefixAnnouncement: announced prefix must be non-root and not host-scoped".into(),
+            ));
+        }
+        if pa.expiration == Some(Duration::ZERO) {
+            return Err(ndn_packet::PacketError::MalformedPacket(
+                "PrefixAnnouncement: zero expiration".into(),
+            ));
+        }
+        let prefix = pa.announced_prefix;
+        self.entries.insert(prefix.clone(), pa_wire);
+        self.last_sent.retain(|(_, p), _| p != &prefix);
+        Ok(prefix)
+    }
+
+    /// Remove any local `PrefixAnnouncement` for `prefix`.
+    pub fn remove(&self, prefix: &Name) {
+        self.entries.remove(prefix);
+        self.last_sent.retain(|(_, p), _| p != prefix);
+    }
+
+    /// Currently registered announced prefixes (introspection / tests).
+    pub fn prefixes(&self) -> Vec<Name> {
+        self.entries.iter().map(|e| e.key().clone()).collect()
+    }
+
+    /// Longest-prefix lookup of a local PA covering `data_name`, returning the
+    /// PA wire bytes if the `(out_face, announced_prefix)` cooldown has elapsed.
+    pub(crate) fn take_for_egress(
+        &self,
+        data_name: &Name,
+        out_face: FaceId,
+        now: web_time::Instant,
+    ) -> Option<bytes::Bytes> {
+        if self.entries.is_empty() || data_name.is_empty() || data_name.is_host_scoped() {
+            return None;
+        }
+        let comps = data_name.components();
+        let mut matched: Option<(Name, bytes::Bytes)> = None;
+        for len in (1..=comps.len()).rev() {
+            let candidate = Name::from_components(comps[..len].iter().cloned());
+            if let Some(entry) = self.entries.get(&candidate) {
+                matched = Some((candidate, entry.value().clone()));
+                break;
+            }
+        }
+        let (prefix, wire) = matched?;
+        let key = (out_face, prefix);
+        if let Some(prev) = self.last_sent.get(&key)
+            && now.saturating_duration_since(*prev) < PA_ATTACH_COOLDOWN
+        {
+            return None;
+        }
+        if self.last_sent.len() > 4096 {
+            self.last_sent.clear();
+        }
+        self.last_sent.insert(key, now);
+        Some(wire)
     }
 }
 
@@ -413,6 +505,8 @@ pub struct EngineInner {
     pub transit: Arc<crate::transit::TransitPrefixes>,
     /// Fan-out table for side (channel) frames.
     pub side: Arc<crate::side::SideTable>,
+    /// Local signed `PrefixAnnouncement`s attached onto outbound NonLocal Data.
+    pub prefix_announcements: Arc<PrefixAnnouncementTable>,
     /// `OnceLock` breaks the `EngineInner -> Arc<ctx> -> Weak<EngineInner>` cycle.
     pub(crate) discovery_ctx: OnceLock<Arc<EngineDiscoveryContext>>,
     pub(crate) runtime: Arc<dyn Runtime>,
@@ -637,6 +731,25 @@ impl ForwarderEngine {
     /// [`crate::side`].
     pub fn side(&self) -> Arc<crate::side::SideTable> {
         Arc::clone(&self.inner.side)
+    }
+
+    /// Register a local signed `PrefixAnnouncement` (Data wire bytes) to attach
+    /// onto matching outbound Data leaving for `NonLocal` faces.
+    pub fn set_prefix_announcement(
+        &self,
+        pa_wire: bytes::Bytes,
+    ) -> Result<Name, ndn_packet::PacketError> {
+        self.inner.prefix_announcements.set(pa_wire)
+    }
+
+    /// Withdraw a previously registered local `PrefixAnnouncement`.
+    pub fn remove_prefix_announcement(&self, prefix: &Name) {
+        self.inner.prefix_announcements.remove(prefix);
+    }
+
+    /// Prefixes currently carrying a local `PrefixAnnouncement` on this engine.
+    pub fn prefix_announcements(&self) -> Vec<Name> {
+        self.inner.prefix_announcements.prefixes()
     }
 
     /// Pre-PIT replay guard. `Some` for production-shaped engines; `None`

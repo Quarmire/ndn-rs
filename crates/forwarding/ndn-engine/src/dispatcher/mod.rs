@@ -74,6 +74,8 @@ pub struct PacketDispatcher {
     /// Fan-out table for side frames: the data path installs routes from a
     /// Data's `SideRoute` header; the face reader peels side frames into it.
     pub side: Arc<crate::side::SideTable>,
+    /// Local signed `PrefixAnnouncement`s attached onto outbound NonLocal Data.
+    pub prefix_announcements: Arc<crate::engine::PrefixAnnouncementTable>,
     pub runtime: Arc<dyn ndn_runtime::Runtime>,
     /// `None` is the zero-cost path: every probe site short-circuits on
     /// `Option::is_none`, so the per-packet cost is one untaken branch.

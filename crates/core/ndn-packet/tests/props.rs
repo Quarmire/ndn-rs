@@ -229,6 +229,7 @@ proptest! {
             incoming_face_id,
             next_hop_face_id,
             cache_policy,
+            prefix_announcement: None,
             side_route: None,
             private_answer: false,
         };

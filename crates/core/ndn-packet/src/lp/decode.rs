@@ -778,6 +778,7 @@ mod tests {
             incoming_face_id: Some(42),
             next_hop_face_id: None,
             cache_policy: Some(CachePolicyType::NoCache),
+            prefix_announcement: None,
             side_route: None,
             private_answer: false,
         };
@@ -876,6 +877,7 @@ mod tests {
             incoming_face_id: None,
             next_hop_face_id: None,
             cache_policy: None,
+            prefix_announcement: None,
             side_route: None,
             private_answer: false,
         };
@@ -913,6 +915,7 @@ mod tests {
                 incoming_face_id: Some(2),
                 next_hop_face_id: Some(3),
                 cache_policy: Some(CachePolicyType::NoCache),
+                prefix_announcement: None,
                 side_route: Some(crate::lp::SideRoute { id, ttl_secs: ttl }),
                 private_answer: false,
             };

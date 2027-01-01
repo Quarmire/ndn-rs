@@ -935,7 +935,7 @@ impl PacketDispatcher {
             return;
         }
 
-        let ctx = if !validate {
+        let mut ctx = if !validate {
             let mut ctx = ctx;
             ctx.verified = true;
             ctx
@@ -997,7 +997,7 @@ impl PacketDispatcher {
         // from it (validated) before caching/satisfying. Unsolicited Data is
         // cache-only and never drives route installation.
         if !ctx.unsolicited {
-            self.try_self_learn(&ctx).await;
+            self.try_self_learn(&mut ctx).await;
         }
 
         let action = self.cs_insert.process(ctx).await;
@@ -1065,16 +1065,32 @@ impl PacketDispatcher {
     /// only then install a route toward the arriving face. Fails closed: no
     /// validator, an invalid/untrusted announcement, one no key signed, or one
     /// of a name of this host's own scope installs nothing.
-    async fn try_self_learn(&self, ctx: &PacketContext) {
-        use crate::stages::decode::PrefixAnnouncement as PaTag;
-        let Some(pa_tag) = ctx.tags.get::<PaTag>() else {
+    async fn try_self_learn(&self, ctx: &mut PacketContext) {
+        use crate::stages::decode::{PrefixAnnouncement as PaTag, ValidatedPrefixAnnouncement};
+        let Some(pa_raw) = ctx.tags.get::<PaTag>().map(|t| t.0.clone()) else {
             return;
         };
-        let Ok(pa) = ndn_packet::PrefixAnnouncement::decode(pa_tag.0.clone()) else {
+        let Ok(pa) = ndn_packet::PrefixAnnouncement::decode(pa_raw.clone()) else {
             return;
         };
-        if pa.announced_prefix.is_host_scoped() {
+        if pa.announced_prefix.is_empty() || pa.announced_prefix.is_host_scoped() {
             debug!(target: t::SECURITY, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: an announcement of a name under /localhost or /localhop, this host's own, installs no route");
+            return;
+        }
+        // NFD self-learning invariant: a PrefixAnnouncement carried on a Data
+        // packet must announce a prefix of that Data's own name (prevents an
+        // attacker answering `/other/x` from replaying an unrelated PA to
+        // hijack another namespace).
+        let data_matches = match &ctx.packet {
+            DecodedPacket::Data(d) => d.name.has_prefix(&pa.announced_prefix),
+            _ => false,
+        };
+        if !data_matches {
+            debug!(target: t::SECURITY, prefix=%pa.announced_prefix, data=?ctx.name, face=%ctx.face_id, "self-learning: PrefixAnnouncement does not cover Data name, no route installed");
+            return;
+        }
+        if pa.expiration == Some(std::time::Duration::ZERO) {
+            debug!(target: t::SECURITY, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: zero-expiration PrefixAnnouncement ignored");
             return;
         }
         // Gate: learn from validated PrefixAnnouncements under `self-learning`
@@ -1132,6 +1148,9 @@ impl PacketDispatcher {
                     debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: announcement beyond the face's rights, no route installed");
                     return;
                 }
+                // Mark as validated so `satisfy()` propagates this PA hop-by-hop
+                // to downstream NonLocal faces (never forwarding unvalidated PAs).
+                ctx.tags.insert(ValidatedPrefixAnnouncement(pa_raw));
                 debug!(target: t::FWD_FIB, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: route installed from PrefixAnnouncement");
             }
             _ => {
