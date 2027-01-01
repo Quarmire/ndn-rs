@@ -138,10 +138,13 @@ impl AutoStrategy {
         AutoChoice::Measured
     }
 
-    /// NDR-MAC-010: when a node has an NDR face, that face is always an
-    /// eligible outgoing face (including for Interests arriving on it),
-    /// whatever the node's routes. Respects suppression, already-tried faces,
-    /// and explicit ForwardingHints.
+    /// Hybrid-gateway NDR inclusion (`NDR-MAC-010` + Option B locality guard):
+    /// - Interest arriving on `ndr` (relay) or matching only catch-all `/`
+    ///   includes `ndr` alongside any chosen wired nexthop.
+    /// - Interest arriving from a local or wired face with a **specific
+    ///   non-root wired route** stays unicast on that wired route so bulk WAN
+    ///   traffic does not blast the shared radio; it falls back to `ndr` only
+    ///   if no wired nexthop is eligible (`NoRoute`) or on `on_nack`.
     fn append_ndr_if_eligible(
         &self,
         ctx: &StrategyContext<'_>,
@@ -156,9 +159,10 @@ impl AutoStrategy {
         if ctx.tried_faces.contains(&ndr) {
             return actions;
         }
+        let include_alongside_wired = ctx.in_face == ndr || ctx.matched_root;
         match actions.as_mut_slice() {
             [ForwardingAction::Forward(faces)] => {
-                if !faces.contains(&ndr) {
+                if include_alongside_wired && !faces.contains(&ndr) {
                     faces.push(ndr);
                 }
             }
@@ -265,11 +269,23 @@ impl Strategy for AutoStrategy {
     }
 
     fn on_nack(&self, ctx: &StrategyContext<'_>, reason: NackReason) -> ForwardingAction {
-        match Self::classify(ctx) {
+        let action = match Self::classify(ctx) {
             AutoChoice::FanoutSync | AutoChoice::FanoutRoute => self.multicast.on_nack(ctx, reason),
             AutoChoice::NdrRouteFree | AutoChoice::AdhocRelay => ForwardingAction::Nack(reason),
             AutoChoice::HintedUnicast | AutoChoice::Measured => self.measured.on_nack(ctx, reason),
+        };
+        // Option B fallback: if a specific wired route Nacks with no wired
+        // backup left, try the local NDR face once (unless hinted/suppressed).
+        if matches!(action, ForwardingAction::Nack(_))
+            && let Some(ndr) = ctx.ndr_face
+            && !ctx.hinted
+            && !ctx.tried_faces.contains(&ndr)
+            && !ctx.suppressed_faces.contains(&ndr)
+            && ctx.in_face != ndr
+        {
+            return ForwardingAction::Forward(smallvec![ndr]);
         }
+        action
     }
 }
 
@@ -528,16 +544,44 @@ mod tests {
             [ForwardingAction::Forward(faces)] if faces.as_slice() == [ndr]
         ));
 
-        // Hybrid gateway with wired uplink: includes both wired uplink and NDR.
+        // Hybrid gateway: Interest arriving ON ndr relays back onto ndr AND uses wired uplink.
         let wired_fib = FibEntry::new(vec![FibNexthop {
             face_id: FaceId(2),
             cost: 10,
         }]);
-        let mut gw = make_ctx(&name, ndr, Some(&wired_fib), &m, &ext, &rt);
-        gw.in_face_link_type = LinkType::AdHoc;
-        gw.ndr_face = Some(ndr);
+        let mut gw_relay = make_ctx(&name, ndr, Some(&wired_fib), &m, &ext, &rt);
+        gw_relay.in_face_link_type = LinkType::AdHoc;
+        gw_relay.ndr_face = Some(ndr);
         assert!(matches!(
-            strat.decide(&gw).unwrap().as_slice(),
+            strat.decide(&gw_relay).unwrap().as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2), ndr]
+        ));
+
+        // Hybrid gateway (Option B): local/wired Interest matching a SPECIFIC
+        // non-root wired route stays unicast on wired (does not blast radio).
+        let mut gw_wired = make_ctx(&name, FaceId(1), Some(&wired_fib), &m, &ext, &rt);
+        gw_wired.ndr_face = Some(ndr);
+        assert!(matches!(
+            strat.decide(&gw_wired).unwrap().as_slice(),
+            [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2)]
+        ));
+
+        // If that specific wired route Nacks with no wired backup left, fall back to ndr.
+        let tried_wired = [FaceId(2)];
+        let mut gw_nack = make_ctx(&name, FaceId(2), Some(&wired_fib), &m, &ext, &rt);
+        gw_nack.ndr_face = Some(ndr);
+        gw_nack.tried_faces = &tried_wired;
+        assert!(matches!(
+            strat.on_nack(&gw_nack, NackReason::NoRoute),
+            ForwardingAction::Forward(faces) if faces.as_slice() == [ndr]
+        ));
+
+        // Catch-all root `/` route STILL includes ndr for local radio discovery.
+        let mut gw_root = make_ctx(&name, FaceId(1), Some(&wired_fib), &m, &ext, &rt);
+        gw_root.ndr_face = Some(ndr);
+        gw_root.matched_root = true;
+        assert!(matches!(
+            strat.decide(&gw_root).unwrap().as_slice(),
             [ForwardingAction::Forward(faces)] if faces.as_slice() == [FaceId(2), ndr]
         ));
 

@@ -1077,18 +1077,20 @@ impl PacketDispatcher {
             debug!(target: t::SECURITY, prefix=%pa.announced_prefix, face=%ctx.face_id, "self-learning: an announcement of a name under /localhost or /localhop, this host's own, installs no route");
             return;
         }
-        // Gate: only the self-learning strategy learns from announcements.
-        let is_self_learning = self
+        // Gate: learn from validated PrefixAnnouncements under `self-learning`
+        // or `auto` (the default strategy). Explicit non-learning strategies
+        // (such as `best-route` or `multicast`) ignore announcements.
+        let active_strategy = self
             .strategy
             .strategy_table
             .lpm(&pa.announced_prefix)
-            .is_some_and(|s| {
-                s.name()
-                    .components()
-                    .iter()
-                    .any(|c| c.value.as_ref() == b"self-learning")
-            });
-        if !is_self_learning {
+            .unwrap_or_else(|| Arc::clone(&self.strategy.default_strategy));
+        let learns_announcements = active_strategy
+            .name()
+            .components()
+            .iter()
+            .any(|c| matches!(c.value.as_ref(), b"self-learning" | b"auto"));
+        if !learns_announcements {
             return;
         }
         // Validate the announcement against trust anchors. No validator → no

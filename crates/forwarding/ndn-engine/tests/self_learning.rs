@@ -128,6 +128,12 @@ async fn run_announcement_flow(
     trust_announcers(&engine);
     if self_learning {
         use_self_learning(&engine);
+    } else {
+        let br: std::sync::Arc<dyn ndn_strategy::ErasedStrategy> =
+            std::sync::Arc::new(ndn_strategy::BestRouteStrategy::new());
+        engine
+            .strategy_table()
+            .insert(&"/".parse::<Name>().unwrap(), br);
     }
     engine
         .fib()
@@ -228,15 +234,65 @@ async fn learned_route_forwards_followup_interest() {
     shutdown.shutdown().await;
 }
 
-/// Strategy gate: when the active strategy is NOT self-learning, a
-/// PrefixAnnouncement is ignored — no route is installed.
+/// Strategy gate: an explicit non-learning strategy (`best-route`) ignores
+/// PrefixAnnouncements — no route is installed.
 #[tokio::test]
 async fn non_self_learning_strategy_ignores_announcement() {
     let (engine, shutdown, _consumer, _neighbor) =
         run_announcement_flow(false, pa_for("/learned")).await;
     assert!(
         !learned_route_present(&engine),
-        "without the self-learning strategy, a PrefixAnnouncement installs no route"
+        "with best-route, a PrefixAnnouncement installs no route"
+    );
+    shutdown.shutdown().await;
+}
+
+/// Default `AutoStrategy` learns from validated PrefixAnnouncements without
+/// blind-flooding unknown prefixes across PointToPoint faces.
+#[tokio::test]
+async fn auto_strategy_learns_validated_announcement_without_flooding() {
+    let (fc, hc) = InProcFace::new(FaceId(CONSUMER), 128);
+    let (fnb, hnb) = InProcFace::new(FaceId(NEIGHBOR), 128);
+    let (fo, ho) = InProcFace::new(FaceId(OTHER), 128);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(fc)
+        .face(fnb)
+        .face(fo)
+        .build()
+        .await
+        .expect("engine build");
+    trust_announcers(&engine);
+    engine
+        .fib()
+        .add_nexthop(&"/carrier".parse().unwrap(), FaceId(NEIGHBOR), 0);
+
+    // 1. Unknown prefix with no route is NOT flooded across PointToPoint faces.
+    let unknown = InterestBuilder::new(ndn_packet::name!("/unknown/probe"))
+        .lifetime(Duration::from_secs(2))
+        .build();
+    hc.send(unknown).await.unwrap();
+    assert!(
+        recv_timeout(&hnb).await.is_none() && recv_timeout(&ho).await.is_none(),
+        "AutoStrategy must never blind-flood unknown prefixes on PointToPoint faces"
+    );
+
+    // 2. Validated PrefixAnnouncement carried back on Data installs a RIB route.
+    let interest = InterestBuilder::new(ndn_packet::name!("/carrier/d"))
+        .lifetime(Duration::from_secs(2))
+        .build();
+    hc.send(interest).await.unwrap();
+    let _ = recv_timeout(&hnb)
+        .await
+        .expect("carrier Interest reaches neighbor");
+
+    let data = DataBuilder::new(ndn_packet::name!("/carrier/d"), b"x").sign_digest_sha256();
+    let wire = data_with_prefix_announcement(&data, &pa_for("/learned"));
+    hnb.send(wire).await.unwrap();
+    let _ = recv_timeout(&hc).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        learned_route_present(&engine),
+        "default AutoStrategy must install a validated PrefixAnnouncement route"
     );
     shutdown.shutdown().await;
 }

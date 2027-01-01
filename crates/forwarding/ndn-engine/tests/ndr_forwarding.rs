@@ -350,3 +350,65 @@ async fn admit_adhoc_caches_overheard_ndr_data_but_drops_wan_unsolicited() {
 
     shutdown.shutdown().await;
 }
+
+/// Option B Hybrid Gateway: a local Interest matching a specific non-root
+/// wired route (`/wan`) stays unicast on WAN without blasting the shared NDR
+/// radio, while an Interest arriving ON `FaceKind::Ndr` still relays onto NDR
+/// AND forwards to WAN.
+#[tokio::test]
+async fn hybrid_gateway_keeps_specific_wired_routes_off_ndr_but_relays_ndr_ingress() {
+    let (ndr_face, mut ndr) = mock_face(FaceId(1), FaceKind::Ndr, LinkType::AdHoc, Some("ndr://0"));
+    let (wan_face, mut wan) = mock_face(
+        FaceId(2),
+        FaceKind::Udp,
+        LinkType::PointToPoint,
+        Some("udp4://198.51.100.3:6363"),
+    );
+    let (app_face, app) = mock_face(FaceId(3), FaceKind::App, LinkType::PointToPoint, None);
+
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(ndr_face)
+        .face(wan_face)
+        .face(app_face)
+        .build()
+        .await
+        .unwrap();
+
+    engine
+        .fib()
+        .add_nexthop(&"/wan".parse().unwrap(), FaceId(2), 10);
+
+    // 1. Local app fetches specific wired route `/wan/video` -> WAN only, NDR stays quiet.
+    app.send(
+        InterestBuilder::new("/wan/video/seg=1".parse::<Name>().unwrap())
+            .nonce(0xD001)
+            .build(),
+    );
+    assert!(
+        wan.recv_timeout(Duration::from_millis(200)).await.is_some(),
+        "specific wired route must go to WAN"
+    );
+    assert!(
+        ndr.recv_timeout(Duration::from_millis(60)).await.is_none(),
+        "Option B: specific wired route from local app must not blast NDR radio"
+    );
+
+    // 2. Peer on NDR asks for `/wan/video/seg=2` with HopLimit=3 -> relays on NDR AND forwards to WAN.
+    ndr.send(
+        InterestBuilder::new("/wan/video/seg=2".parse::<Name>().unwrap())
+            .nonce(0xD002)
+            .hop_limit(3)
+            .build(),
+    );
+    assert!(
+        wan.recv_timeout(Duration::from_millis(200)).await.is_some(),
+        "gateway must forward NDR neighbor's Interest to WAN"
+    );
+    let relayed = ndr
+        .recv_timeout(Duration::from_millis(200))
+        .await
+        .expect("NDR-MAC-010: gateway must still relay NDR-ingress Interest on NDR");
+    assert_eq!(Interest::decode(relayed).unwrap().hop_limit(), Some(2));
+
+    shutdown.shutdown().await;
+}
