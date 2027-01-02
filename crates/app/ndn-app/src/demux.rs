@@ -482,6 +482,14 @@ impl Connection for DemuxConnection {
         self.inner.register_prefix(prefix).await
     }
 
+    async fn register_fanout_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.inner.register_fanout_prefix(prefix).await
+    }
+
+    async fn explain(&self, target: &Name) -> Result<Option<String>, AppError> {
+        self.inner.explain(target).await
+    }
+
     async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
         self.inner.unregister_prefix(prefix).await
     }

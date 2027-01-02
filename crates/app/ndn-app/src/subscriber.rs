@@ -85,7 +85,7 @@ impl Subscriber {
             .await
             .map_err(AppError::Connection)?;
         client
-            .register_prefix(&group)
+            .register_fanout_prefix(&group)
             .await
             .map_err(AppError::Connection)?;
 
@@ -121,7 +121,7 @@ impl Subscriber {
             .await
             .map_err(AppError::Connection)?;
         client
-            .register_prefix(&group)
+            .register_fanout_prefix(&group)
             .await
             .map_err(AppError::Connection)?;
 

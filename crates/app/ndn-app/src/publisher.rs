@@ -119,7 +119,7 @@ impl Publisher {
         // register it so subscribers' fetch Interests reach this connection.
         let data_prefix = svs_data_prefix(&local_name, &group);
         client
-            .register_prefix(&group)
+            .register_fanout_prefix(&group)
             .await
             .map_err(AppError::Connection)?;
         client

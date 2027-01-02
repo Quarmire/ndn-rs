@@ -252,6 +252,23 @@ impl Connection for EngineConnection {
         Ok(())
     }
 
+    async fn register_fanout_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        const CHILD_INHERIT: u64 = 1;
+        const FANOUT: u64 = 1 << 16;
+        self.engine.rib().add(
+            prefix,
+            RibRoute {
+                face_id: self.face_id,
+                origin: ORIGIN_APP,
+                cost: 0,
+                flags: CHILD_INHERIT | FANOUT,
+                expires_at: None,
+            },
+        );
+        self.engine.rib().apply_to_fib(prefix, &self.engine.fib());
+        Ok(())
+    }
+
     async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {
         self.engine.rib().remove(prefix, self.face_id, ORIGIN_APP);
         self.engine.rib().apply_to_fib(prefix, &self.engine.fib());

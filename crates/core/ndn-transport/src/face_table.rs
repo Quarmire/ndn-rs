@@ -25,6 +25,9 @@ pub struct FaceTable {
     /// Cached `FaceId` of the live `FaceKind::Ndr` face (`0` = none), for
     /// lock-free O(1) lookup on every Interest (`NDR-MAC-010`).
     ndr_face: portable_atomic::AtomicU64,
+    /// Monotonic generation bumped on every face insert or removal so
+    /// reconcilers (e.g. LAN discovery) wake without polling or lag.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 /// Snapshot of a face's metadata.
@@ -45,7 +48,14 @@ impl FaceTable {
             faces: Mutex::new(std::collections::HashMap::new()),
             next_id: portable_atomic::AtomicU64::new(1),
             ndr_face: portable_atomic::AtomicU64::new(0),
+            changes: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// Watch receiver bumped whenever a face is inserted into or removed from
+    /// this table. Never lags; receivers can reconcile against current faces.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// The live `FaceKind::Ndr` face id, if one is mounted (one relaxed atomic
@@ -93,6 +103,7 @@ impl FaceTable {
             self.ndr_face
                 .store(id.0, std::sync::atomic::Ordering::Relaxed);
         }
+        self.changes.send_modify(|g| *g = g.wrapping_add(1));
         id
     }
 
@@ -120,6 +131,7 @@ impl FaceTable {
             self.ndr_face
                 .store(replacement, std::sync::atomic::Ordering::Relaxed);
         }
+        self.changes.send_modify(|g| *g = g.wrapping_add(1));
     }
 
     pub fn len(&self) -> usize {

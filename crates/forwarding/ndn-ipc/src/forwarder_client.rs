@@ -319,6 +319,45 @@ impl ForwarderClient {
         Ok(())
     }
 
+    /// `rib/register` with explicit route flags (see
+    /// `ndn_mgmt_wire::control_parameters::route_flags`).
+    pub async fn register_prefix_with_flags(
+        &self,
+        prefix: &Name,
+        flags: u64,
+    ) -> Result<(), ForwarderError> {
+        let face_id = self.shm_face_id();
+        let resp = self
+            .mgmt
+            .route_add_with_flags(prefix, face_id, 0, flags)
+            .await?;
+        tracing::debug!(
+            face_id = ?resp.face_id,
+            cost = ?resp.cost,
+            flags,
+            "rib/register (with flags) succeeded"
+        );
+        Ok(())
+    }
+
+    /// `rib/register` marked for multi-destination fan-out
+    /// (`CHILD_INHERIT | FANOUT`) so `AutoStrategy` multicasts sync/pub-sub
+    /// group traffic without manual forwarder strategy configuration.
+    pub async fn register_fanout_prefix(&self, prefix: &Name) -> Result<(), ForwarderError> {
+        use ndn_mgmt_wire::control_parameters::route_flags;
+        self.register_prefix_with_flags(prefix, route_flags::CHILD_INHERIT | route_flags::FANOUT)
+            .await
+    }
+
+    /// Query the forwarder's unified "Why?" diagnostic report (`status/explain`)
+    /// for `target`, returning the JSON report in `ControlResponse::status_text`.
+    pub async fn status_explain(
+        &self,
+        target: &Name,
+    ) -> Result<ndn_mgmt_wire::ControlResponse, ForwarderError> {
+        self.mgmt.status_explain(target).await
+    }
+
     pub async fn unregister_prefix(&self, prefix: &Name) -> Result<(), ForwarderError> {
         let face_id = self.shm_face_id();
         self.mgmt.route_remove(prefix, face_id).await?;

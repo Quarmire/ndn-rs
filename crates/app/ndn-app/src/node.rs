@@ -105,6 +105,22 @@ impl Node {
         })
     }
 
+    /// Connect to the local forwarder using [`ndn_ipc::default_face_socket`]
+    /// (`$NDN_FACE_SOCKET` → `$XDG_RUNTIME_DIR/{ndn/,}ndn-fwd.sock` →
+    /// [`DEFAULT_FACE_SOCKET`](crate::DEFAULT_FACE_SOCKET)) with zero path
+    /// configuration.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn connect_default() -> Result<Self, AppError> {
+        Self::connect(ndn_ipc::default_face_socket()).await
+    }
+
+    /// Ask the forwarder's `status/explain` endpoint why Interests for `target`
+    /// route, multicast, or fail. Returns the raw JSON report when connected
+    /// over IPC, or `Ok(None)` on bare in-process connections without mgmt.
+    pub async fn explain(&self, target: impl Into<Name>) -> Result<Option<String>, AppError> {
+        self.demux.explain(&target.into()).await
+    }
+
     /// Build a `Node` over any existing [`Connection`] (e.g. an in-process engine
     /// seam). `fetch`/`serve`/`object` work fully; `publish`/`subscribe`/`query`
     /// return [`AppError::Unsupported`] because they need a *separate* stream this
@@ -309,7 +325,7 @@ impl Node {
         // Interests reach this node's data (`<local_name>/<group>/<seq>`). The
         // socket `Publisher::connect` registers these too; `from_connection`
         // (sync) can't, so the embedder — here, `Node` — does it.
-        conn.register_prefix(&group).await?;
+        conn.register_fanout_prefix(&group).await?;
         conn.register_prefix(&svs_data_prefix(&local_name, &group))
             .await?;
         Publisher::from_connection(conn, group, local_name, config)
@@ -325,9 +341,9 @@ impl Node {
     ) -> Result<Subscriber, AppError> {
         let group = group.into();
         let conn = self.dedicated().await?;
-        // Receive peers' Sync Interests for the group (the subscriber fetches
-        // their data on demand, so only the group prefix needs a route here).
-        conn.register_prefix(&group).await?;
+        // Receive peers' Sync Interests for the group (marked FANOUT so
+        // AutoStrategy multicasts even non-`32=sync` group names).
+        conn.register_fanout_prefix(&group).await?;
         Subscriber::from_connection(conn, group, local_name.into(), SubscriberConfig::default())
     }
 
@@ -431,5 +447,57 @@ pub struct ObjectServeGuard {
 impl Drop for ObjectServeGuard {
     fn drop(&mut self) {
         self._cancel.cancel();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::EngineAppExt;
+    use ndn_engine::EngineBuilder;
+    use ndn_packet::name;
+
+    #[tokio::test]
+    async fn publish_and_subscribe_mark_group_fanout_for_auto_strategy() {
+        let (engine, handle) = EngineBuilder::new(ndn_engine::EngineConfig::default())
+            .build()
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let node = engine.app_node(cancel.clone());
+
+        let group = name!("/chat/room1");
+        let pub_id = name!("/alice");
+        let pub_handle = node.publish(group.clone(), pub_id.clone()).await.unwrap();
+        let mut sub1 = node.subscribe(group.clone(), name!("/bob")).await.unwrap();
+        let mut sub2 = node
+            .subscribe(group.clone(), name!("/carol"))
+            .await
+            .unwrap();
+
+        // Group prefix must carry `fanout = true` while publisher's data prefix
+        // stays unicast (`fanout = false`) — with zero StrategyTable edits.
+        let group_fib = engine.fib().get(&group).expect("group FIB entry");
+        assert!(group_fib.fanout, "sync group must be marked fanout");
+        let data_prefix = svs_data_prefix(&pub_id, &group);
+        let data_fib = engine.fib().get(&data_prefix).expect("data FIB entry");
+        assert!(!data_fib.fanout, "unicast data prefix must not be fanout");
+
+        // Publish one message and verify BOTH subscribers receive it via AutoStrategy.
+        pub_handle.put(b"hello-zero-config").await.unwrap();
+        let s1 = tokio::time::timeout(std::time::Duration::from_secs(3), sub1.recv())
+            .await
+            .expect("sub1 timed out")
+            .expect("sub1 stream closed");
+        let s2 = tokio::time::timeout(std::time::Duration::from_secs(3), sub2.recv())
+            .await
+            .expect("sub2 timed out")
+            .expect("sub2 stream closed");
+        assert_eq!(s1.payload.as_deref(), Some(b"hello-zero-config".as_slice()));
+        assert_eq!(s2.payload.as_deref(), Some(b"hello-zero-config".as_slice()));
+
+        drop((pub_handle, sub1, sub2, node));
+        cancel.cancel();
+        handle.shutdown().await;
     }
 }

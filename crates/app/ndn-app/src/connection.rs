@@ -181,6 +181,21 @@ pub trait Connection: Send + Sync {
     /// directly).
     async fn register_prefix(&self, prefix: &Name) -> Result<(), AppError>;
 
+    /// Like [`register_prefix`](Self::register_prefix), additionally marking
+    /// the route with the local-only `route_flags::FANOUT` hint so
+    /// `AutoStrategy` multicasts sync/pub-sub Interests under `prefix` without
+    /// manual forwarder strategy configuration. Defaults to `register_prefix`.
+    async fn register_fanout_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.register_prefix(prefix).await
+    }
+
+    /// Ask the connected forwarder's `status/explain` endpoint why Interests
+    /// for `target` route, multicast, or fail (returns raw JSON string when
+    /// supported by the connection, `Ok(None)` otherwise).
+    async fn explain(&self, _target: &Name) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+
     /// Take back [`register_prefix`](Self::register_prefix): the forwarder sends nothing for
     /// `prefix` here any more. A connection that is kept while nobody serves the prefix would
     /// swallow every Interest for it, though another one serves it. The default does nothing, for
@@ -477,6 +492,22 @@ impl Connection for IpcConnection {
             .register_prefix(prefix)
             .await
             .map_err(AppError::Connection)
+    }
+
+    async fn register_fanout_prefix(&self, prefix: &Name) -> Result<(), AppError> {
+        self.client
+            .register_fanout_prefix(prefix)
+            .await
+            .map_err(AppError::Connection)
+    }
+
+    async fn explain(&self, target: &Name) -> Result<Option<String>, AppError> {
+        let resp = self
+            .client
+            .status_explain(target)
+            .await
+            .map_err(AppError::Connection)?;
+        Ok(Some(resp.status_text))
     }
 
     async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {

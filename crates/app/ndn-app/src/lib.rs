@@ -92,6 +92,8 @@ pub use publisher::{Publisher, PublisherConfig};
 pub use queryable::{Query, Queryable};
 pub use reflexive::{random_reflexive_name, reverse_prefix};
 pub mod node;
+#[cfg(not(target_arch = "wasm32"))]
+pub use ndn_ipc::default_face_socket;
 pub use ndn_transport::{DEFAULT_FACE_SOCKET, FaceId};
 pub use node::{ConnectionProvider, Node, ObjectServeGuard};
 pub use responder::Responder;

@@ -171,6 +171,25 @@ impl MgmtClient {
         self.command(module::RIB, verb::REGISTER, &params).await
     }
 
+    /// `rib/register` with explicit route flags (e.g.
+    /// `route_flags::CHILD_INHERIT | route_flags::FANOUT` for sync groups).
+    pub async fn route_add_with_flags(
+        &self,
+        prefix: &Name,
+        face_id: Option<u64>,
+        cost: u64,
+        flags: u64,
+    ) -> Result<ControlParameters, ForwarderError> {
+        let params = ControlParameters {
+            name: Some(prefix.clone()),
+            face_id,
+            cost: Some(cost),
+            flags: Some(flags),
+            ..Default::default()
+        };
+        self.command(module::RIB, verb::REGISTER, &params).await
+    }
+
     /// `rib/unregister`. `face_id: None` removes the route on the
     /// requesting face.
     pub async fn route_remove(
