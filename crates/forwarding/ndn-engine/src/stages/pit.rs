@@ -222,16 +222,18 @@ impl PitCheckStage {
             return Action::Drop(DropReason::LoopDetected);
         }
 
-        let (is_point_to_point, ingress_local) = self
+        let (is_point_to_point, ingress_local, is_adhoc_or_ndr) = self
             .face_table
             .get(ctx.face_id)
             .map(|f| {
                 (
                     f.link_type() == ndn_transport::LinkType::PointToPoint,
                     f.scope() == ndn_transport::FaceScope::Local,
+                    f.link_type() == ndn_transport::LinkType::AdHoc
+                        || f.kind() == ndn_transport::FaceKind::Ndr,
                 )
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false));
 
         let pinned = (ctx.tags)
             .get::<crate::stages::decode::NextHopFaceId>()
@@ -375,14 +377,19 @@ impl PitCheckStage {
                 } else {
                     SmallVec::new()
                 };
-                let hop_limit_escalated = interest
-                    .hop_limit()
-                    .zip(entry.last_relayed_hop_limit)
-                    .is_some_and(|(hl, prev)| hl > prev);
+                let hop_limit_escalated = is_adhoc_or_ndr
+                    && entry.hop_limit_escalations < 6
+                    && interest
+                        .hop_limit()
+                        .zip(entry.last_relayed_hop_limit)
+                        .is_some_and(|(hl, prev)| {
+                            hl <= crate::stages::strategy::NdrOriginRings::HMAX && hl > prev
+                        });
                 if persistent.is_some() {
                     entry.upstream_lost = None;
                     CheckResult::ReForward
                 } else if hop_limit_escalated {
+                    entry.hop_limit_escalations += 1;
                     CheckResult::HopLimitEscalated
                 } else if should_retx_reforward(entry, now_ns) {
                     // Retransmission suppression (NFD RetxSuppression, D.09):
@@ -646,6 +653,16 @@ impl ArrivalAsked {
             if r.face_id == self.face {
                 self.asked = true;
                 self.sent_at = Some(self.sent_at.map_or(r.sent_at, |prev| prev.max(r.sent_at)));
+            }
+        }
+    }
+
+    /// Record that the Data arrived from an asked face without updating
+    /// `sent_at`, so persistent subscriptions never poison RTT measurements.
+    fn note_asked_only(&mut self, out_records: &[ndn_store::OutRecord]) {
+        for r in out_records {
+            if r.face_id == self.face {
+                self.asked = true;
             }
         }
     }
@@ -1068,7 +1085,7 @@ impl PitMatchStage {
                 entry_level_exhausted
             };
             if !f.is_empty() {
-                asked.note(&entry.out_records);
+                asked.note_asked_only(&entry.out_records);
             }
             let matched = PersistentMatchResult::Matched {
                 faces: f,
@@ -1252,3 +1269,63 @@ fn should_retx_reforward(entry: &PitEntry, now_ns: u64) -> bool {
 #[cfg(test)]
 #[path = "pit_tests.rs"]
 mod pit_tests;
+
+#[cfg(test)]
+mod persistent_rtt_tests {
+    use super::*;
+    use ndn_packet::Name;
+    use ndn_packet::encode::DataBuilder;
+    use ndn_store::{Pit, PitEntry, PitKeyDiscriminator, PitToken};
+
+    #[tokio::test]
+    async fn persistent_subscription_data_does_not_record_measured_rtt() {
+        let pit = Arc::new(Pit::new());
+        let name: Arc<Name> = Arc::new("/sub/feed".parse().unwrap());
+        let token = PitToken::from_name_hash_keyed(
+            NameHashes::full_name_hash(&name),
+            None,
+            PitKeyDiscriminator::PersistentAttach,
+        );
+        let ps = PersistentState {
+            data_count_remaining: 5,
+            reap_at: 10_000_000_000,
+            subscription_id: None,
+        };
+        let mut entry = PitEntry::new(Arc::clone(&name), 1_000, 5_000);
+        entry.persistent = Some(ps.clone());
+        entry.add_in_record_with_persistent(
+            10,
+            0x1234,
+            10_000_000_000,
+            None,
+            ndn_packet::Selector::default(),
+            Some(ps),
+            None,
+        );
+        entry.add_out_record(20, 0x1234, 1_000);
+        pit.insert(token, entry);
+
+        let stage = PitMatchStage {
+            pit: Arc::clone(&pit),
+            dead_nonce_list: None,
+        };
+        let wire = DataBuilder::new((*name).clone(), b"push").build();
+        let data = ndn_packet::Data::decode(wire.clone()).unwrap();
+        let mut ctx = PacketContext::new(wire, FaceId(20), 500_000_000);
+        ctx.name = Some(name);
+        ctx.packet = DecodedPacket::Data(Box::new(data));
+
+        let Action::Continue(out) = stage.process(ctx) else {
+            panic!("expected persistent Data match to continue");
+        };
+        assert_eq!(out.out_faces.as_slice(), &[FaceId(10)]);
+        assert!(
+            out.tags.get::<DataFromUnaskedFace>().is_none(),
+            "asked face must still be recognized as asked"
+        );
+        assert!(
+            out.tags.get::<MeasuredRttTag>().is_none(),
+            "H4: persistent subscription Data must not record MeasuredRttTag"
+        );
+    }
+}

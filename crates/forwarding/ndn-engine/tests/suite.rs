@@ -51,6 +51,8 @@ mod nack_counters;
 mod nack_multicast;
 #[path = "nack_origin.rs"]
 mod nack_origin;
+#[path = "ndr_forwarding.rs"]
+mod ndr_forwarding;
 #[path = "next_hop_face_id_local_fields.rs"]
 mod next_hop_face_id_local_fields;
 #[path = "path_control.rs"]

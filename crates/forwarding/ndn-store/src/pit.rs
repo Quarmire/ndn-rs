@@ -281,6 +281,9 @@ pub struct PitEntry {
     /// strictly larger decremented HopLimit bypasses aggregation so expanding-
     /// ring searches pass relays that forwarded a narrower ring.
     pub last_relayed_hop_limit: Option<u8>,
+    /// Number of `NDR-MAC-011` HopLimit-escalation bypasses granted for this
+    /// entry (capped so a peer cannot force unbounded re-relays).
+    pub hop_limit_escalations: u8,
 }
 
 /// What [`Pit::remove_face`] did.
@@ -322,6 +325,7 @@ impl PitEntry {
             upstream_lost: None,
             forward_scheduled: false,
             last_relayed_hop_limit: None,
+            hop_limit_escalations: 0,
         }
     }
 

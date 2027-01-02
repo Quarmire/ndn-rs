@@ -259,7 +259,7 @@ pub struct PrefixAnnouncementInfo {
 /// validation cache owned by a [`ForwarderEngine`].
 #[derive(Default)]
 pub struct PrefixAnnouncementTable {
-    entries: DashMap<Name, bytes::Bytes>,
+    entries: DashMap<Name, (bytes::Bytes, PrefixAnnouncementInfo)>,
     last_sent: DashMap<(FaceId, Name), web_time::Instant>,
     /// Bounded `(in_face, raw_pa_bytes) -> (valid, trust_epoch, expires_at)`
     /// cache to defeat per-packet Ed25519 verification DoS while invalidating
@@ -288,8 +288,13 @@ impl PrefixAnnouncementTable {
                 "PrefixAnnouncement: announced prefix must be non-root and not host-scoped".into(),
             ));
         }
+        let info = PrefixAnnouncementInfo {
+            announced_prefix: pa.announced_prefix.clone(),
+            expiration_secs: pa.expiration.as_secs(),
+            validity: pa.validity,
+        };
         let prefix = pa.announced_prefix;
-        self.entries.insert(prefix.clone(), pa_wire);
+        self.entries.insert(prefix.clone(), (pa_wire, info));
         self.last_sent.retain(|(_, p), _| p != &prefix);
         Ok(prefix)
     }
@@ -312,20 +317,10 @@ impl PrefixAnnouncementTable {
     }
 
     /// Detailed metadata for every locally registered `PrefixAnnouncement`,
-    /// sorted by announced prefix.
+    /// sorted by announced prefix (cached at `set()` time, zero TLV re-decode).
     pub fn detailed(&self) -> Vec<PrefixAnnouncementInfo> {
-        let mut out: Vec<PrefixAnnouncementInfo> = self
-            .entries
-            .iter()
-            .filter_map(|e| {
-                let pa = ndn_packet::PrefixAnnouncement::decode(e.value().clone()).ok()?;
-                Some(PrefixAnnouncementInfo {
-                    announced_prefix: pa.announced_prefix,
-                    expiration_secs: pa.expiration.as_secs(),
-                    validity: pa.validity,
-                })
-            })
-            .collect();
+        let mut out: Vec<PrefixAnnouncementInfo> =
+            self.entries.iter().map(|e| e.value().1.clone()).collect();
         out.sort_by(|a, b| a.announced_prefix.cmp(&b.announced_prefix));
         out
     }
@@ -373,7 +368,7 @@ impl PrefixAnnouncementTable {
             let p = entry.key();
             if p.len() > best_len && data_name.has_prefix(p) {
                 best_len = p.len();
-                best = Some((p.clone(), entry.value().clone()));
+                best = Some((p.clone(), entry.value().0.clone()));
             }
         }
         let (prefix, wire) = best?;
@@ -624,6 +619,9 @@ pub struct EngineInner {
     pub side: Arc<crate::side::SideTable>,
     /// Local signed `PrefixAnnouncement`s attached onto outbound NonLocal Data.
     pub prefix_announcements: Arc<PrefixAnnouncementTable>,
+    /// When true, learn routes from validated `32=PA` prefix announcements even
+    /// under non-learning root strategies (e.g. mobile `MulticastStrategy`).
+    pub(crate) learn_prefix_announcements: Arc<AtomicBool>,
     /// `OnceLock` breaks the `EngineInner -> Arc<ctx> -> Weak<EngineInner>` cycle.
     pub(crate) discovery_ctx: OnceLock<Arc<EngineDiscoveryContext>>,
     pub(crate) runtime: Arc<dyn Runtime>,
@@ -991,6 +989,7 @@ impl ForwarderEngine {
         self.inner.face_table.remove(face_id);
         self.inner.side.remove_face(face_id);
         self.inner.prefix_announcements.remove_face(face_id);
+        self.inner.measurements.remove_face(face_id);
         self.inner.ask_again_after(face_id);
     }
 
@@ -1517,6 +1516,15 @@ impl ForwarderEngine {
         Arc::clone(&self.inner.face_states)
     }
 
+    /// Enable or disable learning routes from validated `32=PA` prefix
+    /// announcements even when the active strategy is not `self-learning` or
+    /// `auto` (e.g. multi-bearer mobile nodes running `MulticastStrategy` on `/`).
+    pub fn set_learn_prefix_announcements(&self, enabled: bool) {
+        self.inner
+            .learn_prefix_announcements
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Toggle the NFD `LocalFieldsEnabled` flag on `face_id` (bit 0 of
     /// `FaceStatus.Flags`). When enabled, the dispatcher attaches the NDNLPv2
     /// `IncomingFaceId` header to that face's LP-framed egress — the ingress
@@ -1818,6 +1826,9 @@ pub(crate) async fn run_face_sender(
                     fib.remove_face(face_id);
                     face_table.remove(face_id);
                     side.remove_face(face_id);
+                    if let Some(inner) = discovery_ctx.inner.upgrade() {
+                        inner.measurements.remove_face(face_id);
+                    }
                 }
                 true
             }

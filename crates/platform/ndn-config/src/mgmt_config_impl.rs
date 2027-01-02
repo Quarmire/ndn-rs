@@ -10,50 +10,9 @@
 use crate::config::ForwarderConfig;
 use ndn_mgmt::{CaInfo, MgmtConfig};
 
-/// Key names (case-insensitive, exact match) whose values are secrets and must
-/// be redacted from `config/get` (audit CFG-1). Covers enrolment PINs,
-/// SMTP/TURN credentials, link wake tokens (platform push tokens), and the
-/// ACME DNS-provider API token carried in the opaque `params` blob.
-const SECRET_KEYS: &[&str] = &[
-    "password",
-    "token",
-    "wake_token",
-    "pin",
-    "credential",
-    "username",
-    "secret",
-    "params",
-];
-
-/// Recursively replace any secret-keyed value with a placeholder.
-fn redact_secrets(value: &mut toml::Value) {
-    match value {
-        toml::Value::Table(table) => {
-            for (k, v) in table.iter_mut() {
-                if SECRET_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
-                    *v = toml::Value::String("<redacted>".to_string());
-                } else {
-                    redact_secrets(v);
-                }
-            }
-        }
-        toml::Value::Array(arr) => {
-            for v in arr.iter_mut() {
-                redact_secrets(v);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl MgmtConfig for ForwarderConfig {
     fn redacted_toml(&self) -> Result<String, String> {
-        // Serialize to a tree, redact secret-bearing keys, then re-render — so a
-        // read of the running config can never disclose issuance-authorising
-        // secrets (audit CFG-1). The on-disk `to_toml_string` stays unredacted.
-        let mut value = toml::Value::try_from(self).map_err(|e| e.to_string())?;
-        redact_secrets(&mut value);
-        toml::to_string_pretty(&value).map_err(|e| e.to_string())
+        self.to_redacted_toml_string().map_err(|e| e.to_string())
     }
 
     fn security_identity(&self) -> Option<&str> {
@@ -97,7 +56,7 @@ impl MgmtConfig for ForwarderConfig {
 
 #[cfg(test)]
 mod cfg1_tests {
-    use super::redact_secrets;
+    use crate::config::redact_secrets;
 
     #[test]
     fn redacts_secret_keys_recursively() {

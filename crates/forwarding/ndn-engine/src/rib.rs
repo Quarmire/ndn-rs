@@ -461,9 +461,6 @@ impl Rib {
                 for r in routes.iter() {
                     anc_captures |= r.flags & CAPTURE != 0;
                     if r.flags & CHILD_INHERIT != 0 {
-                        if !anc.is_empty() {
-                            fanout |= r.flags & FANOUT != 0;
-                        }
                         match inherited.iter_mut().find(|(face, _)| *face == r.face_id) {
                             Some(e) => e.1 = e.1.min(r.cost),
                             None => inherited.push((r.face_id, r.cost)),
@@ -521,7 +518,7 @@ impl Rib {
         // them, is the one that stands.
         let mut written = self.written.entry(prefix.clone()).or_default();
         let (nexthops, fanout) = self.effective_nexthops(prefix);
-        let rib_fanout = if nexthops.is_empty() {
+        let rib_fanout = if nexthops.is_empty() && written.is_empty() {
             None
         } else {
             Some(fanout)
@@ -573,6 +570,13 @@ impl Rib {
         for prefix in &affected {
             self.apply_to_fib(prefix, fib);
         }
+    }
+
+    pub fn routes_at(&self, prefix: &Name) -> Vec<RibRoute> {
+        self.routes
+            .get(prefix)
+            .map(|r| r.clone())
+            .unwrap_or_default()
     }
 
     pub fn dump(&self) -> Vec<(Name, Vec<RibRoute>)> {
@@ -1180,8 +1184,8 @@ mod tests {
             "root `/` must never carry fanout=true"
         );
 
-        // Non-root `/chat` with FANOUT | CHILD_INHERIT propagates to child `/chat/room1`,
-        // but stops at capturing child `/chat/private`.
+        // Non-root `/chat` with FANOUT | CHILD_INHERIT marks `/chat` itself,
+        // but does NOT leak FANOUT into registered children (even without CAPTURE).
         let chat = nn("/chat");
         let room1 = nn("/chat/room1");
         let private = nn("/chat/private");
@@ -1193,15 +1197,28 @@ mod tests {
         rib.apply_to_fib(&private, &fib);
 
         assert!(fib.get(&chat).unwrap().fanout);
-        assert!(fib.get(&room1).unwrap().fanout);
+        assert_eq!(rib.routes_at(&chat).len(), 1);
+        assert!(rib.routes_at(&nn("/missing")).is_empty());
+        assert!(
+            !fib.get(&room1).unwrap().fanout,
+            "registered child must not inherit FANOUT from ancestor"
+        );
         assert!(
             !fib.get(&private).unwrap().fanout,
-            "CAPTURE blocks inherited FANOUT"
+            "CAPTURE child must not inherit FANOUT"
         );
 
-        // Removing the FANOUT route clears fanout on descendants too.
+        // Removing the last RIB route clears a stale RIB-installed fanout even
+        // when a non-RIB direct FIB nexthop remains on the prefix.
+        fib.add_nexthop(&chat, FaceId(99), 5);
         rib.remove(&chat, FaceId(2), 255);
         rib.apply_to_fib(&chat, &fib);
+        let chat_after = fib.get(&chat).expect("direct FIB nexthop remains");
+        assert!(
+            !chat_after.fanout,
+            "removing last RIB route must clear stale fanout"
+        );
+        assert!(chat_after.nexthops.iter().any(|n| n.face_id == FaceId(99)));
         assert!(!fib.get(&room1).unwrap().fanout);
     }
 }

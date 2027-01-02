@@ -156,9 +156,6 @@ impl AutoStrategy {
         if ctx.hinted || ctx.entry_retx_suppressed || ctx.suppressed_faces.contains(&ndr) {
             return actions;
         }
-        if ctx.tried_faces.contains(&ndr) {
-            return actions;
-        }
         let include_alongside_wired = ctx.in_face == ndr || ctx.matched_root;
         match actions.as_mut_slice() {
             [ForwardingAction::Forward(faces)] => {
@@ -207,7 +204,7 @@ impl AutoStrategy {
             return smallvec![ForwardingAction::Suppress];
         }
         let has_in_face = fib.nexthops.iter().any(|n| n.face_id == ctx.in_face);
-        if !has_in_face || ctx.tried_faces.contains(&ctx.in_face) {
+        if !has_in_face {
             return smallvec![ForwardingAction::Nack(NackReason::NoRoute)];
         }
         smallvec![ForwardingAction::Forward(smallvec![ctx.in_face])]
@@ -230,9 +227,6 @@ impl Strategy for AutoStrategy {
             if let Some(ndr) = ctx.ndr_face {
                 if ctx.entry_retx_suppressed || ctx.suppressed_faces.contains(&ndr) {
                     return Some(smallvec![ForwardingAction::Suppress]);
-                }
-                if ctx.tried_faces.contains(&ndr) {
-                    return Some(smallvec![ForwardingAction::Nack(NackReason::NoRoute)]);
                 }
                 return Some(smallvec![ForwardingAction::Forward(smallvec![ndr])]);
             }

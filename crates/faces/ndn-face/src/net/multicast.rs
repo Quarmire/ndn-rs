@@ -30,6 +30,9 @@ pub struct MulticastUdpFace {
     /// [`FaceKind::WifiDirect`]) when the group runs over a specific radio so
     /// telemetry names it; the transport is unchanged. See [`Self::with_kind`].
     kind: FaceKind,
+    /// Optional OS interface name surfaced as `dev://<name>` via
+    /// [`Transport::local_uri`] for hotplug teardown.
+    iface_name: Option<String>,
 }
 
 impl MulticastUdpFace {
@@ -68,6 +71,7 @@ impl MulticastUdpFace {
             mtu: DEFAULT_UDP_MTU,
             link_type: LinkType::MultiAccess,
             kind: FaceKind::Multicast,
+            iface_name: None,
         })
     }
 
@@ -86,6 +90,7 @@ impl MulticastUdpFace {
             mtu: DEFAULT_UDP_MTU,
             link_type: LinkType::MultiAccess,
             kind: FaceKind::Multicast,
+            iface_name: None,
         }
     }
 
@@ -101,6 +106,13 @@ impl MulticastUdpFace {
     /// multi-access Interest suppression — not every node hears every frame.
     pub fn ad_hoc(mut self) -> Self {
         self.link_type = LinkType::AdHoc;
+        self
+    }
+
+    /// Record the interface name so [`Transport::local_uri`] reports
+    /// `dev://<iface>` for NIC-removal hotplug cleanup.
+    pub fn with_iface_name(mut self, iface: impl Into<String>) -> Self {
+        self.iface_name = Some(iface.into());
         self
     }
 
@@ -133,6 +145,10 @@ impl Transport for MulticastUdpFace {
 
     fn send_mtu(&self) -> Option<usize> {
         Some(self.mtu)
+    }
+
+    fn local_uri(&self) -> Option<String> {
+        self.iface_name.as_ref().map(|n| format!("dev://{n}"))
     }
 
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
@@ -200,6 +216,19 @@ mod tests {
     #[test]
     fn ndn_multicast_port_is_56363() {
         assert_eq!(NDN_MULTICAST_PORT, 56363);
+    }
+
+    #[tokio::test]
+    async fn local_uri_reports_dev_iface_when_set() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest: SocketAddr = "224.0.23.170:56363".parse().unwrap();
+        let face = MulticastUdpFace::with_socket(FaceId(7), socket, dest);
+        assert_eq!(face.local_uri(), None);
+
+        let socket2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let face_with_iface =
+            MulticastUdpFace::with_socket(FaceId(8), socket2, dest).with_iface_name("wlan0");
+        assert_eq!(face_with_iface.local_uri().as_deref(), Some("dev://wlan0"));
     }
 
     #[tokio::test]

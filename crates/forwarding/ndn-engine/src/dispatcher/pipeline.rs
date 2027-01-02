@@ -575,17 +575,37 @@ impl PacketDispatcher {
         // mutually-nacking nexthops don't ping-pong (D.09), and the downstreams the Interest
         // came in over (split horizon: a route back through one is no upstream, and the
         // Interest sent there would be dropped as a loop by the router that sent it).
-        let tried_faces: smallvec::SmallVec<[FaceId; 4]> = self
+        // Also snapshot the primary waiting in-record's hint/scope/hop-limit before
+        // stripping `routes` on failover rebuild so egress guards match StrategyStage.
+        let (tried_faces, primary_hinted, primary_face, primary_hop_limit) = self
             .strategy
             .pit
             .with_entry(&token, |e| {
-                e.out_records
+                let tried: smallvec::SmallVec<[FaceId; 4]> = e
+                    .out_records
                     .iter()
                     .map(|r| FaceId(r.face_id))
                     .chain(e.in_records.iter().map(|r| FaceId(r.face_id)))
-                    .collect()
+                    .collect();
+                let waiting = || e.in_records.iter().filter(|r| !r.pinned);
+                let primary_rec = waiting()
+                    .find(|r| r.nonce == nonce)
+                    .or_else(|| waiting().last());
+                match primary_rec {
+                    Some(r) => (
+                        tried,
+                        r.forwarding.routes.is_some(),
+                        Some(FaceId(r.face_id)),
+                        r.forwarding.hop_limit,
+                    ),
+                    None => (tried, false, None, None),
+                }
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (smallvec::SmallVec::new(), false, None, None));
+        let primary_scope = primary_face
+            .and_then(|fid| self.strategy.face_table.get(fid))
+            .map(|f| f.scope())
+            .unwrap_or(FaceScope::NonLocal);
 
         // Same retransmission-suppression read as StrategyStage (NFD
         // RetxSuppressionExponential); this is the Nack-failover path, which
@@ -616,7 +636,7 @@ impl PacketDispatcher {
             in_face_link_type,
             fib_entry: strategy_fib.as_ref(),
             matched_root,
-            hinted: false,
+            hinted: primary_hinted,
             ndr_face: self.strategy.face_table.ndr_face(),
             pit_token: Some(token),
             tried_faces: &tried_faces,
@@ -649,6 +669,27 @@ impl PacketDispatcher {
         let action = strategy.on_nack_erased(&sctx, nack_reason);
         match action {
             ForwardingAction::Forward(faces) => {
+                let faces: smallvec::SmallVec<[FaceId; 4]> =
+                    if crate::stages::strategy::restrict_to_local(
+                        &name,
+                        primary_scope,
+                        primary_hop_limit,
+                    ) {
+                        faces
+                            .into_iter()
+                            .filter(|fid| {
+                                self.face_table
+                                    .get(*fid)
+                                    .is_some_and(|f| f.scope() == FaceScope::Local)
+                            })
+                            .collect()
+                    } else {
+                        faces
+                    };
+                if faces.is_empty() {
+                    self.nack_downstreams(&token).await;
+                    return;
+                }
                 // The failover Interest is the forwarder's own, rebuilt from
                 // its PIT entry as a downstream's Interest is for a Nack: the
                 // in-record of the Interest that went upstream (its nonce is
@@ -703,8 +744,12 @@ impl PacketDispatcher {
                 // suppressor compares against (`ctx.arrival`), so it's the Nack's arrival,
                 // not a fresh wall-clock read — deterministic under a virtual runtime.
                 // (ndn-lab slice 0c; fixes a 0b miss on the Nack path.)
+                let mut ndr_hl: Option<u8> = None;
                 for face_id in &faces {
                     let face = self.face_table.get(*face_id);
+                    let is_ndr = face
+                        .as_ref()
+                        .is_some_and(|f| f.kind() == ndn_transport::FaceKind::Ndr);
                     let answers_own = face.as_ref().is_some_and(|f| f.receives_answer_tokens());
                     let asks: smallvec::SmallVec<[&FailoverAsk; 2]> = if answers_own {
                         records.iter().filter(|r| r.left_ns > 0).collect()
@@ -716,12 +761,28 @@ impl PacketDispatcher {
                         // nonce (its token names it); any other face the
                         // entry's Interest unchanged.
                         let sent_nonce = if answers_own { ask.nonce } else { nonce };
+                        let stamped_ndr_hl = if is_ndr
+                            && primary_scope == FaceScope::Local
+                            && ask.forwarding.hop_limit.is_none()
+                        {
+                            Some(*ndr_hl.get_or_insert_with(|| {
+                                self.strategy
+                                    .ndr_origin_rings
+                                    .next_hop_limit(&entry_name, now)
+                            }))
+                        } else {
+                            None
+                        };
+                        let mut forwarding = ask.forwarding.clone();
+                        if let Some(hl) = stamped_ndr_hl {
+                            forwarding.hop_limit = Some(hl);
+                        }
                         let interest_wire = ndn_packet::Nack::pending_interest_wire(
                             &entry_name,
                             &ask.selector,
                             sent_nonce,
                             ask.left_ns.div_ceil(1_000_000),
-                            &ask.forwarding,
+                            &forwarding,
                             ask.parameters.as_ref(),
                         );
                         self.strategy.pit.with_entry_mut(&token, |e| {
@@ -729,6 +790,10 @@ impl PacketDispatcher {
                                 e.add_ask(face_id.0, ask.face.0, sent_nonce, now)
                             } else {
                                 e.add_out_record(face_id.0, sent_nonce, now)
+                            }
+                            if let Some(hl) = stamped_ndr_hl {
+                                e.last_relayed_hop_limit =
+                                    Some(e.last_relayed_hop_limit.map_or(hl, |prev| prev.max(hl)));
                             }
                         });
                         if let Some(state) = self.face_states.get(face_id) {
@@ -985,8 +1050,9 @@ impl PacketDispatcher {
         {
             // Reset any expanding-ring origin counter (`NDR-MAC-012`) on satisfaction.
             self.strategy.ndr_origin_rings.clear(&data.name);
-            if let Some(&crate::stages::pit::MeasuredRttTag(rtt_ns)) =
-                ctx.tags.get::<crate::stages::pit::MeasuredRttTag>()
+            if (ctx.verified || ctx.validation_not_configured)
+                && let Some(&crate::stages::pit::MeasuredRttTag(rtt_ns)) =
+                    ctx.tags.get::<crate::stages::pit::MeasuredRttTag>()
                 && let Some((depth, _)) = self.strategy.fib.lpm_past(&data.name, None)
             {
                 let prefix =
@@ -994,7 +1060,7 @@ impl PacketDispatcher {
                 self.strategy.measurements.update_rtt_at(
                     Arc::new(prefix),
                     ctx.face_id,
-                    rtt_ns as f64,
+                    rtt_ns.min(ndn_strategy::measurements::MAX_RTT_SAMPLE_NS as u64) as f64,
                     ctx.arrival,
                 );
             }
@@ -1119,11 +1185,12 @@ impl PacketDispatcher {
             .strategy_table
             .lpm(&pa.announced_prefix)
             .unwrap_or_else(|| Arc::clone(&self.strategy.default_strategy));
-        let learns_announcements = active_strategy
-            .name()
-            .components()
-            .iter()
-            .any(|c| matches!(c.value.as_ref(), b"self-learning" | b"auto"));
+        let learns_announcements = self.learn_prefix_announcements.load(Ordering::Relaxed)
+            || active_strategy
+                .name()
+                .components()
+                .iter()
+                .any(|c| matches!(c.value.as_ref(), b"self-learning" | b"auto"));
         if !learns_announcements {
             return;
         }

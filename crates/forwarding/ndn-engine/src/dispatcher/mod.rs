@@ -76,6 +76,9 @@ pub struct PacketDispatcher {
     pub side: Arc<crate::side::SideTable>,
     /// Local signed `PrefixAnnouncement`s attached onto outbound NonLocal Data.
     pub prefix_announcements: Arc<crate::engine::PrefixAnnouncementTable>,
+    /// When true, learn routes from validated `32=PA` prefix announcements even
+    /// under non-learning root strategies (e.g. mobile `MulticastStrategy`).
+    pub learn_prefix_announcements: Arc<std::sync::atomic::AtomicBool>,
     pub runtime: Arc<dyn ndn_runtime::Runtime>,
     /// `None` is the zero-cost path: every probe site short-circuits on
     /// `Option::is_none`, so the per-packet cost is one untaken branch.

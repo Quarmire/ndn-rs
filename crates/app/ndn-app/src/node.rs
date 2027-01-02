@@ -500,4 +500,36 @@ mod tests {
         cancel.cancel();
         handle.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn descendant_local_name_data_prefix_does_not_inherit_fanout() {
+        let (engine, handle) = EngineBuilder::new(ndn_engine::EngineConfig::default())
+            .build()
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let node = engine.app_node(cancel.clone());
+
+        // Mirrors Publisher::connect: local_name is a descendant of group.
+        let group = name!("/chat/room1");
+        let local_name = group.clone().append(format!("node-{}", std::process::id()));
+        let pub_handle = node
+            .publish(group.clone(), local_name.clone())
+            .await
+            .unwrap();
+        let _sub = node.subscribe(group.clone(), name!("/bob")).await.unwrap();
+
+        let group_fib = engine.fib().get(&group).expect("group FIB entry");
+        assert!(group_fib.fanout, "sync group must be marked fanout");
+        let data_prefix = svs_data_prefix(&local_name, &group);
+        let data_fib = engine.fib().get(&data_prefix).expect("data FIB entry");
+        assert!(
+            !data_fib.fanout,
+            "descendant data prefix {data_prefix} must not inherit fanout from {group}"
+        );
+
+        drop((pub_handle, node));
+        cancel.cancel();
+        handle.shutdown().await;
+    }
 }

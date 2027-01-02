@@ -1235,10 +1235,11 @@ fn apply_role_preset(cfg: &mut ForwarderConfig, role: NodeRole, explicit: Option
             if !is_set(&["relay_service", "hold"]) {
                 cfg.relay_service.hold = true;
             }
-            if !cfg
-                .faces
-                .iter()
-                .any(|f| matches!(f, FaceConfig::Quic { .. }))
+            if !is_set(&["face"])
+                && !cfg
+                    .faces
+                    .iter()
+                    .any(|f| matches!(f, FaceConfig::Quic { .. }))
             {
                 cfg.faces.push(FaceConfig::Quic {
                     bind: "[::]:6367".to_owned(),
@@ -1257,10 +1258,11 @@ fn apply_role_preset(cfg: &mut ForwarderConfig, role: NodeRole, explicit: Option
             if !is_set(&["direct", "membership"]) {
                 cfg.direct.membership = false;
             }
-            if !cfg
-                .faces
-                .iter()
-                .any(|f| matches!(f, FaceConfig::Quic { .. }))
+            if !is_set(&["face"])
+                && !cfg
+                    .faces
+                    .iter()
+                    .any(|f| matches!(f, FaceConfig::Quic { .. }))
             {
                 cfg.faces.push(FaceConfig::Quic {
                     bind: "[::]:6367".to_owned(),
@@ -1436,6 +1438,52 @@ impl ForwarderConfig {
 
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
         toml::to_string_pretty(self).map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+
+    /// Render the resolved config as TOML with secret-bearing keys redacted
+    /// (shared by `--print-config` and management `config/get`).
+    pub fn to_redacted_toml_string(&self) -> Result<String, ConfigError> {
+        let mut value =
+            toml::Value::try_from(self).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        redact_secrets(&mut value);
+        toml::to_string_pretty(&value).map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+}
+
+/// Key names (case-insensitive, exact match) whose values are secrets and must
+/// be redacted from `config/get` and `--print-config` (audit CFG-1). Covers
+/// enrolment PINs, SMTP/TURN credentials, link wake tokens (platform push
+/// tokens), and the ACME DNS-provider API token carried in the opaque `params`
+/// blob.
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "token",
+    "wake_token",
+    "pin",
+    "credential",
+    "username",
+    "secret",
+    "params",
+];
+
+/// Recursively replace any secret-keyed value with a placeholder.
+pub(crate) fn redact_secrets(value: &mut toml::Value) {
+    match value {
+        toml::Value::Table(table) => {
+            for (k, v) in table.iter_mut() {
+                if SECRET_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
+                    *v = toml::Value::String("<redacted>".to_string());
+                } else {
+                    redact_secrets(v);
+                }
+            }
+        }
+        toml::Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                redact_secrets(v);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3426,6 +3474,18 @@ pub struct DiscoveryTomlConfig {
     /// Required when `discovery_transport` is `"ether"` or `"both"`.
     #[serde(default)]
     pub ether_iface: Option<String>,
+
+    /// Opt-in trust-context-scoped LAN / shared-medium route discovery.
+    /// Defaults to `false` across all roles to avoid leaking cleartext
+    /// Interests on untrusted networks (e.g. public Wi-Fi).
+    #[serde(default)]
+    pub trust_context_lan: bool,
+
+    /// Optional namespace allowlist for `trust_context_lan`. Empty binds all
+    /// held non-root, non-host-scoped contexts; non-empty binds only matching
+    /// namespaces.
+    #[serde(default)]
+    pub trust_context_lan_namespaces: Vec<String>,
 }
 
 impl DiscoveryTomlConfig {
@@ -3863,6 +3923,18 @@ profile = "disabled"
             FaceConfig::Quic { bind, listen: true, .. } if bind == "0.0.0.0:9999"
         ));
 
+        // Explicit `face = []` and explicit non-QUIC `[[face]]` suppress default `[::]:6367` QUIC listener.
+        let gw_no_faces: ForwarderConfig = "role = \"gateway\"\nface = []\n".parse().unwrap();
+        assert!(gw_no_faces.faces.is_empty());
+        let relay_no_faces: ForwarderConfig = "role = \"relay\"\nface = []\n".parse().unwrap();
+        assert!(relay_no_faces.faces.is_empty());
+        let gw_udp_only: ForwarderConfig =
+            "role = \"gateway\"\n[[face]]\nkind = \"udp\"\nbind = \"127.0.0.1:6363\"\n"
+                .parse()
+                .unwrap();
+        assert_eq!(gw_udp_only.faces.len(), 1);
+        assert!(matches!(gw_udp_only.faces[0], FaceConfig::Udp { .. }));
+
         // CLI role override on a file without `role` works cleanly.
         let via_cli = ForwarderConfig::from_str_with_role(
             "[cs]\ncapacity_mb = 32\n",
@@ -3983,6 +4055,50 @@ profile = "disabled"
         }
         let s = include_str!("../../../../deploy/ndn-fwd.example.toml");
         ForwarderConfig::from_str(s).expect("example config should parse");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn to_redacted_toml_string_redacts_expanded_env_secrets() {
+        // SAFETY: single-threaded unit test with unique variable names.
+        unsafe {
+            std::env::set_var("NDN_TEST_SMTP_PW", "super-secret-smtp");
+            std::env::set_var("NDN_TEST_CA_PIN", "948271");
+            std::env::set_var("NDN_TEST_WAKE_TOKEN", "push-secret-xyz");
+        }
+        let cfg = ForwarderConfig::from_str(
+            r#"
+[ca]
+enabled = true
+
+[[ca.challenge]]
+kind = "pin"
+pin = "${NDN_TEST_CA_PIN}"
+
+[[ca.challenge]]
+kind = "email"
+
+[ca.challenge.smtp]
+host = "smtp.example.com"
+password = "${NDN_TEST_SMTP_PW}"
+
+[[peer]]
+device = "/home/member/phone"
+wake_token = "${NDN_TEST_WAKE_TOKEN}"
+"#,
+        )
+        .expect("config with env secrets should parse");
+        let redacted = cfg
+            .to_redacted_toml_string()
+            .expect("redacted TOML should render");
+        assert!(!redacted.contains("super-secret-smtp"));
+        assert!(!redacted.contains("948271"));
+        assert!(!redacted.contains("push-secret-xyz"));
+        assert!(redacted.contains("<redacted>"));
+        assert!(redacted.contains("smtp.example.com"));
+        // Default discovery opt-in flag stays false across configs.
+        assert!(!cfg.discovery.trust_context_lan);
+        assert!(cfg.discovery.trust_context_lan_namespaces.is_empty());
     }
 
     #[test]

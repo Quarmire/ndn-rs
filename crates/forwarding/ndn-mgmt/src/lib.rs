@@ -1343,7 +1343,7 @@ pub async fn run_ndn_mgmt_handler(
             .app_parameters()
             .and_then(|app| ControlParameters::decode(app.clone()).ok());
         let resolved = resolve_control_parameters(parsed.params.clone(), params_in_app);
-        let params = match resolved {
+        let mut params = match resolved {
             Ok(opt) => opt.unwrap_or_default(),
             Err(reason) => {
                 tracing::warn!(target: "engine", name = %interest.name, %reason, "nfd-mgmt: rejecting");
@@ -1381,6 +1381,16 @@ pub async fn run_ndn_mgmt_handler(
             )
             .await;
             continue;
+        }
+
+        // Local-only `route_flags::FANOUT` must never be injected over `/localhop`
+        // or by a restricted face bypassing signed operator auth via `FaceRights`.
+        if (is_localhop_command || rights_registers)
+            && parsed.module == ndn_mgmt_wire::nfd_command::module::RIB
+            && parsed.verb == ndn_mgmt_wire::nfd_command::verb::REGISTER
+            && let Some(flags) = params.flags.as_mut()
+        {
+            *flags &= !ndn_mgmt_wire::control_parameters::route_flags::FANOUT;
         }
 
         let ctx = MgmtContext {
@@ -1481,4 +1491,152 @@ pub async fn run_ndn_mgmt_handler(
     }
 
     tracing::info!(target: "engine", "NFD management handler stopped");
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fanout_boundary_tests {
+    use super::*;
+    use ndn_face_local::InProcFace;
+    use ndn_mgmt_wire::{ControlParameters, ControlResponse, control_parameters::route_flags};
+    use ndn_packet::{Data, Name, SignatureType, encode::InterestBuilder};
+    use ndn_security::{
+        Validator,
+        cert_cache::Certificate,
+        signer::{Ed25519Signer, Signer as _},
+        trust_schema::{NamePattern, PatternComponent, SchemaRule, TrustSchema},
+    };
+    use ndn_transport::FaceId;
+
+    fn accepting_validator(key_name: &Name, pubkey: &[u8]) -> Arc<Validator> {
+        let mut schema = TrustSchema::new();
+        schema.add_rule(SchemaRule {
+            data_pattern: NamePattern(vec![PatternComponent::MultiCapture("_".into())]),
+            key_pattern: NamePattern(vec![PatternComponent::MultiCapture("_".into())]),
+        });
+        let v = Validator::new(schema);
+        v.cert_cache().insert(Certificate {
+            name: Arc::new(key_name.clone()),
+            public_key: bytes::Bytes::copy_from_slice(pubkey),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: SignatureType::SignatureEd25519,
+        });
+        Arc::new(v)
+    }
+
+    async fn send_register(
+        handle: &ndn_face_local::InProcHandle,
+        prefix_name: &str,
+        signer: Option<(&Ed25519Signer, &Name)>,
+        params: &ControlParameters,
+    ) -> ControlResponse {
+        let name: Name = prefix_name.parse().unwrap();
+        let builder = InterestBuilder::new(name).app_parameters(params.encode());
+        let wire = match signer {
+            Some((s, key_name)) => {
+                builder.sign_sync(SignatureType::SignatureEd25519, Some(key_name), |region| {
+                    s.sign_sync(region).expect("sign")
+                })
+            }
+            None => builder.build(),
+        };
+        handle.send(wire).await.expect("send Interest");
+        let mut resp_wire = tokio::time::timeout(std::time::Duration::from_secs(2), handle.recv())
+            .await
+            .expect("response within 2s")
+            .expect("response frame");
+        if ndn_packet::lp::is_lp_packet(&resp_wire) {
+            resp_wire = ndn_packet::lp::LpPacket::decode(resp_wire)
+                .expect("LpPacket decode")
+                .fragment
+                .expect("LpPacket fragment");
+        }
+        let content = Data::decode(resp_wire)
+            .expect("Data decode")
+            .content()
+            .cloned()
+            .unwrap_or_default();
+        ControlResponse::decode(content).expect("ControlResponse decode")
+    }
+
+    #[tokio::test]
+    async fn localhop_strips_fanout_while_local_preserves_it() {
+        let key_name: Name = "/peer/node/KEY/k1".parse().unwrap();
+        let signer = Ed25519Signer::from_seed(&[21u8; 32], key_name.clone());
+
+        let (app_face, app_handle) = InProcFace::new(FaceId(8100), 64);
+        let (other_face, _other_handle) = InProcFace::new(FaceId(8101), 64);
+        let (engine, shutdown) =
+            ndn_engine::EngineBuilder::new(ndn_engine::EngineConfig::default())
+                .face(app_face)
+                .face(other_face)
+                .build()
+                .await
+                .expect("engine build");
+        let cancel = CancellationToken::new();
+        let handles = MgmtHandles {
+            localhop_command_validator: Some(accepting_validator(
+                &key_name,
+                &signer.public_key_bytes(),
+            )),
+            ..Default::default()
+        };
+        tokio::spawn(mount_management(
+            &engine,
+            cancel.clone(),
+            Arc::new(crate::module::TestMgmtConfig::default()),
+            None,
+            handles,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let remote_prefix: Name = "/chat/from-localhop".parse().unwrap();
+        let cr = send_register(
+            &app_handle,
+            "/localhop/nfd/rib/register",
+            Some((&signer, &key_name)),
+            &ControlParameters {
+                name: Some(remote_prefix.clone()),
+                face_id: Some(8101),
+                flags: Some(route_flags::CHILD_INHERIT | route_flags::FANOUT),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(cr.status_code, 200, "{}", cr.status_text);
+        let echoed_flags = cr.body.and_then(|b| b.flags).unwrap();
+        assert_eq!(echoed_flags & route_flags::FANOUT, 0);
+        assert_ne!(echoed_flags & route_flags::CHILD_INHERIT, 0);
+        let routes = engine.rib().routes_at(&remote_prefix);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].flags & route_flags::FANOUT, 0);
+        assert!(!engine.fib().get(&remote_prefix).unwrap().fanout);
+
+        let local_prefix: Name = "/chat/from-local".parse().unwrap();
+        let cr = send_register(
+            &app_handle,
+            "/localhost/nfd/rib/register",
+            None,
+            &ControlParameters {
+                name: Some(local_prefix.clone()),
+                face_id: Some(8101),
+                flags: Some(route_flags::CHILD_INHERIT | route_flags::FANOUT),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(cr.status_code, 200, "{}", cr.status_text);
+        let echoed_flags = cr.body.and_then(|b| b.flags).unwrap();
+        assert_ne!(echoed_flags & route_flags::FANOUT, 0);
+        let routes = engine.rib().routes_at(&local_prefix);
+        assert_eq!(routes.len(), 1);
+        assert_ne!(routes[0].flags & route_flags::FANOUT, 0);
+        assert!(engine.fib().get(&local_prefix).unwrap().fanout);
+
+        cancel.cancel();
+        shutdown.shutdown().await;
+    }
 }

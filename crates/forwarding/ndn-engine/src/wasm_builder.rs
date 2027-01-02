@@ -281,6 +281,7 @@ impl WasmEngineBuilder {
             dashmap::DashMap<ndn_transport::FaceId, ndn_packet::fragment::ReassemblyBuffer>,
         > = Arc::new(dashmap::DashMap::new());
 
+        let learn_prefix_announcements = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inner = Arc::new(EngineInner {
             start_timestamp_ms: crate::engine::unix_time_ms(),
             reassembly: Arc::clone(&reassembly),
@@ -309,6 +310,7 @@ impl WasmEngineBuilder {
             transit: Arc::clone(&transit),
             side: Arc::clone(&side),
             prefix_announcements: Arc::clone(&prefix_announcements),
+            learn_prefix_announcements: Arc::clone(&learn_prefix_announcements),
             discovery_ctx: OnceLock::new(),
             runtime: Arc::clone(&runtime),
             face_lifecycle_sink: OnceLock::new(),
@@ -388,6 +390,7 @@ impl WasmEngineBuilder {
             reflexive: Arc::clone(&reflexive),
             side: Arc::clone(&side),
             prefix_announcements: Arc::clone(&prefix_announcements),
+            learn_prefix_announcements: Arc::clone(&learn_prefix_announcements),
             rate_limit: self.rate_limit_hook.clone(),
             // wasm drives no signal sources, so the congestion-feedback bridge (which
             // decays via a polled source) has nothing to run it — not wired here.

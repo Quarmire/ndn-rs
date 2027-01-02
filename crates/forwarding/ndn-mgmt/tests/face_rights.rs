@@ -773,3 +773,78 @@ async fn a_face_that_may_not_read_is_not_told_a_dataset_is_held() {
     cancel.cancel();
     shutdown.shutdown().await;
 }
+
+/// `status/explain` and `status/diagnostics` are no longer public datasets:
+/// restricted faces (whether `reads: false` or `reads: true` without
+/// `manage`) get `face-not-allowed`, and even a `manage: true` unidentified
+/// face sending them unsigned is refused when signed commands are required.
+#[tokio::test]
+async fn status_explain_and_diagnostics_are_not_public_and_require_signature() {
+    let base = FaceRights::app(granted("/person/apps/com.ex"), Some(n("/localhost/com.ex")));
+    for (id, rights) in [
+        (BLIND, base.clone()),
+        (
+            READER,
+            FaceRights {
+                reads: true,
+                ..base.clone()
+            },
+        ),
+    ] {
+        let (_engine, shutdown, _op, h, cancel) = restricted_rig(id, rights).await;
+        for (verb, params) in [
+            ("diagnostics", ControlParameters::default()),
+            ("explain", named("/person/apps/com.ex")),
+        ] {
+            let (code, text) = status(&h, "status", verb, params).await;
+            assert_eq!(code, 403, "status/{verb} for {id:?}: {text}");
+            assert!(
+                text.contains("face-not-allowed"),
+                "status/{verb} for {id:?}: {text}"
+            );
+        }
+        cancel.cancel();
+        shutdown.shutdown().await;
+    }
+
+    // With `require_signed_commands: true`, even a `manage: true` face sending
+    // unsigned `status/diagnostics` or `status/explain` hits the signature gate.
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .build()
+        .await
+        .expect("engine build");
+    let cancel = CancellationToken::new();
+    let (face, h) = InProcFace::new(FaceId(7802), 64);
+    engine.add_composed_face(
+        Face::from_transport(face).restricted(FaceRights {
+            manage: true,
+            ..base
+        }),
+        cancel.clone(),
+        FacePersistency::OnDemand,
+    );
+    tokio::spawn(mount_management(
+        &engine,
+        cancel.clone(),
+        Arc::new(ndn_config::ForwarderConfig::default()),
+        None,
+        handles(),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (verb, params) in [
+        ("diagnostics", ControlParameters::default()),
+        ("explain", named("/person/apps/com.ex")),
+    ] {
+        let (code, text) = status(&h, "status", verb, params).await;
+        assert_eq!(
+            code, 403,
+            "status/{verb} unsigned should be refused: {text}"
+        );
+        assert!(
+            !text.contains("face-not-allowed"),
+            "status/{verb} should hit signature gate, not face-rights: {text}"
+        );
+    }
+    cancel.cancel();
+    shutdown.shutdown().await;
+}

@@ -5,6 +5,16 @@ use ndn_transport::FaceId;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// After this idle window without fresh RTT samples on a face, its RTT
+/// penalty decays linearly back toward the static cost prior (and before
+/// blending a new sample) so a healed primary link recovers automatically.
+pub const RTT_DECAY_START_NS: u64 = 30_000_000_000;
+/// Idle duration at which a stale RTT penalty has fully decayed and the next
+/// sample resets the EWMA instead of blending with the old value.
+pub const RTT_DECAY_END_NS: u64 = 60_000_000_000;
+/// Upper clamp on a single RTT sample (60 s, in nanoseconds).
+pub const MAX_RTT_SAMPLE_NS: f64 = 60_000_000_000.0;
+
 /// EWMA RTT measurement for a (prefix, face) pair.
 #[derive(Clone, Debug)]
 pub struct EwmaRtt {
@@ -26,13 +36,29 @@ impl EwmaRtt {
     pub fn update_at(&mut self, sample_ns: f64, at_ns: u64) {
         const ALPHA: f64 = 0.125;
         const BETA: f64 = 0.25;
+        let sample = sample_ns.clamp(0.0, MAX_RTT_SAMPLE_NS);
         if self.samples == 0 {
-            self.srtt_ns = sample_ns;
-            self.rttvar_ns = sample_ns / 2.0;
+            self.srtt_ns = sample;
+            self.rttvar_ns = sample / 2.0;
         } else {
-            let diff = (sample_ns - self.srtt_ns).abs();
-            self.rttvar_ns = (1.0 - BETA) * self.rttvar_ns + BETA * diff;
-            self.srtt_ns = (1.0 - ALPHA) * self.srtt_ns + ALPHA * sample_ns;
+            let idle = if self.last_updated_ns > 0 {
+                at_ns.saturating_sub(self.last_updated_ns)
+            } else {
+                0
+            };
+            if idle >= RTT_DECAY_END_NS {
+                self.srtt_ns = sample;
+                self.rttvar_ns = sample / 2.0;
+            } else {
+                if idle > RTT_DECAY_START_NS {
+                    let rem = (RTT_DECAY_END_NS - idle) as f64;
+                    let span = (RTT_DECAY_END_NS - RTT_DECAY_START_NS) as f64;
+                    self.srtt_ns *= rem / span;
+                }
+                let diff = (sample - self.srtt_ns).abs();
+                self.rttvar_ns = (1.0 - BETA) * self.rttvar_ns + BETA * diff;
+                self.srtt_ns = (1.0 - ALPHA) * self.srtt_ns + ALPHA * sample;
+            }
         }
         self.samples += 1;
         self.last_updated_ns = at_ns;
@@ -188,6 +214,21 @@ impl MeasurementsTable {
                 .update_at(rtt_ns, at_ns);
             entry.last_updated = at_ns;
         }
+    }
+
+    /// Remove all RTT measurements recorded for `face`, dropping any prefix
+    /// entry whose `rtt_per_face` becomes empty as a result.
+    pub fn remove_face(&self, face: FaceId) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.entries.retain(|_, entry| {
+            let removed = entry.rtt_per_face.remove(&face).is_some();
+            !(removed && entry.rtt_per_face.is_empty())
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.entries.lock().unwrap().retain(|_, entry| {
+            let removed = entry.rtt_per_face.remove(&face).is_some();
+            !(removed && entry.rtt_per_face.is_empty())
+        });
     }
 
     pub fn dump(&self) -> Vec<(Arc<Name>, MeasurementsEntry)> {
@@ -374,6 +415,56 @@ mod tests {
         assert!(
             table.get(&keep).is_some(),
             "the continuously-refreshed entry must survive eviction"
+        );
+    }
+
+    #[test]
+    fn ewma_resets_after_idle_end_and_decays_between_bounds() {
+        let mut rtt = EwmaRtt::default();
+        let t0 = 1_000_000_000_000u64;
+        rtt.update_at(1_000_000_000.0, t0); // 1000 ms spike
+        assert_eq!(rtt.srtt_ns, 1_000_000_000.0);
+
+        // After 60 s idle, a fast 5 ms sample resets instead of resurrecting the 1000 ms spike.
+        rtt.update_at(5_000_000.0, t0 + RTT_DECAY_END_NS);
+        assert_eq!(rtt.srtt_ns, 5_000_000.0);
+        assert_eq!(rtt.rttvar_ns, 2_500_000.0);
+
+        // Mid-decay (45 s idle = 50% remaining) scales srtt before blending.
+        let mut mid = EwmaRtt::default();
+        mid.update_at(1_000_000_000.0, t0);
+        mid.update_at(0.0, t0 + 45_000_000_000);
+        // 1000 ms * 0.5 = 500 ms; blended with 0 ms at alpha=0.125 -> 437.5 ms.
+        assert!((mid.srtt_ns - 437_500_000.0).abs() < 1.0);
+
+        // Sample clamping bounds outliers to [0, MAX_RTT_SAMPLE_NS].
+        let mut clamped = EwmaRtt::default();
+        clamped.update_at(MAX_RTT_SAMPLE_NS * 10.0, t0);
+        assert_eq!(clamped.srtt_ns, MAX_RTT_SAMPLE_NS);
+        clamped.update_at(-100.0, t0 + 1);
+        assert!(clamped.srtt_ns < MAX_RTT_SAMPLE_NS);
+    }
+
+    #[test]
+    fn measurements_table_remove_face_prunes_empty_entries() {
+        let table = MeasurementsTable::new();
+        let solo = Arc::new("/solo".parse::<Name>().unwrap());
+        let shared = Arc::new("/shared".parse::<Name>().unwrap());
+        let sat_only = Arc::new("/sat".parse::<Name>().unwrap());
+        table.update_rtt_at(Arc::clone(&solo), FaceId(1), 10_000_000.0, 1);
+        table.update_rtt_at(Arc::clone(&shared), FaceId(1), 10_000_000.0, 1);
+        table.update_rtt_at(Arc::clone(&shared), FaceId(2), 20_000_000.0, 1);
+        table.update_satisfaction(Arc::clone(&sat_only), true);
+
+        table.remove_face(FaceId(1));
+
+        assert!(table.get(&solo).is_none(), "empty entry must be dropped");
+        let sh = table.get(&shared).expect("shared entry stays for face 2");
+        assert!(!sh.rtt_per_face.contains_key(&FaceId(1)));
+        assert!(sh.rtt_per_face.contains_key(&FaceId(2)));
+        assert!(
+            table.get(&sat_only).is_some(),
+            "unrelated satisfaction entry stays"
         );
     }
 }

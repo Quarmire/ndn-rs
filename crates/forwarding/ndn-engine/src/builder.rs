@@ -685,6 +685,7 @@ impl EngineBuilder {
             dashmap::DashMap<ndn_transport::FaceId, ndn_packet::fragment::ReassemblyBuffer>,
         > = Arc::new(dashmap::DashMap::new());
 
+        let learn_prefix_announcements = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inner = Arc::new(EngineInner {
             start_timestamp_ms: crate::engine::unix_time_ms(),
             reassembly: Arc::clone(&reassembly),
@@ -711,6 +712,7 @@ impl EngineBuilder {
             transit: Arc::clone(&transit),
             side: Arc::clone(&side),
             prefix_announcements: Arc::clone(&prefix_announcements),
+            learn_prefix_announcements: Arc::clone(&learn_prefix_announcements),
             discovery_ctx: OnceLock::new(),
             runtime: Arc::clone(&runtime),
             face_lifecycle_sink: OnceLock::new(),
@@ -832,6 +834,7 @@ impl EngineBuilder {
             reflexive: Arc::clone(&reflexive),
             side: Arc::clone(&side),
             prefix_announcements: Arc::clone(&prefix_announcements),
+            learn_prefix_announcements: Arc::clone(&learn_prefix_announcements),
             rate_limit: self.rate_limit_hook.clone(),
             congestion_feedback: congestion_fb,
             name_activity: self.name_activity,

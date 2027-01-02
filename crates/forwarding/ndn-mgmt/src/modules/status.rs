@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ndn_engine::ForwarderEngine;
 use ndn_mgmt_wire::GeneralStatus;
-use ndn_mgmt_wire::control_parameters::origin;
+use ndn_mgmt_wire::control_parameters::{origin, route_flags};
 use ndn_mgmt_wire::{
     ControlParameters, ControlResponse,
     control_response::status,
@@ -59,8 +59,8 @@ impl MgmtModule for StatusModule {
     ) -> MgmtResponse {
         match v {
             b"general" => MgmtResponse::Dataset(general_status_dataset(ctx.engine)),
-            x if x == verb::EXPLAIN => status_explain(params, ctx.engine).into(),
-            x if x == verb::DIAGNOSTICS => status_diagnostics(ctx.engine).into(),
+            x if x == verb::EXPLAIN => status_explain(params, ctx.engine),
+            x if x == verb::DIAGNOSTICS => status_diagnostics(ctx.engine),
             b"shutdown" => {
                 tracing::info!(target: "engine", "status/shutdown requested");
                 ctx.cancel.cancel();
@@ -222,6 +222,17 @@ fn context_summary(ctx: &ndn_security::SignedTrustContext) -> ExplainContextSumm
     }
 }
 
+fn now_unix_secs() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pa_is_live(pa: &ndn_engine::PrefixAnnouncementInfo, now_secs: u64) -> bool {
+    pa.validity.is_none_or(|(_, na)| na > now_secs)
+}
+
 fn local_pa_summary(pa: &ndn_engine::PrefixAnnouncementInfo) -> ExplainLocalPa {
     ExplainLocalPa {
         announced_prefix: pa.announced_prefix.to_string(),
@@ -231,9 +242,60 @@ fn local_pa_summary(pa: &ndn_engine::PrefixAnnouncementInfo) -> ExplainLocalPa {
     }
 }
 
-/// `status/diagnostics`: node-wide read-only diagnostic snapshot of held trust
+fn is_link_local(name: &Name) -> bool {
+    let comps = name.components();
+    comps.first().is_some_and(|c| c.value.as_ref() == b"ndn")
+        && comps.get(1).is_some_and(|c| c.value.as_ref() == b"local")
+}
+
+/// Effective live RIB routes covering `prefix`, walking ancestors nearest to
+/// farthest and honoring `CAPTURE` stop and `CHILD_INHERIT` (mirroring
+/// `Rib::effective_nexthops`).
+fn effective_rib_routes(
+    engine: &ForwarderEngine,
+    prefix: &Name,
+    now: web_time::Instant,
+) -> Vec<ndn_engine::RibRoute> {
+    let rib = engine.rib();
+    let comps = prefix.components();
+    let mut out = Vec::new();
+    let mut own_captures = false;
+    for r in rib.routes_at(prefix) {
+        if r.expires_at.is_some_and(|e| e <= now) {
+            continue;
+        }
+        own_captures |= r.flags & route_flags::CAPTURE != 0;
+        out.push(r);
+    }
+    if own_captures {
+        return out;
+    }
+    for n in (0..comps.len()).rev() {
+        let anc = Name::from_components(comps[..n].iter().cloned());
+        let routes = rib.routes_at(&anc);
+        if routes.is_empty() {
+            continue;
+        }
+        let mut anc_captures = false;
+        for r in routes {
+            if r.expires_at.is_some_and(|e| e <= now) {
+                continue;
+            }
+            anc_captures |= r.flags & route_flags::CAPTURE != 0;
+            if r.flags & route_flags::CHILD_INHERIT != 0 {
+                out.push(r);
+            }
+        }
+        if anc_captures {
+            break;
+        }
+    }
+    out
+}
+
+/// `status/diagnostics`: node-wide diagnostic snapshot of held trust
 /// contexts (with anchor fingerprints) and active local/learned PAs.
-fn status_diagnostics(engine: &ForwarderEngine) -> ControlResponse {
+fn status_diagnostics(engine: &ForwarderEngine) -> MgmtResponse {
     let mut held_contexts: Vec<ExplainContextSummary> = engine
         .keyring()
         .map(|kr| {
@@ -246,9 +308,11 @@ fn status_diagnostics(engine: &ForwarderEngine) -> ControlResponse {
         .unwrap_or_default();
     held_contexts.sort_by(|a, b| a.namespace.cmp(&b.namespace));
 
+    let now_secs = now_unix_secs();
     let local_prefix_announcements: Vec<ExplainLocalPa> = engine
         .prefix_announcements_detailed()
         .iter()
+        .filter(|pa| pa_is_live(pa, now_secs))
         .map(local_pa_summary)
         .collect();
 
@@ -256,7 +320,7 @@ fn status_diagnostics(engine: &ForwarderEngine) -> ControlResponse {
     let mut learned_prefix_announcements: Vec<ExplainLearnedPa> = Vec::new();
     for (prefix, routes) in engine.rib().dump() {
         for r in routes {
-            if r.origin == origin::PREFIX_ANN {
+            if r.origin == origin::PREFIX_ANN && r.expires_at.is_none_or(|exp| exp > now) {
                 let expires_in_secs = r
                     .expires_at
                     .map(|exp| exp.saturating_duration_since(now).as_secs());
@@ -278,28 +342,30 @@ fn status_diagnostics(engine: &ForwarderEngine) -> ControlResponse {
         learned_prefix_announcements,
     };
     match serde_json::to_string(&snap) {
-        Ok(json) => ControlResponse::ok_empty(json),
-        Err(e) => ControlResponse::error(500, format!("encode diagnostics: {e}")),
+        Ok(json) => MgmtResponse::Dataset(bytes::Bytes::from(json)),
+        Err(e) => ControlResponse::error(500, format!("encode diagnostics: {e}")).into(),
     }
 }
 
 /// `status/explain`: unified "Why?" diagnostic report for `ControlParameters.name`.
-fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> ControlResponse {
+fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> MgmtResponse {
     let Some(name) = params.name else {
-        return ControlResponse::error(status::BAD_PARAMS, "Name is required for status/explain");
+        return ControlResponse::error(status::BAD_PARAMS, "Name is required for status/explain")
+            .into();
     };
 
     let scope = match name.components().first().map(|c| c.value.as_ref()) {
         Some(b"localhost") => "localhost",
         Some(b"localhop") => "localhop",
+        _ if is_link_local(&name) => "link-local",
         _ => "global",
     };
 
     let now = engine.runtime().now();
-    let rib_dump = engine.rib().dump();
+    let now_secs = now_unix_secs();
     let faces = engine.faces();
 
-    // 1. FIB longest-prefix match & nexthop details.
+    // 1. FIB longest-prefix match & nexthop details (O(depth) RIB ancestor walk).
     let fib_lookup = engine.fib().lpm_with_depth(&name);
     let (matched_prefix_name, matched_root, fanout, fib_entry_opt) = match fib_lookup {
         Some((depth, entry)) => {
@@ -308,6 +374,10 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
         }
         None => (None, false, false, None),
     };
+    let effective_routes = matched_prefix_name
+        .as_ref()
+        .map(|mp| effective_rib_routes(engine, mp, now))
+        .unwrap_or_default();
 
     let mut nexthops = Vec::new();
     let mut app_nexthops = 0usize;
@@ -323,31 +393,28 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
                 .as_ref()
                 .map_or(LinkType::PointToPoint, |f| f.link_type());
             let remote_uri = face.as_ref().and_then(|f| f.remote_uri());
-            if face.as_ref().is_some_and(|f| f.kind() == FaceKind::App) {
+            if face.as_ref().is_some_and(|f| {
+                f.scope() == FaceScope::Local
+                    && matches!(f.kind(), FaceKind::App | FaceKind::Unix | FaceKind::Shm)
+            }) {
                 app_nexthops += 1;
             }
             if fscope == FaceScope::NonLocal {
                 non_local_nexthops += 1;
             }
 
-            // Collect RIB origins and soonest expiry for this face at/above matched prefix.
+            // Collect effective live RIB origins and soonest expiry for this face.
             let mut origins: Vec<&'static str> = Vec::new();
             let mut soonest_exp: Option<u64> = None;
-            if let Some(ref mp) = matched_prefix_name {
-                for (rp, routes) in &rib_dump {
-                    if mp.has_prefix(rp) {
-                        for r in routes {
-                            if r.face_id == nh.face_id {
-                                let lbl = origin_label(r.origin);
-                                if !origins.contains(&lbl) {
-                                    origins.push(lbl);
-                                }
-                                if let Some(exp) = r.expires_at {
-                                    let secs = exp.saturating_duration_since(now).as_secs();
-                                    soonest_exp = Some(soonest_exp.map_or(secs, |p| p.min(secs)));
-                                }
-                            }
-                        }
+            for r in &effective_routes {
+                if r.face_id == nh.face_id {
+                    let lbl = origin_label(r.origin);
+                    if !origins.contains(&lbl) {
+                        origins.push(lbl);
+                    }
+                    if let Some(exp) = r.expires_at {
+                        let secs = exp.saturating_duration_since(now).as_secs();
+                        soonest_exp = Some(soonest_exp.map_or(secs, |p| p.min(secs)));
                     }
                 }
             }
@@ -366,13 +433,22 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
     }
 
     // 2. Strategy resolution & AutoStrategy classification.
-    let explicit_strat = engine.strategy_table().lpm(&name);
     let auto_name = ndn_strategy::AutoStrategy::strategy_name();
-    let (strat_name, explicit) = match explicit_strat {
-        Some(s) => (s.name().clone(), true),
-        None => (auto_name.clone(), false),
+    let default_strategy_name = engine
+        .strategy_table()
+        .lpm(&Name::root())
+        .map(|s| s.name().clone())
+        .unwrap_or_else(|| auto_name.clone());
+    let (strat_name, explicit) = match engine.strategy_table().lpm_with_depth(&name) {
+        Some((depth, s)) => {
+            let sname = s.name().clone();
+            let explicit = depth > 0 || sname != default_strategy_name;
+            (sname, explicit)
+        }
+        None => (default_strategy_name, false),
     };
     let is_auto = strat_name == auto_name;
+    let ndr_face = faces.ndr_face();
     let auto_choice = if is_auto {
         let strat_fib = fib_entry_opt.as_ref().map(|e| ndn_strategy::FibEntry {
             fanout: e.fanout,
@@ -390,10 +466,6 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
         let signals = engine.signals();
         let ext = ndn_transport::AnyMap::new();
         let rt = engine.runtime();
-        let ndr_face = faces
-            .face_ids()
-            .into_iter()
-            .find(|&id| faces.get(id).is_some_and(|f| f.kind() == FaceKind::Ndr));
         let sctx = ndn_strategy::StrategyContext {
             name: &name_arc,
             in_face: FaceId::INVALID,
@@ -420,41 +492,47 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
         None
     };
 
-    // 3. Trust context, transit, and local signing identity.
+    // 3. Trust context, effective transit, and local signing identity.
     let validator_enabled = engine.validator().is_some();
-    let in_transit = engine.transit().covers(&name);
+    let raw_in_transit = engine.transit().covers(&name);
     let held_ctx_arc = engine.keyring().and_then(|kr| kr.held_for(&name));
     let held_context = held_ctx_arc.as_deref().map(context_summary);
-    let (signing_identity, signing_note) = match engine.security() {
+    let in_transit = raw_in_transit && held_context.is_none();
+    #[cfg(not(target_arch = "wasm32"))]
+    let (has_security, signing_identity, signing_note) = match engine.security() {
         Some(sec) => match sec.signing_identity_for(&name) {
-            Ok(si) => (Some(si.identity.to_string()), None),
-            Err(e) => (None, Some(e.to_string())),
+            Ok(si) => (true, Some(si.identity.to_string()), None),
+            Err(e) => (true, None, Some(e.to_string())),
         },
-        None => (None, None),
+        None => (false, None, None),
     };
+    #[cfg(target_arch = "wasm32")]
+    let (has_security, signing_identity, signing_note): (bool, Option<String>, Option<String>) =
+        (false, None, None);
 
-    // 4. Matching local PA and learned `PREFIX_ANN` RIB routes.
+    // 4. Matching live local PA and learned `PREFIX_ANN` RIB routes (O(depth)).
     let local_matching = engine
         .prefix_announcements_detailed()
         .into_iter()
-        .filter(|pa| name.has_prefix(&pa.announced_prefix))
+        .filter(|pa| pa_is_live(pa, now_secs) && name.has_prefix(&pa.announced_prefix))
         .max_by_key(|pa| pa.announced_prefix.len())
         .map(|pa| local_pa_summary(&pa));
 
     let mut learned_routes: Vec<ExplainLearnedPa> = Vec::new();
-    for (prefix, routes) in &rib_dump {
-        if name.has_prefix(prefix) {
-            for r in routes {
-                if r.origin == origin::PREFIX_ANN {
-                    learned_routes.push(ExplainLearnedPa {
-                        prefix: prefix.to_string(),
-                        face_id: r.face_id.0,
-                        cost: r.cost,
-                        expires_in_secs: r
-                            .expires_at
-                            .map(|exp| exp.saturating_duration_since(now).as_secs()),
-                    });
-                }
+    let rib = engine.rib();
+    let name_comps = name.components();
+    for n in (0..=name_comps.len()).rev() {
+        let anc = Name::from_components(name_comps[..n].iter().cloned());
+        for r in rib.routes_at(&anc) {
+            if r.origin == origin::PREFIX_ANN && r.expires_at.is_none_or(|exp| exp > now) {
+                learned_routes.push(ExplainLearnedPa {
+                    prefix: anc.to_string(),
+                    face_id: r.face_id.0,
+                    cost: r.cost,
+                    expires_in_secs: r
+                        .expires_at
+                        .map(|exp| exp.saturating_duration_since(now).as_secs()),
+                });
             }
         }
     }
@@ -465,21 +543,47 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
     let mut verdict = "ok";
 
     if nexthops.is_empty() {
-        verdict = "no_route";
-        reasons.push(format!(
-            "No FIB route covers {name} — Interests will fail with NoRoute."
-        ));
-        suggestions.push(
-            "Add a route (`ndn-ctl route add <prefix> --face <id>`) or check peer/radio connectivity."
-                .to_owned(),
-        );
+        if scope == "global"
+            && auto_choice.as_deref() == Some("auto:ndr-route-free")
+            && let Some(fid) = ndr_face
+        {
+            reasons.push(format!(
+                "Route-free NDR forwarding via face {} — no explicit FIB route required.",
+                fid.0
+            ));
+        } else {
+            verdict = "no_route";
+            reasons.push(format!(
+                "No FIB route covers {name} — Interests will fail with NoRoute."
+            ));
+            suggestions.push(
+                "Add a route (`ndn-ctl route add <prefix> --face <id>`) or check peer/radio connectivity."
+                    .to_owned(),
+            );
+        }
     } else {
-        if scope == "localhost" && non_local_nexthops == nexthops.len() {
+        if (scope == "localhost" || scope == "link-local") && non_local_nexthops == nexthops.len() {
+            let prefix_label = if scope == "localhost" {
+                "/localhost"
+            } else {
+                "/ndn/local"
+            };
             verdict = "warning";
             reasons.push(format!(
-                "{name} is /localhost-scoped, but all matching nexthops are non-local faces and will be blocked."
+                "{name} is {prefix_label}-scoped, but all matching nexthops are non-local faces and will be blocked."
             ));
-            suggestions.push("Register a local app face for /localhost prefixes.".to_owned());
+            suggestions.push(format!(
+                "Register a local face for {prefix_label} prefixes."
+            ));
+        }
+        if matched_root
+            && is_auto
+            && let Some(fid) = ndr_face
+        {
+            reasons.push(format!(
+                "Hybrid-gateway mode: catch-all `/` match also includes NDR face {} via AutoStrategy.",
+                fid.0
+            ));
         }
         if matched_root && ndn_strategy::is_sync_keyword_name(&name) && is_auto {
             verdict = "warning";
@@ -516,7 +620,11 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
         }
     }
 
-    if validator_enabled && scope == "global" && held_context.is_none() && !in_transit {
+    if validator_enabled
+        && (scope == "global" || non_local_nexthops > 0)
+        && held_context.is_none()
+        && !in_transit
+    {
         if verdict == "ok" {
             verdict = "warning";
         }
@@ -529,7 +637,7 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
         );
     } else if let Some(ref hc) = held_context
         && signing_identity.is_none()
-        && engine.security().is_some()
+        && has_security
     {
         reasons.push(format!(
             "Holding {} v{} as verify-only (no enrolled signing identity under it): can fetch & validate Data, cannot publish or auto-sign 32=PA.",
@@ -587,8 +695,8 @@ fn status_explain(params: ControlParameters, engine: &ForwarderEngine) -> Contro
     };
 
     match serde_json::to_string(&report) {
-        Ok(json) => ControlResponse::ok_empty(json),
-        Err(e) => ControlResponse::error(500, format!("encode explain: {e}")),
+        Ok(json) => MgmtResponse::Dataset(bytes::Bytes::from(json)),
+        Err(e) => ControlResponse::error(500, format!("encode explain: {e}")).into(),
     }
 }
 
@@ -602,22 +710,34 @@ mod tests {
     use ndn_security::{Certificate, Ed25519Signer, SignWith, SignedTrustContext};
     use std::time::Duration;
 
+    fn dataset_json(resp: MgmtResponse) -> serde_json::Value {
+        match resp {
+            MgmtResponse::Dataset(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            MgmtResponse::Control(cr) => panic!("expected Dataset, got Control {cr:?}"),
+            _ => panic!("expected Dataset response"),
+        }
+    }
+
     #[tokio::test]
     async fn status_explain_reports_no_route_and_missing_trust_context() {
         let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
             .build()
             .await
             .unwrap();
+        // Missing name stays a BAD_PARAMS ControlResponse.
+        match status_explain(ControlParameters::default(), &engine) {
+            MgmtResponse::Control(cr) => assert_eq!(cr.status_code, status::BAD_PARAMS),
+            _ => panic!("expected ControlResponse BAD_PARAMS"),
+        }
         let params = ControlParameters {
             name: Some("/alice/notes/v=1".parse().unwrap()),
             ..Default::default()
         };
-        let resp = status_explain(params, &engine);
-        assert!(resp.is_ok());
-        let v: serde_json::Value = serde_json::from_str(&resp.status_text).unwrap();
+        let v = dataset_json(status_explain(params, &engine));
         assert_eq!(v["verdict"], "no_route");
         assert!(v["fib"]["matched_prefix"].is_null());
         assert_eq!(v["strategy"]["auto_choice"], "auto:measured");
+        assert_eq!(v["strategy"]["explicit"], false);
         assert_eq!(v["trust"]["validator_enabled"], true);
         assert!(v["trust"]["held_context"].is_null());
         assert!(
@@ -651,14 +771,13 @@ mod tests {
         // Catch-all `/` route: sync name must trigger root anti-amplification warning.
         engine.fib().add_nexthop(&Name::root(), FaceId(10), 5);
         engine.fib().add_nexthop(&Name::root(), FaceId(11), 10);
-        let resp_root = status_explain(
+        let vr = dataset_json(status_explain(
             ControlParameters {
                 name: Some("/alice/32=sync/state".parse().unwrap()),
                 ..Default::default()
             },
             &engine,
-        );
-        let vr: serde_json::Value = serde_json::from_str(&resp_root.status_text).unwrap();
+        ));
         assert_eq!(vr["verdict"], "warning");
         assert_eq!(vr["fib"]["matched_root"], true);
         assert_eq!(vr["strategy"]["auto_choice"], "auto:measured");
@@ -674,16 +793,153 @@ mod tests {
         let alice: Name = "/alice".parse().unwrap();
         engine.fib().add_nexthop(&alice, FaceId(10), 5);
         engine.fib().add_nexthop(&alice, FaceId(11), 10);
-        let resp_spec = status_explain(
+        let vs = dataset_json(status_explain(
             ControlParameters {
                 name: Some("/alice/32=sync/state".parse().unwrap()),
                 ..Default::default()
             },
             &engine,
-        );
-        let vs: serde_json::Value = serde_json::from_str(&resp_spec.status_text).unwrap();
+        ));
         assert_eq!(vs["fib"]["matched_prefix"], "/alice");
         assert_eq!(vs["strategy"]["auto_choice"], "auto:multicast(sync)");
+        shutdown.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_explain_ndr_route_free_capture_and_link_local() {
+        let (f_ndr, _h_ndr) = InProcFace::new_kind(FaceId(30), 16, FaceKind::Ndr);
+        let (f_udp, _h_udp) = InProcFace::new_kind(FaceId(31), 16, FaceKind::Udp);
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .face(f_ndr)
+            .face(f_udp)
+            .build()
+            .await
+            .unwrap();
+
+        // Adopt /mesh so global trust warning doesn't mask route-free ok verdict.
+        let ns: Name = "/mesh".parse().unwrap();
+        let signer = Ed25519Signer::from_seed(&[7; 32], "/mesh/KEY/root".parse().unwrap());
+        let ctx = SignedTrustContext::hierarchical(ns.clone());
+        assert!(ctx.add_anchor(Certificate {
+            name: Arc::new("/mesh/KEY/root/self/v=1".parse().unwrap()),
+            public_key: Bytes::copy_from_slice(&signer.public_key_bytes()),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            issuer: None,
+            signed_region: None,
+            sig_value: None,
+            sig_type: SignatureType::SignatureEd25519,
+        }));
+        engine.keyring().unwrap().adopt(Arc::new(ctx)).unwrap();
+        // Transit mark under a held context must report effective `in_transit: false`.
+        engine.transit().add(&ns, || {});
+
+        let v_ndr = dataset_json(status_explain(
+            ControlParameters {
+                name: Some("/mesh/sensor/temp".parse().unwrap()),
+                ..Default::default()
+            },
+            &engine,
+        ));
+        assert_eq!(v_ndr["verdict"], "ok");
+        assert_eq!(v_ndr["strategy"]["auto_choice"], "auto:ndr-route-free");
+        assert_eq!(v_ndr["trust"]["in_transit"], false);
+        assert!(v_ndr["reasons"].as_array().unwrap().iter().any(|r| {
+            r.as_str()
+                .unwrap()
+                .contains("Route-free NDR forwarding via face 30")
+        }));
+
+        // `/ndn/local/*` with only non-local UDP nexthop is blocked.
+        let ll: Name = "/ndn/local/sd".parse().unwrap();
+        engine.fib().add_nexthop(&ll, FaceId(31), 10);
+        let v_ll = dataset_json(status_explain(
+            ControlParameters {
+                name: Some("/ndn/local/sd/services".parse().unwrap()),
+                ..Default::default()
+            },
+            &engine,
+        ));
+        assert_eq!(v_ll["scope"], "link-local");
+        assert_eq!(v_ll["verdict"], "warning");
+        assert!(v_ll["reasons"].as_array().unwrap().iter().any(|r| {
+            r.as_str()
+                .unwrap()
+                .contains("non-local faces and will be blocked")
+        }));
+
+        // `/localhop/*` with non-local nexthop warns about missing trust context.
+        let lh: Name = "/localhop/ctrl".parse().unwrap();
+        engine.fib().add_nexthop(&lh, FaceId(31), 10);
+        let v_lh = dataset_json(status_explain(
+            ControlParameters {
+                name: Some("/localhop/ctrl/x".parse().unwrap()),
+                ..Default::default()
+            },
+            &engine,
+        ));
+        assert_eq!(v_lh["scope"], "localhop");
+        assert_eq!(v_lh["verdict"], "warning");
+        assert!(
+            v_lh["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap().contains("no held Trust Context"))
+        );
+
+        // CAPTURE blocks ancestor CHILD_INHERIT origins on the same face.
+        let now = engine.runtime().now();
+        engine.rib().add(
+            &ns,
+            RibRoute {
+                face_id: FaceId(31),
+                origin: origin::NLSR,
+                cost: 5,
+                flags: route_flags::CHILD_INHERIT,
+                expires_at: None,
+            },
+        );
+        let cap_pfx: Name = "/mesh/private".parse().unwrap();
+        engine.rib().add(
+            &cap_pfx,
+            RibRoute {
+                face_id: FaceId(31),
+                origin: origin::STATIC,
+                cost: 10,
+                flags: route_flags::CAPTURE,
+                expires_at: Some(now + Duration::from_secs(60)),
+            },
+        );
+        engine.rib().add(
+            &cap_pfx,
+            RibRoute {
+                face_id: FaceId(31),
+                origin: origin::DVR,
+                cost: 1,
+                flags: 0,
+                expires_at: Some(now),
+            },
+        );
+        engine.rib().apply_to_fib(&cap_pfx, &engine.fib());
+        let v_cap = dataset_json(status_explain(
+            ControlParameters {
+                name: Some("/mesh/private/data".parse().unwrap()),
+                ..Default::default()
+            },
+            &engine,
+        ));
+        let origins: Vec<&str> = v_cap["fib"]["nexthops"][0]["origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            origins,
+            vec!["static"],
+            "CAPTURE and expiry must filter origins"
+        );
         shutdown.shutdown().await;
     }
 
@@ -712,17 +968,29 @@ mod tests {
         }));
         engine.keyring().unwrap().adopt(Arc::new(ctx)).unwrap();
 
-        // Install a local PA and a learned PREFIX_ANN RIB route.
+        // Install a live local PA and an expired local PA (must be filtered out).
+        let now_secs = now_unix_secs();
         let pa_wire = PrefixAnnouncement::data_builder_with_validity(
             &ns,
             1,
             Duration::from_secs(3600),
-            1_700_000_000,
-            1_700_003_600,
+            now_secs.saturating_sub(60),
+            now_secs + 3600,
         )
         .sign_with_sync(&signer)
         .unwrap();
         engine.set_prefix_announcement(pa_wire).unwrap();
+        let expired_ns: Name = "/home/expired".parse().unwrap();
+        let expired_pa = PrefixAnnouncement::data_builder_with_validity(
+            &expired_ns,
+            1,
+            Duration::from_secs(60),
+            1_700_000_000,
+            1_700_000_060,
+        )
+        .sign_with_sync(&signer)
+        .unwrap();
+        engine.set_prefix_announcement(expired_pa).unwrap();
 
         let learned_pfx: Name = "/home/lab/sensor1".parse().unwrap();
         engine.rib().add(
@@ -737,16 +1005,13 @@ mod tests {
         );
         engine.rib().apply_to_fib(&learned_pfx, &engine.fib());
 
-        let diag = status_diagnostics(&engine);
-        assert!(diag.is_ok());
-        let d: serde_json::Value = serde_json::from_str(&diag.status_text).unwrap();
+        let d = dataset_json(status_diagnostics(&engine));
         assert_eq!(d["held_contexts"][0]["namespace"], "/home/lab");
         assert_eq!(d["held_contexts"][0]["anchor_fingerprints"][0], expected_fp);
-        assert_eq!(
-            d["local_prefix_announcements"][0]["announced_prefix"],
-            "/home/lab"
-        );
-        assert_eq!(d["local_prefix_announcements"][0]["expiration_secs"], 3600);
+        let local_pas = d["local_prefix_announcements"].as_array().unwrap();
+        assert_eq!(local_pas.len(), 1, "expired local PA must be filtered out");
+        assert_eq!(local_pas[0]["announced_prefix"], "/home/lab");
+        assert_eq!(local_pas[0]["expiration_secs"], 3600);
         assert_eq!(
             d["learned_prefix_announcements"][0]["prefix"],
             "/home/lab/sensor1"
@@ -755,14 +1020,13 @@ mod tests {
         assert_eq!(d["learned_prefix_announcements"][0]["cost"], 2048);
 
         // And `status/explain` for `/home/lab/sensor1/temp` brings it all together as `ok`.
-        let exp = status_explain(
+        let ev = dataset_json(status_explain(
             ControlParameters {
                 name: Some("/home/lab/sensor1/temp".parse().unwrap()),
                 ..Default::default()
             },
             &engine,
-        );
-        let ev: serde_json::Value = serde_json::from_str(&exp.status_text).unwrap();
+        ));
         assert_eq!(ev["verdict"], "ok");
         assert_eq!(ev["trust"]["held_context"]["namespace"], "/home/lab");
         assert_eq!(
@@ -773,6 +1037,40 @@ mod tests {
             ev["prefix_announcements"]["learned_routes"][0]["prefix"],
             "/home/lab/sensor1"
         );
+        shutdown.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_diagnostics_large_payload_returns_dataset() {
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .build()
+            .await
+            .unwrap();
+        for i in 0..150u64 {
+            let pfx: Name = format!("/org/dept/site-{i}/sensor-cluster-{i}")
+                .parse()
+                .unwrap();
+            engine.rib().add(
+                &pfx,
+                RibRoute {
+                    face_id: FaceId(100 + i),
+                    origin: origin::PREFIX_ANN,
+                    cost: 10,
+                    flags: 0,
+                    expires_at: None,
+                },
+            );
+        }
+        match status_diagnostics(&engine) {
+            MgmtResponse::Dataset(bytes) => {
+                assert!(
+                    bytes.len() > 8192,
+                    "expected >8 KiB diagnostics dataset, got {}",
+                    bytes.len()
+                );
+            }
+            _ => panic!("expected MgmtResponse::Dataset"),
+        }
         shutdown.shutdown().await;
     }
 }

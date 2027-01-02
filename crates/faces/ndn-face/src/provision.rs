@@ -28,6 +28,9 @@ pub struct MulticastProvisionConfig {
     pub udp_blacklist: Vec<String>,
     /// Create a multicast Ethernet face per eligible interface (Linux only).
     pub ether_auto: bool,
+    /// Advertise Ethernet multicast faces as `AdHoc` rather than
+    /// `MultiAccess` (NFD `mcast_ad_hoc`).
+    pub ether_ad_hoc: bool,
     pub ether_whitelist: Vec<String>,
     pub ether_blacklist: Vec<String>,
     /// Add/remove faces as interfaces appear/disappear (Linux netlink).
@@ -95,6 +98,7 @@ fn provision_interface<S: FaceSink>(
                 tokio::spawn(async move {
                     match crate::net::MulticastUdpFace::ndn_default(addr, id).await {
                         Ok(face) => {
+                            let face = face.with_iface_name(name.clone());
                             let face = if ad_hoc { face.ad_hoc() } else { face };
                             sink.install_transport(face, child, FacePersistency::Permanent);
                             tracing::info!(target: "face.udp", iface=%name, addr=%addr, face=%id, "auto multicast UDP face opened");
@@ -113,6 +117,7 @@ fn provision_interface<S: FaceSink>(
         let id = sink.alloc_face_id();
         match crate::l2::MulticastEtherFace::new(id, iface_name) {
             Ok(face) => {
+                let face = face.ad_hoc(cfg.ether_ad_hoc);
                 sink.install_transport(face, cancel.child_token(), FacePersistency::Permanent);
                 tracing::info!(target: "face.eth", iface=%iface_name, face=%id, "auto multicast ethernet face opened");
             }

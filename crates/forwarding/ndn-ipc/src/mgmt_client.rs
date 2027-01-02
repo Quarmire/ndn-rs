@@ -772,20 +772,28 @@ impl MgmtClient {
     }
 
     /// Unified "Why?" diagnostic explanation for `target`: `status/explain`.
-    /// Read-only public query returning JSON in `ControlResponse::status_text`.
-    pub async fn status_explain(&self, target: &Name) -> Result<ControlResponse, ForwarderError> {
+    /// Requires signed operator authorization; returns the segmented JSON
+    /// dataset payload (or [`ForwarderError::Command`] on refusal/error).
+    pub async fn status_explain(&self, target: &Name) -> Result<String, ForwarderError> {
         let params = ControlParameters {
             name: Some(target.clone()),
             ..Default::default()
         };
         let name = command_name(module::STATUS, verb::EXPLAIN, &params);
-        self.send_interest(name).await
+        let interest_wire = build_signed_dataset_interest(&self.signing, name).await?;
+        let content = dataset_or_refusal(self.send_content_bytes(interest_wire).await?)?;
+        String::from_utf8(content.to_vec()).map_err(|_| ForwarderError::MalformedResponse)
     }
 
-    /// Node-wide read-only diagnostic snapshot: `status/diagnostics` (held
-    /// trust contexts with anchor fingerprints, local & learned PAs).
-    pub async fn status_diagnostics(&self) -> Result<ControlResponse, ForwarderError> {
-        self.dataset(module::STATUS, verb::DIAGNOSTICS).await
+    /// Node-wide diagnostic snapshot: `status/diagnostics` (held trust
+    /// contexts with anchor fingerprints, local & learned PAs). Requires
+    /// signed operator authorization; returns the segmented JSON dataset
+    /// payload (or [`ForwarderError::Command`] on refusal/error).
+    pub async fn status_diagnostics(&self) -> Result<String, ForwarderError> {
+        let name = dataset_name(module::STATUS, verb::DIAGNOSTICS);
+        let interest_wire = build_signed_dataset_interest(&self.signing, name).await?;
+        let content = dataset_or_refusal(self.send_content_bytes(interest_wire).await?)?;
+        String::from_utf8(content.to_vec()).map_err(|_| ForwarderError::MalformedResponse)
     }
 
     /// Request graceful shutdown: `status/shutdown`.
@@ -1724,6 +1732,14 @@ async fn build_signed_interest_with_policy(
 /// lifetime (`None`: the default), for commands the daemon answers only after
 /// network round trips, and optional ApplicationParameters (the command's
 /// ControlParameters when they must stay out of the Name).
+async fn build_signed_dataset_interest(
+    signing: &SigningPolicy,
+    name: Name,
+) -> Result<Bytes, ForwarderError> {
+    let builder = InterestBuilder::new(name).can_be_prefix().must_be_fresh();
+    sign_interest_builder(signing, builder).await
+}
+
 async fn build_signed_interest_with_lifetime(
     signing: &SigningPolicy,
     name: Name,
@@ -1737,6 +1753,13 @@ async fn build_signed_interest_with_lifetime(
     if let Some(params) = app_params {
         builder = builder.app_parameters(params.to_vec());
     }
+    sign_interest_builder(signing, builder).await
+}
+
+async fn sign_interest_builder(
+    signing: &SigningPolicy,
+    builder: InterestBuilder,
+) -> Result<Bytes, ForwarderError> {
     match signing {
         SigningPolicy::DigestSha256 => Ok(builder.sign_digest_sha256()),
         SigningPolicy::Key(signer) => {

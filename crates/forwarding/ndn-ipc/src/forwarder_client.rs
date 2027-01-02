@@ -350,11 +350,8 @@ impl ForwarderClient {
     }
 
     /// Query the forwarder's unified "Why?" diagnostic report (`status/explain`)
-    /// for `target`, returning the JSON report in `ControlResponse::status_text`.
-    pub async fn status_explain(
-        &self,
-        target: &Name,
-    ) -> Result<ndn_mgmt_wire::ControlResponse, ForwarderError> {
+    /// for `target`, returning the JSON report string.
+    pub async fn status_explain(&self, target: &Name) -> Result<String, ForwarderError> {
         self.mgmt.status_explain(target).await
     }
 

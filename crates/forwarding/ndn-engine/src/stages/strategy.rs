@@ -23,6 +23,20 @@ fn is_localhop_name(name: &Name) -> bool {
         .first()
         .is_some_and(|c| c.value.as_ref() == b"localhop")
 }
+
+/// True when an Interest must only egress onto `FaceScope::Local` faces
+/// (link-local, `/localhost`, non-local-origin `/localhop`, or non-local
+/// `HopLimit == 0` per NFD §4.2.1 & NDR-MAC-011).
+pub(crate) fn restrict_to_local(
+    name: &Name,
+    in_face_scope: FaceScope,
+    hop_limit: Option<u8>,
+) -> bool {
+    is_link_local(name)
+        || is_localhost_name(name)
+        || (is_localhop_name(name) && in_face_scope == FaceScope::NonLocal)
+        || (in_face_scope == FaceScope::NonLocal && hop_limit == Some(0))
+}
 use ndn_store::{Pit, StrategyTable};
 use ndn_strategy::{ErasedStrategy, MeasurementsTable, SignalsTable, StrategyContext};
 use ndn_transport::face::FaceScope;
@@ -665,12 +679,8 @@ impl StrategyStage {
                         DecodedPacket::Interest(i) => i.hop_limit(),
                         _ => None,
                     };
-                    let hop_limit_exhausted =
-                        in_face_scope == FaceScope::NonLocal && interest_hop_limit == Some(0);
-                    let restrict_to_local = is_link_local(&name)
-                        || is_localhost_name(&name)
-                        || (is_localhop_name(&name) && in_face_scope == FaceScope::NonLocal)
-                        || hop_limit_exhausted;
+                    let restrict_to_local =
+                        restrict_to_local(&name, in_face_scope, interest_hop_limit);
                     let effective_faces: SmallVec<[ndn_transport::FaceId; 4]> = if restrict_to_local
                     {
                         faces
@@ -830,15 +840,12 @@ impl StrategyStage {
                         .get(ctx.face_id)
                         .map(|f| f.scope())
                         .unwrap_or(FaceScope::NonLocal);
-                    let hop_limit_exhausted = in_face_scope == FaceScope::NonLocal
-                        && matches!(
-                            &ctx.packet,
-                            DecodedPacket::Interest(i) if i.hop_limit() == Some(0)
-                        );
-                    let restrict_to_local = is_link_local(&name)
-                        || is_localhost_name(&name)
-                        || (is_localhop_name(&name) && in_face_scope == FaceScope::NonLocal)
-                        || hop_limit_exhausted;
+                    let interest_hop_limit = match &ctx.packet {
+                        DecodedPacket::Interest(i) => i.hop_limit(),
+                        _ => None,
+                    };
+                    let restrict_to_local =
+                        restrict_to_local(&name, in_face_scope, interest_hop_limit);
                     let faces: SmallVec<[ndn_transport::FaceId; 4]> = if restrict_to_local {
                         faces
                             .into_iter()

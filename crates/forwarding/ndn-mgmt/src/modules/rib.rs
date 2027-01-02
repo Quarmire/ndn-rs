@@ -18,7 +18,7 @@ use ndn_mgmt_wire::{
     nfd_command::{module, verb},
     nfd_dataset,
 };
-use ndn_transport::FaceId;
+use ndn_transport::{FaceId, FaceScope};
 
 use super::common::{
     is_management_face, is_reserved_name, refuse_reflexive_namespace, resolve_face_id,
@@ -66,7 +66,18 @@ fn rib_register(
     };
     let cost = params.cost.unwrap_or(0) as u32;
     let orig = params.origin.unwrap_or(origin::APP);
-    let flags = params.flags.unwrap_or(route_flags::CHILD_INHERIT);
+    let mut flags = params.flags.unwrap_or(route_flags::CHILD_INHERIT);
+    if let Some(fid) = source_face {
+        let untrusted_for_fanout = match engine.faces().get(fid) {
+            Some(face) => {
+                face.scope() == FaceScope::NonLocal || face.rights().is_some_and(|r| !r.manage)
+            }
+            None => true,
+        };
+        if untrusted_for_fanout {
+            flags &= !route_flags::FANOUT;
+        }
+    }
     // Monotonic deadline via the engine's runtime clock (deterministic under a virtual
     // runtime; matches the RIB drain clock). (ndn-lab slice 0c.)
     let expires_at = params
@@ -220,5 +231,106 @@ impl MgmtModule for RibModule {
             }
         }
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndn_engine::{EngineBuilder, EngineConfig};
+    use ndn_face_local::InProcFace;
+    use ndn_packet::Name;
+    use ndn_transport::{Face, FaceKind, FaceRegister, FaceRights};
+
+    struct AllowAll;
+    impl FaceRegister for AllowAll {
+        fn allows(&self, _name: &Name) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn rib_register_strips_fanout_for_nonlocal_restricted_and_missing_faces() {
+        let (local_face, _lh) = InProcFace::new(FaceId(10), 16);
+        let (nonlocal_face, _nh) = InProcFace::new_kind(FaceId(11), 16, FaceKind::Udp);
+        let (restricted_raw, _rh) = InProcFace::new(FaceId(12), 16);
+        let restricted_face = Face::from_transport(restricted_raw)
+            .restricted(FaceRights::app(std::sync::Arc::new(AllowAll), None));
+
+        let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+            .face(local_face)
+            .face(nonlocal_face)
+            .build()
+            .await
+            .unwrap();
+        engine.faces().insert_face(restricted_face);
+
+        let flags_in = Some(route_flags::CHILD_INHERIT | route_flags::FANOUT);
+
+        // Trusted local face preserves FANOUT.
+        let p_local: Name = "/g/local".parse().unwrap();
+        let cr = rib_register(
+            ControlParameters {
+                name: Some(p_local.clone()),
+                face_id: Some(10),
+                flags: flags_in,
+                ..Default::default()
+            },
+            Some(FaceId(10)),
+            &engine,
+        );
+        assert_eq!(cr.status_code, status::OK);
+        assert_ne!(cr.body.unwrap().flags.unwrap() & route_flags::FANOUT, 0);
+        assert!(engine.fib().get(&p_local).unwrap().fanout);
+
+        // NonLocal source face strips FANOUT.
+        let p_nonlocal: Name = "/g/nonlocal".parse().unwrap();
+        let cr = rib_register(
+            ControlParameters {
+                name: Some(p_nonlocal.clone()),
+                face_id: Some(11),
+                flags: flags_in,
+                ..Default::default()
+            },
+            Some(FaceId(11)),
+            &engine,
+        );
+        assert_eq!(cr.status_code, status::OK);
+        assert_eq!(cr.body.unwrap().flags.unwrap() & route_flags::FANOUT, 0);
+        assert!(!engine.fib().get(&p_nonlocal).unwrap().fanout);
+
+        // Restricted source face (manage=false) strips FANOUT.
+        let p_restricted: Name = "/g/restricted".parse().unwrap();
+        let cr = rib_register(
+            ControlParameters {
+                name: Some(p_restricted.clone()),
+                face_id: Some(12),
+                flags: flags_in,
+                ..Default::default()
+            },
+            Some(FaceId(12)),
+            &engine,
+        );
+        assert_eq!(cr.status_code, status::OK);
+        assert_eq!(cr.body.unwrap().flags.unwrap() & route_flags::FANOUT, 0);
+        assert!(!engine.fib().get(&p_restricted).unwrap().fanout);
+
+        // Vanished source face fails closed (strips FANOUT).
+        let p_missing: Name = "/g/missing".parse().unwrap();
+        let cr = rib_register(
+            ControlParameters {
+                name: Some(p_missing.clone()),
+                face_id: Some(10),
+                flags: flags_in,
+                ..Default::default()
+            },
+            Some(FaceId(999)),
+            &engine,
+        );
+        assert_eq!(cr.status_code, status::OK);
+        assert_eq!(cr.body.unwrap().flags.unwrap() & route_flags::FANOUT, 0);
+        assert!(!engine.fib().get(&p_missing).unwrap().fanout);
+
+        shutdown.shutdown().await;
     }
 }

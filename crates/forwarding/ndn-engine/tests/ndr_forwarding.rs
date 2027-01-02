@@ -2,7 +2,6 @@
 //! `NDR-MAC-011`, `NDR-MAC-012`, `NDR-MAC-018`) and the NFD §4.2.1 `HopLimit == 0`
 //! non-local egress guard.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,6 +22,13 @@ struct MockFace {
     rx: Mutex<mpsc::UnboundedReceiver<Bytes>>,
 }
 
+fn unwrap_lp(wire: Bytes) -> Bytes {
+    match ndn_packet::lp::LpPacket::decode(wire.clone()) {
+        Ok(lp) => lp.fragment.unwrap_or(wire),
+        Err(_) => wire,
+    }
+}
+
 struct MockHandle {
     tx: mpsc::UnboundedSender<Bytes>,
     rx: mpsc::UnboundedReceiver<Bytes>,
@@ -34,7 +40,10 @@ impl MockHandle {
     }
 
     async fn recv_timeout(&mut self, dur: Duration) -> Option<Bytes> {
-        tokio::time::timeout(dur, self.rx.recv()).await.ok().flatten()
+        tokio::time::timeout(dur, self.rx.recv())
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -110,9 +119,10 @@ async fn hop_limit_one_satisfies_local_app_but_never_egresses_non_local() {
         .unwrap();
 
     // Case A: route points only to non-local WAN (plus NDR) -> HopLimit=1 must NOT egress.
-    engine.fib().add_nexthop(&"/remote".parse().unwrap(), FaceId(2), 10);
+    engine
+        .fib()
+        .add_nexthop(&"/remote".parse().unwrap(), FaceId(2), 10);
     let hl1_remote = InterestBuilder::new("/remote/item".parse::<Name>().unwrap())
-        .nonce(0x1111)
         .hop_limit(1)
         .build();
     ndr.send(hl1_remote);
@@ -126,9 +136,10 @@ async fn hop_limit_one_satisfies_local_app_but_never_egresses_non_local() {
     );
 
     // Case B: local app serves `/local` -> HopLimit=1 MUST still reach local app and return Data.
-    engine.fib().add_nexthop(&"/local".parse().unwrap(), FaceId(3), 0);
+    engine
+        .fib()
+        .add_nexthop(&"/local".parse().unwrap(), FaceId(3), 0);
     let hl1_local = InterestBuilder::new("/local/item".parse::<Name>().unwrap())
-        .nonce(0x2222)
         .hop_limit(1)
         .build();
     ndr.send(hl1_local);
@@ -138,9 +149,7 @@ async fn hop_limit_one_satisfies_local_app_but_never_egresses_non_local() {
         .expect("HopLimit=1 must still reach local app producer");
     assert_eq!(Interest::decode(got_at_app).unwrap().hop_limit(), Some(0));
 
-    let data = DataBuilder::new("/local/item".parse::<Name>().unwrap())
-        .content(Bytes::from_static(b"ok"))
-        .build();
+    let data = DataBuilder::new("/local/item".parse::<Name>().unwrap(), b"ok").build();
     app.send(data);
     let reply = ndr
         .recv_timeout(Duration::from_millis(200))
@@ -173,9 +182,8 @@ async fn ndr_route_free_and_origin_expanding_ring_hop_limit() {
     // Zero FIB routes! Express 3 Interests spaced past retx suppression (>15ms).
     let name: Name = "/mesh/sensor/temp".parse().unwrap();
     let mut observed_hls = Vec::new();
-    for nonce in [0xA001u32, 0xA002, 0xA003] {
+    for _ in 0..3 {
         let i = InterestBuilder::new(name.clone())
-            .nonce(nonce)
             .lifetime(Duration::from_secs(2))
             .build();
         app.send(i);
@@ -183,8 +191,9 @@ async fn ndr_route_free_and_origin_expanding_ring_hop_limit() {
             .recv_timeout(Duration::from_millis(250))
             .await
             .expect("NDR-MAC-010: route-free local Interest must go onto NDR face");
-        observed_hls.push(Interest::decode(wire).unwrap().hop_limit());
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        observed_hls.push(Interest::decode(unwrap_lp(wire)).unwrap().hop_limit());
+        // Past exponential retx suppression (20 ms after send #1, 40 ms after send #2).
+        tokio::time::sleep(Duration::from_millis(55)).await;
     }
     assert_eq!(
         observed_hls,
@@ -193,8 +202,7 @@ async fn ndr_route_free_and_origin_expanding_ring_hop_limit() {
     );
 
     // Satisfy the name with Data -> resets the expanding-ring counter back to H0=2.
-    let data = DataBuilder::new(name.clone())
-        .content(Bytes::from_static(b"22C"))
+    let data = DataBuilder::new(name.clone(), b"22C")
         .freshness(Duration::ZERO)
         .build();
     ndr.send(data);
@@ -204,10 +212,7 @@ async fn ndr_route_free_and_origin_expanding_ring_hop_limit() {
         .expect("Data satisfies local app");
 
     // Next fresh Interest starts back at HopLimit=2.
-    let fresh = InterestBuilder::new(name.clone())
-        .nonce(0xA004)
-        .must_be_fresh()
-        .build();
+    let fresh = InterestBuilder::new(name.clone()).must_be_fresh().build();
     app.send(fresh);
     let wire = ndr
         .recv_timeout(Duration::from_millis(250))
@@ -241,12 +246,7 @@ async fn ndr_relay_forwards_higher_hop_limit_and_suppresses_same_ring() {
     let name: Name = "/mesh/photo/seg=1".parse().unwrap();
 
     // 1. Ring k=1 arrives with HopLimit=2 -> decremented to 1 and relayed out NDR.
-    ndr.send(
-        InterestBuilder::new(name.clone())
-            .nonce(0xB001)
-            .hop_limit(2)
-            .build(),
-    );
+    ndr.send(InterestBuilder::new(name.clone()).hop_limit(2).build());
     let relayed1 = ndr
         .recv_timeout(Duration::from_millis(200))
         .await
@@ -255,12 +255,7 @@ async fn ndr_relay_forwards_higher_hop_limit_and_suppresses_same_ring() {
 
     // 2. Immediately send fresh-nonce Interest with same HopLimit=2 (decremented to 1):
     //    must be aggregated (not > last_relayed_hop_limit=1).
-    ndr.send(
-        InterestBuilder::new(name.clone())
-            .nonce(0xB002)
-            .hop_limit(2)
-            .build(),
-    );
+    ndr.send(InterestBuilder::new(name.clone()).hop_limit(2).build());
     assert!(
         ndr.recv_timeout(Duration::from_millis(40)).await.is_none(),
         "same-ring HopLimit=2 must aggregate during suppression window"
@@ -268,12 +263,7 @@ async fn ndr_relay_forwards_higher_hop_limit_and_suppresses_same_ring() {
 
     // 3. Immediately send fresh-nonce Interest with higher HopLimit=4 (decremented to 3 > 1):
     //    NDR-MAC-011 MUST bypass aggregation and re-relay immediately!
-    ndr.send(
-        InterestBuilder::new(name.clone())
-            .nonce(0xB003)
-            .hop_limit(4)
-            .build(),
-    );
+    ndr.send(InterestBuilder::new(name.clone()).hop_limit(4).build());
     let relayed2 = ndr
         .recv_timeout(Duration::from_millis(200))
         .await
@@ -313,8 +303,7 @@ async fn admit_adhoc_caches_overheard_ndr_data_but_drops_wan_unsolicited() {
     // Unsolicited Data overheard on NDR (AdHoc) -> admitted to CS.
     let ndr_name: Name = "/mesh/overheard/v=1".parse().unwrap();
     ndr.send(
-        DataBuilder::new(ndr_name.clone())
-            .content(Bytes::from_static(b"cached-from-ndr"))
+        DataBuilder::new(ndr_name.clone(), b"cached-from-ndr")
             .freshness(Duration::from_secs(60))
             .build(),
     );
@@ -322,8 +311,7 @@ async fn admit_adhoc_caches_overheard_ndr_data_but_drops_wan_unsolicited() {
     // Unsolicited Data arriving on WAN (PointToPoint) -> dropped by AdmitAdHoc.
     let wan_name: Name = "/wan/unsolicited/v=1".parse().unwrap();
     wan.send(
-        DataBuilder::new(wan_name.clone())
-            .content(Bytes::from_static(b"spoof-wan"))
+        DataBuilder::new(wan_name.clone(), b"spoof-wan")
             .freshness(Duration::from_secs(60))
             .build(),
     );
@@ -331,7 +319,7 @@ async fn admit_adhoc_caches_overheard_ndr_data_but_drops_wan_unsolicited() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Local app fetches overheard NDR name -> satisfied directly from CS!
-    app.send(InterestBuilder::new(ndr_name.clone()).nonce(0xC001).build());
+    app.send(InterestBuilder::new(ndr_name.clone()).build());
     let hit = app
         .recv_timeout(Duration::from_millis(200))
         .await
@@ -379,11 +367,7 @@ async fn hybrid_gateway_keeps_specific_wired_routes_off_ndr_but_relays_ndr_ingre
         .add_nexthop(&"/wan".parse().unwrap(), FaceId(2), 10);
 
     // 1. Local app fetches specific wired route `/wan/video` -> WAN only, NDR stays quiet.
-    app.send(
-        InterestBuilder::new("/wan/video/seg=1".parse::<Name>().unwrap())
-            .nonce(0xD001)
-            .build(),
-    );
+    app.send(InterestBuilder::new("/wan/video/seg=1".parse::<Name>().unwrap()).build());
     assert!(
         wan.recv_timeout(Duration::from_millis(200)).await.is_some(),
         "specific wired route must go to WAN"
@@ -396,7 +380,6 @@ async fn hybrid_gateway_keeps_specific_wired_routes_off_ndr_but_relays_ndr_ingre
     // 2. Peer on NDR asks for `/wan/video/seg=2` with HopLimit=3 -> relays on NDR AND forwards to WAN.
     ndr.send(
         InterestBuilder::new("/wan/video/seg=2".parse::<Name>().unwrap())
-            .nonce(0xD002)
             .hop_limit(3)
             .build(),
     );
@@ -409,6 +392,134 @@ async fn hybrid_gateway_keeps_specific_wired_routes_off_ndr_but_relays_ndr_ingre
         .await
         .expect("NDR-MAC-010: gateway must still relay NDR-ingress Interest on NDR");
     assert_eq!(Interest::decode(relayed).unwrap().hop_limit(), Some(2));
+
+    shutdown.shutdown().await;
+}
+
+/// H3: `HopLimitEscalated` MUST NOT bypass aggregation for a WAN
+/// `PointToPoint` peer sending increasing `HopLimit = 2, 3, 4`.
+#[tokio::test]
+async fn wan_point_to_point_increasing_hop_limit_is_still_suppressed() {
+    let (wan_in, _wan_in_h) = mock_face(
+        FaceId(1),
+        FaceKind::Udp,
+        LinkType::PointToPoint,
+        Some("udp4://198.51.100.10:6363"),
+    );
+    let (wan_out, mut wan_out_h) = mock_face(
+        FaceId(2),
+        FaceKind::Udp,
+        LinkType::PointToPoint,
+        Some("udp4://198.51.100.20:6363"),
+    );
+
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(wan_in)
+        .face(wan_out)
+        .build()
+        .await
+        .unwrap();
+
+    engine
+        .fib()
+        .add_nexthop(&"/wan".parse().unwrap(), FaceId(2), 10);
+
+    let name: Name = "/wan/probe/item".parse().unwrap();
+    // Initial HopLimit=2 forwards as 1 and records last_relayed_hop_limit=1.
+    _wan_in_h.send(InterestBuilder::new(name.clone()).hop_limit(2).build());
+    let first = wan_out_h
+        .recv_timeout(Duration::from_millis(200))
+        .await
+        .expect("initial WAN Interest must forward");
+    assert_eq!(
+        Interest::decode(unwrap_lp(first)).unwrap().hop_limit(),
+        Some(1)
+    );
+
+    // Immediately escalating HopLimit=3, 4 from a PointToPoint peer must stay suppressed.
+    for hl in [3u8, 4] {
+        _wan_in_h.send(InterestBuilder::new(name.clone()).hop_limit(hl).build());
+    }
+    assert!(
+        wan_out_h
+            .recv_timeout(Duration::from_millis(50))
+            .await
+            .is_none(),
+        "PointToPoint WAN peer escalating HopLimit=2,3,4 must stay suppressed"
+    );
+
+    shutdown.shutdown().await;
+}
+
+/// H1: A hinted Interest that receives a Nack from its wired nexthop must NOT
+/// spill onto `FaceKind::Ndr`, and a local-origin unhinted Interest that
+/// Nacks over to `FaceKind::Ndr` stamps `NDR-MAC-012` `HopLimit=2`.
+#[tokio::test]
+async fn nack_failover_blocks_hinted_ndr_spill_and_stamps_origin_hop_limit() {
+    let (ndr_face, mut ndr) = mock_face(FaceId(1), FaceKind::Ndr, LinkType::AdHoc, Some("ndr://0"));
+    let (wan_face, mut wan) = mock_face(
+        FaceId(2),
+        FaceKind::Tcp,
+        LinkType::PointToPoint,
+        Some("tcp4://198.51.100.30:6363"),
+    );
+    let (app_face, app) = mock_face(FaceId(3), FaceKind::App, LinkType::PointToPoint, None);
+
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(ndr_face)
+        .face(wan_face)
+        .face(app_face)
+        .build()
+        .await
+        .unwrap();
+
+    engine
+        .fib()
+        .add_nexthop(&"/wan".parse().unwrap(), FaceId(2), 10);
+
+    // 1. Hinted Interest routed via `/wan` -> Nacked by WAN -> must NOT spill to NDR.
+    let hinted_name: Name = "/doc/hinted".parse().unwrap();
+    let hinted_wire = InterestBuilder::new(hinted_name)
+        .forwarding_hint(vec!["/wan".parse::<Name>().unwrap()])
+        .build();
+    app.send(hinted_wire);
+    let sent = unwrap_lp(
+        wan.recv_timeout(Duration::from_millis(200))
+            .await
+            .expect("hinted Interest forwards to WAN"),
+    );
+    wan.send(ndn_packet::lp::encode_lp_nack(
+        ndn_packet::NackReason::NoRoute,
+        &sent,
+    ));
+    assert!(
+        ndr.recv_timeout(Duration::from_millis(60)).await.is_none(),
+        "H1: hinted Interest Nack must never spill onto FaceKind::Ndr"
+    );
+
+    // 2. Unhinted local-origin Interest routed via `/wan` -> Nacked by WAN -> falls back
+    //    to NDR with NDR-MAC-012 HopLimit=2 stamped.
+    let plain_wire = InterestBuilder::new("/wan/unhinted".parse::<Name>().unwrap()).build();
+    app.send(plain_wire);
+    let sent2 = unwrap_lp(
+        wan.recv_timeout(Duration::from_millis(200))
+            .await
+            .expect("unhinted Interest forwards to WAN"),
+    );
+    wan.send(ndn_packet::lp::encode_lp_nack(
+        ndn_packet::NackReason::NoRoute,
+        &sent2,
+    ));
+    let spilled = unwrap_lp(
+        ndr.recv_timeout(Duration::from_millis(200))
+            .await
+            .expect("unhinted local Interest Nack falls back to NDR"),
+    );
+    assert_eq!(
+        Interest::decode(spilled).unwrap().hop_limit(),
+        Some(2),
+        "H1: Nack failover from local origin to NDR must stamp HopLimit=2"
+    );
 
     shutdown.shutdown().await;
 }

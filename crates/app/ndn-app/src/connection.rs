@@ -502,12 +502,11 @@ impl Connection for IpcConnection {
     }
 
     async fn explain(&self, target: &Name) -> Result<Option<String>, AppError> {
-        let resp = self
-            .client
+        self.client
             .status_explain(target)
             .await
-            .map_err(AppError::Connection)?;
-        Ok(Some(resp.status_text))
+            .map(Some)
+            .map_err(AppError::Connection)
     }
 
     async fn unregister_prefix(&self, prefix: &Name) -> Result<(), AppError> {

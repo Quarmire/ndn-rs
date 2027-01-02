@@ -18,6 +18,18 @@ impl<S: Send + Sync + 'static + ?Sized> StrategyTable<S> {
         self.0.lpm(name)
     }
 
+    /// Longest-prefix match returning `(matched_depth, strategy)`.
+    pub fn lpm_with_depth(&self, name: &Name) -> Option<(usize, Arc<S>)> {
+        let comps = name.components();
+        for depth in (0..=comps.len()).rev() {
+            let prefix = Name::from_components(comps[..depth].iter().cloned());
+            if let Some(s) = self.0.get(&prefix) {
+                return Some((depth, s));
+            }
+        }
+        None
+    }
+
     pub fn insert(&self, prefix: &Name, strategy: Arc<S>) {
         self.0.insert(prefix, strategy);
     }
@@ -107,5 +119,22 @@ mod tests {
         table.insert(&name(&["a"]), Arc::new(MockStrategy(2)));
         let s = table.lpm(&name(&["a"])).unwrap();
         assert_eq!(s.0, 2);
+    }
+
+    #[test]
+    fn lpm_with_depth_reports_matched_prefix_depth() {
+        let table: StrategyTable<MockStrategy> = StrategyTable::new();
+        assert!(table.lpm_with_depth(&name(&["a", "b"])).is_none());
+
+        table.insert(&Name::root(), Arc::new(MockStrategy(1)));
+        let (d, s) = table.lpm_with_depth(&name(&["x", "y"])).unwrap();
+        assert_eq!((d, s.0), (0, 1));
+
+        table.insert(&name(&["x"]), Arc::new(MockStrategy(2)));
+        let (d, s) = table.lpm_with_depth(&name(&["x", "y", "z"])).unwrap();
+        assert_eq!((d, s.0), (1, 2));
+
+        let (d, s) = table.lpm_with_depth(&name(&["x"])).unwrap();
+        assert_eq!((d, s.0), (1, 2));
     }
 }

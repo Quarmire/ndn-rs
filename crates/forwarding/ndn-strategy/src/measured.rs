@@ -60,20 +60,26 @@ impl MeasuredStrategy {
     /// After this idle window without fresh RTT samples on a face, its RTT
     /// penalty decays linearly back toward the static cost prior so a healed
     /// primary link recovers automatically with zero extra probe traffic.
-    pub const RTT_DECAY_START_NS: u64 = 30_000_000_000;
+    pub const RTT_DECAY_START_NS: u64 = crate::measurements::RTT_DECAY_START_NS;
     /// Idle duration at which the stale RTT penalty has fully decayed to 0.
-    pub const RTT_DECAY_END_NS: u64 = 60_000_000_000;
+    pub const RTT_DECAY_END_NS: u64 = crate::measurements::RTT_DECAY_END_NS;
 
     /// Cost score for a nexthop — **lower is better**. The static cost is the
     /// prior; measured signals adjust it (all in the same small "cost point"
     /// units as `LinkProfile`, so e.g. a 200 ms RTT (+20) can outweigh the
     /// 40-point static gap between Wi-Fi Aware and BLE). Saturates at 0.
-    fn score(&self, ctx: &StrategyContext<'_>, face_id: FaceId, static_cost: u32) -> i64 {
+    fn score(
+        &self,
+        ctx: &StrategyContext<'_>,
+        measurement: Option<&crate::measurements::MeasurementsEntry>,
+        face_id: FaceId,
+        static_cost: u32,
+    ) -> i64 {
         let mut s = static_cost as i64;
 
         // Prefix-level EWMA RTT (the forwarder's own round-trip measurement):
         // +1 point per 10 ms, decaying linearly toward 0 after 30 s idle.
-        if let Some(entry) = ctx.measurements.get_lpm(ctx.name)
+        if let Some(entry) = measurement
             && let Some(rtt) = entry.rtt_per_face.get(&face_id)
         {
             let raw_penalty = rtt.srtt_ns / 1.0e7;
@@ -136,9 +142,15 @@ impl MeasuredStrategy {
         } else {
             untried
         };
+        let measurement = ctx.measurements.get_lpm(ctx.name);
         let mut scored: SmallVec<[(i64, FaceId); 4]> = candidates
             .iter()
-            .map(|nh| (self.score(ctx, nh.face_id, nh.cost), nh.face_id))
+            .map(|nh| {
+                (
+                    self.score(ctx, measurement.as_ref(), nh.face_id, nh.cost),
+                    nh.face_id,
+                )
+            })
             .collect();
         scored.sort_by_key(|(s, _)| *s);
         scored.into_iter().map(|(_, f)| f).collect()
