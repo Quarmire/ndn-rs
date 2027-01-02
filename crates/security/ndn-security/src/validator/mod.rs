@@ -965,7 +965,7 @@ impl Validator {
                     .await
                     .0;
             }
-            Some((cert, true)) if cert.issuer.as_ref().is_some_and(|iss| ctx.is_revoked(iss)) => {
+            Some((cert, true)) if !self.cached_chain_valid_under(&ctx, &cert) => {
                 return self
                     .validate_chain_inner(data, false, durable::Rule::Live)
                     .await
@@ -1027,6 +1027,54 @@ impl Validator {
             Ok(VerifyOutcome::Invalid) => ValidationResult::Invalid(TrustError::InvalidSignature),
             Err(e) => ValidationResult::Invalid(e),
         }
+    }
+
+    /// Whether a previously vouched leaf `cert` still has an unrevoked issuer
+    /// chain reaching an anchor of `ctx` (or is itself an anchor / valid under
+    /// an unconfigured open context). Returns `false` when a CA/delegated-CA in
+    /// the chain was revoked or when a recovery rotated the namespace's anchors,
+    /// forcing `validate_data` to re-walk under the updated `ctx`.
+    fn cached_chain_valid_under(
+        &self,
+        ctx: &crate::SignedTrustContext,
+        cert: &Certificate,
+    ) -> bool {
+        if ctx.is_revoked(&cert.name) {
+            return false;
+        }
+        // Open / anchorless contexts (e.g. unit tests with manually inserted
+        // certs and no trust context anchors) accept vouched certs directly.
+        if ctx.anchors().is_empty() || ctx.is_anchor(&cert.name) {
+            return true;
+        }
+        let mut stack: Vec<Name> = cert.issuer.as_deref().cloned().into_iter().collect();
+        let mut depth = 0usize;
+        while let Some(iss) = stack.pop() {
+            if ctx.is_revoked(&iss) {
+                continue;
+            }
+            if ctx.is_anchor(&iss) {
+                return true;
+            }
+            depth += 1;
+            if depth > 16 {
+                return false;
+            }
+            for parent in self.cert_cache.vouched(&iss) {
+                if ctx.is_revoked(&parent.name) {
+                    continue;
+                }
+                if ctx.is_anchor(&parent.name) {
+                    return true;
+                }
+                if let Some(next) = parent.issuer.as_deref()
+                    && next != &iss
+                {
+                    stack.push(next.clone());
+                }
+            }
+        }
+        false
     }
 
     /// Validate a signed Interest per NDN Packet Format v0.3 §5.4.

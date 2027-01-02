@@ -578,28 +578,24 @@ impl Keyring {
     /// concurrent adoptions of the same namespace. `Err(Some(held))`: the
     /// held version is not older; `Err(None)`: nothing is held to update.
     pub fn adopt_update(&self, ctx: Arc<SignedTrustContext>) -> Result<(), Option<u64>> {
-        let (revoked, broad_unvouch) = match self.held.contexts.get_mut(ctx.namespace()) {
+        let revoked = match self.held.contexts.get_mut(ctx.namespace()) {
             None => return Err(None),
             Some(held) if held.version() >= ctx.version() => return Err(Some(held.version())),
             Some(mut held) => {
                 // Unless its opener said so already: nobody knows who signed it.
                 ctx.set_kits(held.kits_after(&ctx, None));
-                let broad = matches!(
-                    held.delegated_admin_diff_forbidden(&ctx),
-                    Some("anchors" | "schema" | "schema_authoritative")
-                );
                 let revoked = newly_refused(Some(held.as_ref()), &ctx);
                 self.keep_stamp(&held);
                 *held = Arc::clone(&ctx);
-                (revoked, broad)
+                revoked
             }
         };
-        // Anchor/schema changes unvouch the whole namespace; revocations are
-        // checked on every walk in `Validator`, which drops outlived walked
-        // certificates itself so replacement certificates can be fetched.
-        if broad_unvouch {
-            self.unvouch_caches(ctx.namespace());
-        }
+        // Do not unvouch walked certificates here: downstream listeners (such as
+        // `ndn-data-service::revoke::loses_issuer`) inspect `CertCache::vouched`
+        // to see which old certificates lost their issuer under the new context.
+        // `Validator::validate_data` verifies the cached issuer chain against
+        // the current `ctx` and re-walks whenever any issuer is revoked or no
+        // longer reaches an anchor of `ctx`.
         self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
@@ -620,7 +616,7 @@ impl Keyring {
         from: &Arc<SignedTrustContext>,
         ctx: Arc<SignedTrustContext>,
     ) -> Result<(), Option<u64>> {
-        let (revoked, broad_unvouch) = match self.held.contexts.get_mut(ctx.namespace()) {
+        let revoked = match self.held.contexts.get_mut(ctx.namespace()) {
             None => return Err(None),
             Some(held) if !Arc::ptr_eq(&held, from) || held.version() >= ctx.version() => {
                 return Err(Some(held.version()));
@@ -628,19 +624,12 @@ impl Keyring {
             Some(mut held) => {
                 // As in `adopt_update`.
                 ctx.set_kits(held.kits_after(&ctx, None));
-                let broad = matches!(
-                    held.delegated_admin_diff_forbidden(&ctx),
-                    Some("anchors" | "schema" | "schema_authoritative")
-                );
                 let revoked = newly_refused(Some(held.as_ref()), &ctx);
                 self.keep_stamp(&held);
                 *held = Arc::clone(&ctx);
-                (revoked, broad)
+                revoked
             }
         };
-        if broad_unvouch {
-            self.unvouch_caches(ctx.namespace());
-        }
         self.stamp_change();
         self.notify_revoked(&ctx, &revoked);
         self.notify_adopted(&ctx);
