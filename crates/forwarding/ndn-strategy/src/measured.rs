@@ -63,6 +63,11 @@ impl MeasuredStrategy {
     pub const RTT_DECAY_START_NS: u64 = crate::measurements::RTT_DECAY_START_NS;
     /// Idle duration at which the stale RTT penalty has fully decayed to 0.
     pub const RTT_DECAY_END_NS: u64 = crate::measurements::RTT_DECAY_END_NS;
+    /// Healthy RTT floor (100 ms): links responding at or below this floor
+    /// incur zero penalty so proven-live links never lose to unmeasured or
+    /// black-holed equal-cost nexthops; only degraded RTT above the floor adds
+    /// +1 cost point per 10 ms.
+    pub const RTT_HEALTHY_FLOOR_NS: f64 = 100_000_000.0;
 
     /// Cost score for a nexthop — **lower is better**. The static cost is the
     /// prior; measured signals adjust it (all in the same small "cost point"
@@ -82,7 +87,7 @@ impl MeasuredStrategy {
         if let Some(entry) = measurement
             && let Some(rtt) = entry.rtt_per_face.get(&face_id)
         {
-            let raw_penalty = rtt.srtt_ns / 1.0e7;
+            let raw_penalty = (rtt.srtt_ns - Self::RTT_HEALTHY_FLOOR_NS).max(0.0) / 1.0e7;
             let decayed = if rtt.last_updated_ns > 0 {
                 let idle = ctx.runtime.unix_nanos().saturating_sub(rtt.last_updated_ns);
                 if idle <= Self::RTT_DECAY_START_NS {

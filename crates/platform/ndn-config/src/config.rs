@@ -1301,7 +1301,7 @@ impl ForwarderConfig {
         cfg
     }
 
-    /// Parse TOML like [`FromStr::from_str`], optionally overriding the top-level
+    /// Parse TOML like [`std::str::FromStr::from_str`], optionally overriding the top-level
     /// `role` (e.g. from `ndn-fwd --role <role>`). Explicit keys in `s` always
     /// win over the preset's defaults.
     pub fn from_str_with_role(

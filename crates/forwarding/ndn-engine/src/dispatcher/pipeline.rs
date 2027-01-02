@@ -1050,7 +1050,15 @@ impl PacketDispatcher {
         {
             // Reset any expanding-ring origin counter (`NDR-MAC-012`) on satisfaction.
             self.strategy.ndr_origin_rings.clear(&data.name);
-            if (ctx.verified || ctx.validation_not_configured)
+            // Only measure link RTT on network (`NonLocal`) faces: local app
+            // response latency reflects application computation (signing, DB),
+            // not link congestion, and must never reorder local app nexthops.
+            let is_network_face = self
+                .face_table
+                .get(ctx.face_id)
+                .is_some_and(|f| f.scope() == FaceScope::NonLocal);
+            if is_network_face
+                && (ctx.verified || ctx.validation_not_configured)
                 && let Some(&crate::stages::pit::MeasuredRttTag(rtt_ns)) =
                     ctx.tags.get::<crate::stages::pit::MeasuredRttTag>()
                 && let Some((depth, _)) = self.strategy.fib.lpm_past(&data.name, None)
