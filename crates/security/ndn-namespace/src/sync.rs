@@ -263,13 +263,9 @@ impl Groups {
 
     async fn run(mut self, admin: Arc<Participant>, cancel: CancellationToken, tasks: TaskTracker) {
         let mut joined: HashMap<Name, Group> = HashMap::new();
-        let (roots, fetched): (Vec<_>, Vec<_>) = admin
-            .keyring()
-            .contexts()
-            .into_iter()
-            .partition(|held| {
-                admin.store().holds_root_key(held)
-                    || admin.store().holds_delegated_admin_key(held)
+        let (roots, fetched): (Vec<_>, Vec<_>) =
+            admin.keyring().contexts().into_iter().partition(|held| {
+                admin.store().holds_root_key(held) || admin.store().holds_delegated_admin_key(held)
             });
         // The root device announces the version it holds as its sequence
         // number; the versions it stores are served by it.

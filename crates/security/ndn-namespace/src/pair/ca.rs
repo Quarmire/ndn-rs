@@ -1268,7 +1268,10 @@ impl Pairing {
                 newest
                     .content()
                     .and_then(|c| ndn_security::SignedTrustContext::decode_content(c, version).ok())
-                    .map(|ctx| ctx.anchor_for(&signer).is_none() && ctx.delegated_admin_for(&signer).is_some())
+                    .map(|ctx| {
+                        ctx.anchor_for(&signer).is_none()
+                            && ctx.delegated_admin_for(&signer).is_some()
+                    })
             })
             .unwrap_or(false);
         if version <= 1 || (!self_certifying && !signed_by_delegated) {

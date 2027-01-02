@@ -1048,9 +1048,7 @@ pub async fn certify_delegated_ca(
         .unwrap_or_default()
         .as_millis() as u64;
     let not_before_ns = now_ms.saturating_mul(1_000_000);
-    let not_after_ns = now_ms
-        .saturating_add(validity_ms)
-        .saturating_mul(1_000_000);
+    let not_after_ns = now_ms.saturating_add(validity_ms).saturating_mul(1_000_000);
     let name = cert_name(ca_key_name, "NA", now_ms);
     let wire = encode_cert_data(
         &name,
@@ -1148,22 +1146,22 @@ pub async fn install_delegated_ca_in_pib(
     }
 
     let dir = ca_dir(pib.root(), namespace);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| CertError::InvalidRequest(format!("creating CA dir {}: {e}", dir.display())))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        CertError::InvalidRequest(format!("creating CA dir {}: {e}", dir.display()))
+    })?;
     let ca_cert_path = dir.join(CA_CERT_FILE);
     let anchor_cert_path = dir.join(ANCHOR_CERT_FILE);
-    ndn_security::secure_fs::write_private(&ca_cert_path, serialize_cert(ca_cert))
-        .map_err(|e| CertError::InvalidRequest(format!("writing {}: {e}", ca_cert_path.display())))?;
-    ndn_security::secure_fs::write_private(&anchor_cert_path, serialize_cert(&anchor))
-        .map_err(|e| {
-            CertError::InvalidRequest(format!("writing {}: {e}", anchor_cert_path.display()))
-        })?;
+    ndn_security::secure_fs::write_private(&ca_cert_path, serialize_cert(ca_cert)).map_err(
+        |e| CertError::InvalidRequest(format!("writing {}: {e}", ca_cert_path.display())),
+    )?;
+    ndn_security::secure_fs::write_private(&anchor_cert_path, serialize_cert(&anchor)).map_err(
+        |e| CertError::InvalidRequest(format!("writing {}: {e}", anchor_cert_path.display())),
+    )?;
     let _ = &ca_identity;
     pib.store_cert(&key_name, ca_cert)
         .map_err(|e| CertError::InvalidRequest(format!("storing delegated CA cert in PIB: {e}")))?;
     Ok(ca_cert_path)
 }
-
 
 /// What a name under a namespace's `<ns>/32=enc` is, by its shape alone
 /// ([`enc_material`]): the namespace's sealed encryption material a

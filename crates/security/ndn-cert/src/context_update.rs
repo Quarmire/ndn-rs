@@ -2158,7 +2158,8 @@ pub async fn open_context_update(
     // roots. Organizational M-of-N namespaces without recovery kits rotate
     // anchors via their verified M-of-N steward quorum above.
     let org_quorum_rotation = required > 1 && held.kits_listed() == 0;
-    if held.changes_roots(&next) && !org_quorum_rotation && !held.kits().counts(&signer.public_key) {
+    if held.changes_roots(&next) && !org_quorum_rotation && !held.kits().counts(&signer.public_key)
+    {
         return Err(UpdateRefusal::RootsWithoutKit {
             signer: signer.name.to_string(),
             held: held.version(),

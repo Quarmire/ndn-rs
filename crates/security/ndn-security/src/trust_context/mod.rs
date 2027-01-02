@@ -172,8 +172,9 @@ impl PeerEndorsement {
                 _ => {}
             }
         }
-        let namespace =
-            namespace.ok_or(SignedTrustContextError::MissingField("PeerEndorsement namespace"))?;
+        let namespace = namespace.ok_or(SignedTrustContextError::MissingField(
+            "PeerEndorsement namespace",
+        ))?;
         if namespace.is_empty() || namespace.is_host_scoped() {
             return Err(SignedTrustContextError::BadField(
                 "PeerEndorsement namespace",
@@ -210,16 +211,11 @@ pub struct CoSignature {
 
 impl CoSignature {
     fn canonical_cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (
-            &self.signer,
-            self.sig_type.code(),
-            self.signature.as_ref(),
-        )
-            .cmp(&(
-                &other.signer,
-                other.sig_type.code(),
-                other.signature.as_ref(),
-            ))
+        (&self.signer, self.sig_type.code(), self.signature.as_ref()).cmp(&(
+            &other.signer,
+            other.sig_type.code(),
+            other.signature.as_ref(),
+        ))
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -2202,8 +2198,7 @@ impl SignedTrustContext {
         self.delegated_admins
             .iter()
             .filter(|c| {
-                c.key_name() == key
-                    || (c.name.len() == name.len() + 2 && c.name.has_prefix(name))
+                c.key_name() == key || (c.name.len() == name.len() + 2 && c.name.has_prefix(name))
             })
             .cloned()
             .max_by_key(|c| (c.is_valid_at(now), c.valid_from, Arc::clone(&c.name)))
@@ -2219,7 +2214,10 @@ impl SignedTrustContext {
     /// (never covering any anchor of `self`) and cuts strictly for newly
     /// revoked keys may change. Returns `Some(field_name)` describing the
     /// first forbidden mutation, or `None` when the diff is permitted.
-    pub fn delegated_admin_diff_forbidden(&self, next: &SignedTrustContext) -> Option<&'static str> {
+    pub fn delegated_admin_diff_forbidden(
+        &self,
+        next: &SignedTrustContext,
+    ) -> Option<&'static str> {
         let mut self_anchors: Vec<(Arc<Name>, Bytes, u64, u64)> = self
             .anchors
             .iter()
@@ -5515,7 +5513,9 @@ mod tests {
         let oversized = too_many.encode_content();
         assert!(matches!(
             SignedTrustContext::decode_content(&oversized, 1),
-            Err(SignedTrustContextError::BadField("too many DelegatedAdmin entries"))
+            Err(SignedTrustContextError::BadField(
+                "too many DelegatedAdmin entries"
+            ))
         ));
 
         // Malformed DELEGATED_ADMIN entry is rejected on decode.
